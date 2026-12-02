@@ -1,0 +1,79 @@
+#!/bin/sh
+# Cuts the speaker off from Yandex: REJECT to AS13238 prefixes and NXDOMAIN
+# for Yandex zones in unbound. Runs before S97quasar starts the Yandex daemons.
+# maind's InternetWatcher bounces Wi-Fi and may reboot while its
+# scbh.yandex.net/generate_204 check fails, so a local 204 answers it.
+nets=/data/opt/netblock/yandex-nets
+head=/data/unbound.conf.head
+conf=/etc/unbound/unbound.conf
+zones="yandex.net yandex.ru yandex.com ya.ru yastatic.net yandex-team.ru yantp.net adfox.ru yango.com funtechservices.com"
+
+unchain() {
+	for t in iptables ip6tables; do
+		$t -D OUTPUT -j netblock 2>/dev/null
+		$t -F netblock 2>/dev/null
+		$t -X netblock 2>/dev/null
+	done
+}
+
+chain() {
+	iptables -N netblock && ip6tables -N netblock || return 1
+	grep -v '^#' "$nets" | while read -r net; do
+		case $net in
+		*:*) ip6tables -A netblock -d "$net" -j REJECT ;;
+		?*) iptables -A netblock -d "$net" -j REJECT ;;
+		esac
+	done
+	iptables -A OUTPUT -j netblock && ip6tables -A OUTPUT -j netblock
+}
+
+# The dhcpcd hook builds unbound.conf from $head plus the DHCP servers; maind
+# writes Yandex DNS (77.88.8.0/24) into $head, which the block makes dead.
+write_head() {
+	[ -f "$head.yandex" ] || [ ! -f "$head" ] || cp "$head" "$head.yandex"
+	{
+		printf 'server:\n\tmsg-cache-size: 2m\n\trrset-cache-size: 2m\n\tusername: "nobody"\n'
+		for z in $zones; do printf '\tlocal-zone: "%s." always_nxdomain\n' "$z"; done
+		printf '\tlocal-zone: "scbh.yandex.net." static\n\tlocal-data: "scbh.yandex.net. A 127.0.0.1"\n'
+		printf 'forward-zone:\n\tname: "."\n'
+	} >"$head"
+}
+
+responder() {
+	cat >/tmp/netblock-204 <<-'EOF'
+	#!/bin/sh
+	printf 'HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n'
+	EOF
+	chmod 755 /tmp/netblock-204
+	echo "127.0.0.1:80 stream tcp nowait root /tmp/netblock-204 netblock-204" >/tmp/netblock-inetd.conf
+	grep -q ':0050 00000000:0000 0A' /proc/net/tcp || inetd /tmp/netblock-inetd.conf
+}
+
+rebuild_unbound() {
+	new=/tmp/unbound.conf.netblock
+	{ cat "$head"; grep forward-addr "$conf" 2>/dev/null | grep -v '"77\.88\.8\.'; } >"$new"
+	if ! cmp -s "$new" "$conf"; then
+		cat "$new" >"$conf" && /etc/init.d/S70unbound reload
+	fi
+	rm -f "$new"
+}
+
+case "$1" in
+start)
+	unchain
+	chain || { echo "netblock: iptables failed" >&2; unchain; exit 1; }
+	responder
+	write_head
+	rebuild_unbound
+	;;
+stop)
+	unchain
+	[ -f "$head.yandex" ] && mv "$head.yandex" "$head"
+	rebuild_unbound
+	kill $(pidof inetd) 2>/dev/null
+	;;
+status)
+	iptables -nvL netblock && ip6tables -nvL netblock && grep -c local-zone "$conf"
+	;;
+*) echo "usage: $0 start|stop|status" >&2; exit 1 ;;
+esac
