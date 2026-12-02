@@ -1,4 +1,4 @@
-//! Tools the model may call while answering: weather, Home Assistant,
+//! Tools the model may call while answering: weather, news, Home Assistant,
 //! timers and reminders.
 
 use std::sync::Arc;
@@ -12,29 +12,36 @@ use crate::providers::ToolCall;
 use crate::schedule::Schedule;
 
 mod home;
+mod news;
 mod timers;
 mod weather;
 
 use home::Home;
+use news::News;
 use weather::Weather;
 
 pub struct Skills {
     timeout: Duration,
     weather: Option<Weather>,
     home: Option<Home>,
+    news: Option<News>,
     pub(crate) schedule: Option<Arc<Schedule>>,
 }
 
 impl Skills {
     pub fn new(config: Option<&config::Skills>, http: &Client) -> Self {
+        let timeout = Duration::from_millis(config.map_or(0, |c| c.timeout_ms));
         Self {
-            timeout: Duration::from_millis(config.map_or(0, |c| c.timeout_ms)),
+            timeout,
             weather: config
                 .and_then(|c| c.weather.clone())
                 .map(|w| Weather::new(http.clone(), w)),
             home: config
                 .and_then(|c| c.home_assistant.clone())
                 .map(|h| Home::new(http.clone(), h)),
+            news: config
+                .and_then(|c| c.news.clone())
+                .map(|n| News::new(http.clone(), n, timeout)),
             schedule: None,
         }
     }
@@ -43,6 +50,9 @@ impl Skills {
     /// is there, so a missing token costs no prompt tokens or round trips.
     pub async fn definitions(&self) -> Vec<Value> {
         let mut tools: Vec<Value> = self.weather.iter().map(Weather::definition).collect();
+        if self.news.is_some() {
+            tools.push(News::definition());
+        }
         if self.schedule.is_some() {
             tools.extend(timers::definitions());
         }
@@ -82,6 +92,9 @@ impl Skills {
         {
             return timers::call(schedule, name, &args);
         }
+        if let ("get_news", Some(news)) = (name, &self.news) {
+            return news.get().await;
+        }
         match (name, &self.weather, &self.home) {
             ("get_weather", Some(weather), _) => weather.get(&args).await,
             (_, _, Some(home)) if name.starts_with("ha_") => home.call(name, &args).await,
@@ -113,6 +126,23 @@ mod tests {
         let out: Value =
             serde_json::from_str(&skills.run(&call("get_weather", "{}")).await).unwrap();
         assert!(out["error"].as_str().unwrap().contains("no such tool"));
+    }
+
+    #[tokio::test]
+    async fn news_tool_appears_when_configured() {
+        let config = config::Skills {
+            timeout_ms: 300,
+            weather: None,
+            home_assistant: None,
+            news: Some(config::NewsSkill {
+                feeds: vec!["http://127.0.0.1:9/rss".into()],
+            }),
+        };
+        let skills = Skills::new(Some(&config), &Client::new());
+        let tools = skills.definitions().await;
+        assert_eq!(tools[0]["function"]["name"], "get_news");
+        let out = skills.run(&call("get_news", "")).await;
+        assert!(out.contains("no feed answered"), "{out}");
     }
 
     #[tokio::test]
@@ -160,6 +190,7 @@ mod tests {
                 domains: vec!["light".into()],
                 cache_s: 30,
             }),
+            news: None,
         };
         let skills = Skills::new(Some(&config), &Client::new());
         assert!(skills.definitions().await.is_empty());

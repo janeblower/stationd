@@ -74,6 +74,16 @@ pub struct Skills {
     pub weather: Option<WeatherSkill>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub home_assistant: Option<HomeAssistantSkill>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub news: Option<NewsSkill>,
+}
+
+/// Headlines from RSS feeds, for retelling the news.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NewsSkill {
+    #[serde(default = "default_news_feeds")]
+    pub feeds: Vec<String>,
 }
 
 /// Open-Meteo forecasts; the home place answers questions that name no city.
@@ -250,6 +260,18 @@ fn default_ha_domains() -> Vec<String> {
     .into()
 }
 
+/// Russian-language feeds that answer from the speaker's network; RBC and
+/// TASS carry short descriptions, RIA only headlines.
+fn default_news_feeds() -> Vec<String> {
+    [
+        "https://rssexport.rbc.ru/rbcnews/news/30/full.rss",
+        "https://tass.ru/rss/v2.xml",
+        "https://ria.ru/export/rss2/archive/index.xml",
+    ]
+    .map(String::from)
+    .into()
+}
+
 fn default_ha_cache() -> u64 {
     30
 }
@@ -336,6 +358,18 @@ impl Skills {
         {
             return Err(format!("skills.weather: bad coordinates for {}", w.name));
         }
+        if let Some(news) = &self.news {
+            if news.feeds.is_empty() {
+                return Err("skills.news: at least one feed is required".into());
+            }
+            if let Some(f) = news
+                .feeds
+                .iter()
+                .find(|f| !(f.starts_with("https://") || f.starts_with("http://")))
+            {
+                return Err(format!("skills.news: feed {f} must be http(s)"));
+            }
+        }
         if let Some(ha) = &self.home_assistant {
             if !(ha.base_url.starts_with("https://") || ha.base_url.starts_with("http://")) {
                 return Err("skills.home_assistant: base_url must be http(s)".into());
@@ -395,7 +429,8 @@ mod tests {
         "assistant": {"system_prompt": "p", "error_phrase": "e", "no_balance_phrase": "b"},
         "skills": {
             "weather": {"name": "Москва", "latitude": 55.75, "longitude": 37.62},
-            "home_assistant": {"base_url": "https://ha.example", "token_file": "keys/ha"}
+            "home_assistant": {"base_url": "https://ha.example", "token_file": "keys/ha"},
+            "news": {}
         }
     }"#;
 
@@ -494,6 +529,24 @@ mod tests {
             .as_mut()
             .unwrap()
             .latitude = 91.0;
+        assert!(c.validate().is_err());
+    }
+
+    #[test]
+    fn news_gets_default_feeds_and_refuses_bad_ones() {
+        let mut c = sample();
+        let news = c.skills.as_mut().unwrap().news.as_mut().unwrap();
+        assert!(news.feeds.len() >= 2);
+        news.feeds.push("file:///etc/passwd".into());
+        assert!(c.validate().unwrap_err().to_string().contains("news"));
+        c.skills
+            .as_mut()
+            .unwrap()
+            .news
+            .as_mut()
+            .unwrap()
+            .feeds
+            .clear();
         assert!(c.validate().is_err());
     }
 

@@ -592,6 +592,7 @@ mod tests {
                 domains: vec!["light".into()],
                 cache_s: 30,
             }),
+            news: None,
         });
         brain_with(cfg)
     }
