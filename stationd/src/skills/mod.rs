@@ -26,7 +26,7 @@ pub struct Skills {
     weather: Option<Weather>,
     home: Option<Home>,
     news: Option<News>,
-    radio: Option<radio::Stations>,
+    radio: Option<config::RadioSkill>,
     pub(crate) schedule: Option<Arc<Schedule>>,
 }
 
@@ -46,7 +46,7 @@ impl Skills {
             news: config
                 .and_then(|c| c.news.clone())
                 .map(|n| News::new(http.clone(), n, timeout)),
-            radio: config.and_then(|c| c.radio.clone()).map(|r| r.stations),
+            radio: config.and_then(|c| c.radio.clone()),
             schedule: None,
         }
     }
@@ -98,10 +98,10 @@ impl Skills {
         {
             return timers::call(schedule, name, &args);
         }
-        if let (Some(schedule), Some(stations)) = (&self.schedule, &self.radio)
+        if let (Some(schedule), Some(radio)) = (&self.schedule, &self.radio)
             && radio::is_tool(name)
         {
-            return radio::call(schedule, stations, name, &args);
+            return radio::call(schedule, radio, name, &args);
         }
         if let ("get_news", Some(news)) = (name, &self.news) {
             return news.get().await;
@@ -210,6 +210,7 @@ mod tests {
             news: None,
             radio: Some(config::RadioSkill {
                 stations: [("Рекорд".to_owned(), "https://r/p.m3u8".to_owned())].into(),
+                default: None,
             }),
         };
         let mut skills = Skills::new(Some(&config), &client());

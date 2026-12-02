@@ -87,6 +87,7 @@ const GROUPS = [
         placeholder: "Радио Рекорд = https://hls-01-radiorecord.hostingradio.ru/record/112/playlist.m3u8",
         help: "«Название = адрес» по одному на строку; пусто — набор по умолчанию. Плеер колонки играет HLS (.m3u8), Icecast-потоки не играют.",
       },
+      { path: "skills.radio.default", when: "skills.radio", label: "Станция по умолчанию", placeholder: "Радио Рекорд", help: "Для «включи радио» без названия; должна быть в списке." },
       { path: "skills.timeout_ms", when: "skills", kind: "num", label: "Таймаут навыка, мс", placeholder: "3000", help: "Медленный навык вернёт модели ошибку вместо ответа." },
     ],
   ],

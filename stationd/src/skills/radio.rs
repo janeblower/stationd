@@ -1,23 +1,25 @@
 //! Internet radio played by the speaker's own audio player.
 
-use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
+use crate::config::RadioSkill;
 use crate::device::{audio_play_directive, audio_stop_directive};
 use crate::schedule::Schedule;
 
-pub type Stations = BTreeMap<String, String>;
-
-pub fn definitions(stations: &Stations) -> Vec<Value> {
-    let names: Vec<&String> = stations.keys().collect();
+pub fn definitions(radio: &RadioSkill) -> Vec<Value> {
+    let names: Vec<&String> = radio.stations.keys().collect();
+    let description = format!(
+        "Play an internet radio station on the speaker. Without a station, plays {}.",
+        radio.default_station().unwrap_or_default()
+    );
     vec![
         json!({
             "type": "function",
             "function": {
                 "name": "play_radio",
-                "description": "Play an internet radio station on the speaker. Without a station, plays the first one.",
+                "description": description,
                 "parameters": {
                     "type": "object",
                     "properties": {"station": {"type": "string", "enum": names}},
@@ -42,7 +44,7 @@ pub fn is_tool(name: &str) -> bool {
 
 pub fn call(
     schedule: &Schedule,
-    stations: &Stations,
+    radio: &RadioSkill,
     name: &str,
     args: &Value,
 ) -> anyhow::Result<Value> {
@@ -54,8 +56,8 @@ pub fn call(
         .get("station")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let Some((station, url)) = find(stations, asked) else {
-        let names: Vec<&String> = stations.keys().collect();
+    let Some((station, url)) = find(radio, asked) else {
+        let names: Vec<&String> = radio.stations.keys().collect();
         anyhow::bail!("no station {asked:?}; known: {names:?}");
     };
     // A fresh stream id: a repeated one makes the player resume, not restart.
@@ -67,10 +69,17 @@ pub fn call(
     Ok(json!({"playing": station}))
 }
 
-/// The station named `asked`, exactly or in part; the first one if unnamed.
-fn find<'a>(stations: &'a Stations, asked: &str) -> Option<(&'a str, &'a str)> {
+/// The station named `asked`, exactly or in part; the default if unnamed.
+fn find<'a>(radio: &'a RadioSkill, asked: &str) -> Option<(&'a str, &'a str)> {
+    let stations = &radio.stations;
     let norm = |s: &str| s.trim().to_lowercase().replace('ё', "е");
     let asked = norm(asked);
+    if asked.is_empty() {
+        let name = radio.default_station()?;
+        return stations
+            .get_key_value(name)
+            .map(|(n, u)| (n.as_str(), u.as_str()));
+    }
     let named = |exact: bool| {
         stations.iter().find(|(name, _)| {
             let name = norm(name);
@@ -86,10 +95,18 @@ fn find<'a>(stations: &'a Stations, asked: &str) -> Option<(&'a str, &'a str)> {
 mod tests {
     use super::*;
 
-    fn stations() -> Stations {
-        [("Радио Рекорд", "r"), ("Рекорд Рок", "rr"), ("Шансон", "s")]
+    fn stations() -> RadioSkill {
+        RadioSkill {
+            stations: [
+                ("DFM", "d"),
+                ("Радио Рекорд", "r"),
+                ("Рекорд Рок", "rr"),
+                ("Шансон", "s"),
+            ]
             .map(|(n, u)| (n.to_owned(), u.to_owned()))
-            .into()
+            .into(),
+            default: None,
+        }
     }
 
     #[test]
@@ -98,8 +115,22 @@ mod tests {
         assert_eq!(find(&s, "рекорд рок"), Some(("Рекорд Рок", "rr")));
         assert_eq!(find(&s, "Рекорд"), Some(("Радио Рекорд", "r")));
         assert_eq!(find(&s, "радио шансон"), Some(("Шансон", "s")));
-        assert_eq!(find(&s, ""), Some(("Радио Рекорд", "r")));
         assert_eq!(find(&s, "Европа Плюс"), None);
+    }
+
+    #[test]
+    fn unnamed_station_is_the_chosen_default_not_the_first_by_name() {
+        let mut s = stations();
+        assert_eq!(find(&s, ""), Some(("Радио Рекорд", "r")));
+        s.default = Some("Шансон".into());
+        assert_eq!(find(&s, " "), Some(("Шансон", "s")));
+        let custom = RadioSkill {
+            stations: [("Б", "b"), ("А", "a")]
+                .map(|(n, u)| (n.to_owned(), u.to_owned()))
+                .into(),
+            default: None,
+        };
+        assert_eq!(find(&custom, ""), Some(("А", "a")));
     }
 
     #[test]

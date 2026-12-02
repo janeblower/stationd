@@ -87,6 +87,23 @@ pub struct Skills {
 pub struct RadioSkill {
     #[serde(default = "default_radio_stations")]
     pub stations: BTreeMap<String, String>,
+    /// Played when no station is named.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<String>,
+}
+
+impl RadioSkill {
+    /// `default`, else the first built-in station still listed, else the
+    /// first by name: `stations` is sorted, so its own order means nothing.
+    pub fn default_station(&self) -> Option<&str> {
+        let builtin = DEFAULT_RADIO.iter().map(|(name, _)| *name);
+        self.default
+            .as_deref()
+            .into_iter()
+            .chain(builtin)
+            .find(|name| self.stations.contains_key(*name))
+            .or_else(|| self.stations.keys().next().map(String::as_str))
+    }
 }
 
 /// Headlines from RSS feeds, for retelling the news.
@@ -298,18 +315,23 @@ fn default_news_feeds() -> Vec<String> {
     .into()
 }
 
+/// Built-in stations by name and HLS path, the default one first.
+const DEFAULT_RADIO: [(&str, &str); 6] = [
+    ("Радио Рекорд", "radiorecord.hostingradio.ru/record"),
+    ("Рекорд Рок", "radiorecord.hostingradio.ru/record-rock"),
+    ("Максимум", "maximum.hostingradio.ru/maximum"),
+    ("Русское радио", "rusradio.hostingradio.ru/rusradio"),
+    ("DFM", "dfm.hostingradio.ru/dfm"),
+    ("Шансон", "chanson.hostingradio.ru/chanson"),
+];
+
 fn default_radio_stations() -> BTreeMap<String, String> {
-    let hls = |path: &str| format!("https://hls-01-{path}/112/playlist.m3u8");
-    [
-        ("Радио Рекорд", hls("radiorecord.hostingradio.ru/record")),
-        ("Рекорд Рок", hls("radiorecord.hostingradio.ru/record-rock")),
-        ("Максимум", hls("maximum.hostingradio.ru/maximum")),
-        ("Русское радио", hls("rusradio.hostingradio.ru/rusradio")),
-        ("DFM", hls("dfm.hostingradio.ru/dfm")),
-        ("Шансон", hls("chanson.hostingradio.ru/chanson")),
-    ]
-    .map(|(name, url)| (name.to_owned(), url))
-    .into()
+    DEFAULT_RADIO
+        .map(|(name, path)| {
+            let url = format!("https://hls-01-{path}/112/playlist.m3u8");
+            (name.to_owned(), url)
+        })
+        .into()
 }
 
 fn default_ha_cache() -> u64 {
@@ -421,6 +443,13 @@ impl Skills {
                 .map(|(name, _)| name)
             {
                 return Err(format!("skills.radio: station {name} must be http(s)"));
+            }
+            if let Some(name) = radio
+                .default
+                .as_ref()
+                .filter(|name| !radio.stations.contains_key(*name))
+            {
+                return Err(format!("skills.radio: default {name} is not a station"));
             }
         }
         if let Some(ha) = &self.home_assistant {
@@ -612,6 +641,12 @@ mod tests {
         let radio = c.skills.as_mut().unwrap().radio.as_mut().unwrap();
         assert!(radio.stations.len() >= 3);
         assert!(radio.stations.values().all(|u| u.contains(".m3u8")));
+        radio.default = Some("Европа Плюс".into());
+        assert!(c.validate().unwrap_err().to_string().contains("Европа"));
+        let radio = c.skills.as_mut().unwrap().radio.as_mut().unwrap();
+        radio.default = Some("DFM".into());
+        assert!(c.validate().is_ok());
+        let radio = c.skills.as_mut().unwrap().radio.as_mut().unwrap();
         radio.stations.insert("x".into(), "rtsp://cam".into());
         assert!(c.validate().unwrap_err().to_string().contains("radio"));
         c.skills
