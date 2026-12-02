@@ -1,4 +1,4 @@
-import { For, Show } from "solid-js";
+import { createSignal, For, Show } from "solid-js";
 
 export function Text(props) {
   return (
@@ -8,6 +8,7 @@ export function Text(props) {
         type={props.type ?? "text"}
         value={props.value ?? ""}
         placeholder={props.placeholder ?? ""}
+        readOnly={props.readOnly}
         autocomplete="off"
         onInput={(e) => props.onValue(e.currentTarget.value)}
       />
@@ -52,6 +53,25 @@ export function Area(props) {
   );
 }
 
+/** One item per line, taken when the field loses focus; an empty list means "not set". */
+export function Lines(props) {
+  const [text, setText] = createSignal(() => (props.value ?? []).join("\n"));
+  return (
+    <Area
+      class={props.class}
+      label={props.label}
+      rows={props.rows ?? 4}
+      placeholder={props.placeholder}
+      value={text()}
+      onValue={setText}
+      onCommit={(v) => {
+        const items = v.split("\n").map((s) => s.trim()).filter(Boolean);
+        props.onValue(items.length ? items : undefined);
+      }}
+    />
+  );
+}
+
 export function Check(props) {
   return (
     <label class="check">
@@ -85,41 +105,4 @@ export function Pick(props) {
       </select>
     </label>
   );
-}
-
-/** Controls of one fallback route: move it in the chain or drop it. */
-export function RouteBar(props) {
-  return (
-    <div class="bar">
-      <b>{props.title}</b>
-      <span class="grow" />
-      {props.children}
-      <button class="icon" title="Выше" disabled={props.index === 0} onClick={() => props.onMove(-1)}>
-        ↑
-      </button>
-      <button
-        class="icon"
-        title="Ниже"
-        disabled={props.index === props.count - 1}
-        onClick={() => props.onMove(1)}
-      >
-        ↓
-      </button>
-      <button class="icon danger" title="Удалить" onClick={props.onRemove}>
-        ✕
-      </button>
-    </div>
-  );
-}
-
-export function moveItem(list, i, delta) {
-  const j = i + delta;
-  if (j < 0 || j >= list.length) return;
-  const [item] = list.splice(i, 1);
-  list.splice(j, 0, item);
-}
-
-export function put(obj, key, value) {
-  if (value === undefined || value === "") delete obj[key];
-  else obj[key] = value;
 }

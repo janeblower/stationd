@@ -7,12 +7,55 @@ export const [cfg, setCfg] = createStore({});
 export const [keys, setKeys] = createStore({});
 // Provider name -> a key typed in but not saved yet. Never read back from the server.
 export const [newKeys, setNewKeys] = createStore({});
-export const [dirty, setDirty] = createSignal(false);
+// The config as last loaded; edits are measured against it.
+const [saved, setSaved] = createSignal({});
 
-export function edit(fn) {
-  setCfg(fn);
-  setDirty(true);
+export function loaded(config, keyState) {
+  setCfg(() => config);
+  setSaved(structuredClone(config));
+  setKeys(() => keyState);
+  setNewKeys(() => ({}));
 }
+
+export const edit = setCfg;
 
 export const providerNames = () => Object.keys(cfg.providers ?? {});
 export const voiceNames = () => (cfg.tts ?? []).map((r) => r.name);
+
+export const getPath = (obj, path) => path.split(".").reduce((v, k) => v?.[k], obj);
+export const savedValue = (path) => getPath(saved(), path);
+
+export function setPath(obj, path, value) {
+  const ks = path.split(".");
+  const last = ks.pop();
+  put(
+    ks.reduce((o, k) => (o[k] ??= {}), obj),
+    last,
+    value,
+  );
+}
+
+export function put(obj, key, value) {
+  if (value === undefined || value === "") delete obj[key];
+  else obj[key] = value;
+}
+
+// Arrays count as one value: a reordered chain is one change, not one per field.
+function flatten(value, path, out) {
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    for (const k of Object.keys(value)) flatten(value[k], path ? `${path}.${k}` : k, out);
+  } else out[path] = JSON.stringify(value);
+  return out;
+}
+
+/** Paths that differ from the loaded config, plus providers with a new key. */
+export function changes() {
+  const now = flatten(cfg, "", {});
+  const was = flatten(saved(), "", {});
+  const paths = [...new Set([...Object.keys(now), ...Object.keys(was)])].filter((p) => now[p] !== was[p]);
+  for (const n of Object.keys(newKeys)) paths.push(`providers.${n}.key`);
+  return paths.sort();
+}
+
+export const changedUnder = (prefixes) =>
+  changes().filter((p) => prefixes.some((pre) => p === pre || p.startsWith(`${pre}.`)));

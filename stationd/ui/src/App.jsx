@@ -1,23 +1,39 @@
 import { createSignal, For, Match, Show, Switch, onSettled, snapshot } from "solid-js";
-import { AuthError, api } from "./api.js";
-import { Assistant, Models, Providers, Speech, Voices } from "./pages.jsx";
-import { cfg, dirty, newKeys, setCfg, setDirty, setKeys, setNewKeys } from "./state.js";
+import { AuthError, api, online } from "./api.js";
+import { Chains } from "./chains.jsx";
+import { Log } from "./log.jsx";
+import { Overview } from "./overview.jsx";
+import { Providers } from "./providers.jsx";
+import { Settings } from "./settings.jsx";
+import { cfg, changedUnder, changes, loaded, newKeys } from "./state.js";
 
-const TABS = {
-  status: "Статус",
+const PAGES = {
+  overview: "Обзор",
+  chains: "Цепочки",
   providers: "Провайдеры",
-  stt: "Распознавание",
-  llm: "Модели",
-  tts: "Голоса",
-  assistant: "Ассистент",
+  settings: "Настройки",
+  log: "Журнал",
+};
+// Config sections each page edits, for the per-page change count in the menu.
+const OWNS = {
+  chains: ["stt", "llm", "tts", "voice_policy", "local_asr"],
+  providers: ["providers"],
+  settings: ["assistant", "skills", "timezone", "listen", "ui"],
 };
 const RESTART_POLL_MS = 1000;
 const RESTART_WAIT_MS = 30000;
 
+const pageFromHash = () => {
+  const h = location.hash.slice(1);
+  return Object.hasOwn(PAGES, h) ? h : "overview";
+};
+
 export function App() {
   const [phase, setPhase] = createSignal("loading");
-  const [tab, setTab] = createSignal("status");
+  const [page, setPage] = createSignal(pageFromHash());
   const [message, setMessage] = createSignal(null);
+  const [confirming, setConfirming] = createSignal(false);
+  const [restarting, setRestarting] = createSignal(false);
 
   const guard = async (fn) => {
     try {
@@ -30,37 +46,28 @@ export function App() {
 
   const load = async () => {
     const data = await (await api("/api/config")).json();
-    setCfg(() => data.config);
-    setKeys(() => data.keys);
-    setNewKeys(() => ({}));
-    setDirty(false);
+    loaded(data.config, data.keys);
     setPhase("ready");
   };
 
   const save = () =>
     guard(async () => {
       setMessage(null);
-      const keys = snapshot(newKeys);
-      await api("/api/config", { config: snapshot(cfg), keys });
-      setPhase("restarting");
-      await waitForRestart();
-      await load();
-      setMessage({ text: "Сохранено, stationd перезапущен." });
+      setRestarting(true);
+      try {
+        await api("/api/config", { config: snapshot(cfg), keys: snapshot(newKeys) });
+        setConfirming(false);
+        setMessage({ text: "Сохранено. stationd перезапускается, панель переподключится сама." });
+        await waitForRestart();
+        await load();
+        setMessage({ text: "stationd снова на связи, сохранённые настройки действуют." });
+      } finally {
+        setRestarting(false);
+      }
     });
 
-  const waitForRestart = async () => {
-    const until = Date.now() + RESTART_WAIT_MS;
-    await sleep(RESTART_POLL_MS);
-    while (Date.now() < until) {
-      try {
-        await api("/api/config");
-        return;
-      } catch (e) {
-        if (e instanceof AuthError) throw e;
-        await sleep(RESTART_POLL_MS);
-      }
-    }
-    throw new Error("stationd не поднялся за 30 с — проверьте лог на колонке");
+  const discard = () => {
+    if (confirm("Отменить все несохранённые правки?")) guard(load);
   };
 
   const logout = () =>
@@ -69,7 +76,18 @@ export function App() {
       setPhase("login");
     });
 
+  const showPage = () => {
+    setPage(pageFromHash());
+    document.title = `${PAGES[page()]} · stationd`;
+    window.scrollTo(0, 0);
+  };
+
   onSettled(() => {
+    window.addEventListener("hashchange", showPage);
+    window.addEventListener("beforeunload", (e) => {
+      if (changes().length) e.preventDefault();
+    });
+    showPage();
     guard(load);
   });
 
@@ -81,66 +99,121 @@ export function App() {
       <Match when={phase() === "login"}>
         <Login onDone={() => guard(load)} />
       </Match>
-      <Match when={phase() === "restarting"}>
-        <p class="center">Сохранено. Перезапуск stationd…</p>
-      </Match>
       <Match when={phase() === "ready"}>
-        <header>
-          <h1>stationd</h1>
-          <nav>
-            <For each={Object.keys(TABS)}>
-              {(t) => (
-                <button class={{ on: tab() === t }} onClick={() => setTab(t)}>
-                  {TABS[t]}
-                </button>
-              )}
-            </For>
-          </nav>
-          <button class="link" onClick={logout}>
-            Выйти
-          </button>
-        </header>
-        <main>
+        <div class="shell">
+          <aside class="side">
+            <a class="brand" href="#overview">
+              stationd
+            </a>
+            <nav aria-label="Разделы">
+              <For each={Object.keys(PAGES)}>
+                {(p) => {
+                  const count = () => (OWNS[p] ? changedUnder(OWNS[p]).length : 0);
+                  return (
+                    <a href={`#${p}`} class={{ on: page() === p }} aria-current={page() === p ? "page" : undefined}>
+                      {PAGES[p]}
+                      <Show when={count()}>
+                        <span class="count" title="Несохранённые правки">
+                          {count()}
+                        </span>
+                      </Show>
+                    </a>
+                  );
+                }}
+              </For>
+            </nav>
+            <button class="link logout" onClick={logout}>
+              Выйти
+            </button>
+          </aside>
+          <main>
+            <header class="top">
+              <h1>{PAGES[page()]}</h1>
+              <span class={["conn", restarting() ? "wait" : online() ? "up" : "down"]}>
+                {restarting() ? "Перезапуск…" : online() ? "На связи" : "Нет связи"}
+              </span>
+            </header>
+            <fieldset class="page" disabled={restarting()}>
+              <Switch>
+                <Match when={page() === "overview"}>
+                  <Overview guard={guard} />
+                </Match>
+                <Match when={page() === "chains"}>
+                  <Chains />
+                </Match>
+                <Match when={page() === "providers"}>
+                  <Providers guard={guard} />
+                </Match>
+                <Match when={page() === "settings"}>
+                  <Settings />
+                </Match>
+                <Match when={page() === "log"}>
+                  <Log />
+                </Match>
+              </Switch>
+            </fieldset>
+          </main>
+        </div>
+        <div class="dock">
           <Show when={message()}>
-            <p class={["note", { bad: message()?.bad }]} onClick={() => setMessage(null)}>
+            <p class={["note", { bad: message()?.bad }]} role="status" onClick={() => setMessage(null)}>
               {message()?.text}
             </p>
           </Show>
-          <Switch>
-            <Match when={tab() === "status"}>
-              <Status guard={guard} />
-            </Match>
-            <Match when={tab() === "providers"}>
-              <Providers />
-            </Match>
-            <Match when={tab() === "stt"}>
-              <Speech />
-            </Match>
-            <Match when={tab() === "llm"}>
-              <Models />
-            </Match>
-            <Match when={tab() === "tts"}>
-              <Voices />
-            </Match>
-            <Match when={tab() === "assistant"}>
-              <Assistant />
-            </Match>
-          </Switch>
-        </main>
-        <Show when={dirty()}>
-          <footer>
-            <span>Есть несохранённые изменения</span>
-            <button class="ghost" onClick={() => guard(load)}>
-              Отменить
-            </button>
-            <button class="primary" onClick={save}>
-              Сохранить и перезапустить
-            </button>
-          </footer>
-        </Show>
+          <Show when={changes().length && !restarting()}>
+            <div class="savebar">
+              <Show
+                when={confirming()}
+                fallback={
+                  <>
+                    <b class="grow">Несохранённых правок: {changes().length}</b>
+                    <button class="ghost" onClick={discard}>
+                      Отменить правки
+                    </button>
+                    <button class="primary" onClick={() => setConfirming(true)}>
+                      Сохранить…
+                    </button>
+                  </>
+                }
+              >
+                <div class="grow">
+                  <b>Сохранить и перезапустить stationd?</b>
+                  <p class="hint">
+                    Текущий разговор прервётся. Панель дождётся нового процесса и подключится к нему сама.
+                  </p>
+                  <details>
+                    <summary>Что изменится</summary>
+                    <ul class="paths">
+                      <For each={changes()}>{(p) => <li><code>{p}</code></li>}</For>
+                    </ul>
+                  </details>
+                </div>
+                <button onClick={() => setConfirming(false)}>Отмена</button>
+                <button class="primary" onClick={save}>
+                  Сохранить и перезапустить
+                </button>
+              </Show>
+            </div>
+          </Show>
+        </div>
       </Match>
     </Switch>
   );
+
+  async function waitForRestart() {
+    const until = Date.now() + RESTART_WAIT_MS;
+    await sleep(RESTART_POLL_MS);
+    while (Date.now() < until) {
+      try {
+        await api("/api/log");
+        return;
+      } catch (e) {
+        if (e instanceof AuthError) throw e;
+        await sleep(RESTART_POLL_MS);
+      }
+    }
+    throw new Error("stationd не поднялся за 30 с — проверьте лог на колонке");
+  }
 }
 
 function Login(props) {
@@ -178,35 +251,6 @@ function Login(props) {
         <p class="bad">{error()}</p>
       </Show>
     </form>
-  );
-}
-
-function Status(props) {
-  const [status, setStatus] = createSignal(null);
-  const refresh = () => props.guard(async () => setStatus(await (await api("/api/status")).json()));
-  onSettled(() => {
-    refresh();
-  });
-  return (
-    <section>
-      <div class="card">
-        <div class="bar">
-          <b>stationd {status()?.version ?? ""}</b>
-          <span class="grow" />
-          <button onClick={refresh}>Обновить</button>
-        </div>
-        <For each={status()?.balances ?? []}>
-          {(b) => (
-            <p>
-              Баланс {b.provider}:{" "}
-              {b.error ? <span class="bad">{b.error}</span> : <b>${b.balance.toFixed(2)}</b>}
-            </p>
-          )}
-        </For>
-      </div>
-      <h3>Журнал</h3>
-      <pre class="log">{(status()?.log ?? []).slice().reverse().join("\n")}</pre>
-    </section>
   );
 }
 
