@@ -7,7 +7,7 @@ use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use reqwest::Client;
-use tokio::sync::OnceCell;
+use tokio::sync::{OnceCell, mpsc};
 use tokio::time::Instant;
 
 use crate::audio::encode_ogg_opus;
@@ -15,6 +15,7 @@ use crate::config::{Config, LlmRoute, Secret, SttRoute, TtsRoute};
 use crate::dialog::{Dialog, speakable, system_prompt};
 use crate::fallback::{self, ChainError, Cooldowns, Success};
 use crate::providers::{self, Endpoint, ProviderError};
+use crate::sentences::Splitter;
 use crate::session::Reply;
 use crate::voices::{self, Moment};
 
@@ -59,6 +60,14 @@ pub enum PhraseError {
         path: String,
         source: std::io::Error,
     },
+}
+
+/// What the model said, as spoken.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Thought {
+    pub text: String,
+    /// Why the model stopped before finishing, if it did.
+    pub cut: Option<ProviderError>,
 }
 
 pub struct Brain {
@@ -106,8 +115,17 @@ impl Brain {
         .await
     }
 
-    /// Asks the model and remembers the exchange for follow-up questions.
-    pub async fn think(&self, user: &str) -> Result<Success<String>, ChainError> {
+    /// Asks the model, sending each sentence of the answer to `sentences` as
+    /// soon as it is written, and remembers the exchange for follow-up
+    /// questions.
+    ///
+    /// The next model is tried only while nothing has been said yet; a model
+    /// that breaks off later leaves its answer cut short.
+    pub async fn think(
+        &self,
+        user: &str,
+        sentences: &mpsc::UnboundedSender<String>,
+    ) -> Result<Success<Thought>, ChainError> {
         let system = system_prompt(&self.config.assistant.system_prompt, &self.local_now());
         let messages = {
             let mut dialog = self.dialog();
@@ -122,12 +140,36 @@ impl Brain {
             let messages = &messages;
             async move {
                 let ep = self.paid_endpoint(&route.provider, &route.model)?;
-                let text = providers::chat(&self.http, ep, route, messages).await?;
-                Ok(speakable(&text))
+                let mut splitter = Splitter::default();
+                let mut said = Vec::new();
+                let mut say = |sentence: String| {
+                    let sentence = speakable(&sentence);
+                    if !sentence.is_empty() {
+                        let _ = sentences.send(sentence.clone());
+                        said.push(sentence);
+                    }
+                };
+                let streamed = providers::chat(&self.http, ep, route, messages, |piece| {
+                    splitter.push(piece).into_iter().for_each(&mut say);
+                })
+                .await;
+                let cut = match streamed {
+                    Ok(_) => {
+                        splitter.finish().into_iter().for_each(&mut say);
+                        None
+                    }
+                    Err(err) if said.is_empty() => return Err(err),
+                    Err(err) => Some(err),
+                };
+                Ok(Thought {
+                    text: said.join(" "),
+                    cut,
+                })
             }
         })
         .await?;
-        self.dialog().remember(user, &answer.value, Instant::now());
+        self.dialog()
+            .remember(user, &answer.value.text, Instant::now());
         Ok(answer)
     }
 
@@ -360,6 +402,69 @@ mod tests {
             .set_body_json(json!({"choices": [{"message": {"content": text}}]}))
     }
 
+    async fn think(b: &Brain, user: &str) -> (Vec<String>, Result<Success<Thought>, ChainError>) {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let result = b.think(user, &tx).await;
+        drop(tx);
+        let mut said = Vec::new();
+        while let Some(sentence) = rx.recv().await {
+            said.push(sentence);
+        }
+        (said, result)
+    }
+
+    fn event_stream(events: &[serde_json::Value]) -> ResponseTemplate {
+        let body: String = events
+            .iter()
+            .map(|e| {
+                format!(
+                    "data: {e}
+
+"
+                )
+            })
+            .collect();
+        ResponseTemplate::new(200).set_body_raw(body, "text/event-stream")
+    }
+
+    fn delta(text: &str) -> serde_json::Value {
+        json!({"choices": [{"delta": {"content": text}}]})
+    }
+
+    #[tokio::test]
+    async fn answer_is_said_sentence_by_sentence_and_kept_when_cut() {
+        let server = MockServer::start().await;
+        Mock::given(path("/free/chat/completions"))
+            .respond_with(event_stream(&[
+                delta("Первое предложение **ответа**. "),
+                delta("Второе предложение ответа. Треть"),
+                json!({"error": {"code": 502, "message": "upstream died"}}),
+            ]))
+            .mount(&server)
+            .await;
+        Mock::given(path("/paid/chat/completions"))
+            .respond_with(completion("не нужен"))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let b = brain(&server);
+
+        let (said, answer) = think(&b, "Вопрос").await;
+        let answer = answer.unwrap();
+        assert_eq!(
+            said,
+            ["Первое предложение ответа.", "Второе предложение ответа."]
+        );
+        assert_eq!(answer.route, "llm free/llm");
+        assert_eq!(answer.value.text, said.join(" "));
+        assert!(matches!(
+            answer.value.cut,
+            Some(ProviderError::Status { status: 502, .. })
+        ));
+        let history = b.dialog().messages("s".into(), "x", Instant::now());
+        assert_eq!(history[2].content, answer.value.text);
+    }
+
     pub(super) fn speech() -> ResponseTemplate {
         ResponseTemplate::new(200).set_body_bytes(vec![0u8; 480])
     }
@@ -389,11 +494,13 @@ mod tests {
 
         let heard = b.transcribe(b"ogg").await.unwrap();
         assert_eq!(heard.value, "Привет");
-        let answer = b.think(&heard.value).await.unwrap();
-        assert_eq!(answer.value, "Здравствуй!");
+        let (said, answer) = think(&b, &heard.value).await;
+        let answer = answer.unwrap();
+        assert_eq!(said, ["Здравствуй!"]);
+        assert_eq!(answer.value.text, "Здравствуй!");
         assert_eq!(answer.route, "llm paid/llm");
         assert_eq!(answer.failures[0].route, "llm free/llm");
-        let audio = b.voice(&answer.value).await.unwrap().value;
+        let audio = b.voice(&answer.value.text).await.unwrap().value;
         assert_eq!(&audio[..4], b"OggS");
 
         server.reset().await;
@@ -403,7 +510,7 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
-        assert_eq!(b.think("Ещё").await.unwrap().value, "Второй ответ");
+        assert_eq!(think(&b, "Ещё").await.1.unwrap().value.text, "Второй ответ");
     }
 
     #[tokio::test]
@@ -414,7 +521,7 @@ mod tests {
             .mount(&server)
             .await;
         let b = brain(&server);
-        let err = b.think("Вопрос").await.unwrap_err();
+        let err = think(&b, "Вопрос").await.1.unwrap_err();
         assert_eq!(err.0.len(), 2);
         assert_eq!(
             b.dialog().messages("s".into(), "x", Instant::now()).len(),

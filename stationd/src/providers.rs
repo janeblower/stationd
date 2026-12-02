@@ -7,6 +7,7 @@ use reqwest::multipart::{Form, Part};
 use reqwest::{Client, RequestBuilder, Response, StatusCode};
 use serde::Serialize;
 use serde_json::{Value, json};
+use tokio::time::Instant;
 
 use crate::audio::pcm_from_le_bytes;
 use crate::config::{LlmRoute, Secret, SttRoute, TtsRoute};
@@ -15,6 +16,8 @@ use crate::config::{LlmRoute, Secret, SttRoute, TtsRoute};
 const USER_AGENT: &str = concat!("stationd/", env!("CARGO_PKG_VERSION"));
 const ERROR_BODY_CHARS: usize = 300;
 const BALANCE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Hard cap on a whole streamed answer; pauses are bounded by the route timeout.
+const ANSWER_LIMIT_MS: u64 = 60_000;
 
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum ProviderError {
@@ -112,34 +115,118 @@ pub async fn transcribe(
         .ok_or_else(|| ProviderError::BadResponse("no text in transcription".into()))
 }
 
-/// Returns the assistant's reply to `messages`.
+/// Streams the assistant's reply to `messages`, handing each piece of text to
+/// `on_text` as it arrives, and returns the whole reply.
+///
+/// `route.timeout_ms` bounds the wait for the first text and every pause
+/// after it, not the whole answer.
 pub async fn chat(
     http: &Client,
     ep: Endpoint<'_>,
     route: &LlmRoute,
     messages: &[ChatMessage],
+    mut on_text: impl FnMut(&str),
 ) -> Result<String, ProviderError> {
     let mut body = route.extra.clone();
     body.insert("model".into(), json!(route.model));
     body.insert("messages".into(), json!(messages));
-    body.insert("stream".into(), json!(false));
+    body.insert("stream".into(), json!(true));
     if let Some(n) = route.max_tokens {
         body.insert("max_tokens".into(), json!(n));
     }
     if let Some(t) = route.temperature {
         body.insert("temperature".into(), json!(t));
     }
-    let req = ep.post(http, "chat/completions", route.timeout_ms);
-    let reply = json_body(send(req.json(&body)).await?).await?;
-    let text = reply
-        .pointer("/choices/0/message/content")
+    let pause = Duration::from_millis(route.timeout_ms);
+    let first_text_by = Instant::now() + pause;
+    let req = ep.post(http, "chat/completions", ANSWER_LIMIT_MS);
+    let mut resp = timeout_at(first_text_by, send(req.json(&body))).await??;
+    if !is_event_stream(&resp) {
+        let reply = json_body(resp).await?;
+        let text = reply
+            .pointer("/choices/0/message/content")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        on_text(text);
+        return whole_reply(text.to_owned());
+    }
+    let mut text = String::new();
+    let mut unread = Vec::new();
+    loop {
+        let until = if text.is_empty() {
+            first_text_by
+        } else {
+            Instant::now() + pause
+        };
+        let Some(chunk) = timeout_at(until, resp.chunk()).await?? else {
+            break;
+        };
+        unread.extend_from_slice(&chunk);
+        while let Some(newline) = unread.iter().position(|b| *b == b'\n') {
+            let line: Vec<u8> = unread.drain(..=newline).collect();
+            match stream_event(&String::from_utf8_lossy(&line))? {
+                StreamEvent::Text(piece) => {
+                    text.push_str(&piece);
+                    on_text(&piece);
+                }
+                StreamEvent::Done => return whole_reply(text),
+                StreamEvent::Other => {}
+            }
+        }
+    }
+    whole_reply(text)
+}
+
+enum StreamEvent {
+    Text(String),
+    Done,
+    Other,
+}
+
+/// Parses one line of a server-sent event stream of chat completion chunks.
+fn stream_event(line: &str) -> Result<StreamEvent, ProviderError> {
+    let Some(data) = line.trim().strip_prefix("data:").map(str::trim) else {
+        return Ok(StreamEvent::Other);
+    };
+    if data == "[DONE]" {
+        return Ok(StreamEvent::Done);
+    }
+    let chunk: Value = serde_json::from_str(data)
+        .map_err(|e| ProviderError::BadResponse(format!("stream chunk: {e}")))?;
+    if let Some(err) = reported_error(&chunk) {
+        return Err(err);
+    }
+    Ok(chunk
+        .pointer("/choices/0/delta/content")
         .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or_default();
+        .filter(|piece| !piece.is_empty())
+        .map_or(StreamEvent::Other, |piece| {
+            StreamEvent::Text(piece.to_owned())
+        }))
+}
+
+fn whole_reply(text: String) -> Result<String, ProviderError> {
+    let text = text.trim();
     if text.is_empty() {
         return Err(ProviderError::BadResponse("empty completion".into()));
     }
     Ok(text.to_owned())
+}
+
+fn is_event_stream(resp: &Response) -> bool {
+    resp.headers()
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.starts_with("text/event-stream"))
+}
+
+async fn timeout_at<T>(
+    deadline: Instant,
+    work: impl Future<Output = T>,
+) -> Result<T, ProviderError> {
+    tokio::time::timeout_at(deadline, work)
+        .await
+        .map_err(|_| ProviderError::Timeout)
 }
 
 /// 16-bit mono PCM produced by a speech model.
@@ -242,15 +329,22 @@ async fn json_body(resp: Response) -> Result<Value, ProviderError> {
         .json()
         .await
         .map_err(|e| ProviderError::BadResponse(e.without_url().to_string()))?;
-    let Some(err) = value.get("error") else {
-        return Ok(value);
-    };
+    match reported_error(&value) {
+        Some(err) => Err(err),
+        None => Ok(value),
+    }
+}
+
+/// The `{"error": {"code", "message"}}` OpenRouter sends with status 200,
+/// including inside a stream.
+fn reported_error(value: &Value) -> Option<ProviderError> {
+    let err = value.get("error")?;
     let code = err.get("code").and_then(Value::as_u64).unwrap_or(500);
     let message = err
         .get("message")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    Err(match u16::try_from(code) {
+    Some(match u16::try_from(code) {
         Ok(402) => ProviderError::NoCredits,
         Ok(429) => ProviderError::RateLimited { retry_after: None },
         Ok(status) => ProviderError::Status {
@@ -343,6 +437,7 @@ mod tests {
             .and(header("user-agent", USER_AGENT))
             .and(body_partial_json(json!({
                 "model": "deepseek/x",
+                "stream": true,
                 "max_tokens": 200,
                 "reasoning": {"enabled": false},
                 "messages": [{"role": "system", "content": "s"}, {"role": "user", "content": "u"}],
@@ -362,7 +457,91 @@ mod tests {
             ChatMessage::new(Role::System, "s"),
             ChatMessage::new(Role::User, "u"),
         ];
-        assert_eq!(chat(&client(), ep, &llm(), &msgs).await.unwrap(), "Ответ.");
+        assert_eq!(
+            chat(&client(), ep, &llm(), &msgs, |_| {}).await.unwrap(),
+            "Ответ."
+        );
+    }
+
+    fn event_stream(events: &[&str]) -> ResponseTemplate {
+        let body: String = events.iter().map(|e| format!("{e}\n\n")).collect();
+        ResponseTemplate::new(200).set_body_raw(body, "text/event-stream")
+    }
+
+    fn delta(text: &str) -> String {
+        format!(
+            "data: {}",
+            json!({"choices": [{"delta": {"content": text}}]})
+        )
+    }
+
+    async fn stream_chat(
+        server: &MockServer,
+        route: &LlmRoute,
+    ) -> (Vec<String>, Result<String, ProviderError>) {
+        let k = key();
+        let base = server.uri();
+        let ep = Endpoint {
+            base_url: &base,
+            key: &k,
+        };
+        let mut pieces = Vec::new();
+        let result = chat(&client(), ep, route, &[], |p| pieces.push(p.to_owned())).await;
+        (pieces, result)
+    }
+
+    #[tokio::test]
+    async fn chat_streams_text_as_it_arrives() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(event_stream(&[
+                ": OPENROUTER PROCESSING",
+                &format!(
+                    "data: {}",
+                    json!({"choices": [{"delta": {"role": "assistant"}}]})
+                ),
+                &delta("Зимой "),
+                &delta("холодно."),
+                "data: [DONE]",
+            ]))
+            .mount(&server)
+            .await;
+        let (pieces, result) = stream_chat(&server, &llm()).await;
+        assert_eq!(pieces, ["Зимой ", "холодно."]);
+        assert_eq!(result.unwrap(), "Зимой холодно.");
+    }
+
+    #[tokio::test]
+    async fn error_inside_the_stream_is_an_error() {
+        let server = MockServer::start().await;
+        let error = json!({"error": {"code": 502, "message": "upstream died"}});
+        Mock::given(method("POST"))
+            .respond_with(event_stream(&[&delta("Нача"), &format!("data: {error}")]))
+            .mount(&server)
+            .await;
+        let (pieces, result) = stream_chat(&server, &llm()).await;
+        assert_eq!(pieces, ["Нача"]);
+        assert!(matches!(
+            result,
+            Err(ProviderError::Status { status: 502, .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn slow_first_text_times_out() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(event_stream(&[&delta("поздно")]).set_delay(Duration::from_millis(500)))
+            .mount(&server)
+            .await;
+        let route = LlmRoute {
+            timeout_ms: 50,
+            ..llm()
+        };
+        assert_eq!(
+            stream_chat(&server, &route).await.1,
+            Err(ProviderError::Timeout)
+        );
     }
 
     #[tokio::test]
@@ -444,7 +623,7 @@ mod tests {
             base_url: &base,
             key: &k,
         };
-        let err = chat(&client(), ep, &llm(), &[]).await.unwrap_err();
+        let err = chat(&client(), ep, &llm(), &[], |_| {}).await.unwrap_err();
         assert_eq!(err, ProviderError::RateLimited { retry_after: None });
     }
 
@@ -511,7 +690,7 @@ mod tests {
             base_url: &base,
             key: &k,
         };
-        let err = chat(&client(), ep, &llm(), &[]).await.unwrap_err();
+        let err = chat(&client(), ep, &llm(), &[], |_| {}).await.unwrap_err();
         assert!(matches!(err, ProviderError::BadResponse(_)));
     }
 
@@ -549,7 +728,7 @@ mod tests {
             base_url: &base,
             key: &k,
         };
-        let err = chat(&client(), ep, &llm(), &[]).await.unwrap_err();
+        let err = chat(&client(), ep, &llm(), &[], |_| {}).await.unwrap_err();
         assert_eq!(err, ProviderError::NoCredits);
     }
 

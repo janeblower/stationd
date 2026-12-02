@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, bail};
@@ -14,7 +15,6 @@ use stationd::brain::{Brain, Phrase};
 use stationd::config::Config;
 use stationd::fallback::{Attempt, ChainError, Success};
 use stationd::providers::http_client;
-use stationd::sentences;
 use stationd::session::{Effect, Outbound, Reply, Session, UuidIds, VoiceRequest};
 use stationd::wire::{audio_frame, decode_client, encode_server};
 use tokio::net::{TcpListener, TcpStream};
@@ -208,7 +208,7 @@ async fn handle(brain: Arc<Brain>, req: VoiceRequest, progress: mpsc::UnboundedS
     report(Progress::Done { id });
 }
 
-/// Thinks and speaks the answer sentence by sentence as the audio gets ready.
+/// Speaks the answer sentence by sentence while the model is still writing it.
 async fn answer(
     brain: &Brain,
     id: &str,
@@ -217,38 +217,63 @@ async fn answer(
     report: &impl Fn(Progress),
 ) -> Option<Unanswered> {
     let started = Instant::now();
-    let thought = match brain.think(text).await {
-        Ok(thought) => thought,
+    let (said_tx, mut said_rx) = mpsc::unbounded_channel();
+    let thinking = async move {
+        let thought = brain.think(text, &said_tx).await;
+        drop(said_tx);
+        thought
+    };
+    let announced = AtomicBool::new(false);
+    // The answer card goes out with the first sentence: aliced needs it
+    // before the speech, and the rest is not written yet.
+    let sentences = futures_util::stream::poll_fn(|cx| said_rx.poll_recv(cx)).inspect(|first| {
+        if !announced.swap(true, Ordering::Relaxed) {
+            let ms = started.elapsed().as_millis();
+            log(format_args!("{id}: llm first sentence after {ms} ms"));
+            report(Progress::Speaking {
+                id: id.to_owned(),
+                text: first.clone(),
+            });
+        }
+    });
+    let (thought, unspoken) = tokio::join!(
+        thinking,
+        speak(brain, id, sentences, request_started, report)
+    );
+    match thought {
+        Ok(thought) => {
+            log_stage(id, "llm", started.elapsed(), &thought, &thought.value.text);
+            if let Some(err) = &thought.value.cut {
+                log(format_args!("{id}: llm broke off: {err}"));
+            }
+        }
         Err(error) => {
             log(format_args!("{id}: llm failed: {error}"));
-            let speaking = false;
+            let speaking = announced.load(Ordering::Relaxed);
             return Some(Unanswered { error, speaking });
         }
-    };
-    log_stage(id, "llm", started.elapsed(), &thought, &thought.value);
-    report(Progress::Speaking {
-        id: id.to_owned(),
-        text: thought.value.clone(),
-    });
-    speak(brain, id, &thought.value, request_started, report).await
+    }
+    unspoken.map(|error| Unanswered {
+        error,
+        speaking: announced.load(Ordering::Relaxed),
+    })
 }
 
-/// Streams the speech of `text`, already announced with `Progress::Speaking`.
+/// Streams the speech of `sentences`; the first one is announced with
+/// `Progress::Speaking` before it is pulled.
 async fn speak(
     brain: &Brain,
     id: &str,
-    text: &str,
+    sentences: impl futures_util::Stream<Item = String> + Unpin,
     request_started: Instant,
     report: &impl Fn(Progress),
-) -> Option<Unanswered> {
-    let sentences = sentences::split(text);
-    let total = sentences.len();
+) -> Option<ChainError> {
     let mut spoken = 0;
     let result = brain
-        .voice_stream(&sentences, |piece| {
+        .voice_stream(sentences, |piece| {
             if let Some(voiced) = &piece.voiced {
                 spoken += 1;
-                log_sentence(id, spoken, total, voiced, piece.audio.len());
+                log_sentence(id, spoken, voiced, piece.audio.len());
                 if spoken == 1 {
                     let ms = request_started.elapsed().as_millis();
                     log(format_args!("{id}: first audio after {ms} ms"));
@@ -264,13 +289,10 @@ async fn speak(
     match result {
         Err(error) if spoken == 0 => {
             log(format_args!("{id}: tts failed: {error}"));
-            return Some(Unanswered {
-                error,
-                speaking: true,
-            });
+            return Some(error);
         }
         Err(error) => log(format_args!(
-            "{id}: tts stopped after {spoken}/{total} sentences: {error}"
+            "{id}: tts stopped after {spoken} sentences: {error}"
         )),
         Ok(()) => {}
     }
@@ -304,8 +326,8 @@ async fn apologize(brain: &Brain, id: &str, failure: Unanswered, report: &impl F
     }
 }
 
-fn log_sentence(id: &str, n: usize, total: usize, voiced: &Success<Duration>, bytes: usize) {
-    let stage = format!("tts {n}/{total}");
+fn log_sentence(id: &str, n: usize, voiced: &Success<Duration>, bytes: usize) {
+    let stage = format!("tts {n}");
     log_stage(id, &stage, voiced.value, voiced, &format!("{bytes} bytes"));
 }
 

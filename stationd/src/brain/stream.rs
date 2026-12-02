@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use futures_util::StreamExt;
+use futures_util::{Stream, StreamExt};
 use tokio::time::Instant;
 
 use super::{Brain, rand_serial};
@@ -28,20 +28,21 @@ pub struct Piece {
 type Spoken<'a> = (Speech, &'a TtsRoute, Success<Duration>);
 
 impl Brain {
-    /// Speaks `sentences` in one voice as a single Ogg/Opus stream, handing
-    /// each piece to `emit` as soon as it is ready. If the first sentence
-    /// fails nothing is emitted; a later failure still ends the stream.
+    /// Speaks `sentences`, as they arrive, in one voice as a single Ogg/Opus
+    /// stream, handing each piece to `emit` as soon as it is ready. If the
+    /// first sentence fails nothing is emitted; a later failure still ends
+    /// the stream.
     pub async fn voice_stream(
         &self,
-        sentences: &[String],
+        mut sentences: impl Stream<Item = String> + Unpin,
         mut emit: impl FnMut(Piece),
     ) -> Result<(), ChainError> {
-        let Some((first, rest)) = sentences.split_first() else {
+        let Some(first) = sentences.next().await else {
             return Err(ChainError(Vec::new()));
         };
         let policy = self.config.voice_policy.as_ref();
         let preferred = voices::ordered(&self.config.tts, policy, self.moment());
-        let (speech, chosen, voiced) = self.speak_sentence(&preferred, first).await?;
+        let (speech, chosen, voiced) = self.speak_sentence(&preferred, &first).await?;
         let ogg = OggOpusStream::new(rand_serial()).map_err(encode_failed)?;
         let (mut ogg, audio) = encode(ogg, speech).await?;
         emit(Piece {
@@ -54,8 +55,9 @@ impl Brain {
             .collect();
         let order = same_voice_first.as_slice();
         // Futures are lazy: `buffered` starts each one only when a slot frees up.
-        let pending: Vec<_> = rest.iter().map(|t| self.speak_sentence(order, t)).collect();
-        let mut next = futures_util::stream::iter(pending).buffered(LOOKAHEAD);
+        let mut next = sentences
+            .map(|text| async move { self.speak_sentence(order, &text).await })
+            .buffered(LOOKAHEAD);
         let mut failure = None;
         while let Some(result) = next.next().await {
             match result {
@@ -158,9 +160,9 @@ mod tests {
     }
 
     async fn speak(b: &Brain, sentences: &[&str]) -> (Vec<Piece>, Result<(), ChainError>) {
-        let sentences: Vec<String> = sentences.iter().map(|s| s.to_string()).collect();
+        let sentences = futures_util::stream::iter(sentences.iter().map(|s| s.to_string()));
         let mut pieces = Vec::new();
-        let result = b.voice_stream(&sentences, |p| pieces.push(p)).await;
+        let result = b.voice_stream(sentences, |p| pieces.push(p)).await;
         (pieces, result)
     }
 
