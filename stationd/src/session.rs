@@ -271,6 +271,10 @@ impl<I: IdSource> Session<I> {
             // The wake word is already verified on the device; confirming it at
             // once lets aliced run local fast commands without waiting.
             Some(stream_control::Action::SpotterEnd(_)) => {
+                // aliced sends the wake word as its own Ogg stream before the query.
+                if let Some(req) = self.listening.as_mut() {
+                    req.audio.clear();
+                }
                 let ok = ServerEv::SpotterValidation(SpotterValidation {
                     result: SpotterResult::Ok as i32,
                     canceled_cause_of_multiactivation: Some(false),
@@ -543,6 +547,17 @@ mod tests {
         };
         assert_eq!(v.result, SpotterResult::Ok as i32);
         assert!(s.on_frame(spotter_end(7), 0).is_empty());
+    }
+
+    #[test]
+    fn wake_word_audio_is_left_out_of_the_request() {
+        let mut s = session();
+        s.on_frame(voice_input("v1", 1), 0);
+        s.on_frame(audio(1, b"Alisa"), 0);
+        s.on_frame(spotter_end(1), 0);
+        s.on_frame(audio(1, b"Query"), 0);
+        let req = answer_of(s.on_frame(client_close(1), 0));
+        assert_eq!(req.audio, b"Query");
     }
 
     #[test]

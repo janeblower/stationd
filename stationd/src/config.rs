@@ -1,0 +1,271 @@
+//! stationd configuration: providers and ordered fallback chains per cascade stage.
+//!
+//! API keys never appear in the config itself; each provider names a file that
+//! holds its key, so the config can be shown and edited without exposing them.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    #[error("read {path}: {source}")]
+    Read {
+        path: String,
+        source: std::io::Error,
+    },
+    #[error("parse config: {0}")]
+    Parse(#[from] serde_json::Error),
+    #[error("invalid config: {0}")]
+    Invalid(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    pub listen: String,
+    /// IANA zone used for the time the assistant reports; the device clock is UTC.
+    pub timezone: String,
+    pub providers: BTreeMap<String, Provider>,
+    pub stt: Vec<SttRoute>,
+    pub llm: Vec<LlmRoute>,
+    pub tts: Vec<TtsRoute>,
+    pub assistant: Assistant,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Provider {
+    /// OpenAI-compatible API root, e.g. `https://openrouter.ai/api/v1`.
+    pub base_url: String,
+    pub key_file: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SttRoute {
+    pub provider: String,
+    pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    #[serde(default = "default_stt_timeout")]
+    pub timeout_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LlmRoute {
+    pub provider: String,
+    pub model: String,
+    #[serde(default = "default_llm_timeout")]
+    pub timeout_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f32>,
+    /// Extra chat-completions fields merged into the request body as is.
+    #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TtsRoute {
+    pub provider: String,
+    pub model: String,
+    pub voice: String,
+    /// Sample rate of the raw 16-bit mono PCM the model returns.
+    pub pcm_rate: u32,
+    #[serde(default = "default_tts_timeout")]
+    pub timeout_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Assistant {
+    pub system_prompt: String,
+    /// Spoken when no answer could be produced.
+    pub error_phrase: String,
+    #[serde(default = "default_history_turns")]
+    pub history_turns: usize,
+    #[serde(default = "default_history_ttl")]
+    pub history_ttl_s: u64,
+}
+
+fn default_stt_timeout() -> u64 {
+    4_000
+}
+
+fn default_llm_timeout() -> u64 {
+    6_000
+}
+
+fn default_tts_timeout() -> u64 {
+    4_000
+}
+
+fn default_history_turns() -> usize {
+    6
+}
+
+fn default_history_ttl() -> u64 {
+    300
+}
+
+impl Config {
+    pub fn load(path: &Path) -> Result<Self, ConfigError> {
+        let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
+            path: path.display().to_string(),
+            source,
+        })?;
+        let config: Config = serde_json::from_str(&text)?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        let invalid = |msg: String| Err(ConfigError::Invalid(msg));
+        if jiff::tz::TimeZone::get(&self.timezone).is_err() {
+            return invalid(format!("unknown timezone {}", self.timezone));
+        }
+        for (name, p) in &self.providers {
+            if !(p.base_url.starts_with("https://") || p.base_url.starts_with("http://")) {
+                return invalid(format!("provider {name}: base_url must be http(s)"));
+            }
+        }
+        let chains = [
+            (
+                "stt",
+                self.stt.iter().map(|r| &r.provider).collect::<Vec<_>>(),
+            ),
+            ("llm", self.llm.iter().map(|r| &r.provider).collect()),
+            ("tts", self.tts.iter().map(|r| &r.provider).collect()),
+        ];
+        for (stage, providers) in chains {
+            if providers.is_empty() {
+                return invalid(format!("{stage}: at least one route is required"));
+            }
+            if let Some(p) = providers.iter().find(|p| !self.providers.contains_key(**p)) {
+                return invalid(format!("{stage}: unknown provider {p}"));
+            }
+        }
+        if let Some(r) = self.tts.iter().find(|r| r.pcm_rate == 0) {
+            return invalid(format!("tts {}: pcm_rate must be positive", r.model));
+        }
+        Ok(())
+    }
+
+    /// Reads every provider's key file.
+    pub fn load_keys(&self) -> Result<BTreeMap<String, Secret>, ConfigError> {
+        self.providers
+            .iter()
+            .map(|(name, p)| {
+                let key =
+                    std::fs::read_to_string(&p.key_file).map_err(|source| ConfigError::Read {
+                        path: p.key_file.clone(),
+                        source,
+                    })?;
+                Ok((name.clone(), Secret(key.trim().to_owned())))
+            })
+            .collect()
+    }
+}
+
+/// An API key; its `Debug` output is redacted so it cannot leak into logs.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Secret(String);
+
+impl Secret {
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Secret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Secret(<redacted>)")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE: &str = r#"{
+        "listen": "127.0.0.1:8443",
+        "timezone": "Asia/Bangkok",
+        "providers": {
+            "openrouter": {"base_url": "https://openrouter.ai/api/v1", "key_file": "keys/or"}
+        },
+        "stt": [{"provider": "openrouter", "model": "openai/gpt-4o-mini-transcribe", "language": "ru"}],
+        "llm": [{"provider": "openrouter", "model": "m", "extra": {"reasoning": {"enabled": false}}}],
+        "tts": [{"provider": "openrouter", "model": "t", "voice": "v", "pcm_rate": 44100}],
+        "assistant": {"system_prompt": "p", "error_phrase": "e"}
+    }"#;
+
+    fn sample() -> Config {
+        serde_json::from_str(SAMPLE).unwrap()
+    }
+
+    #[test]
+    fn parses_with_defaults() {
+        let c = sample();
+        c.validate().unwrap();
+        assert_eq!(c.stt[0].timeout_ms, 4_000);
+        assert_eq!(c.llm[0].timeout_ms, 6_000);
+        assert_eq!(c.llm[0].extra["reasoning"]["enabled"], false);
+        assert_eq!(c.assistant.history_turns, 6);
+    }
+
+    #[test]
+    fn roundtrips_through_json() {
+        let c = sample();
+        let back: Config = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
+        assert_eq!(back, c);
+    }
+
+    #[test]
+    fn rejects_unknown_fields() {
+        let text = SAMPLE.replace("\"listen\"", "\"lisen\"");
+        assert!(serde_json::from_str::<Config>(&text).is_err());
+    }
+
+    #[test]
+    fn rejects_routes_to_unknown_providers() {
+        let mut c = sample();
+        c.llm[0].provider = "nope".into();
+        let err = c.validate().unwrap_err().to_string();
+        assert!(err.contains("llm: unknown provider nope"), "{err}");
+    }
+
+    #[test]
+    fn rejects_empty_chains() {
+        let mut c = sample();
+        c.tts.clear();
+        assert!(c.validate().unwrap_err().to_string().contains("tts"));
+    }
+
+    #[test]
+    fn rejects_unknown_timezone() {
+        let mut c = sample();
+        c.timezone = "Mars/Olympus".into();
+        assert!(c.validate().is_err());
+    }
+
+    #[test]
+    fn secret_debug_is_redacted() {
+        let s = Secret::new("sk-123");
+        assert_eq!(format!("{s:?}"), "Secret(<redacted>)");
+        assert_eq!(s.expose(), "sk-123");
+    }
+}

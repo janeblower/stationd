@@ -1,5 +1,10 @@
 pub mod audio;
+pub mod brain;
+pub mod config;
+pub mod dialog;
+pub mod fallback;
 pub mod proto;
+pub mod providers;
 pub mod session;
 pub mod tap;
 pub mod wire;
