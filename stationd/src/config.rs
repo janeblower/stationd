@@ -76,6 +76,17 @@ pub struct Skills {
     pub home_assistant: Option<HomeAssistantSkill>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub news: Option<NewsSkill>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub radio: Option<RadioSkill>,
+}
+
+/// Internet radio on the speaker's player, by station name. The player has no
+/// ICY demuxer, so Icecast/Shoutcast streams fail; HLS playlists play.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RadioSkill {
+    #[serde(default = "default_radio_stations")]
+    pub stations: BTreeMap<String, String>,
 }
 
 /// Headlines from RSS feeds, for retelling the news.
@@ -287,6 +298,20 @@ fn default_news_feeds() -> Vec<String> {
     .into()
 }
 
+fn default_radio_stations() -> BTreeMap<String, String> {
+    let hls = |path: &str| format!("https://hls-01-{path}/112/playlist.m3u8");
+    [
+        ("Радио Рекорд", hls("radiorecord.hostingradio.ru/record")),
+        ("Рекорд Рок", hls("radiorecord.hostingradio.ru/record-rock")),
+        ("Максимум", hls("maximum.hostingradio.ru/maximum")),
+        ("Русское радио", hls("rusradio.hostingradio.ru/rusradio")),
+        ("DFM", hls("dfm.hostingradio.ru/dfm")),
+        ("Шансон", hls("chanson.hostingradio.ru/chanson")),
+    ]
+    .map(|(name, url)| (name.to_owned(), url))
+    .into()
+}
+
 fn default_ha_cache() -> u64 {
     30
 }
@@ -385,6 +410,19 @@ impl Skills {
                 return Err(format!("skills.news: feed {f} must be http(s)"));
             }
         }
+        if let Some(radio) = &self.radio {
+            if radio.stations.is_empty() {
+                return Err("skills.radio: at least one station is required".into());
+            }
+            if let Some(name) = radio
+                .stations
+                .iter()
+                .find(|(_, u)| !(u.starts_with("https://") || u.starts_with("http://")))
+                .map(|(name, _)| name)
+            {
+                return Err(format!("skills.radio: station {name} must be http(s)"));
+            }
+        }
         if let Some(ha) = &self.home_assistant {
             if !(ha.base_url.starts_with("https://") || ha.base_url.starts_with("http://")) {
                 return Err("skills.home_assistant: base_url must be http(s)".into());
@@ -445,7 +483,8 @@ mod tests {
         "skills": {
             "weather": {"name": "Москва", "latitude": 55.75, "longitude": 37.62},
             "home_assistant": {"base_url": "https://ha.example", "token_file": "keys/ha"},
-            "news": {}
+            "news": {},
+            "radio": {}
         }
     }"#;
 
@@ -563,6 +602,25 @@ mod tests {
             .as_mut()
             .unwrap()
             .feeds
+            .clear();
+        assert!(c.validate().is_err());
+    }
+
+    #[test]
+    fn radio_gets_default_hls_stations_and_refuses_bad_ones() {
+        let mut c = sample();
+        let radio = c.skills.as_mut().unwrap().radio.as_mut().unwrap();
+        assert!(radio.stations.len() >= 3);
+        assert!(radio.stations.values().all(|u| u.contains(".m3u8")));
+        radio.stations.insert("x".into(), "rtsp://cam".into());
+        assert!(c.validate().unwrap_err().to_string().contains("radio"));
+        c.skills
+            .as_mut()
+            .unwrap()
+            .radio
+            .as_mut()
+            .unwrap()
+            .stations
             .clear();
         assert!(c.validate().is_err());
     }

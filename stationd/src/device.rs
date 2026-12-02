@@ -64,6 +64,64 @@ pub fn timer_cancel_directive(id: &str) -> Directive {
     client_action(NAME, raw.encode_to_vec())
 }
 
+/// Plays `url` on the speaker's own player. Unlike the alarm capability, the
+/// audio player reads the JSON payload.
+pub fn audio_play_directive(id: &str, url: &str, title: &str) -> Directive {
+    let format = if url.contains(".m3u8") { "HLS" } else { "MP3" };
+    let payload = serde_json::json!({
+        "stream": {"id": id, "url": url, "offset_ms": 0, "format": format},
+        "metadata": {"title": title},
+        "background_mode": "Ducking",
+        "provider_name": "stationd",
+        "screen_type": "Music",
+        "callbacks": {},
+    });
+    json_directive("audio_play", payload)
+}
+
+pub fn audio_stop_directive() -> Directive {
+    json_directive("audio_stop", serde_json::json!({}))
+}
+
+fn json_directive(name: &str, payload: serde_json::Value) -> Directive {
+    let payload = match json_value(payload).kind {
+        Some(Kind::StructValue(s)) => Some(s),
+        _ => None,
+    };
+    Directive {
+        directive_type: "client_action".into(),
+        name: name.into(),
+        analytics_type: name.into(),
+        is_led_silent: false,
+        payload,
+        payload_raw: Vec::new(),
+    }
+}
+
+fn json_struct(object: serde_json::Map<String, serde_json::Value>) -> Struct {
+    Struct {
+        fields: object
+            .into_iter()
+            .map(|(k, v)| (k, json_value(v)))
+            .collect(),
+    }
+}
+
+fn json_value(value: serde_json::Value) -> Value {
+    use serde_json::Value as J;
+    let kind = match value {
+        J::Null => Kind::NullValue(0),
+        J::Bool(b) => Kind::BoolValue(b),
+        J::Number(n) => Kind::NumberValue(n.as_f64().unwrap_or_default()),
+        J::String(s) => Kind::StringValue(s),
+        J::Array(items) => Kind::ListValue(prost_types::ListValue {
+            values: items.into_iter().map(json_value).collect(),
+        }),
+        J::Object(object) => Kind::StructValue(json_struct(object)),
+    };
+    Value { kind: Some(kind) }
+}
+
 /// The alarm capability rejects a JSON payload; it decodes `payload_raw` only.
 fn client_action(name: &str, payload_raw: Vec<u8>) -> Directive {
     Directive {
@@ -100,6 +158,69 @@ mod tests {
         assert_eq!(timer.start_timestamp, 1_700_000_000);
         assert_eq!((timer.duration, timer.remaining), (90, 90));
         assert_eq!(timer.title, "чай");
+    }
+
+    fn field<'a>(s: &'a Struct, path: &[&str]) -> Option<&'a Kind> {
+        let (last, parents) = path.split_last()?;
+        let mut s = s;
+        for p in parents {
+            match s.fields.get(*p)?.kind.as_ref()? {
+                Kind::StructValue(inner) => s = inner,
+                _ => return None,
+            }
+        }
+        s.fields.get(*last)?.kind.as_ref()
+    }
+
+    fn text(s: &Struct, path: &[&str]) -> String {
+        match field(s, path) {
+            Some(Kind::StringValue(t)) => t.clone(),
+            other => panic!("{path:?}: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn audio_play_carries_the_stream_as_json() {
+        let d = audio_play_directive("r1", "https://x/live/playlist.m3u8", "Рекорд");
+        assert_eq!(
+            (d.directive_type.as_str(), d.name.as_str()),
+            ("client_action", "audio_play")
+        );
+        assert!(d.payload_raw.is_empty());
+        let p = d.payload.unwrap();
+        assert_eq!(text(&p, &["stream", "id"]), "r1");
+        assert_eq!(text(&p, &["stream", "url"]), "https://x/live/playlist.m3u8");
+        assert_eq!(text(&p, &["stream", "format"]), "HLS");
+        assert_eq!(text(&p, &["metadata", "title"]), "Рекорд");
+        let mp3 = audio_play_directive("r2", "http://x/live.mp3", "")
+            .payload
+            .unwrap();
+        assert_eq!(text(&mp3, &["stream", "format"]), "MP3");
+    }
+
+    #[test]
+    fn audio_stop_is_a_plain_client_action() {
+        let d = audio_stop_directive();
+        assert_eq!(
+            (d.directive_type.as_str(), d.name.as_str()),
+            ("client_action", "audio_stop")
+        );
+    }
+
+    #[test]
+    fn json_struct_keeps_nested_values() {
+        let serde_json::Value::Object(o) =
+            serde_json::json!({"a": {"b": [1, true, null]}, "c": "d"})
+        else {
+            unreachable!()
+        };
+        let s = json_struct(o);
+        assert_eq!(text(&s, &["c"]), "d");
+        let Some(Kind::ListValue(list)) = field(&s, &["a", "b"]) else {
+            panic!()
+        };
+        assert_eq!(list.values[0].kind, Some(Kind::NumberValue(1.0)));
+        assert_eq!(list.values[2].kind, Some(Kind::NullValue(0)));
     }
 
     #[test]

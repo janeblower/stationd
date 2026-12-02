@@ -1,5 +1,5 @@
 //! Tools the model may call while answering: weather, news, Home Assistant,
-//! timers and reminders.
+//! timers and reminders, radio.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -13,6 +13,7 @@ use crate::schedule::Schedule;
 
 mod home;
 mod news;
+mod radio;
 mod timers;
 mod weather;
 
@@ -25,6 +26,7 @@ pub struct Skills {
     weather: Option<Weather>,
     home: Option<Home>,
     news: Option<News>,
+    radio: Option<radio::Stations>,
     pub(crate) schedule: Option<Arc<Schedule>>,
 }
 
@@ -42,6 +44,7 @@ impl Skills {
             news: config
                 .and_then(|c| c.news.clone())
                 .map(|n| News::new(http.clone(), n, timeout)),
+            radio: config.and_then(|c| c.radio.clone()).map(|r| r.stations),
             schedule: None,
         }
     }
@@ -55,6 +58,7 @@ impl Skills {
         }
         if self.schedule.is_some() {
             tools.extend(timers::definitions());
+            tools.extend(self.radio.iter().flat_map(radio::definitions));
         }
         if let Some(home) = self.home.as_ref().filter(|h| h.available()) {
             // Without the list the model still has ha_find.
@@ -91,6 +95,11 @@ impl Skills {
                 .any(|d| d["function"]["name"] == name)
         {
             return timers::call(schedule, name, &args);
+        }
+        if let (Some(schedule), Some(stations)) = (&self.schedule, &self.radio)
+            && radio::is_tool(name)
+        {
+            return radio::call(schedule, stations, name, &args);
         }
         if let ("get_news", Some(news)) = (name, &self.news) {
             return news.get().await;
@@ -137,6 +146,7 @@ mod tests {
             news: Some(config::NewsSkill {
                 feeds: vec!["http://127.0.0.1:9/rss".into()],
             }),
+            radio: None,
         };
         let skills = Skills::new(Some(&config), &Client::new());
         let tools = skills.definitions().await;
@@ -179,6 +189,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn radio_tools_need_a_schedule_and_push_to_the_speaker() {
+        let config = config::Skills {
+            timeout_ms: 300,
+            weather: None,
+            home_assistant: None,
+            news: None,
+            radio: Some(config::RadioSkill {
+                stations: [("Рекорд".to_owned(), "https://r/p.m3u8".to_owned())].into(),
+            }),
+        };
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let mut skills = Skills::new(Some(&config), &Client::new());
+        assert!(skills.definitions().await.is_empty());
+        let schedule = Arc::new(Schedule::load(None, jiff::tz::TimeZone::UTC).unwrap());
+        let mut rx = schedule.subscribe();
+        skills.schedule = Some(schedule);
+        let names: Vec<Value> = skills
+            .definitions()
+            .await
+            .iter()
+            .map(|d| d["function"]["name"].clone())
+            .collect();
+        assert!(names.contains(&json!("play_radio")) && names.contains(&json!("stop_radio")));
+        let out = skills
+            .run(&call("play_radio", r#"{"station": "рекорд"}"#))
+            .await;
+        assert!(!out.contains("error"), "{out}");
+        assert_eq!(rx.try_recv().unwrap()[0].name, "audio_play");
+        skills.run(&call("stop_radio", "")).await;
+        assert_eq!(rx.try_recv().unwrap()[0].name, "audio_stop");
+    }
+
+    #[tokio::test]
     async fn home_tools_appear_with_the_token_and_bad_arguments_are_errors() {
         let token = std::env::temp_dir().join(format!("stationd-ha-{}", uuid::Uuid::new_v4()));
         let config = config::Skills {
@@ -191,6 +234,7 @@ mod tests {
                 cache_s: 30,
             }),
             news: None,
+            radio: None,
         };
         let skills = Skills::new(Some(&config), &Client::new());
         assert!(skills.definitions().await.is_empty());

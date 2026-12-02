@@ -622,6 +622,7 @@ mod tests {
             news: Some(crate::config::NewsSkill {
                 feeds: vec![format!("{}/rss", server.uri())],
             }),
+            radio: None,
         });
         brain_with(cfg)
     }
