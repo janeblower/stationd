@@ -158,7 +158,7 @@ pub mod server_message {
 pub struct ServerEvent {
     #[prost(message, optional, tag = "1")]
     pub header: Option<EventHeader>,
-    #[prost(oneof = "server_event::Event", tags = "2, 10, 13, 14, 15, 24, 36")]
+    #[prost(oneof = "server_event::Event", tags = "2, 10, 13, 14, 15, 16, 24, 36")]
     pub event: Option<server_event::Event>,
 }
 
@@ -175,6 +175,8 @@ pub mod server_event {
         TtsSpeak(super::TtsSpeak),
         #[prost(message, tag = "15")]
         ServerRequestReady(super::Unit),
+        #[prost(message, tag = "16")]
+        SpotterValidation(super::SpotterValidation),
         #[prost(message, tag = "24")]
         SynchronizeStateResponse(super::SynchronizeStateResponse),
         #[prost(message, tag = "36")]
@@ -186,6 +188,23 @@ pub mod server_event {
 pub struct InputStartAck {
     #[prost(uint64, tag = "1")]
     pub request_start_time: u64,
+}
+
+/// aliced holds a locally executed fast command until the server confirms the
+/// wake word, or for 4 s when no confirmation comes.
+#[derive(Clone, Copy, PartialEq, Eq, prost::Message)]
+pub struct SpotterValidation {
+    #[prost(enumeration = "SpotterResult", tag = "1")]
+    pub result: i32,
+    #[prost(bool, optional, tag = "3")]
+    pub canceled_cause_of_multiactivation: Option<bool>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, prost::Enumeration)]
+#[repr(i32)]
+pub enum SpotterResult {
+    SpottingRejected = 0,
+    Ok = 1,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]

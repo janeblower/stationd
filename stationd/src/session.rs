@@ -9,9 +9,9 @@ use std::collections::BTreeMap;
 use crate::proto::{
     AliceRequest, AliceResponse, AliceResponseHeader, AsrRecognition, AsrResponseCode, AsrResult,
     AsrWord, Card, ClientMessage, Close, Directive, EventHeader, InputStartAck, OutputSpeech,
-    Response, ServerEvent, ServerMessage, StreamControl, SynchronizeStateResponse, TtsSpeak, Unit,
-    VoiceResponse, client_event::Event as ClientEv, client_message,
-    server_event::Event as ServerEv, server_message, stream_control,
+    Response, ServerEvent, ServerMessage, SpotterResult, SpotterValidation, StreamControl,
+    SynchronizeStateResponse, TtsSpeak, Unit, VoiceResponse, client_event::Event as ClientEv,
+    client_message, server_event::Event as ServerEv, server_message, stream_control,
 };
 use crate::wire::ClientFrame;
 
@@ -258,14 +258,26 @@ impl<I: IdSource> Session<I> {
     }
 
     fn on_stream_control(&mut self, ctl: &StreamControl) -> Vec<Effect> {
-        let is_close = matches!(ctl.action, Some(stream_control::Action::Close(_)));
-        let listening_stream = self.listening.as_ref().map(|r| i64::from(r.stream));
-        match (is_close, listening_stream) {
-            (true, Some(stream)) if stream == ctl.stream_id => {
-                let id = self.listening.as_ref().map(|r| r.message_id.clone());
-                id.map(|id| self.finish_listening(&id)).unwrap_or_default()
+        let Some(id) = self
+            .listening
+            .as_ref()
+            .filter(|r| i64::from(r.stream) == ctl.stream_id)
+            .map(|r| r.message_id.clone())
+        else {
+            return Vec::new();
+        };
+        match ctl.action {
+            Some(stream_control::Action::Close(_)) => self.finish_listening(&id),
+            // The wake word is already verified on the device; confirming it at
+            // once lets aliced run local fast commands without waiting.
+            Some(stream_control::Action::SpotterEnd(_)) => {
+                let ok = ServerEv::SpotterValidation(SpotterValidation {
+                    result: SpotterResult::Ok as i32,
+                    canceled_cause_of_multiactivation: Some(false),
+                });
+                vec![Effect::Send(self.event(&id, None, ok))]
             }
-            _ => Vec::new(),
+            None => Vec::new(),
         }
     }
 
@@ -400,6 +412,16 @@ mod tests {
         })
     }
 
+    fn spotter_end(stream: i64) -> ClientFrame {
+        ClientFrame::Proto(ClientMessage {
+            message: Some(client_message::Message::StreamControl(StreamControl {
+                stream_id: stream,
+                message_id: "se".into(),
+                action: Some(stream_control::Action::SpotterEnd(Unit {})),
+            })),
+        })
+    }
+
     fn audio(stream: u32, data: &[u8]) -> ClientFrame {
         ClientFrame::Audio {
             stream,
@@ -505,6 +527,22 @@ mod tests {
         let req = answer_of(s.on_frame(client_close(5), 0));
         assert_eq!(req.message_id, "v1");
         assert!(s.on_frame(client_close(5), 0).is_empty());
+    }
+
+    #[test]
+    fn spotter_end_is_confirmed_at_once() {
+        let mut s = session();
+        s.on_frame(voice_input("v1", 3), 0);
+        let effects = s.on_frame(spotter_end(3), 0);
+        let out = sent(&effects);
+        assert_eq!(out.len(), 1);
+        let (h, ev) = server_event(out[0]);
+        assert_eq!(h.ref_message_id, "v1");
+        let ServerEv::SpotterValidation(v) = ev else {
+            panic!("{ev:?}")
+        };
+        assert_eq!(v.result, SpotterResult::Ok as i32);
+        assert!(s.on_frame(spotter_end(7), 0).is_empty());
     }
 
     #[test]
