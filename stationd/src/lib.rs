@@ -8,6 +8,7 @@ pub mod proto;
 pub mod providers;
 pub mod sentences;
 pub mod session;
+pub mod skills;
 pub mod tap;
 pub mod voices;
 pub mod wire;

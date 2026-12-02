@@ -41,6 +41,60 @@ pub struct Config {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_asr: Option<LocalAsr>,
     pub assistant: Assistant,
+    /// Tools the model may call: weather, Home Assistant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skills: Option<Skills>,
+}
+
+/// Home Assistant domains that must never be callable by voice, whatever
+/// `domains` says: they restart, reconfigure or run arbitrary commands.
+pub const FORBIDDEN_HA_DOMAINS: [&str; 10] = [
+    "homeassistant",
+    "hassio",
+    "backup",
+    "recorder",
+    "logger",
+    "system_log",
+    "shell_command",
+    "python_script",
+    "pyscript",
+    "rest_command",
+];
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Skills {
+    /// Bounds each tool call; a slow tool returns an error to the model.
+    #[serde(default = "default_skill_timeout")]
+    pub timeout_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weather: Option<WeatherSkill>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home_assistant: Option<HomeAssistantSkill>,
+}
+
+/// Open-Meteo forecasts; the home place answers questions that name no city.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WeatherSkill {
+    pub name: String,
+    pub latitude: f64,
+    pub longitude: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HomeAssistantSkill {
+    pub base_url: String,
+    /// Holds a long-lived access token; read on every use, so the skill
+    /// starts working as soon as the file appears.
+    pub token_file: String,
+    /// Domains whose services may be called by voice.
+    #[serde(default = "default_ha_domains")]
+    pub domains: Vec<String>,
+    /// How long the entity list is reused before it is fetched again.
+    #[serde(default = "default_ha_cache")]
+    pub cache_s: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -166,6 +220,29 @@ fn default_history_ttl() -> u64 {
     300
 }
 
+fn default_skill_timeout() -> u64 {
+    3_000
+}
+
+fn default_ha_domains() -> Vec<String> {
+    [
+        "light",
+        "switch",
+        "cover",
+        "climate",
+        "media_player",
+        "fan",
+        "scene",
+        "script",
+    ]
+    .map(String::from)
+    .into()
+}
+
+fn default_ha_cache() -> u64 {
+    30
+}
+
 impl Config {
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
         let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
@@ -216,6 +293,9 @@ impl Config {
                 return invalid(format!("voice_policy: unknown voice {v}"));
             }
         }
+        if let Some(skills) = &self.skills {
+            skills.validate().map_err(ConfigError::Invalid)?;
+        }
         Ok(())
     }
 
@@ -232,6 +312,31 @@ impl Config {
                 Ok((name.clone(), Secret(key.trim().to_owned())))
             })
             .collect()
+    }
+}
+
+impl Skills {
+    fn validate(&self) -> Result<(), String> {
+        if let Some(w) = &self.weather
+            && !((-90.0..=90.0).contains(&w.latitude) && (-180.0..=180.0).contains(&w.longitude))
+        {
+            return Err(format!("skills.weather: bad coordinates for {}", w.name));
+        }
+        if let Some(ha) = &self.home_assistant {
+            if !(ha.base_url.starts_with("https://") || ha.base_url.starts_with("http://")) {
+                return Err("skills.home_assistant: base_url must be http(s)".into());
+            }
+            if let Some(d) = ha
+                .domains
+                .iter()
+                .find(|d| FORBIDDEN_HA_DOMAINS.contains(&d.as_str()))
+            {
+                return Err(format!(
+                    "skills.home_assistant: domain {d} must not be callable"
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -273,7 +378,11 @@ mod tests {
         ],
         "voice_policy": {"mode": "random", "pool": ["a", "b"]},
         "local_asr": {},
-        "assistant": {"system_prompt": "p", "error_phrase": "e", "no_balance_phrase": "b"}
+        "assistant": {"system_prompt": "p", "error_phrase": "e", "no_balance_phrase": "b"},
+        "skills": {
+            "weather": {"name": "Москва", "latitude": 55.75, "longitude": 37.62},
+            "home_assistant": {"base_url": "https://ha.example", "token_file": "keys/ha"}
+        }
     }"#;
 
     fn sample() -> Config {
@@ -348,6 +457,29 @@ mod tests {
         c.voice_policy = Some(VoicePolicy::Weekdays {
             days: vec!["a".into()],
         });
+        assert!(c.validate().is_err());
+    }
+
+    #[test]
+    fn skills_get_defaults_and_refuse_admin_domains() {
+        let mut c = sample();
+        let skills = c.skills.as_mut().unwrap();
+        assert_eq!(skills.timeout_ms, 3_000);
+        let ha = skills.home_assistant.as_mut().unwrap();
+        assert_eq!(ha.cache_s, 30);
+        assert!(ha.domains.iter().any(|d| d == "light"));
+        ha.domains.push("homeassistant".into());
+        let err = c.validate().unwrap_err().to_string();
+        assert!(err.contains("homeassistant"), "{err}");
+
+        let mut c = sample();
+        c.skills
+            .as_mut()
+            .unwrap()
+            .weather
+            .as_mut()
+            .unwrap()
+            .latitude = 91.0;
         assert!(c.validate().is_err());
     }
 

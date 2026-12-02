@@ -1,0 +1,458 @@
+//! Home Assistant over its REST API: find entities, read and change them.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, bail};
+use reqwest::{Client, RequestBuilder};
+use serde_json::{Map, Value, json};
+use tokio::sync::Mutex;
+use tokio::time::Instant;
+
+use crate::config::{FORBIDDEN_HA_DOMAINS, HomeAssistantSkill};
+
+const MAX_FOUND: usize = 40;
+const MAX_STATE_CHARS: usize = 1_500;
+/// Russian words change endings ("спальня", "в спальне"), so query words
+/// match by their first letters.
+const STEM_CHARS: usize = 4;
+/// Shorter words are prepositions ("в", "на") that match everything.
+const MIN_WORD_CHARS: usize = 3;
+/// Keys in service data that would retarget the call past `entity_id`.
+const TARGET_KEYS: [&str; 5] = ["entity_id", "area_id", "device_id", "floor_id", "label_id"];
+const AREAS_TEMPLATE: &str = "{% for s in states %}{{ s.entity_id }}\t\
+                              {{ area_name(s.entity_id) or '' }}\n{% endfor %}";
+
+#[derive(Debug, Clone, PartialEq)]
+struct Entity {
+    id: String,
+    name: String,
+    state: String,
+    area: String,
+}
+
+pub struct Home {
+    http: Client,
+    config: HomeAssistantSkill,
+    cache: Mutex<Option<(Instant, Arc<Vec<Entity>>)>>,
+}
+
+impl Home {
+    pub fn new(http: Client, config: HomeAssistantSkill) -> Self {
+        Self {
+            http,
+            config,
+            cache: Mutex::new(None),
+        }
+    }
+
+    /// The access token, while its file exists and is not empty.
+    fn token(&self) -> Option<String> {
+        let token = std::fs::read_to_string(&self.config.token_file).ok()?;
+        Some(token.trim().to_owned()).filter(|t| !t.is_empty())
+    }
+
+    pub fn available(&self) -> bool {
+        self.token().is_some()
+    }
+
+    pub fn definitions(&self) -> [Value; 3] {
+        let function = |name: &str, description: String, parameters: Value| {
+            json!({"type": "function", "function": {
+                "name": name, "description": description, "parameters": parameters
+            }})
+        };
+        let entity = json!({"type": "string", "description": "e.g. light.kitchen"});
+        [
+            function(
+                "ha_find",
+                "Find smart home devices and sensors by room or name words and/or domain. \
+                 Returns entity_id | name | state | area."
+                    .into(),
+                json!({"type": "object", "properties": {
+                    "query": {"type": "string", "description": "Room or device words, Russian"},
+                    "domain": {"type": "string", "description": "e.g. light, switch, sensor"}
+                }}),
+            ),
+            function(
+                "ha_state",
+                "Full state and attributes of one entity.".into(),
+                json!({"type": "object", "properties": {"entity_id": entity},
+                       "required": ["entity_id"]}),
+            ),
+            function(
+                "ha_call",
+                format!(
+                    "Call a Home Assistant service on one entity, e.g. light turn_on with \
+                     data {{\"brightness_pct\": 50}}, climate set_temperature with \
+                     {{\"temperature\": 22}}. Allowed domains: {}.",
+                    self.config.domains.join(", ")
+                ),
+                json!({"type": "object", "properties": {
+                    "domain": {"type": "string"},
+                    "service": {"type": "string", "description": "e.g. turn_on, turn_off, toggle"},
+                    "entity_id": entity,
+                    "data": {"type": "object", "description": "Extra service fields"}
+                }, "required": ["domain", "service", "entity_id"]}),
+            ),
+        ]
+    }
+
+    pub async fn call(&self, name: &str, args: &Value) -> anyhow::Result<Value> {
+        let text = |key: &str| args.get(key).and_then(Value::as_str).unwrap_or_default();
+        match name {
+            "ha_find" => self.find(text("query"), text("domain")).await,
+            "ha_state" => self.state(text("entity_id")).await,
+            "ha_call" => {
+                let data = args.get("data").and_then(Value::as_object);
+                self.call_service(text("domain"), text("service"), text("entity_id"), data)
+                    .await
+            }
+            other => bail!("unknown tool {other}"),
+        }
+    }
+
+    async fn find(&self, query: &str, domain: &str) -> anyhow::Result<Value> {
+        let entities = self.entities().await?;
+        let stems: Vec<String> = normalize(query)
+            .split_whitespace()
+            .filter(|w| w.chars().count() >= MIN_WORD_CHARS)
+            .map(|w| w.chars().take(STEM_CHARS).collect())
+            .collect();
+        let scored: Vec<(usize, &Entity)> = entities
+            .iter()
+            .filter(|e| domain.is_empty() || e.id.starts_with(&format!("{domain}.")))
+            .map(|e| {
+                let haystack = normalize(&format!("{} {} {}", e.id, e.name, e.area));
+                (stems.iter().filter(|s| haystack.contains(*s)).count(), e)
+            })
+            .collect();
+        let best = scored.iter().map(|(score, _)| *score).max().unwrap_or(0);
+        if !stems.is_empty() && best == 0 {
+            return Ok(json!({"found": 0}));
+        }
+        let matches: Vec<String> = scored
+            .iter()
+            .filter(|(score, _)| *score == best)
+            .map(|(_, e)| format!("{} | {} | {} | {}", e.id, e.name, e.state, e.area))
+            .collect();
+        Ok(json!({
+            "found": matches.len(),
+            "entities": matches.iter().take(MAX_FOUND).collect::<Vec<_>>(),
+        }))
+    }
+
+    async fn state(&self, entity_id: &str) -> anyhow::Result<Value> {
+        check_entity_id(entity_id)?;
+        let state: Value = self
+            .request(self.http.get(self.url(&format!("states/{entity_id}"))))
+            .await?;
+        let mut text = format!(
+            "state: {}; attributes: {}",
+            state.get("state").unwrap_or(&Value::Null),
+            state.get("attributes").unwrap_or(&Value::Null)
+        );
+        if text.len() > MAX_STATE_CHARS {
+            let cut = (0..=MAX_STATE_CHARS)
+                .rev()
+                .find(|i| text.is_char_boundary(*i))
+                .unwrap_or(0);
+            text.truncate(cut);
+        }
+        Ok(Value::String(text))
+    }
+
+    async fn call_service(
+        &self,
+        domain: &str,
+        service: &str,
+        entity_id: &str,
+        data: Option<&Map<String, Value>>,
+    ) -> anyhow::Result<Value> {
+        self.check_callable(domain)?;
+        if service.is_empty() || !service.chars().all(is_slug_char) {
+            bail!("bad service name {service:?}");
+        }
+        check_entity_id(entity_id)?;
+        let entity_domain = entity_id.split('.').next().unwrap_or_default();
+        self.check_callable(entity_domain)?;
+        let mut body = data.cloned().unwrap_or_default();
+        body.retain(|key, _| !TARGET_KEYS.contains(&key.as_str()));
+        body.insert("entity_id".into(), json!(entity_id));
+        let path = format!("services/{domain}/{service}");
+        let changed: Value = self
+            .request(self.http.post(self.url(&path)).json(&body))
+            .await?;
+        *self.cache.lock().await = None;
+        let states: Vec<Value> = changed
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|s| json!({"entity_id": s.get("entity_id"), "state": s.get("state")}))
+            .collect();
+        Ok(json!({"ok": true, "changed": states}))
+    }
+
+    fn check_callable(&self, domain: &str) -> anyhow::Result<()> {
+        let allowed = self.config.domains.iter().any(|d| d == domain)
+            && !FORBIDDEN_HA_DOMAINS.contains(&domain);
+        if !allowed {
+            bail!("domain {domain:?} may not be controlled by voice");
+        }
+        Ok(())
+    }
+
+    async fn entities(&self) -> anyhow::Result<Arc<Vec<Entity>>> {
+        let mut cache = self.cache.lock().await;
+        let ttl = Duration::from_secs(self.config.cache_s);
+        if let Some((at, entities)) = cache.as_ref()
+            && at.elapsed() < ttl
+        {
+            return Ok(entities.clone());
+        }
+        let states = self.request::<Vec<Value>>(self.http.get(self.url("states")));
+        let areas = self.areas();
+        let (states, areas) = tokio::join!(states, areas);
+        let areas = areas.unwrap_or_default();
+        let text = |s: &Value, pointer: &str| {
+            s.pointer(pointer)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned()
+        };
+        let entities: Vec<Entity> = states?
+            .iter()
+            .map(|s| {
+                let id = text(s, "/entity_id");
+                Entity {
+                    name: text(s, "/attributes/friendly_name"),
+                    state: text(s, "/state"),
+                    area: areas.get(&id).cloned().unwrap_or_default(),
+                    id,
+                }
+            })
+            .collect();
+        let entities = Arc::new(entities);
+        *cache = Some((Instant::now(), entities.clone()));
+        Ok(entities)
+    }
+
+    /// Each entity's area. `/api/states` does not carry areas; the template
+    /// API does, but needs an admin token, so without it areas stay empty.
+    async fn areas(&self) -> anyhow::Result<HashMap<String, String>> {
+        let token = self.token().context("no Home Assistant token")?;
+        let resp = self
+            .http
+            .post(self.url("template"))
+            .bearer_auth(token)
+            .json(&json!({"template": AREAS_TEMPLATE}))
+            .send()
+            .await?
+            .error_for_status()?;
+        let text = resp.text().await?;
+        Ok(text
+            .lines()
+            .filter_map(|line| line.split_once('\t'))
+            .filter(|(_, area)| !area.trim().is_empty())
+            .map(|(id, area)| (id.trim().to_owned(), area.trim().to_owned()))
+            .collect())
+    }
+
+    async fn request<T: serde::de::DeserializeOwned>(
+        &self,
+        req: RequestBuilder,
+    ) -> anyhow::Result<T> {
+        let token = self
+            .token()
+            .context("Home Assistant token is not set up yet")?;
+        let resp = req.bearer_auth(token).send().await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            bail!(
+                "Home Assistant answered {status}: {}",
+                body.chars().take(200).collect::<String>()
+            );
+        }
+        Ok(resp.json().await?)
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("{}/api/{path}", self.config.base_url.trim_end_matches('/'))
+    }
+}
+
+fn is_slug_char(c: char) -> bool {
+    c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'
+}
+
+fn check_entity_id(id: &str) -> anyhow::Result<()> {
+    match id.split_once('.') {
+        Some((domain, object))
+            if !domain.is_empty()
+                && !object.is_empty()
+                && domain.chars().all(is_slug_char)
+                && object.chars().all(is_slug_char) =>
+        {
+            Ok(())
+        }
+        _ => bail!("bad entity_id {id:?}"),
+    }
+}
+
+fn normalize(text: &str) -> String {
+    text.to_lowercase().replace('ё', "е")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wiremock::matchers::{body_json, header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn token_file(token: Option<&str>) -> String {
+        let path = std::env::temp_dir().join(format!("stationd-ha-{}", uuid::Uuid::new_v4()));
+        if let Some(token) = token {
+            std::fs::write(&path, format!("{token}\n")).unwrap();
+        }
+        path.display().to_string()
+    }
+
+    fn home(server: &MockServer, token: Option<&str>) -> Home {
+        Home::new(
+            Client::new(),
+            HomeAssistantSkill {
+                base_url: server.uri(),
+                token_file: token_file(token),
+                domains: vec!["light".into(), "switch".into(), "script".into()],
+                cache_s: 30,
+            },
+        )
+    }
+
+    async fn mount_states(server: &MockServer) {
+        Mock::given(method("GET"))
+            .and(path("/api/states"))
+            .and(header("authorization", "Bearer t0k"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {"entity_id": "light.bedroom", "state": "off",
+                 "attributes": {"friendly_name": "Люстра"}},
+                {"entity_id": "light.kitchen", "state": "on",
+                 "attributes": {"friendly_name": "Свет на кухне"}},
+                {"entity_id": "sensor.bedroom_t", "state": "21.5",
+                 "attributes": {"friendly_name": "Температура"}}
+            ])))
+            .expect(1)
+            .mount(server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/template"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string("light.bedroom\tСпальня\nlight.kitchen\t\n"),
+            )
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn find_matches_room_words_and_caches_the_list() {
+        let server = MockServer::start().await;
+        mount_states(&server).await;
+        let h = home(&server, Some("t0k"));
+        let found = h
+            .call("ha_find", &json!({"query": "свет в спальне"}))
+            .await
+            .unwrap();
+        assert_eq!(found["found"], 2, "{found}");
+        assert_eq!(
+            found["entities"][0],
+            "light.bedroom | Люстра | off | Спальня"
+        );
+        let lights = h
+            .call("ha_find", &json!({"domain": "light"}))
+            .await
+            .unwrap();
+        assert_eq!(lights["found"], 2);
+        let none = h.call("ha_find", &json!({"query": "гараж"})).await.unwrap();
+        assert_eq!(none["found"], 0);
+    }
+
+    #[tokio::test]
+    async fn call_sends_service_with_entity_and_data() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/services/light/turn_on"))
+            .and(header("authorization", "Bearer t0k"))
+            .and(body_json(
+                json!({"entity_id": "light.kitchen", "brightness_pct": 40}),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {"entity_id": "light.kitchen", "state": "on", "attributes": {}}
+            ])))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let got = home(&server, Some("t0k"))
+            .call(
+                "ha_call",
+                &json!({"domain": "light", "service": "turn_on", "entity_id": "light.kitchen",
+                        "data": {"brightness_pct": 40, "area_id": "everything"}}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(got["changed"][0]["state"], "on");
+    }
+
+    #[tokio::test]
+    async fn disallowed_domains_and_bad_names_are_refused() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let h = home(&server, Some("t0k"));
+        for args in [
+            json!({"domain": "homeassistant", "service": "restart", "entity_id": "light.a"}),
+            json!({"domain": "lock", "service": "unlock", "entity_id": "lock.door"}),
+            json!({"domain": "light", "service": "turn_on", "entity_id": "lock.door"}),
+            json!({"domain": "light", "service": "../../config", "entity_id": "light.a"}),
+            json!({"domain": "light", "service": "turn_on", "entity_id": "light/../x"}),
+        ] {
+            assert!(h.call("ha_call", &args).await.is_err(), "{args}");
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_token_is_reported_not_sent() {
+        let server = MockServer::start().await;
+        let h = home(&server, None);
+        assert!(!h.available());
+        let err = h.call("ha_find", &json!({})).await.unwrap_err().to_string();
+        assert!(err.contains("token"), "{err}");
+        assert!(server.received_requests().await.unwrap().is_empty());
+
+        std::fs::write(&h.config.token_file, "t0k").unwrap();
+        assert!(h.available(), "picked up without restart");
+    }
+
+    #[tokio::test]
+    async fn state_is_fetched_and_bounded() {
+        let server = MockServer::start().await;
+        Mock::given(path("/api/states/sensor.bedroom_t"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "entity_id": "sensor.bedroom_t", "state": "21.5",
+                "attributes": {"long": "я".repeat(2_000)}
+            })))
+            .mount(&server)
+            .await;
+        let got = home(&server, Some("t0k"))
+            .call("ha_state", &json!({"entity_id": "sensor.bedroom_t"}))
+            .await
+            .unwrap();
+        let text = got.as_str().unwrap();
+        assert!(text.contains("21.5") && text.len() <= MAX_STATE_CHARS);
+    }
+}
