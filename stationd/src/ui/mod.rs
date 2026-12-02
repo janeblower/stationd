@@ -150,8 +150,8 @@ impl Server {
         }
     }
 
-    /// Writes the keys and then the config, refusing anything the restarted
-    /// daemon could not start with.
+    /// Writes the keys and then the config, keeping the previous config as
+    /// `.bak`, and refuses anything the restarted daemon could not start with.
     fn store(&self, save: Save) -> Result<(), Response> {
         let Save { config, keys } = save;
         config
@@ -190,6 +190,15 @@ impl Server {
         let mut text =
             serde_json::to_vec_pretty(&config).map_err(|e| failed("encode", e.into()))?;
         text.push(b'\n');
+        let mut bak = self.config_path.clone().into_os_string();
+        bak.push(".bak");
+        let bak = PathBuf::from(bak);
+        match std::fs::read(&self.config_path) {
+            Ok(old) => write_atomic(&bak, &old, false)
+                .map_err(|e| failed(&bak.display().to_string(), e))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(failed(&self.config_path.display().to_string(), e)),
+        }
         write_atomic(&self.config_path, &text, false)
             .map_err(|e| failed(&self.config_path.display().to_string(), e))
     }

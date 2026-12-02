@@ -238,6 +238,21 @@ async fn save_replaces_the_config_atomically() {
 }
 
 #[tokio::test]
+async fn save_keeps_the_previous_config_as_bak() {
+    let f = Fixture::new();
+    let original = f.config_text();
+    let bak = || std::fs::read_to_string(f.dir.join("config.json.bak")).unwrap();
+    let mut config = current_config(&f);
+    config["assistant"]["system_prompt"] = "первый".into();
+    assert_eq!(f.saved(json!({ "config": config })).await.status, 200);
+    assert_eq!(bak(), original);
+    let first = f.config_text();
+    config["assistant"]["system_prompt"] = "второй".into();
+    assert_eq!(f.saved(json!({ "config": config })).await.status, 200);
+    assert_eq!(bak(), first);
+}
+
+#[tokio::test]
 async fn skills_without_weather_or_home_assistant_are_kept() {
     let f = Fixture::new();
     let mut config = current_config(&f);
