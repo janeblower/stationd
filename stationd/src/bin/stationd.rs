@@ -30,6 +30,9 @@ use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 /// Shown as the recognized text when speech recognition itself failed.
 const UNHEARD: &str = "…";
 const BALANCE_CHECK_INTERVAL: Duration = Duration::from_secs(600);
+/// Shorter than reqwest's 90 s idle limit, so the pooled connection to the
+/// model provider is never dropped for being idle.
+const WARM_UP_INTERVAL: Duration = Duration::from_secs(45);
 const SCHEDULE_TICK: Duration = Duration::from_secs(1);
 const SCHEDULE_FILE: &str = "schedule.json";
 
@@ -60,6 +63,7 @@ async fn main() -> anyhow::Result<()> {
     log(format_args!("listening on {listen}"));
     tokio::spawn(prepare_phrases(brain.clone()));
     tokio::spawn(watch_balances(brain.clone()));
+    tokio::spawn(keep_warm(brain.clone()));
     tokio::spawn(fire_schedule(schedule.clone()));
     let restart = Arc::new(Notify::new());
     if let Some(settings) = ui_settings {
@@ -154,6 +158,21 @@ async fn fire_schedule(schedule: Arc<Schedule>) {
             }
             Err(err) => log(format_args!("schedule: {err:#}")),
         }
+    }
+}
+
+async fn keep_warm(brain: Arc<Brain>) {
+    let mut every = tokio::time::interval(WARM_UP_INTERVAL);
+    let mut was_ok = true;
+    loop {
+        every.tick().await;
+        let result = brain.warm_up().await;
+        match &result {
+            Err(err) if was_ok => log(format_args!("llm warm-up failed: {err}")),
+            Ok(()) if !was_ok => log(format_args!("llm warm-up works again")),
+            _ => {}
+        }
+        was_ok = result.is_ok();
     }
 }
 

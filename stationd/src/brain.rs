@@ -30,6 +30,7 @@ const SECONDS_PER_DAY: i64 = 86_400;
 /// Tool rounds per answer: find a device, then switch it, then speak.
 const MAX_TOOL_ROUNDS: usize = 3;
 const TOOL_LOG_CHARS: usize = 160;
+const WARM_UP_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// A canned reply, synthesized once and kept on disk so it plays even when
 /// every provider is down.
@@ -324,6 +325,25 @@ impl Brain {
         })
     }
 
+    /// Opens a connection to the first model's provider, so a question does
+    /// not wait for a TLS handshake. Any answer will do, so no key is sent.
+    pub async fn warm_up(&self) -> reqwest::Result<()> {
+        let Some(provider) = self
+            .config
+            .llm
+            .first()
+            .and_then(|r| self.config.providers.get(&r.provider))
+        else {
+            return Ok(());
+        };
+        self.http
+            .head(&provider.base_url)
+            .timeout(WARM_UP_TIMEOUT)
+            .send()
+            .await
+            .map(drop)
+    }
+
     /// Queries every provider that reports its balance and remembers the result.
     pub async fn refresh_balances(&self) -> Vec<(String, Result<f64, ProviderError>)> {
         let mut results = Vec::new();
@@ -535,6 +555,20 @@ mod tests {
 
     fn delta(text: &str) -> serde_json::Value {
         json!({"choices": [{"delta": {"content": text}}]})
+    }
+
+    #[tokio::test]
+    async fn warm_up_touches_the_first_model_provider_without_the_key() {
+        let server = MockServer::start().await;
+        Mock::given(method("HEAD"))
+            .respond_with(ResponseTemplate::new(404))
+            .expect(1)
+            .mount(&server)
+            .await;
+        brain(&server).warm_up().await.unwrap();
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests[0].url.path(), "/free");
+        assert!(!requests[0].headers.contains_key("authorization"));
     }
 
     #[tokio::test]
