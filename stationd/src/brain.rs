@@ -144,7 +144,7 @@ impl Brain {
             }
             dialog.messages(system, user, Instant::now())
         };
-        let tools = self.skills.definitions();
+        let tools = self.skills.definitions().await;
         // Shared by every model in the chain, so a fallback model sees the
         // tools already run instead of switching a light twice.
         let transcript = Mutex::new(messages);

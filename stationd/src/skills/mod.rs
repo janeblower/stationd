@@ -35,14 +35,17 @@ impl Skills {
 
     /// The tools to offer the model now; Home Assistant only once its token
     /// is there, so a missing token costs no prompt tokens or round trips.
-    pub fn definitions(&self) -> Vec<Value> {
-        let weather = self.weather.iter().map(Weather::definition);
-        let home = self
-            .home
-            .iter()
-            .filter(|h| h.available())
-            .flat_map(Home::definitions);
-        weather.chain(home).collect()
+    pub async fn definitions(&self) -> Vec<Value> {
+        let mut tools: Vec<Value> = self.weather.iter().map(Weather::definition).collect();
+        if let Some(home) = self.home.as_ref().filter(|h| h.available()) {
+            // Without the list the model still has ha_find.
+            let catalog = tokio::time::timeout(self.timeout, home.catalog())
+                .await
+                .ok()
+                .and_then(Result::ok);
+            tools.extend(home.definitions(catalog.as_deref()));
+        }
+        tools
     }
 
     /// Runs `call` and returns its result for the model. Failures come back
@@ -90,7 +93,7 @@ mod tests {
     #[tokio::test]
     async fn no_config_means_no_tools() {
         let skills = Skills::new(None, &Client::new());
-        assert!(skills.definitions().is_empty());
+        assert!(skills.definitions().await.is_empty());
         let out: Value =
             serde_json::from_str(&skills.run(&call("get_weather", "{}")).await).unwrap();
         assert!(out["error"].as_str().unwrap().contains("no such tool"));
@@ -110,10 +113,11 @@ mod tests {
             }),
         };
         let skills = Skills::new(Some(&config), &Client::new());
-        assert!(skills.definitions().is_empty());
+        assert!(skills.definitions().await.is_empty());
         std::fs::write(&token, "t").unwrap();
         let names: Vec<Value> = skills
             .definitions()
+            .await
             .iter()
             .map(|d| d["function"]["name"].clone())
             .collect();

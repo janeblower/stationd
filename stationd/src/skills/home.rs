@@ -13,6 +13,9 @@ use tokio::time::Instant;
 use crate::config::{FORBIDDEN_HA_DOMAINS, HomeAssistantSkill};
 
 const MAX_FOUND: usize = 40;
+/// Entities listed in the `ha_call` description; past this the list costs
+/// more prompt than the `ha_find` round it saves.
+const MAX_LISTED: usize = 60;
 const MAX_STATE_CHARS: usize = 1_500;
 /// Russian words change endings ("спальня", "в спальне"), so query words
 /// match by their first letters.
@@ -57,13 +60,19 @@ impl Home {
         self.token().is_some()
     }
 
-    pub fn definitions(&self) -> [Value; 3] {
+    /// `catalog` lists controllable entities, so the model can usually call
+    /// a service without searching first.
+    pub fn definitions(&self, catalog: Option<&str>) -> [Value; 3] {
         let function = |name: &str, description: String, parameters: Value| {
             json!({"type": "function", "function": {
                 "name": name, "description": description, "parameters": parameters
             }})
         };
         let entity = json!({"type": "string", "description": "e.g. light.kitchen"});
+        let catalog = catalog
+            .filter(|c| !c.is_empty())
+            .map(|c| format!("\nControllable entities (entity_id | name | area):\n{c}"))
+            .unwrap_or_default();
         [
             function(
                 "ha_find",
@@ -84,15 +93,19 @@ impl Home {
             function(
                 "ha_call",
                 format!(
-                    "Call a Home Assistant service on one entity, e.g. light turn_on with \
-                     data {{\"brightness_pct\": 50}}, climate set_temperature with \
-                     {{\"temperature\": 22}}. Allowed domains: {}.",
+                    "Call a Home Assistant service, e.g. light turn_on with data \
+                     {{\"brightness_pct\": 50}}, climate set_temperature with \
+                     {{\"temperature\": 22}}. Put every target of one command into a \
+                     single call's entity_id list, e.g. all lights at once. Scenes and \
+                     scripts are the user's presets: run them with scene turn_on or \
+                     script turn_on. Allowed domains: {}.{catalog}",
                     self.config.domains.join(", ")
                 ),
                 json!({"type": "object", "properties": {
                     "domain": {"type": "string"},
                     "service": {"type": "string", "description": "e.g. turn_on, turn_off, toggle"},
-                    "entity_id": entity,
+                    "entity_id": {"type": "array", "items": {"type": "string"},
+                                  "description": "e.g. [\"light.kitchen\", \"light.hall\"]"},
                     "data": {"type": "object", "description": "Extra service fields"}
                 }, "required": ["domain", "service", "entity_id"]}),
             ),
@@ -106,7 +119,14 @@ impl Home {
             "ha_state" => self.state(text("entity_id")).await,
             "ha_call" => {
                 let data = args.get("data").and_then(Value::as_object);
-                self.call_service(text("domain"), text("service"), text("entity_id"), data)
+                let ids: Vec<&str> = match args.get("entity_id") {
+                    Some(Value::Array(ids)) => ids
+                        .iter()
+                        .map(|id| id.as_str().unwrap_or_default())
+                        .collect(),
+                    _ => vec![text("entity_id")],
+                };
+                self.call_service(text("domain"), text("service"), &ids, data)
                     .await
             }
             other => bail!("unknown tool {other}"),
@@ -167,19 +187,23 @@ impl Home {
         &self,
         domain: &str,
         service: &str,
-        entity_id: &str,
+        entity_ids: &[&str],
         data: Option<&Map<String, Value>>,
     ) -> anyhow::Result<Value> {
         self.check_callable(domain)?;
         if service.is_empty() || !service.chars().all(is_slug_char) {
             bail!("bad service name {service:?}");
         }
-        check_entity_id(entity_id)?;
-        let entity_domain = entity_id.split('.').next().unwrap_or_default();
-        self.check_callable(entity_domain)?;
+        if entity_ids.is_empty() {
+            bail!("no entity_id");
+        }
+        for id in entity_ids {
+            check_entity_id(id)?;
+            self.check_callable(id.split('.').next().unwrap_or_default())?;
+        }
         let mut body = data.cloned().unwrap_or_default();
         body.retain(|key, _| !TARGET_KEYS.contains(&key.as_str()));
-        body.insert("entity_id".into(), json!(entity_id));
+        body.insert("entity_id".into(), json!(entity_ids));
         let path = format!("services/{domain}/{service}");
         let changed: Value = self
             .request(self.http.post(self.url(&path)).json(&body))
@@ -191,7 +215,27 @@ impl Home {
             .flatten()
             .map(|s| json!({"entity_id": s.get("entity_id"), "state": s.get("state")}))
             .collect();
-        Ok(json!({"ok": true, "changed": states}))
+        // HA lists only states that changed before it answered, often none
+        // for Zigbee lights, so the target count is what confirms the call.
+        Ok(json!({"ok": true, "targets": entity_ids.len(), "changed": states}))
+    }
+
+    /// `entity_id | name | area` of every entity the model may control.
+    pub async fn catalog(&self) -> anyhow::Result<String> {
+        let entities = self.entities().await?;
+        let lines: Vec<String> = entities
+            .iter()
+            .filter(|e| {
+                self.check_callable(e.id.split('.').next().unwrap_or_default())
+                    .is_ok()
+            })
+            .take(MAX_LISTED)
+            .map(|e| match e.area.as_str() {
+                "" => format!("{} | {}", e.id, e.name),
+                area => format!("{} | {} | {area}", e.id, e.name),
+            })
+            .collect();
+        Ok(lines.join("\n"))
     }
 
     fn check_callable(&self, domain: &str) -> anyhow::Result<()> {
@@ -341,7 +385,9 @@ mod tests {
                 {"entity_id": "light.kitchen", "state": "on",
                  "attributes": {"friendly_name": "Свет на кухне"}},
                 {"entity_id": "sensor.bedroom_t", "state": "21.5",
-                 "attributes": {"friendly_name": "Температура"}}
+                 "attributes": {"friendly_name": "Температура"}},
+                {"entity_id": "script.movie", "state": "off",
+                 "attributes": {"friendly_name": "Кино"}}
             ])))
             .expect(1)
             .mount(server)
@@ -386,7 +432,7 @@ mod tests {
             .and(path("/api/services/light/turn_on"))
             .and(header("authorization", "Bearer t0k"))
             .and(body_json(
-                json!({"entity_id": "light.kitchen", "brightness_pct": 40}),
+                json!({"entity_id": ["light.kitchen"], "brightness_pct": 40}),
             ))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!([
                 {"entity_id": "light.kitchen", "state": "on", "attributes": {}}
@@ -406,6 +452,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn one_call_switches_many_entities() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/services/light/turn_on"))
+            .and(body_json(json!({
+                "entity_id": ["light.bedroom", "light.kitchen"], "rgb_color": [255, 0, 0]
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let got = home(&server, Some("t0k"))
+            .call(
+                "ha_call",
+                &json!({"domain": "light", "service": "turn_on",
+                        "entity_id": ["light.bedroom", "light.kitchen"],
+                        "data": {"rgb_color": [255, 0, 0]}}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(got["targets"], 2, "{got}");
+    }
+
+    #[tokio::test]
+    async fn catalog_lists_controllable_entities_and_presets() {
+        let server = MockServer::start().await;
+        mount_states(&server).await;
+        let h = home(&server, Some("t0k"));
+        let catalog = h.catalog().await.unwrap();
+        assert_eq!(
+            catalog,
+            "light.bedroom | Люстра | Спальня\nlight.kitchen | Свет на кухне\nscript.movie | Кино"
+        );
+        let call = &h.definitions(Some(&catalog))[2]["function"]["description"];
+        assert!(
+            call.as_str().unwrap().contains("script.movie | Кино"),
+            "{call}"
+        );
+    }
+
+    #[tokio::test]
     async fn disallowed_domains_and_bad_names_are_refused() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
@@ -420,6 +507,8 @@ mod tests {
             json!({"domain": "light", "service": "turn_on", "entity_id": "lock.door"}),
             json!({"domain": "light", "service": "../../config", "entity_id": "light.a"}),
             json!({"domain": "light", "service": "turn_on", "entity_id": "light/../x"}),
+            json!({"domain": "light", "service": "turn_on", "entity_id": ["light.a", "lock.door"]}),
+            json!({"domain": "light", "service": "turn_on", "entity_id": []}),
         ] {
             assert!(h.call("ha_call", &args).await.is_err(), "{args}");
         }
