@@ -157,14 +157,26 @@ impl Brain {
                 let mut said = Vec::new();
                 for round in 0..=MAX_TOOL_ROUNDS {
                     let messages = lock(transcript).clone();
+                    // Without tools the last round has to answer in words.
+                    let offered = if round == MAX_TOOL_ROUNDS {
+                        &[][..]
+                    } else {
+                        &tools[..]
+                    };
                     let mut splitter = Splitter::default();
-                    let streamed =
-                        providers::chat_with_tools(&self.http, ep, route, &messages, tools, |p| {
+                    let streamed = providers::chat_with_tools(
+                        &self.http,
+                        ep,
+                        route,
+                        &messages,
+                        offered,
+                        |p| {
                             for sentence in splitter.push(p) {
                                 say(sentences, &mut said, &sentence);
                             }
-                        })
-                        .await;
+                        },
+                    )
+                    .await;
                     let done = match streamed {
                         Ok(done) => done,
                         Err(err) if said.is_empty() => return Err(err),
@@ -674,6 +686,34 @@ mod tests {
         let (said, answer) = think(&b, "Включи свет").await;
         assert_eq!(said, ["Готово."]);
         assert_eq!(answer.unwrap().route, "llm paid/llm");
+    }
+
+    #[tokio::test]
+    async fn last_round_offers_no_tools_so_the_model_answers() {
+        let server = MockServer::start().await;
+        Mock::given(path("/free/chat/completions"))
+            .and(body_string_contains("\"tools\""))
+            .respond_with(event_stream(&[tool_call("ha_call", TURN_ON)]))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        Mock::given(path("/free/chat/completions"))
+            .respond_with(completion("Не успела всё сделать."))
+            .with_priority(2)
+            .mount(&server)
+            .await;
+        Mock::given(path("/ha/api/services/light/turn_on"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+            .mount(&server)
+            .await;
+        let b = brain_with_home(&server, 2_000);
+
+        let (said, answer) = think(&b, "Включи везде свет").await;
+        assert_eq!(said, ["Не успела всё сделать."]);
+        assert_eq!(answer.unwrap().route, "llm free/llm");
+        let bodies = llm_bodies(&server).await;
+        assert_eq!(bodies.len(), MAX_TOOL_ROUNDS + 1);
+        assert!(!bodies[MAX_TOOL_ROUNDS].contains("\"tools\""));
     }
 
     #[tokio::test]
