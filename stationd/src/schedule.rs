@@ -19,6 +19,9 @@ use crate::proto::Directive;
 
 const MAX_TIMER_S: i64 = 24 * 3600;
 const PUSH_BACKLOG: usize = 16;
+/// The model adds entries, so a loop of tool calls must not fill the flash.
+const MAX_ENTRIES: usize = 50;
+const MAX_TEXT_CHARS: usize = 200;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -73,6 +76,7 @@ impl Schedule {
             bail!("a timer runs from 1 s to {MAX_TIMER_S} s");
         }
         let mut entries = self.entries();
+        check_room(&entries, title)?;
         let entry = Entry {
             id: next_id(&entries),
             kind: Kind::Timer,
@@ -101,6 +105,7 @@ impl Schedule {
             bail!("{at} has already passed");
         }
         let mut entries = self.entries();
+        check_room(&entries, text)?;
         let entry = Entry {
             id: next_id(&entries),
             kind: Kind::Reminder,
@@ -187,6 +192,16 @@ impl Schedule {
     fn entries(&self) -> MutexGuard<'_, Vec<Entry>> {
         self.entries.lock().unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+fn check_room(entries: &[Entry], text: &str) -> anyhow::Result<()> {
+    if entries.len() >= MAX_ENTRIES {
+        bail!("there are already {MAX_ENTRIES} timers and reminders");
+    }
+    if text.chars().count() > MAX_TEXT_CHARS {
+        bail!("the text is longer than {MAX_TEXT_CHARS} characters");
+    }
+    Ok(())
 }
 
 fn next_id(entries: &[Entry]) -> u32 {
@@ -328,6 +343,21 @@ mod tests {
         assert_eq!(list.len(), 1);
         assert_eq!((list[0].id, list[0].text.as_str()), (2, "работа"));
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn the_schedule_and_its_texts_are_bounded() {
+        let s = schedule(None);
+        let long = "x".repeat(MAX_TEXT_CHARS + 1);
+        assert!(s.add_reminder(now(), "2026-12-03T08:00", &long).is_err());
+        let _rx = s.subscribe();
+        assert!(s.add_timer(now(), 60, &long).is_err());
+        for _ in 0..MAX_ENTRIES {
+            s.add_reminder(now(), "2026-12-03T08:00", "x").unwrap();
+        }
+        assert!(s.add_reminder(now(), "2026-12-03T08:00", "x").is_err());
+        assert!(s.add_timer(now(), 60, "").is_err());
+        assert_eq!(s.list().len(), MAX_ENTRIES);
     }
 
     #[test]
