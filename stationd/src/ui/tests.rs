@@ -119,6 +119,7 @@ async fn api_requires_a_session() {
     for req in [
         request("GET", "/api/config", None),
         request("GET", "/api/status", Some("stationd_session=1.abc")),
+        request("GET", "/api/log", None),
         post("/api/config", json!({}), None),
         post("/api/preview", json!({}), None),
     ] {
@@ -277,6 +278,25 @@ async fn status_reports_version_and_log() {
     assert!(
         log.iter()
             .any(|l| l.as_str().unwrap().ends_with("ui status test line"))
+    );
+}
+
+#[tokio::test]
+async fn log_is_served_without_touching_providers() {
+    let f = Fixture::new();
+    let cookie = f.session().await;
+    log(format_args!("ui log test line"));
+    let resp = f
+        .server
+        .handle(&request("GET", "/api/log", Some(&cookie)))
+        .await;
+    assert_eq!(resp.status, 200);
+    let body = body_json(&resp);
+    assert!(body.get("balances").is_none());
+    let log = body["log"].as_array().unwrap();
+    assert!(
+        log.iter()
+            .any(|l| l.as_str().unwrap().ends_with("ui log test line"))
     );
 }
 

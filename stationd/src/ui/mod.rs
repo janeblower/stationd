@@ -97,6 +97,8 @@ impl Server {
             ("POST", "/api/config") => self.save(req),
             ("POST", "/api/preview") => self.preview(req).await,
             ("GET", "/api/status") => self.status().await,
+            // The log view polls this; /api/status would query every balance each time.
+            ("GET", "/api/log") => Response::json(200, &json!({ "log": journal::recent() })),
             _ => Response::error(404, "not found"),
         }
     }
