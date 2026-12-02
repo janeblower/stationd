@@ -1,14 +1,17 @@
-//! Home Assistant over its REST API: find entities, read and change them.
+//! Home Assistant over its REST and websocket APIs: find entities, read and
+//! change them.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, bail};
+use futures_util::{SinkExt, StreamExt};
 use reqwest::{Client, RequestBuilder};
 use serde_json::{Map, Value, json};
 use tokio::sync::Mutex;
 use tokio::time::Instant;
+use tokio_tungstenite::tungstenite::Message;
 
 use crate::config::{FORBIDDEN_HA_DOMAINS, HomeAssistantSkill};
 
@@ -24,6 +27,12 @@ const STEM_CHARS: usize = 4;
 const MIN_WORD_CHARS: usize = 3;
 /// Keys in service data that would retarget the call past `entity_id`.
 const TARGET_KEYS: [&str; 5] = ["entity_id", "area_id", "device_id", "floor_id", "label_id"];
+/// Entity categories live only in the entity registry, which neither the
+/// REST nor the template API exposes; this websocket command does, and needs
+/// no admin token.
+const REGISTRY_LIST: &str = "config/entity_registry/list_for_display";
+/// Settings and diagnostics of devices, such as Zigbee permit-join switches.
+const INTERNAL_CATEGORIES: [&str; 2] = ["config", "diagnostic"];
 const AREAS_TEMPLATE: &str = "{% for s in states %}{{ s.entity_id }}\t\
                               {{ area_name(s.entity_id) or '' }}\n{% endfor %}";
 
@@ -38,15 +47,21 @@ struct Entity {
 pub struct Home {
     http: Client,
     config: HomeAssistantSkill,
+    registry_url: String,
     cache: Mutex<Option<(Instant, Arc<Vec<Entity>>)>>,
+    /// Kept apart from `cache`, which every call clears: categories do not
+    /// change when a light is switched.
+    internal: Mutex<Option<(Instant, Arc<HashSet<String>>)>>,
 }
 
 impl Home {
     pub fn new(http: Client, config: HomeAssistantSkill) -> Self {
         Self {
             http,
+            registry_url: registry_url(&config.base_url),
             config,
             cache: Mutex::new(None),
+            internal: Mutex::new(None),
         }
     }
 
@@ -201,6 +216,10 @@ impl Home {
             check_entity_id(id)?;
             self.check_callable(id.split('.').next().unwrap_or_default())?;
         }
+        let internal = self.internal_entities().await?;
+        if let Some(id) = entity_ids.iter().find(|id| internal.contains(**id)) {
+            bail!("{id} is a device setting and may not be changed by voice");
+        }
         let mut body = data.cloned().unwrap_or_default();
         body.retain(|key, _| !TARGET_KEYS.contains(&key.as_str()));
         body.insert("entity_id".into(), json!(entity_ids));
@@ -257,16 +276,20 @@ impl Home {
         }
         let states = self.request::<Vec<Value>>(self.http.get(self.url("states")));
         let areas = self.areas();
-        let (states, areas) = tokio::join!(states, areas);
+        let internal = self.internal_entities();
+        let (states, areas, internal) = tokio::join!(states, areas, internal);
+        let states = states?;
         let areas = areas.unwrap_or_default();
+        let internal = internal?;
         let text = |s: &Value, pointer: &str| {
             s.pointer(pointer)
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_owned()
         };
-        let entities: Vec<Entity> = states?
+        let entities: Vec<Entity> = states
             .iter()
+            .filter(|s| !internal.contains(&text(s, "/entity_id")))
             .map(|s| {
                 let id = text(s, "/entity_id");
                 Entity {
@@ -280,6 +303,52 @@ impl Home {
         let entities = Arc::new(entities);
         *cache = Some((Instant::now(), entities.clone()));
         Ok(entities)
+    }
+
+    /// Ids of config and diagnostic entities, which voice must not touch.
+    async fn internal_entities(&self) -> anyhow::Result<Arc<HashSet<String>>> {
+        let mut cache = self.internal.lock().await;
+        let ttl = Duration::from_secs(self.config.cache_s);
+        if let Some((at, ids)) = cache.as_ref()
+            && at.elapsed() < ttl
+        {
+            return Ok(ids.clone());
+        }
+        let ids = Arc::new(self.fetch_internal().await.context("entity registry")?);
+        *cache = Some((Instant::now(), ids.clone()));
+        Ok(ids)
+    }
+
+    async fn fetch_internal(&self) -> anyhow::Result<HashSet<String>> {
+        let token = self
+            .token()
+            .context("Home Assistant token is not set up yet")?;
+        let (mut ws, _) = tokio_tungstenite::connect_async(self.registry_url.as_str()).await?;
+        let send = |v: Value| Message::text(v.to_string());
+        while let Some(msg) = ws.next().await {
+            let Message::Text(text) = msg? else {
+                continue;
+            };
+            let msg: Value = serde_json::from_str(&text)?;
+            match msg["type"].as_str() {
+                Some("auth_required") => {
+                    ws.send(send(json!({"type": "auth", "access_token": token})))
+                        .await?;
+                }
+                Some("auth_ok") => {
+                    ws.send(send(json!({"id": 1, "type": REGISTRY_LIST})))
+                        .await?;
+                }
+                Some("auth_invalid") => bail!("Home Assistant refused the token"),
+                Some("result") if msg["success"] == true => {
+                    let _ = ws.close(None).await;
+                    return Ok(internal_ids(&msg["result"]));
+                }
+                Some("result") => bail!("Home Assistant answered {}", msg["error"]),
+                _ => {}
+            }
+        }
+        bail!("Home Assistant closed the connection")
     }
 
     /// Each entity's area. `/api/states` does not carry areas; the template
@@ -327,6 +396,31 @@ impl Home {
     }
 }
 
+fn registry_url(base_url: &str) -> String {
+    let base = base_url.trim_end_matches('/');
+    let base = match base.split_once("://") {
+        Some(("https", rest)) => format!("wss://{rest}"),
+        Some((_, rest)) => format!("ws://{rest}"),
+        None => base.to_owned(),
+    };
+    format!("{base}/api/websocket")
+}
+
+/// Ids whose `ec` index names a config or diagnostic category.
+fn internal_ids(registry: &Value) -> HashSet<String> {
+    let categories = &registry["entity_categories"];
+    registry["entities"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|e| {
+            let category = categories[e["ec"].to_string()].as_str();
+            category.is_some_and(|c| INTERNAL_CATEGORIES.contains(&c))
+        })
+        .filter_map(|e| e["ei"].as_str().map(str::to_owned))
+        .collect()
+}
+
 fn is_slug_char(c: char) -> bool {
     c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'
 }
@@ -352,6 +446,8 @@ fn normalize(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
     use wiremock::matchers::{body_json, header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -363,16 +459,67 @@ mod tests {
         path.display().to_string()
     }
 
-    fn home(server: &MockServer, token: Option<&str>) -> Home {
-        Home::new(
-            Client::new(),
-            HomeAssistantSkill {
-                base_url: server.uri(),
-                token_file: token_file(token),
-                domains: vec!["light".into(), "switch".into(), "script".into()],
-                cache_s: 30,
-            },
-        )
+    async fn home(server: &MockServer, token: Option<&str>) -> Home {
+        Home {
+            registry_url: registry().await,
+            ..Home::new(
+                Client::new(),
+                HomeAssistantSkill {
+                    base_url: server.uri(),
+                    token_file: token_file(token),
+                    domains: vec!["light".into(), "switch".into(), "script".into()],
+                    cache_s: 30,
+                },
+            )
+        }
+    }
+
+    /// A Home Assistant websocket that accepts token `t0k` and lists the
+    /// permit-join switch as a config entity and a sensor as diagnostic.
+    async fn registry() -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/api/websocket", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(answer_registry(stream));
+            }
+        });
+        url
+    }
+
+    async fn next(ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>) -> Value {
+        let msg = ws.next().await.unwrap().unwrap();
+        serde_json::from_str(msg.to_text().unwrap()).unwrap()
+    }
+
+    async fn answer_registry(stream: tokio::net::TcpStream) {
+        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let send = |v: Value| Message::text(v.to_string());
+        ws.send(send(json!({"type": "auth_required"})))
+            .await
+            .unwrap();
+
+        let auth = next(&mut ws).await;
+        if auth != json!({"type": "auth", "access_token": "t0k"}) {
+            ws.send(send(json!({"type": "auth_invalid"})))
+                .await
+                .unwrap();
+            return;
+        }
+        ws.send(send(json!({"type": "auth_ok"}))).await.unwrap();
+        let request = next(&mut ws).await;
+        assert_eq!(request["type"], "config/entity_registry/list_for_display");
+        let result = json!({
+            "entity_categories": {"0": "config", "1": "diagnostic"},
+            "entities": [
+                {"ei": "light.bedroom"},
+                {"ei": "switch.zigbee2mqtt_bridge_permit_join", "ec": 0},
+                {"ei": "sensor.bedroom_t_battery", "ec": 1}
+            ]
+        });
+        let reply =
+            json!({"id": request["id"], "type": "result", "success": true, "result": result});
+        ws.send(send(reply)).await.unwrap();
     }
 
     async fn mount_states(server: &MockServer) {
@@ -387,7 +534,11 @@ mod tests {
                 {"entity_id": "sensor.bedroom_t", "state": "21.5",
                  "attributes": {"friendly_name": "Температура"}},
                 {"entity_id": "script.movie", "state": "off",
-                 "attributes": {"friendly_name": "Кино"}}
+                 "attributes": {"friendly_name": "Кино"}},
+                {"entity_id": "switch.zigbee2mqtt_bridge_permit_join", "state": "off",
+                 "attributes": {"friendly_name": "Bridge Permit join"}},
+                {"entity_id": "sensor.bedroom_t_battery", "state": "90",
+                 "attributes": {"friendly_name": "Температура батарея"}}
             ])))
             .expect(1)
             .mount(server)
@@ -406,7 +557,7 @@ mod tests {
     async fn find_matches_room_words_and_caches_the_list() {
         let server = MockServer::start().await;
         mount_states(&server).await;
-        let h = home(&server, Some("t0k"));
+        let h = home(&server, Some("t0k")).await;
         let found = h
             .call("ha_find", &json!({"query": "свет в спальне"}))
             .await
@@ -423,6 +574,58 @@ mod tests {
         assert_eq!(lights["found"], 2);
         let none = h.call("ha_find", &json!({"query": "гараж"})).await.unwrap();
         assert_eq!(none["found"], 0);
+        let internal = h
+            .call("ha_find", &json!({"query": "permit батарея"}))
+            .await
+            .unwrap();
+        assert_eq!(
+            internal["found"], 0,
+            "config and diagnostic entities are hidden"
+        );
+    }
+
+    #[tokio::test]
+    async fn config_entities_are_refused_and_an_unknown_registry_refuses_all() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let permit = json!({"domain": "switch", "service": "turn_on",
+                            "entity_id": ["light.bedroom", "switch.zigbee2mqtt_bridge_permit_join"]});
+        let err = home(&server, Some("t0k"))
+            .await
+            .call("ha_call", &permit)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("permit_join"), "{err}");
+
+        let mut h = home(&server, Some("t0k")).await;
+        h.registry_url = "ws://127.0.0.1:9/api/websocket".into();
+        let light = json!({"domain": "light", "service": "turn_on", "entity_id": "light.bedroom"});
+        assert!(h.call("ha_call", &light).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn registry_refuses_a_wrong_token() {
+        let server = MockServer::start().await;
+        let h = home(&server, Some("wrong")).await;
+        let err = format!("{:#}", h.internal_entities().await.unwrap_err());
+        assert!(err.contains("token"), "{err}");
+    }
+
+    #[test]
+    fn registry_url_follows_the_base_url() {
+        assert_eq!(
+            registry_url("https://ha.example/"),
+            "wss://ha.example/api/websocket"
+        );
+        assert_eq!(
+            registry_url("http://10.0.0.2:8123"),
+            "ws://10.0.0.2:8123/api/websocket"
+        );
     }
 
     #[tokio::test]
@@ -441,6 +644,7 @@ mod tests {
             .mount(&server)
             .await;
         let got = home(&server, Some("t0k"))
+            .await
             .call(
                 "ha_call",
                 &json!({"domain": "light", "service": "turn_on", "entity_id": "light.kitchen",
@@ -464,6 +668,7 @@ mod tests {
             .mount(&server)
             .await;
         let got = home(&server, Some("t0k"))
+            .await
             .call(
                 "ha_call",
                 &json!({"domain": "light", "service": "turn_on",
@@ -479,7 +684,7 @@ mod tests {
     async fn catalog_lists_controllable_entities_and_presets() {
         let server = MockServer::start().await;
         mount_states(&server).await;
-        let h = home(&server, Some("t0k"));
+        let h = home(&server, Some("t0k")).await;
         let catalog = h.catalog().await.unwrap();
         assert_eq!(
             catalog,
@@ -500,7 +705,7 @@ mod tests {
             .expect(0)
             .mount(&server)
             .await;
-        let h = home(&server, Some("t0k"));
+        let h = home(&server, Some("t0k")).await;
         for args in [
             json!({"domain": "homeassistant", "service": "restart", "entity_id": "light.a"}),
             json!({"domain": "lock", "service": "unlock", "entity_id": "lock.door"}),
@@ -517,7 +722,7 @@ mod tests {
     #[tokio::test]
     async fn missing_token_is_reported_not_sent() {
         let server = MockServer::start().await;
-        let h = home(&server, None);
+        let h = home(&server, None).await;
         assert!(!h.available());
         let err = h.call("ha_find", &json!({})).await.unwrap_err().to_string();
         assert!(err.contains("token"), "{err}");
@@ -538,6 +743,7 @@ mod tests {
             .mount(&server)
             .await;
         let got = home(&server, Some("t0k"))
+            .await
             .call("ha_state", &json!({"entity_id": "sensor.bedroom_t"}))
             .await
             .unwrap();

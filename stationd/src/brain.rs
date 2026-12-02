@@ -612,26 +612,21 @@ mod tests {
         ]}}]})
     }
 
-    /// A brain whose Home Assistant lives on `server` under `/ha`.
-    fn brain_with_home(server: &MockServer, timeout_ms: u64) -> Brain {
-        let token = std::env::temp_dir().join(format!("stationd-ha-{}", uuid::Uuid::new_v4()));
-        std::fs::write(&token, "t0k").unwrap();
+    /// A brain whose news feed is `server`'s `/rss`.
+    fn brain_with_news(server: &MockServer, timeout_ms: u64) -> Brain {
         let mut cfg = config(server);
         cfg.skills = Some(crate::config::Skills {
             timeout_ms,
             weather: None,
-            home_assistant: Some(crate::config::HomeAssistantSkill {
-                base_url: format!("{}/ha", server.uri()),
-                token_file: token.display().to_string(),
-                domains: vec!["light".into()],
-                cache_s: 30,
+            home_assistant: None,
+            news: Some(crate::config::NewsSkill {
+                feeds: vec![format!("{}/rss", server.uri())],
             }),
-            news: None,
         });
         brain_with(cfg)
     }
 
-    const TURN_ON: &str = r#"{"domain":"light","service":"turn_on","entity_id":"light.kitchen"}"#;
+    const FEED: &str = "<rss><channel><title>ТАСС</title>                        <item><title>Снег в Москве</title></item></channel></rss>";
 
     /// The model asks for a tool first and answers once it has the result.
     async fn mount_two_rounds(server: &MockServer, provider: &str, answer: &str) {
@@ -642,7 +637,7 @@ mod tests {
             .mount(server)
             .await;
         Mock::given(path(format!("/{provider}/chat/completions")))
-            .respond_with(event_stream(&[tool_call("ha_call", TURN_ON)]))
+            .respond_with(event_stream(&[tool_call("get_news", "{}")]))
             .with_priority(2)
             .mount(server)
             .await;
@@ -662,25 +657,23 @@ mod tests {
     #[tokio::test]
     async fn tool_result_goes_back_to_the_model() {
         let server = MockServer::start().await;
-        mount_two_rounds(&server, "free", "Включила свет на кухне.").await;
-        Mock::given(path("/ha/api/services/light/turn_on"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
-                {"entity_id": "light.kitchen", "state": "on"}
-            ])))
+        mount_two_rounds(&server, "free", "В Москве снег.").await;
+        Mock::given(path("/rss"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(FEED))
             .expect(1)
             .mount(&server)
             .await;
-        let b = brain_with_home(&server, 2_000);
+        let b = brain_with_news(&server, 2_000);
 
-        let (said, answer) = think(&b, "Включи свет на кухне").await;
+        let (said, answer) = think(&b, "Что в новостях").await;
         let answer = answer.unwrap();
-        assert_eq!(said, ["Включила свет на кухне."]);
+        assert_eq!(said, ["В Москве снег."]);
         assert_eq!(answer.value.tools.len(), 1);
-        assert!(answer.value.tools[0].starts_with("ha_call"));
+        assert!(answer.value.tools[0].starts_with("get_news"));
         let bodies = llm_bodies(&server).await;
         assert_eq!(bodies.len(), 2);
         assert!(bodies[0].contains("\"tools\""));
-        assert!(bodies[1].contains(r#"\"state\":\"on\""#), "{}", bodies[1]);
+        assert!(bodies[1].contains("Снег в Москве"), "{}", bodies[1]);
         let history = b.dialog().messages("s".into(), "x", Instant::now());
         assert_eq!(history.len(), 4, "tool turns are not remembered");
     }
@@ -688,16 +681,16 @@ mod tests {
     #[tokio::test]
     async fn slow_tool_times_out_and_the_model_still_answers() {
         let server = MockServer::start().await;
-        mount_two_rounds(&server, "free", "Не смогла достучаться до дома.").await;
-        Mock::given(path("/ha/api/services/light/turn_on"))
+        mount_two_rounds(&server, "free", "Новости не загрузились.").await;
+        Mock::given(path("/rss"))
             .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(2)))
             .mount(&server)
             .await;
-        let b = brain_with_home(&server, 100);
+        let b = brain_with_news(&server, 100);
 
-        let (said, answer) = think(&b, "Включи свет").await;
+        let (said, answer) = think(&b, "Что в новостях").await;
         assert!(answer.is_ok());
-        assert_eq!(said, ["Не смогла достучаться до дома."]);
+        assert_eq!(said, ["Новости не загрузились."]);
         assert!(llm_bodies(&server).await[1].contains("timed out"));
     }
 
@@ -711,7 +704,7 @@ mod tests {
             .mount(&server)
             .await;
         Mock::given(path("/free/chat/completions"))
-            .respond_with(event_stream(&[tool_call("ha_call", TURN_ON)]))
+            .respond_with(event_stream(&[tool_call("get_news", "{}")]))
             .with_priority(2)
             .mount(&server)
             .await;
@@ -721,12 +714,12 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
-        Mock::given(path("/ha/api/services/light/turn_on"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        Mock::given(path("/rss"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(FEED))
             .expect(1)
             .mount(&server)
             .await;
-        let b = brain_with_home(&server, 2_000);
+        let b = brain_with_news(&server, 2_000);
 
         let (said, answer) = think(&b, "Включи свет").await;
         assert_eq!(said, ["Готово."]);
@@ -738,7 +731,7 @@ mod tests {
         let server = MockServer::start().await;
         Mock::given(path("/free/chat/completions"))
             .and(body_string_contains("\"tools\""))
-            .respond_with(event_stream(&[tool_call("ha_call", TURN_ON)]))
+            .respond_with(event_stream(&[tool_call("get_news", "{}")]))
             .with_priority(1)
             .mount(&server)
             .await;
@@ -747,11 +740,11 @@ mod tests {
             .with_priority(2)
             .mount(&server)
             .await;
-        Mock::given(path("/ha/api/services/light/turn_on"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        Mock::given(path("/rss"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(FEED))
             .mount(&server)
             .await;
-        let b = brain_with_home(&server, 2_000);
+        let b = brain_with_news(&server, 2_000);
 
         let (said, answer) = think(&b, "Включи везде свет").await;
         assert_eq!(said, ["Не успела всё сделать."]);
