@@ -1,0 +1,86 @@
+#!/bin/sh
+# stationd boot hook; starts Quasar Bridge instead when stationd cannot serve.
+dir=/data/opt/stationd
+bin=$dir/bin/stationd
+conf=$dir/config.json
+log=$dir/stationd.log
+mode=$dir/mode
+pidfile=/tmp/stationd-supervisor.pid
+maxlog=1048576
+
+bridge() { QUASAR_DATA_DIR=/data/opt/quasar-bridge sh /data/opt/quasar-bridge/app/control.sh "$1"; }
+
+listening() { grep -q ':20FB 00000000:0000 0A' /proc/net/tcp; }
+
+running() {
+	pid=$(cat "$pidfile" 2>/dev/null) && [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+}
+
+# Copy-truncate: stationd keeps its O_APPEND fd, so a rename would not free space.
+rotate() {
+	if [ -f "$log" ] && [ "$(wc -c <"$log")" -gt $maxlog ]; then
+		cp "$log" "$log.1" && : >"$log"
+	fi
+}
+
+supervise() {
+	cd "$dir" || exit 1
+	while sleep 600; do rotate; done &
+	delay=1
+	while :; do
+		rotate
+		t0=$(date +%s)
+		"$bin" "$conf" >>"$log" 2>&1 </dev/null
+		rc=$?
+		[ $(($(date +%s) - t0)) -ge 60 ] && delay=1
+		echo "supervisor: stationd exited ($rc), restart in ${delay}s" >>"$log"
+		sleep $delay
+		delay=$((delay * 2))
+		[ $delay -gt 60 ] && delay=60
+	done
+}
+
+stop() {
+	if ! running; then rm -f "$pidfile"; return 0; fi
+	# The supervisor leads its own session; its group holds stationd and the rotator.
+	kill -TERM -"$pid" 2>/dev/null
+	i=0
+	while kill -0 "$pid" 2>/dev/null && [ $i -lt 10 ]; do sleep 1; i=$((i + 1)); done
+	kill -KILL -"$pid" 2>/dev/null
+	rm -f "$pidfile"
+}
+
+fallback() {
+	echo "stationd: $1; starting Quasar Bridge" >&2
+	stop
+	bridge start
+}
+
+start() {
+	if [ "$(cat "$mode" 2>/dev/null)" = bridge ]; then stop; bridge start; return; fi
+	running && return 0
+	if [ ! -x "$bin" ] || [ ! -f "$conf" ]; then fallback "missing $bin or $conf"; return; fi
+	bridge stop >/dev/null 2>&1
+	setsid sh "$0" supervise </dev/null >/dev/null 2>&1 &
+	echo $! >"$pidfile"
+	i=0
+	while [ $i -lt 15 ]; do
+		sleep 1
+		if listening && running; then echo "stationd started"; return 0; fi
+		i=$((i + 1))
+	done
+	fallback "stationd did not listen on 8443"
+}
+
+case "$1" in
+start) start ;;
+stop) stop; bridge stop ;;
+restart) stop; start ;;
+status)
+	if running && listening; then echo "stationd running (supervisor $pid)"; else bridge status; fi
+	;;
+supervise) supervise ;;
+bridge) echo bridge >"$mode"; stop; bridge start ;;
+stationd) rm -f "$mode"; bridge stop; start ;;
+*) echo "usage: $0 start|stop|restart|status|bridge|stationd" >&2; exit 1 ;;
+esac
