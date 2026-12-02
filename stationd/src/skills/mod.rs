@@ -32,7 +32,9 @@ pub struct Skills {
 
 impl Skills {
     pub fn new(config: Option<&config::Skills>, http: &Client) -> Self {
-        let timeout = Duration::from_millis(config.map_or(0, |c| c.timeout_ms));
+        let timeout = Duration::from_millis(
+            config.map_or_else(config::default_skill_timeout, |c| c.timeout_ms),
+        );
         Self {
             timeout,
             weather: config
@@ -117,6 +119,11 @@ mod tests {
     use super::*;
     use crate::providers::FunctionCall;
 
+    fn client() -> Client {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        Client::new()
+    }
+
     fn call(name: &str, arguments: &str) -> ToolCall {
         ToolCall {
             id: "c".into(),
@@ -128,9 +135,15 @@ mod tests {
         }
     }
 
+    #[test]
+    fn no_config_still_gives_tools_time_to_run() {
+        let skills = Skills::new(None, &client());
+        assert_eq!(skills.timeout, Duration::from_secs(3));
+    }
+
     #[tokio::test]
     async fn no_config_means_no_tools() {
-        let skills = Skills::new(None, &Client::new());
+        let skills = Skills::new(None, &client());
         assert!(skills.definitions().await.is_empty());
         let out: Value =
             serde_json::from_str(&skills.run(&call("get_weather", "{}")).await).unwrap();
@@ -148,7 +161,7 @@ mod tests {
             }),
             radio: None,
         };
-        let skills = Skills::new(Some(&config), &Client::new());
+        let skills = Skills::new(Some(&config), &client());
         let tools = skills.definitions().await;
         assert_eq!(tools[0]["function"]["name"], "get_news");
         let out = skills.run(&call("get_news", "")).await;
@@ -157,7 +170,7 @@ mod tests {
 
     #[tokio::test]
     async fn timer_tools_appear_with_a_schedule() {
-        let mut skills = Skills::new(None, &Client::new());
+        let mut skills = Skills::new(None, &client());
         let schedule = Schedule::load(None, jiff::tz::TimeZone::UTC).unwrap();
         let schedule = Arc::new(schedule);
         let _rx = schedule.subscribe();
@@ -199,8 +212,7 @@ mod tests {
                 stations: [("Рекорд".to_owned(), "https://r/p.m3u8".to_owned())].into(),
             }),
         };
-        let _ = rustls::crypto::ring::default_provider().install_default();
-        let mut skills = Skills::new(Some(&config), &Client::new());
+        let mut skills = Skills::new(Some(&config), &client());
         assert!(skills.definitions().await.is_empty());
         let schedule = Arc::new(Schedule::load(None, jiff::tz::TimeZone::UTC).unwrap());
         let mut rx = schedule.subscribe();
@@ -236,7 +248,7 @@ mod tests {
             news: None,
             radio: None,
         };
-        let skills = Skills::new(Some(&config), &Client::new());
+        let skills = Skills::new(Some(&config), &client());
         assert!(skills.definitions().await.is_empty());
         std::fs::write(&token, "t").unwrap();
         let names: Vec<Value> = skills

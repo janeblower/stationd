@@ -267,7 +267,7 @@ fn default_history_ttl() -> u64 {
     300
 }
 
-fn default_skill_timeout() -> u64 {
+pub(crate) fn default_skill_timeout() -> u64 {
     3_000
 }
 
