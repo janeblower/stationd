@@ -1,0 +1,308 @@
+//! Minimal subset of the Uniproxy protobuf protocol spoken by aliced.
+//!
+//! Only the fields stationd reads or writes are declared; unknown fields are
+//! skipped by prost on decode. Field numbers follow `NAlice.NAliceApi.TClientMessage`
+//! and `TServerMessage`, checked against fixtures generated from the full schema.
+
+/// Placeholder for protobuf messages whose content is irrelevant to stationd.
+#[derive(Clone, Copy, PartialEq, Eq, prost::Message)]
+pub struct Unit {}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct EventHeader {
+    #[prost(string, tag = "1")]
+    pub message_id: String,
+    #[prost(string, tag = "2")]
+    pub ref_message_id: String,
+    #[prost(int64, optional, tag = "4")]
+    pub stream_id: Option<i64>,
+    #[prost(int64, optional, tag = "5")]
+    pub ack: Option<i64>,
+    #[prost(string, optional, tag = "8")]
+    pub rt_log_id: Option<String>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct StreamControl {
+    #[prost(int64, tag = "1")]
+    pub stream_id: i64,
+    #[prost(string, tag = "2")]
+    pub message_id: String,
+    #[prost(oneof = "stream_control::Action", tags = "3, 4")]
+    pub action: Option<stream_control::Action>,
+}
+
+pub mod stream_control {
+    #[derive(Clone, PartialEq, prost::Oneof)]
+    pub enum Action {
+        #[prost(message, tag = "3")]
+        Close(super::Close),
+        #[prost(message, tag = "4")]
+        SpotterEnd(super::Unit),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, prost::Message)]
+pub struct Close {
+    #[prost(enumeration = "CloseReason", tag = "1")]
+    pub reason: i32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, prost::Enumeration)]
+#[repr(i32)]
+pub enum CloseReason {
+    Ok = 0,
+    InternalError = 1,
+    StopRecording = 2,
+    AudioSourceStopped = 3,
+    Cancel = 4,
+    NoSpeech = 5,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct ClientMessage {
+    #[prost(oneof = "client_message::Message", tags = "1, 2")]
+    pub message: Option<client_message::Message>,
+}
+
+pub mod client_message {
+    #[derive(Clone, PartialEq, prost::Oneof)]
+    pub enum Message {
+        #[prost(message, tag = "1")]
+        Event(super::ClientEvent),
+        #[prost(message, tag = "2")]
+        StreamControl(super::StreamControl),
+    }
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct ClientEvent {
+    #[prost(message, optional, tag = "1")]
+    pub header: Option<EventHeader>,
+    #[prost(oneof = "client_event::Event", tags = "2, 3, 5, 7, 9, 10, 11, 28")]
+    pub event: Option<client_event::Event>,
+}
+
+pub mod client_event {
+    #[derive(Clone, PartialEq, prost::Oneof)]
+    pub enum Event {
+        #[prost(message, tag = "2")]
+        TextInput(super::AliceRequest),
+        #[prost(message, tag = "3")]
+        VoiceInput(super::AliceRequest),
+        /// Carries the device OAuth token; its content is deliberately not decoded.
+        #[prost(message, tag = "5")]
+        SynchronizeStateRequest(super::Unit),
+        #[prost(message, tag = "7")]
+        MatchedUser(super::Unit),
+        #[prost(message, tag = "9")]
+        Ack(super::Unit),
+        #[prost(message, tag = "10")]
+        ContinueRequest(super::RequestRef),
+        #[prost(message, tag = "11")]
+        CancelRequest(super::RequestRef),
+        #[prost(message, tag = "28")]
+        RequestStat(super::RequestStat),
+    }
+}
+
+/// `TAliceRequestProto`, reduced to its header.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct AliceRequest {
+    #[prost(message, optional, tag = "1")]
+    pub header: Option<AliceRequestHeader>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct AliceRequestHeader {
+    #[prost(string, optional, tag = "1")]
+    pub request_id: Option<String>,
+    #[prost(string, optional, tag = "2")]
+    pub prev_req_id: Option<String>,
+    #[prost(uint32, optional, tag = "3")]
+    pub sequence_number: Option<u32>,
+}
+
+/// `TContinueRequest` and `TCancelRequest` share field 1; the cancel reason is ignored.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct RequestRef {
+    #[prost(string, tag = "1")]
+    pub request_message_id: String,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct RequestStat {
+    #[prost(string, tag = "2")]
+    pub request_message_id: String,
+    #[prost(string, optional, tag = "3")]
+    pub error: Option<String>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct ServerMessage {
+    #[prost(oneof = "server_message::Message", tags = "1, 2")]
+    pub message: Option<server_message::Message>,
+}
+
+pub mod server_message {
+    #[derive(Clone, PartialEq, prost::Oneof)]
+    pub enum Message {
+        #[prost(message, tag = "1")]
+        Event(super::ServerEvent),
+        #[prost(message, tag = "2")]
+        StreamControl(super::StreamControl),
+    }
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct ServerEvent {
+    #[prost(message, optional, tag = "1")]
+    pub header: Option<EventHeader>,
+    #[prost(oneof = "server_event::Event", tags = "2, 10, 13, 14, 15, 24, 36")]
+    pub event: Option<server_event::Event>,
+}
+
+pub mod server_event {
+    #[derive(Clone, PartialEq, prost::Oneof)]
+    pub enum Event {
+        #[prost(message, boxed, tag = "2")]
+        AliceResponse(Box<super::AliceResponse>),
+        #[prost(message, tag = "10")]
+        InputStartAck(super::InputStartAck),
+        #[prost(message, tag = "13")]
+        AsrResult(super::AsrResult),
+        #[prost(message, tag = "14")]
+        TtsSpeak(super::TtsSpeak),
+        #[prost(message, tag = "15")]
+        ServerRequestReady(super::Unit),
+        #[prost(message, tag = "24")]
+        SynchronizeStateResponse(super::SynchronizeStateResponse),
+        #[prost(message, tag = "36")]
+        RequestStatAck(super::Unit),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, prost::Message)]
+pub struct InputStartAck {
+    #[prost(uint64, tag = "1")]
+    pub request_start_time: u64,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct SynchronizeStateResponse {
+    #[prost(string, tag = "1")]
+    pub session_id: String,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct TtsSpeak {
+    #[prost(string, tag = "1")]
+    pub format: String,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct AsrResult {
+    #[prost(message, repeated, tag = "4")]
+    pub recognition: Vec<AsrRecognition>,
+    #[prost(enumeration = "AsrResponseCode", optional, tag = "1")]
+    pub response_code: Option<i32>,
+    #[prost(uint32, optional, tag = "2")]
+    pub messages_count: Option<u32>,
+    #[prost(bool, optional, tag = "3")]
+    pub end_of_utt: Option<bool>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, prost::Enumeration)]
+#[repr(i32)]
+pub enum AsrResponseCode {
+    Ok = 0,
+    InternalError = 1,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct AsrRecognition {
+    #[prost(message, repeated, tag = "2")]
+    pub words: Vec<AsrWord>,
+    #[prost(float, optional, tag = "1")]
+    pub confidence: Option<f32>,
+    #[prost(string, optional, tag = "3")]
+    pub normalized: Option<String>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct AsrWord {
+    #[prost(string, optional, tag = "1")]
+    pub value: Option<String>,
+    #[prost(float, optional, tag = "2")]
+    pub confidence: Option<f32>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct AliceResponse {
+    #[prost(message, optional, tag = "1")]
+    pub header: Option<AliceResponseHeader>,
+    #[prost(message, optional, tag = "2")]
+    pub voice_response: Option<VoiceResponse>,
+    #[prost(message, optional, tag = "3")]
+    pub response: Option<Response>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct AliceResponseHeader {
+    #[prost(string, optional, tag = "1")]
+    pub request_id: Option<String>,
+    #[prost(string, optional, tag = "2")]
+    pub response_id: Option<String>,
+    #[prost(uint32, optional, tag = "3")]
+    pub sequence_number: Option<u32>,
+    #[prost(string, optional, tag = "4")]
+    pub dialog_id: Option<String>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct VoiceResponse {
+    #[prost(message, optional, tag = "1")]
+    pub output_speech: Option<OutputSpeech>,
+    #[prost(bool, tag = "2")]
+    pub should_listen: bool,
+    #[prost(bool, tag = "9")]
+    pub has_voice_response: bool,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct OutputSpeech {
+    #[prost(string, optional, tag = "2")]
+    pub text: Option<String>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct Response {
+    #[prost(message, repeated, tag = "1")]
+    pub cards: Vec<Card>,
+    #[prost(message, repeated, tag = "2")]
+    pub directives: Vec<Directive>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct Card {
+    #[prost(string, tag = "1")]
+    pub card_type: String,
+    #[prost(string, optional, tag = "2")]
+    pub text: Option<String>,
+    #[prost(string, optional, tag = "6")]
+    pub card_id: Option<String>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct Directive {
+    #[prost(string, tag = "1")]
+    pub directive_type: String,
+    #[prost(string, tag = "2")]
+    pub name: String,
+    #[prost(string, tag = "3")]
+    pub analytics_type: String,
+    #[prost(bool, tag = "8")]
+    pub is_led_silent: bool,
+    #[prost(message, optional, tag = "5")]
+    pub payload: Option<prost_types::Struct>,
+}
