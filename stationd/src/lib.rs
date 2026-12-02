@@ -3,6 +3,7 @@ pub mod brain;
 pub mod config;
 pub mod dialog;
 pub mod fallback;
+pub mod journal;
 pub mod local_asr;
 pub mod proto;
 pub mod providers;
@@ -10,6 +11,7 @@ pub mod sentences;
 pub mod session;
 pub mod skills;
 pub mod tap;
+pub mod ui;
 pub mod voices;
 pub mod wire;
 

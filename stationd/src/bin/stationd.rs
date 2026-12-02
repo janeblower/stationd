@@ -4,7 +4,7 @@
 //! STT → LLM → TTS cascade described in the config.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -14,12 +14,14 @@ use futures_util::{Sink, SinkExt, StreamExt};
 use stationd::brain::{Brain, Phrase};
 use stationd::config::{self, Config};
 use stationd::fallback::{Attempt, ChainError, Success};
+use stationd::journal::log;
 use stationd::local_asr::LocalAsr;
 use stationd::providers::http_client;
 use stationd::session::{Effect, Outbound, Reply, Session, UuidIds, VoiceRequest};
+use stationd::ui;
 use stationd::wire::{audio_frame, decode_client, encode_server};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 
@@ -39,6 +41,7 @@ async fn main() -> anyhow::Result<()> {
     let config = Config::load(Path::new(config_path))?;
     let keys = config.load_keys()?;
     let listen = config.listen.clone();
+    let ui_settings = config.ui.clone();
     let local = config.local_asr.clone().map(|settings| Local {
         asr: LocalAsr::follow(&settings.log),
         settings: Arc::new(settings),
@@ -50,6 +53,24 @@ async fn main() -> anyhow::Result<()> {
     log(format_args!("listening on {listen}"));
     tokio::spawn(prepare_phrases(brain.clone()));
     tokio::spawn(watch_balances(brain.clone()));
+    let restart = Arc::new(Notify::new());
+    if let Some(settings) = ui_settings {
+        let path = PathBuf::from(config_path);
+        if let Err(err) = start_ui(settings, path, brain.clone(), restart.clone()).await {
+            log(format_args!("ui off: {err:#}"));
+        }
+    }
+    tokio::select! {
+        result = accept(listener, brain, local) => result,
+        () = restart.notified() => Err(reexec()),
+    }
+}
+
+async fn accept(
+    listener: TcpListener,
+    brain: Arc<Brain>,
+    local: Option<Local>,
+) -> anyhow::Result<()> {
     loop {
         let (stream, peer) = listener.accept().await.context("accept")?;
         let brain = brain.clone();
@@ -61,6 +82,46 @@ async fn main() -> anyhow::Result<()> {
             }
         });
     }
+}
+
+/// A broken UI setup is logged, not fatal: the voice assistant matters more.
+async fn start_ui(
+    settings: config::Ui,
+    config_path: PathBuf,
+    brain: Arc<Brain>,
+    restart: Arc<Notify>,
+) -> anyhow::Result<()> {
+    let password = std::fs::read_to_string(&settings.password_file)
+        .with_context(|| format!("read {}", settings.password_file))?;
+    let password = password.trim();
+    if password.is_empty() {
+        bail!("{} is empty", settings.password_file);
+    }
+    let listener = TcpListener::bind(&settings.listen)
+        .await
+        .with_context(|| format!("bind {}", settings.listen))?;
+    log(format_args!("ui on http://{}", settings.listen));
+    let server = Arc::new(ui::Server::new(config_path, password, brain));
+    tokio::spawn(ui::serve(listener, server, restart));
+    Ok(())
+}
+
+/// Applies a saved config by starting over in place; returns only on failure,
+/// and then the supervisor restarts the daemon instead.
+#[cfg(unix)]
+fn reexec() -> anyhow::Error {
+    use std::os::unix::process::CommandExt;
+    let mut args = std::env::args_os();
+    let Some(program) = args.next() else {
+        return anyhow::anyhow!("restart: no argv[0]");
+    };
+    let err = std::process::Command::new(program).args(args).exec();
+    anyhow::Error::new(err).context("restart")
+}
+
+#[cfg(not(unix))]
+fn reexec() -> anyhow::Error {
+    anyhow::anyhow!("config saved; start stationd again to apply it")
 }
 
 async fn prepare_phrases(brain: Arc<Brain>) {
@@ -417,11 +478,6 @@ where
     tx.send(Message::Binary(bytes.into()))
         .await
         .context("write")
-}
-
-fn log(msg: std::fmt::Arguments<'_>) {
-    let now = jiff::Timestamp::now().strftime("%H:%M:%S%.3f");
-    eprintln!("{now} {msg}");
 }
 
 fn now_micros() -> u64 {

@@ -1,0 +1,340 @@
+//! Web UI for editing the config, on its own port behind a password.
+//!
+//! Every POST must carry the `X-Stationd` header: a cross-site page cannot set
+//! it without a CORS preflight, which is never granted. The session cookie is
+//! also `SameSite=Strict`.
+
+mod auth;
+pub mod http;
+
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde::Deserialize;
+use serde_json::json;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Notify;
+
+use crate::brain::Brain;
+use crate::config::{Config, TtsRoute};
+use crate::journal::{self, log};
+use auth::{Auth, SESSION_TTL_S};
+use http::{HttpError, Request, Response, read_request, write_response};
+
+const INDEX: &str = include_str!("../../ui/dist/index.html");
+const COOKIE: &str = "stationd_session";
+const CSRF_HEADER: &str = "x-stationd";
+const FAILED_LOGIN_DELAY: Duration = Duration::from_secs(1);
+const IO_TIMEOUT: Duration = Duration::from_secs(15);
+const PREVIEW_MAX_CHARS: usize = 300;
+
+pub struct Server {
+    config_path: PathBuf,
+    auth: Auth,
+    brain: Arc<Brain>,
+    /// Serializes logins so that failed ones are rate limited by their delay.
+    login_gate: tokio::sync::Mutex<()>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Login {
+    password: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Save {
+    config: Config,
+    /// New API keys by provider; providers left out keep their key file.
+    #[serde(default)]
+    keys: BTreeMap<String, String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Preview {
+    route: TtsRoute,
+    text: String,
+}
+
+impl Server {
+    pub fn new(config_path: PathBuf, password: &str, brain: Arc<Brain>) -> Self {
+        Self {
+            config_path,
+            auth: Auth::new(password),
+            brain,
+            login_gate: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    pub async fn handle(&self, req: &Request) -> Response {
+        let path = req.path.split('?').next().unwrap_or_default();
+        let method = req.method.as_str();
+        if method == "GET" && (path == "/" || path == "/index.html") {
+            return Response::new(200, "text/html; charset=utf-8", INDEX);
+        }
+        if !path.starts_with("/api/") {
+            return Response::error(404, "not found");
+        }
+        if method == "POST" && req.header(CSRF_HEADER) != Some("1") {
+            return Response::error(403, "missing X-Stationd header");
+        }
+        match (method, path) {
+            ("POST", "/api/login") => return self.login(req).await,
+            ("POST", "/api/logout") => return logged_out(),
+            _ => {}
+        }
+        let session = req.cookie(COOKIE).unwrap_or_default();
+        if !self.auth.session_valid(session, now_s()) {
+            return Response::error(401, "login required");
+        }
+        match (method, path) {
+            ("GET", "/api/config") => self.config_view(),
+            ("POST", "/api/config") => self.save(req),
+            ("POST", "/api/preview") => self.preview(req).await,
+            ("GET", "/api/status") => self.status().await,
+            _ => Response::error(404, "not found"),
+        }
+    }
+
+    async fn login(&self, req: &Request) -> Response {
+        let login: Login = match serde_json::from_slice(&req.body) {
+            Ok(login) => login,
+            Err(err) => return Response::error(400, &err.to_string()),
+        };
+        let _gate = self.login_gate.lock().await;
+        if !self.auth.password_matches(&login.password) {
+            tokio::time::sleep(FAILED_LOGIN_DELAY).await;
+            return Response::error(401, "wrong password");
+        }
+        let token = self.auth.issue(now_s());
+        Response::json(200, &json!({})).with_header(
+            "Set-Cookie",
+            format!("{COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={SESSION_TTL_S}"),
+        )
+    }
+
+    fn config_view(&self) -> Response {
+        match Config::load(&self.config_path) {
+            Ok(config) => {
+                let keys: BTreeMap<&str, bool> = config
+                    .providers
+                    .iter()
+                    .map(|(name, p)| (name.as_str(), key_present(&p.key_file)))
+                    .collect();
+                Response::json(200, &json!({ "config": config, "keys": keys }))
+            }
+            Err(err) => Response::error(500, &err.to_string()),
+        }
+    }
+
+    fn save(&self, req: &Request) -> Response {
+        let save: Save = match serde_json::from_slice(&req.body) {
+            Ok(save) => save,
+            Err(err) => return Response::error(400, &err.to_string()),
+        };
+        match self.store(save) {
+            Ok(()) => {
+                log(format_args!("ui: config saved, restarting"));
+                let mut resp = Response::json(200, &json!({ "restarting": true }));
+                resp.restart = true;
+                resp
+            }
+            Err(err) => err,
+        }
+    }
+
+    /// Writes the keys and then the config, refusing anything the restarted
+    /// daemon could not start with.
+    fn store(&self, save: Save) -> Result<(), Response> {
+        let Save { config, keys } = save;
+        config
+            .validate()
+            .map_err(|e| Response::error(400, &e.to_string()))?;
+        let keys: BTreeMap<String, String> = keys
+            .into_iter()
+            .map(|(name, key)| (name, key.trim().to_owned()))
+            .filter(|(_, key)| !key.is_empty())
+            .collect();
+        for (name, key) in &keys {
+            if !config.providers.contains_key(name) {
+                return Err(Response::error(400, &format!("unknown provider {name}")));
+            }
+            if key.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                return Err(Response::error(
+                    400,
+                    &format!("{name}: key must be one word"),
+                ));
+            }
+        }
+        if let Some((name, _)) = config
+            .providers
+            .iter()
+            .find(|(name, p)| !keys.contains_key(*name) && !key_present(&p.key_file))
+        {
+            return Err(Response::error(400, &format!("{name}: API key is not set")));
+        }
+        let failed =
+            |what: &str, err: std::io::Error| Response::error(500, &format!("{what}: {err}"));
+        for (name, key) in &keys {
+            let path = &config.providers[name].key_file;
+            write_atomic(Path::new(path), format!("{key}\n").as_bytes(), true)
+                .map_err(|e| failed(path, e))?;
+        }
+        let mut text =
+            serde_json::to_vec_pretty(&config).map_err(|e| failed("encode", e.into()))?;
+        text.push(b'\n');
+        write_atomic(&self.config_path, &text, false)
+            .map_err(|e| failed(&self.config_path.display().to_string(), e))
+    }
+
+    async fn preview(&self, req: &Request) -> Response {
+        let preview: Preview = match serde_json::from_slice(&req.body) {
+            Ok(preview) => preview,
+            Err(err) => return Response::error(400, &err.to_string()),
+        };
+        let text = preview.text.trim();
+        if text.is_empty() || text.chars().count() > PREVIEW_MAX_CHARS {
+            return Response::error(400, &format!("text must be 1..{PREVIEW_MAX_CHARS} chars"));
+        }
+        match self.brain.preview(&preview.route, text).await {
+            Ok(speech) => Response::new(200, "audio/wav", wav(&speech.pcm, speech.rate)),
+            Err(err) => Response::error(502, &err.to_string()),
+        }
+    }
+
+    async fn status(&self) -> Response {
+        let balances: Vec<_> = self
+            .brain
+            .refresh_balances()
+            .await
+            .into_iter()
+            .map(|(provider, result)| match result {
+                Ok(left) => json!({ "provider": provider, "balance": left }),
+                Err(err) => json!({ "provider": provider, "error": err.to_string() }),
+            })
+            .collect();
+        Response::json(
+            200,
+            &json!({
+                "version": env!("CARGO_PKG_VERSION"),
+                "balances": balances,
+                "log": journal::recent(),
+            }),
+        )
+    }
+}
+
+/// Serves the UI until the listener fails; `restart` is notified after a
+/// saved config has been reported to the browser.
+pub async fn serve(listener: TcpListener, server: Arc<Server>, restart: Arc<Notify>) {
+    loop {
+        let (stream, peer) = match listener.accept().await {
+            Ok(accepted) => accepted,
+            Err(err) => {
+                log(format_args!("ui: accept: {err}"));
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue;
+            }
+        };
+        let server = server.clone();
+        let restart = restart.clone();
+        tokio::spawn(async move {
+            match connection(stream, &server).await {
+                Ok(true) => restart.notify_one(),
+                Ok(false) | Err(HttpError::Closed) => {}
+                Err(err) => log(format_args!("ui: {peer}: {err}")),
+            }
+        });
+    }
+}
+
+async fn connection(mut stream: TcpStream, server: &Server) -> Result<bool, HttpError> {
+    let timed_out = || HttpError::Io(std::io::ErrorKind::TimedOut.into());
+    let req = match tokio::time::timeout(IO_TIMEOUT, read_request(&mut stream)).await {
+        Ok(req) => req,
+        Err(_) => Err(timed_out()),
+    };
+    let resp = match req {
+        Ok(req) => server.handle(&req).await,
+        Err(HttpError::TooLarge) => Response::error(413, "request too large"),
+        Err(HttpError::Malformed(msg)) => Response::error(400, &msg),
+        Err(err) => return Err(err),
+    };
+    tokio::time::timeout(IO_TIMEOUT, write_response(&mut stream, &resp))
+        .await
+        .map_err(|_| timed_out())??;
+    Ok(resp.restart)
+}
+
+fn logged_out() -> Response {
+    Response::json(200, &json!({})).with_header(
+        "Set-Cookie",
+        format!("{COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0"),
+    )
+}
+
+fn key_present(path: &str) -> bool {
+    std::fs::metadata(path).is_ok_and(|m| m.len() > 0)
+}
+
+/// Replaces `path` so that a crash leaves either the old or the new file.
+fn write_atomic(path: &Path, data: &[u8], private: bool) -> std::io::Result<()> {
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    // A leftover temp file could carry wider permissions; mode applies only on creation.
+    let _ = std::fs::remove_file(&tmp);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    if private {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    #[cfg(not(unix))]
+    let _ = private;
+    let mut file = options.open(&tmp)?;
+    file.write_all(data)?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&tmp, path)
+}
+
+/// 16-bit mono PCM as a WAV file, which every browser plays.
+fn wav(pcm: &[i16], rate: u32) -> Vec<u8> {
+    let data_len = u32::try_from(pcm.len() * 2).unwrap_or(u32::MAX);
+    let mut out = Vec::with_capacity(44 + pcm.len() * 2);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&data_len.saturating_add(36).to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&rate.to_le_bytes());
+    out.extend_from_slice(&rate.saturating_mul(2).to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_len.to_le_bytes());
+    pcm.iter()
+        .for_each(|s| out.extend_from_slice(&s.to_le_bytes()));
+    out
+}
+
+fn now_s() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests;

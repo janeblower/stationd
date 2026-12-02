@@ -1,0 +1,290 @@
+use super::*;
+use crate::config::Secret;
+use crate::providers::http_client;
+
+const PASSWORD: &str = "correct horse";
+const OLD_KEY: &str = "sk-old-0123456789";
+
+struct Fixture {
+    dir: PathBuf,
+    server: Server,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let dir = std::env::temp_dir().join(format!("stationd-ui-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("or.key"), OLD_KEY).unwrap();
+        let config_path = dir.join("config.json");
+        std::fs::write(&config_path, config_json(&dir)).unwrap();
+        let config = Config::load(&config_path).unwrap();
+        let keys = [("openrouter".to_owned(), Secret::new(OLD_KEY))].into();
+        let brain = Arc::new(Brain::new(config, keys, http_client().unwrap()));
+        Self {
+            server: Server::new(config_path, PASSWORD, brain),
+            dir,
+        }
+    }
+
+    fn config_text(&self) -> String {
+        std::fs::read_to_string(self.dir.join("config.json")).unwrap()
+    }
+
+    async fn session(&self) -> String {
+        let resp = self
+            .server
+            .handle(&post("/api/login", json!({ "password": PASSWORD }), None))
+            .await;
+        assert_eq!(resp.status, 200);
+        let (_, cookie) = resp
+            .headers
+            .iter()
+            .find(|(n, _)| *n == "Set-Cookie")
+            .unwrap();
+        assert!(cookie.contains("HttpOnly") && cookie.contains("SameSite=Strict"));
+        cookie.split(';').next().unwrap().to_owned()
+    }
+
+    async fn saved(&self, body: serde_json::Value) -> Response {
+        let cookie = self.session().await;
+        self.server
+            .handle(&post("/api/config", body, Some(&cookie)))
+            .await
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn config_json(dir: &Path) -> String {
+    let key_file = dir.join("or.key").display().to_string();
+    json!({
+        "listen": "127.0.0.1:8443",
+        "timezone": "Asia/Bangkok",
+        "providers": {
+            "openrouter": {"base_url": "https://openrouter.ai/api/v1", "key_file": key_file}
+        },
+        "stt": [{"provider": "openrouter", "model": "s"}],
+        "llm": [{"provider": "openrouter", "model": "m"}],
+        "tts": [{"name": "a", "provider": "openrouter", "model": "t", "voice": "v", "pcm_rate": 24000}],
+        "assistant": {"system_prompt": "p", "error_phrase": "e", "no_balance_phrase": "b"},
+        "ui": {"listen": "0.0.0.0:8080", "password_file": "pw"}
+    })
+    .to_string()
+}
+
+fn request(method: &str, path: &str, cookie: Option<&str>) -> Request {
+    let mut headers = vec![("X-Stationd".to_owned(), "1".to_owned())];
+    if let Some(cookie) = cookie {
+        headers.push(("Cookie".to_owned(), cookie.to_owned()));
+    }
+    Request {
+        method: method.into(),
+        path: path.into(),
+        headers,
+        body: Vec::new(),
+    }
+}
+
+fn post(path: &str, body: serde_json::Value, cookie: Option<&str>) -> Request {
+    Request {
+        body: body.to_string().into_bytes(),
+        ..request("POST", path, cookie)
+    }
+}
+
+fn body_json(resp: &Response) -> serde_json::Value {
+    serde_json::from_slice(&resp.body).unwrap()
+}
+
+fn current_config(f: &Fixture) -> serde_json::Value {
+    serde_json::from_str(&f.config_text()).unwrap()
+}
+
+#[tokio::test]
+async fn serves_the_page_without_login() {
+    let f = Fixture::new();
+    let resp = f.server.handle(&request("GET", "/", None)).await;
+    assert_eq!(resp.status, 200);
+    assert!(resp.content_type.starts_with("text/html"));
+}
+
+#[tokio::test]
+async fn api_requires_a_session() {
+    let f = Fixture::new();
+    for req in [
+        request("GET", "/api/config", None),
+        request("GET", "/api/status", Some("stationd_session=1.abc")),
+        post("/api/config", json!({}), None),
+        post("/api/preview", json!({}), None),
+    ] {
+        assert_eq!(f.server.handle(&req).await.status, 401, "{}", req.path);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn wrong_password_is_refused_slowly() {
+    let f = Fixture::new();
+    let started = tokio::time::Instant::now();
+    let resp = f
+        .server
+        .handle(&post("/api/login", json!({ "password": "nope" }), None))
+        .await;
+    assert_eq!(resp.status, 401);
+    assert!(resp.headers.is_empty());
+    assert!(started.elapsed() >= FAILED_LOGIN_DELAY);
+}
+
+#[tokio::test]
+async fn posts_need_the_csrf_header() {
+    let f = Fixture::new();
+    let cookie = f.session().await;
+    let mut req = post("/api/config", current_config(&f), Some(&cookie));
+    req.headers.retain(|(n, _)| n != "X-Stationd");
+    assert_eq!(f.server.handle(&req).await.status, 403);
+    let mut login = post("/api/login", json!({ "password": PASSWORD }), None);
+    login.headers.clear();
+    assert_eq!(f.server.handle(&login).await.status, 403);
+}
+
+#[tokio::test]
+async fn config_shows_key_status_but_never_keys() {
+    let f = Fixture::new();
+    let cookie = f.session().await;
+    let resp = f
+        .server
+        .handle(&request("GET", "/api/config", Some(&cookie)))
+        .await;
+    assert_eq!(resp.status, 200);
+    let text = String::from_utf8(resp.body.clone()).unwrap();
+    assert!(!text.contains(OLD_KEY));
+    let body = body_json(&resp);
+    assert_eq!(body["keys"]["openrouter"], true);
+    assert_eq!(body["config"]["ui"]["listen"], "0.0.0.0:8080");
+}
+
+#[tokio::test]
+async fn invalid_config_is_rejected_and_not_written() {
+    let f = Fixture::new();
+    let before = f.config_text();
+    let mut config = current_config(&f);
+    config["llm"][0]["provider"] = "nope".into();
+    let resp = f.saved(json!({ "config": config })).await;
+    assert_eq!(resp.status, 400);
+    assert!(
+        body_json(&resp)["error"]
+            .as_str()
+            .unwrap()
+            .contains("unknown provider nope")
+    );
+    assert!(!resp.restart);
+    assert_eq!(f.config_text(), before);
+}
+
+#[tokio::test]
+async fn provider_without_a_key_is_rejected() {
+    let f = Fixture::new();
+    let mut config = current_config(&f);
+    let missing = f.dir.join("new.key").display().to_string();
+    config["providers"]["other"] = json!({"base_url": "https://x.example/v1", "key_file": missing});
+    let resp = f.saved(json!({ "config": config.clone() })).await;
+    assert_eq!(resp.status, 400);
+    assert!(
+        body_json(&resp)["error"]
+            .as_str()
+            .unwrap()
+            .contains("other: API key")
+    );
+
+    let resp = f
+        .saved(json!({ "config": config, "keys": {"other": " sk-new-42 "} }))
+        .await;
+    assert_eq!(resp.status, 200);
+    assert!(resp.restart);
+    assert!(!String::from_utf8_lossy(&resp.body).contains("sk-new-42"));
+    assert_eq!(std::fs::read_to_string(&missing).unwrap(), "sk-new-42\n");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&missing).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+}
+
+#[tokio::test]
+async fn save_replaces_the_config_atomically() {
+    let f = Fixture::new();
+    let mut config = current_config(&f);
+    config["assistant"]["system_prompt"] = "Отвечай коротко.".into();
+    let resp = f.saved(json!({ "config": config })).await;
+    assert_eq!(resp.status, 200);
+    let saved = Config::load(&f.dir.join("config.json")).unwrap();
+    assert_eq!(saved.assistant.system_prompt, "Отвечай коротко.");
+    assert_eq!(
+        std::fs::read_to_string(f.dir.join("or.key")).unwrap(),
+        OLD_KEY
+    );
+    let leftovers: Vec<_> = std::fs::read_dir(&f.dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+        .collect();
+    assert!(leftovers.is_empty());
+}
+
+#[tokio::test]
+async fn keys_for_unknown_providers_are_refused() {
+    let f = Fixture::new();
+    let resp = f
+        .saved(json!({ "config": current_config(&f), "keys": {"ghost": "sk-1"} }))
+        .await;
+    assert_eq!(resp.status, 400);
+}
+
+#[tokio::test]
+async fn preview_validates_text() {
+    let f = Fixture::new();
+    let cookie = f.session().await;
+    let route = current_config(&f)["tts"][0].clone();
+    let resp = f
+        .server
+        .handle(&post(
+            "/api/preview",
+            json!({ "route": route, "text": "  " }),
+            Some(&cookie),
+        ))
+        .await;
+    assert_eq!(resp.status, 400);
+}
+
+#[tokio::test]
+async fn status_reports_version_and_log() {
+    let f = Fixture::new();
+    let cookie = f.session().await;
+    log(format_args!("ui status test line"));
+    let resp = f
+        .server
+        .handle(&request("GET", "/api/status", Some(&cookie)))
+        .await;
+    assert_eq!(resp.status, 200);
+    let body = body_json(&resp);
+    assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
+    let log = body["log"].as_array().unwrap();
+    assert!(
+        log.iter()
+            .any(|l| l.as_str().unwrap().ends_with("ui status test line"))
+    );
+}
+
+#[test]
+fn wav_header_describes_the_pcm() {
+    let out = wav(&[1, -1, 2], 24_000);
+    assert_eq!(out.len(), 44 + 6);
+    assert_eq!(&out[..4], b"RIFF");
+    assert_eq!(u32::from_le_bytes(out[24..28].try_into().unwrap()), 24_000);
+    assert_eq!(u32::from_le_bytes(out[40..44].try_into().unwrap()), 6);
+}

@@ -44,6 +44,9 @@ pub struct Config {
     /// Tools the model may call: weather, Home Assistant.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skills: Option<Skills>,
+    /// The web UI for editing this config; without it the UI is off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ui: Option<Ui>,
 }
 
 /// Home Assistant domains that must never be callable by voice, whatever
@@ -95,6 +98,14 @@ pub struct HomeAssistantSkill {
     /// How long the entity list is reused before it is fetched again.
     #[serde(default = "default_ha_cache")]
     pub cache_s: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Ui {
+    pub listen: String,
+    /// Holds the UI password; it should be readable by root only.
+    pub password_file: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -286,6 +297,9 @@ impl Config {
         let mut names = std::collections::BTreeSet::new();
         if let Some(r) = self.tts.iter().find(|r| !names.insert(r.name.as_str())) {
             return invalid(format!("tts: duplicate voice name {}", r.name));
+        }
+        if self.ui.as_ref().is_some_and(|ui| ui.listen == self.listen) {
+            return invalid("ui: listen must differ from the voice listen address".into());
         }
         if let Some(policy) = &self.voice_policy {
             policy.validate().map_err(ConfigError::Invalid)?;
@@ -488,6 +502,16 @@ mod tests {
         let mut c = sample();
         c.timezone = "Mars/Olympus".into();
         assert!(c.validate().is_err());
+    }
+
+    #[test]
+    fn rejects_ui_on_the_voice_port() {
+        let mut c = sample();
+        c.ui = Some(Ui {
+            listen: c.listen.clone(),
+            password_file: "pw".into(),
+        });
+        assert!(c.validate().unwrap_err().to_string().contains("ui:"));
     }
 
     #[test]

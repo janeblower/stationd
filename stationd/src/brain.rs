@@ -15,7 +15,7 @@ use crate::audio::encode_ogg_opus;
 use crate::config::{Config, LlmRoute, Secret, SttRoute, TtsRoute};
 use crate::dialog::{Dialog, speakable, system_prompt};
 use crate::fallback::{self, ChainError, Cooldowns, Success};
-use crate::providers::{self, ChatMessage, Completion, Endpoint, ProviderError, ToolCall};
+use crate::providers::{self, ChatMessage, Completion, Endpoint, ProviderError, Speech, ToolCall};
 use crate::sentences::Splitter;
 use crate::session::Reply;
 use crate::skills::Skills;
@@ -247,6 +247,12 @@ impl Brain {
         .await
     }
 
+    /// Synthesizes `text` with exactly `route`, no fallback, so a voice can be
+    /// heard before it is saved. The route's provider must already be running.
+    pub async fn preview(&self, route: &TtsRoute, text: &str) -> Result<Speech, ProviderError> {
+        providers::speak(&self.http, self.endpoint(&route.provider)?, route, text).await
+    }
+
     /// The canned reply, from memory, from disk, or synthesized and saved.
     pub async fn phrase(&self, phrase: Phrase) -> Result<Reply, PhraseError> {
         let (cell, text) = match phrase {
@@ -459,6 +465,7 @@ mod tests {
                 history_turns: 4,
                 history_ttl_s: 300,
             },
+            ui: None,
         }
     }
 
