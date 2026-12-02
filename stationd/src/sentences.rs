@@ -5,18 +5,13 @@
 /// per word wastes the rate limit and sounds choppy.
 const MIN_CHARS: usize = 20;
 const TERMINATORS: [char; 4] = ['.', '!', '?', '…'];
-/// Where the first sentence may be cut early: speech synthesis takes longer
-/// the longer the text, and nothing plays until the first piece is ready.
-const CLAUSE_BREAKS: [char; 4] = [',', ';', ':', '—'];
 
 /// Cuts streamed text into trimmed, non-empty sentences. A sentence ends
-/// after `.`, `!`, `?` or `…` followed by whitespace; the very first piece
-/// already ends at a clause break once it is long enough.
+/// after `.`, `!`, `?` or `…` followed by whitespace.
 #[derive(Debug, Default)]
 pub struct Splitter {
     unsplit: String,
     short: String,
-    started: bool,
 }
 
 impl Splitter {
@@ -24,21 +19,10 @@ impl Splitter {
     pub fn push(&mut self, text: &str) -> Vec<String> {
         self.unsplit.push_str(text);
         let mut done = Vec::new();
-        loop {
-            let sentence = sentence_end(&self.unsplit);
-            let clause = if self.started || !done.is_empty() {
-                None
-            } else {
-                let joined = self.short.chars().count() + usize::from(!self.short.is_empty());
-                clause_end(&self.unsplit, MIN_CHARS.saturating_sub(joined))
-            };
-            let Some(end) = [sentence, clause].into_iter().flatten().min() else {
-                break;
-            };
-            let piece: String = self.unsplit.drain(..end).collect();
-            done.extend(self.join_short(piece.trim()));
+        while let Some(end) = sentence_end(&self.unsplit) {
+            let sentence: String = self.unsplit.drain(..end).collect();
+            done.extend(self.join_short(sentence.trim()));
         }
-        self.started |= !done.is_empty();
         done
     }
 
@@ -68,21 +52,6 @@ fn sentence_end(text: &str) -> Option<usize> {
     while let Some((i, c)) = chars.next() {
         let followed_by_space = chars.peek().is_some_and(|(_, next)| next.is_whitespace());
         if TERMINATORS.contains(&c) && followed_by_space {
-            return Some(i + c.len_utf8());
-        }
-    }
-    None
-}
-
-/// Byte offset just past the first clause break followed by whitespace that
-/// has at least `min_chars` characters before it.
-fn clause_end(text: &str, min_chars: usize) -> Option<usize> {
-    let mut chars = text.char_indices().enumerate().peekable();
-    while let Some((n, (i, c))) = chars.next() {
-        let followed_by_space = chars
-            .peek()
-            .is_some_and(|(_, (_, next))| next.is_whitespace());
-        if CLAUSE_BREAKS.contains(&c) && followed_by_space && n + 1 >= min_chars {
             return Some(i + c.len_utf8());
         }
     }
@@ -142,30 +111,6 @@ mod tests {
                 "Расскажи мне всё подробно."
             ]
         );
-    }
-
-    #[test]
-    fn a_long_first_sentence_is_cut_at_a_clause() {
-        let text = "Жил-был в тайге маленький бурундук, который очень боялся темноты.                     Однажды ночью, когда все спали, он вышел из норки.";
-        let expected = [
-            "Жил-был в тайге маленький бурундук,",
-            "который очень боялся темноты.",
-            "Однажды ночью, когда все спали, он вышел из норки.",
-        ];
-        assert_eq!(split(text), expected);
-        let mut whole = Splitter::default();
-        let mut out = whole.push(text);
-        out.extend(whole.finish());
-        assert_eq!(out, expected, "even when it arrives all at once");
-    }
-
-    #[test]
-    fn short_clauses_are_not_cut() {
-        assert_eq!(
-            split("Да, конечно, сейчас всё расскажу подробно."),
-            ["Да, конечно, сейчас всё расскажу подробно."]
-        );
-        assert_eq!(split("Сейчас 21:46, среда."), ["Сейчас 21:46, среда."]);
     }
 
     #[test]
