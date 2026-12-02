@@ -41,6 +41,9 @@ pub struct Provider {
     /// OpenAI-compatible API root, e.g. `https://openrouter.ai/api/v1`.
     pub base_url: String,
     pub key_file: String,
+    /// The provider reports its balance at `GET {base_url}/credits` (OpenRouter).
+    #[serde(default)]
+    pub balance_check: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -92,6 +95,11 @@ pub struct Assistant {
     pub system_prompt: String,
     /// Spoken when no answer could be produced.
     pub error_phrase: String,
+    /// Spoken when a request failed because a provider balance ran out.
+    pub no_balance_phrase: String,
+    /// Where the synthesized phrases are kept so they play without network.
+    #[serde(default = "default_phrases_dir")]
+    pub phrases_dir: String,
     #[serde(default = "default_history_turns")]
     pub history_turns: usize,
     #[serde(default = "default_history_ttl")]
@@ -108,6 +116,10 @@ fn default_llm_timeout() -> u64 {
 
 fn default_tts_timeout() -> u64 {
     4_000
+}
+
+fn default_phrases_dir() -> String {
+    "phrases".into()
 }
 
 fn default_history_turns() -> usize {
@@ -210,7 +222,7 @@ mod tests {
         "stt": [{"provider": "openrouter", "model": "openai/gpt-4o-mini-transcribe", "language": "ru"}],
         "llm": [{"provider": "openrouter", "model": "m", "extra": {"reasoning": {"enabled": false}}}],
         "tts": [{"provider": "openrouter", "model": "t", "voice": "v", "pcm_rate": 44100}],
-        "assistant": {"system_prompt": "p", "error_phrase": "e"}
+        "assistant": {"system_prompt": "p", "error_phrase": "e", "no_balance_phrase": "b"}
     }"#;
 
     fn sample() -> Config {
@@ -225,6 +237,8 @@ mod tests {
         assert_eq!(c.llm[0].timeout_ms, 6_000);
         assert_eq!(c.llm[0].extra["reasoning"]["enabled"], false);
         assert_eq!(c.assistant.history_turns, 6);
+        assert_eq!(c.assistant.phrases_dir, "phrases");
+        assert!(!c.providers["openrouter"].balance_check);
     }
 
     #[test]

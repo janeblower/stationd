@@ -14,11 +14,14 @@ use crate::config::{LlmRoute, Secret, SttRoute, TtsRoute};
 /// Cloudflare in front of some providers rejects clients without a user agent.
 const USER_AGENT: &str = concat!("stationd/", env!("CARGO_PKG_VERSION"));
 const ERROR_BODY_CHARS: usize = 300;
+const BALANCE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum ProviderError {
     #[error("rate limited")]
     RateLimited { retry_after: Option<Duration> },
+    #[error("no credits left")]
+    NoCredits,
     #[error("http {status}: {body}")]
     Status { status: u16, body: String },
     #[error("timed out")]
@@ -188,11 +191,33 @@ fn content_type_rate(resp: &Response) -> Option<u32> {
         .filter(|rate| *rate > 0)
 }
 
+/// Remaining balance in the provider's currency, as reported by OpenRouter's
+/// `GET /credits`.
+pub async fn balance(http: &Client, ep: Endpoint<'_>) -> Result<f64, ProviderError> {
+    let url = format!("{}/credits", ep.base_url.trim_end_matches('/'));
+    let req = http
+        .get(url)
+        .bearer_auth(ep.key.expose())
+        .timeout(BALANCE_TIMEOUT);
+    let body = json_body(send(req).await?).await?;
+    let field = |name: &str| {
+        body.pointer(&format!("/data/{name}"))
+            .and_then(Value::as_f64)
+    };
+    match (field("total_credits"), field("total_usage")) {
+        (Some(credits), Some(usage)) => Ok(credits - usage),
+        _ => Err(ProviderError::BadResponse("no credits in balance".into())),
+    }
+}
+
 async fn send(req: RequestBuilder) -> Result<Response, ProviderError> {
     let resp = req.send().await?;
     let status = resp.status();
     if status.is_success() {
         return Ok(resp);
+    }
+    if status == StatusCode::PAYMENT_REQUIRED {
+        return Err(ProviderError::NoCredits);
     }
     if status == StatusCode::TOO_MANY_REQUESTS {
         return Err(ProviderError::RateLimited {
@@ -226,6 +251,7 @@ async fn json_body(resp: Response) -> Result<Value, ProviderError> {
         .and_then(Value::as_str)
         .unwrap_or_default();
     Err(match u16::try_from(code) {
+        Ok(402) => ProviderError::NoCredits,
         Ok(429) => ProviderError::RateLimited { retry_after: None },
         Ok(status) => ProviderError::Status {
             status,
@@ -486,5 +512,63 @@ mod tests {
         };
         let err = chat(&client(), ep, &llm(), &[]).await.unwrap_err();
         assert!(matches!(err, ProviderError::BadResponse(_)));
+    }
+
+    #[tokio::test]
+    async fn payment_required_means_no_credits() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(402).set_body_string("insufficient credits"))
+            .mount(&server)
+            .await;
+        let k = key();
+        let base = server.uri();
+        let ep = Endpoint {
+            base_url: &base,
+            key: &k,
+        };
+        let err = transcribe(&client(), ep, &stt(), vec![1])
+            .await
+            .unwrap_err();
+        assert_eq!(err, ProviderError::NoCredits);
+    }
+
+    #[tokio::test]
+    async fn no_credits_reported_in_ok_body() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "error": {"code": 402, "message": "add credits"}
+            })))
+            .mount(&server)
+            .await;
+        let k = key();
+        let base = server.uri();
+        let ep = Endpoint {
+            base_url: &base,
+            key: &k,
+        };
+        let err = chat(&client(), ep, &llm(), &[]).await.unwrap_err();
+        assert_eq!(err, ProviderError::NoCredits);
+    }
+
+    #[tokio::test]
+    async fn balance_is_credits_minus_usage() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/credits"))
+            .and(header("authorization", "Bearer sk-test"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": {"total_credits": 10.0, "total_usage": 2.5}
+            })))
+            .mount(&server)
+            .await;
+        let k = key();
+        let base = format!("{}/api/v1", server.uri());
+        let ep = Endpoint {
+            base_url: &base,
+            key: &k,
+        };
+        assert_eq!(balance(&client(), ep).await.unwrap(), 7.5);
     }
 }

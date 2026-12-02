@@ -32,6 +32,7 @@ pub fn cooldown_for(err: &ProviderError) -> Option<Duration> {
             500.. => Some(TRANSIENT_COOLDOWN),
             _ => None,
         },
+        ProviderError::NoCredits => Some(MISCONFIGURED_COOLDOWN),
         ProviderError::Timeout | ProviderError::Transport(_) => Some(TRANSIENT_COOLDOWN),
         ProviderError::BadResponse(_) => None,
     }
@@ -178,6 +179,10 @@ mod tests {
         let unknown = ProviderError::RateLimited { retry_after: None };
         assert_eq!(cooldown_for(&unknown), Some(DEFAULT_RATE_LIMIT_COOLDOWN));
         assert_eq!(cooldown_for(&status(401)), Some(MISCONFIGURED_COOLDOWN));
+        assert_eq!(
+            cooldown_for(&ProviderError::NoCredits),
+            Some(MISCONFIGURED_COOLDOWN)
+        );
         assert_eq!(cooldown_for(&status(503)), Some(TRANSIENT_COOLDOWN));
         assert_eq!(
             cooldown_for(&ProviderError::Timeout),

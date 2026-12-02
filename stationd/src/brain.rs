@@ -1,6 +1,7 @@
 //! The STT → LLM → TTS cascade behind every voice request.
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
@@ -9,11 +10,48 @@ use tokio::sync::OnceCell;
 use tokio::time::Instant;
 
 use crate::audio::encode_ogg_opus;
-use crate::config::{Config, Secret};
+use crate::config::{Config, LlmRoute, Secret, SttRoute, TtsRoute};
 use crate::dialog::{Dialog, speakable, system_prompt};
 use crate::fallback::{self, ChainError, Cooldowns, Success};
 use crate::providers::{self, Endpoint, ProviderError};
 use crate::session::Reply;
+
+/// A canned reply, synthesized once and kept on disk so it plays even when
+/// every provider is down.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Phrase {
+    Error,
+    NoBalance,
+}
+
+impl Phrase {
+    /// The phrase that explains why `err` happened.
+    pub fn for_failure(err: &ChainError) -> Self {
+        if err.0.iter().any(|a| a.error == ProviderError::NoCredits) {
+            Self::NoBalance
+        } else {
+            Self::Error
+        }
+    }
+
+    fn file_stem(self) -> &'static str {
+        match self {
+            Self::Error => "error",
+            Self::NoBalance => "no_balance",
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum PhraseError {
+    #[error("synthesize: {0}")]
+    Synthesize(#[from] ChainError),
+    #[error("save {path}: {source}")]
+    Save {
+        path: String,
+        source: std::io::Error,
+    },
+}
 
 pub struct Brain {
     config: Config,
@@ -21,7 +59,9 @@ pub struct Brain {
     http: Client,
     cooldowns: Cooldowns,
     dialog: Mutex<Dialog>,
-    error_reply: OnceCell<Reply>,
+    balances: Mutex<BTreeMap<String, f64>>,
+    error_phrase: OnceCell<Reply>,
+    no_balance_phrase: OnceCell<Reply>,
 }
 
 impl Brain {
@@ -36,18 +76,20 @@ impl Brain {
             http,
             cooldowns: Cooldowns::default(),
             dialog: Mutex::new(dialog),
-            error_reply: OnceCell::new(),
+            balances: Mutex::new(BTreeMap::new()),
+            error_phrase: OnceCell::new(),
+            no_balance_phrase: OnceCell::new(),
         }
     }
 
     pub async fn transcribe(&self, ogg: &[u8]) -> Result<Success<String>, ChainError> {
-        let label = |r: &crate::config::SttRoute| format!("stt {}/{}", r.provider, r.model);
+        let label = |r: &SttRoute| format!("stt {}/{}", r.provider, r.model);
         fallback::run(
             &self.config.stt,
             label,
             &self.cooldowns,
             |route| async move {
-                let ep = self.endpoint(&route.provider)?;
+                let ep = self.paid_endpoint(&route.provider, &route.model)?;
                 providers::transcribe(&self.http, ep, route, ogg.to_vec()).await
             },
         )
@@ -58,11 +100,11 @@ impl Brain {
     pub async fn think(&self, user: &str) -> Result<Success<String>, ChainError> {
         let system = system_prompt(&self.config.assistant.system_prompt, &self.local_now());
         let messages = self.dialog().messages(system, user, Instant::now());
-        let label = |r: &crate::config::LlmRoute| format!("llm {}/{}", r.provider, r.model);
+        let label = |r: &LlmRoute| format!("llm {}/{}", r.provider, r.model);
         let answer = fallback::run(&self.config.llm, label, &self.cooldowns, |route| {
             let messages = &messages;
             async move {
-                let ep = self.endpoint(&route.provider)?;
+                let ep = self.paid_endpoint(&route.provider, &route.model)?;
                 let text = providers::chat(&self.http, ep, route, messages).await?;
                 Ok(speakable(&text))
             }
@@ -74,15 +116,14 @@ impl Brain {
 
     /// Synthesizes `text` into a complete Ogg/Opus stream.
     pub async fn voice(&self, text: &str) -> Result<Success<Vec<u8>>, ChainError> {
-        let label = |r: &crate::config::TtsRoute| format!("tts {}/{}", r.provider, r.model);
+        let label = |r: &TtsRoute| format!("tts {}/{}", r.provider, r.model);
         fallback::run(
             &self.config.tts,
             label,
             &self.cooldowns,
             |route| async move {
-                let ep = self.endpoint(&route.provider)?;
+                let ep = self.paid_endpoint(&route.provider, &route.model)?;
                 let speech = providers::speak(&self.http, ep, route, text).await?;
-
                 tokio::task::spawn_blocking(move || {
                     encode_ogg_opus(&speech.pcm, speech.rate, rand_serial())
                 })
@@ -94,16 +135,86 @@ impl Brain {
         .await
     }
 
-    /// Spoken apology for failed requests, synthesized once and reused.
-    pub async fn error_reply(&self) -> Result<Reply, ChainError> {
-        self.error_reply
-            .get_or_try_init(|| async {
-                let text = self.config.assistant.error_phrase.clone();
-                let audio = self.voice(&text).await?.value;
-                Ok(Reply { text, audio })
-            })
+    /// The canned reply, from memory, from disk, or synthesized and saved.
+    pub async fn phrase(&self, phrase: Phrase) -> Result<Reply, PhraseError> {
+        let (cell, text) = match phrase {
+            Phrase::Error => (&self.error_phrase, &self.config.assistant.error_phrase),
+            Phrase::NoBalance => (
+                &self.no_balance_phrase,
+                &self.config.assistant.no_balance_phrase,
+            ),
+        };
+        cell.get_or_try_init(|| self.load_or_record(phrase.file_stem(), text))
             .await
             .cloned()
+    }
+
+    async fn load_or_record(&self, stem: &str, text: &str) -> Result<Reply, PhraseError> {
+        let dir = PathBuf::from(&self.config.assistant.phrases_dir);
+        let audio_path = dir.join(format!("{stem}.ogg"));
+        let text_path = dir.join(format!("{stem}.txt"));
+        let saved_text = tokio::fs::read_to_string(&text_path).await.ok();
+        if saved_text.as_deref() == Some(text)
+            && let Ok(audio) = tokio::fs::read(&audio_path).await
+        {
+            return Ok(Reply {
+                text: text.to_owned(),
+                audio,
+            });
+        }
+        let audio = self.voice(text).await?.value;
+        let save = |path: PathBuf| {
+            move |source| PhraseError::Save {
+                path: path.display().to_string(),
+                source,
+            }
+        };
+        tokio::fs::create_dir_all(&dir)
+            .await
+            .map_err(save(dir.clone()))?;
+        tokio::fs::write(&audio_path, &audio)
+            .await
+            .map_err(save(audio_path.clone()))?;
+        tokio::fs::write(&text_path, text)
+            .await
+            .map_err(save(text_path.clone()))?;
+        Ok(Reply {
+            text: text.to_owned(),
+            audio,
+        })
+    }
+
+    /// Queries every provider that reports its balance and remembers the result.
+    pub async fn refresh_balances(&self) -> Vec<(String, Result<f64, ProviderError>)> {
+        let mut results = Vec::new();
+        for (name, provider) in &self.config.providers {
+            if !provider.balance_check {
+                continue;
+            }
+            let result = match self.endpoint(name) {
+                Ok(ep) => providers::balance(&self.http, ep).await,
+                Err(err) => Err(err),
+            };
+            if let Ok(left) = result {
+                self.balances().insert(name.clone(), left);
+            }
+            results.push((name.clone(), result));
+        }
+        results
+    }
+
+    /// Like [`Self::endpoint`], but refuses paid models of a provider whose
+    /// balance is known to be exhausted, so they cost no round trip.
+    fn paid_endpoint(&self, provider: &str, model: &str) -> Result<Endpoint<'_>, ProviderError> {
+        let free = model.ends_with(":free");
+        let broke = self
+            .balances()
+            .get(provider)
+            .is_some_and(|left| *left <= 0.0);
+        if broke && !free {
+            return Err(ProviderError::NoCredits);
+        }
+        self.endpoint(provider)
     }
 
     fn endpoint(&self, provider: &str) -> Result<Endpoint<'_>, ProviderError> {
@@ -125,6 +236,10 @@ impl Brain {
     fn dialog(&self) -> std::sync::MutexGuard<'_, Dialog> {
         self.dialog.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    fn balances(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, f64>> {
+        self.balances.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 fn rand_serial() -> u32 {
@@ -134,15 +249,24 @@ fn rand_serial() -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{Assistant, LlmRoute, Provider, SttRoute, TtsRoute};
+    use crate::config::{Assistant, Provider};
+    use crate::fallback::Attempt;
     use serde_json::json;
     use wiremock::matchers::{body_string_contains, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn phrases_dir() -> String {
+        std::env::temp_dir()
+            .join(format!("stationd-phrases-{}", uuid::Uuid::new_v4()))
+            .display()
+            .to_string()
+    }
 
     fn config(server: &MockServer) -> Config {
         let provider = |p: &str| Provider {
             base_url: format!("{}/{p}", server.uri()),
             key_file: String::new(),
+            balance_check: p == "paid",
         };
         Config {
             listen: "127.0.0.1:0".into(),
@@ -170,7 +294,7 @@ mod tests {
                 .into(),
             tts: vec![TtsRoute {
                 provider: "paid".into(),
-                model: "tts".into(),
+                model: "tts:free".into(),
                 voice: "v".into(),
                 pcm_rate: 24_000,
                 timeout_ms: 2_000,
@@ -180,23 +304,33 @@ mod tests {
             assistant: Assistant {
                 system_prompt: "Будь краток.".into(),
                 error_phrase: "Не получилось.".into(),
+                no_balance_phrase: "Нет денег.".into(),
+                phrases_dir: phrases_dir(),
                 history_turns: 4,
                 history_ttl_s: 300,
             },
         }
     }
 
-    fn brain(server: &MockServer) -> Brain {
+    fn brain_with(config: Config) -> Brain {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let keys = [("free", "k1"), ("paid", "k2")]
             .map(|(p, k)| (p.to_owned(), Secret::new(k)))
             .into();
-        Brain::new(config(server), keys, providers::http_client().unwrap())
+        Brain::new(config, keys, providers::http_client().unwrap())
+    }
+
+    fn brain(server: &MockServer) -> Brain {
+        brain_with(config(server))
     }
 
     fn completion(text: &str) -> ResponseTemplate {
         ResponseTemplate::new(200)
             .set_body_json(json!({"choices": [{"message": {"content": text}}]}))
+    }
+
+    fn speech() -> ResponseTemplate {
+        ResponseTemplate::new(200).set_body_bytes(vec![0u8; 480])
     }
 
     #[tokio::test]
@@ -217,7 +351,7 @@ mod tests {
             .mount(&server)
             .await;
         Mock::given(path("/paid/audio/speech"))
-            .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![0u8; 4_800]))
+            .respond_with(speech())
             .mount(&server)
             .await;
         let b = brain(&server);
@@ -258,18 +392,82 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn error_reply_is_synthesized_once() {
+    async fn exhausted_balance_skips_paid_models_only() {
         let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/paid/credits"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": {"total_credits": 5.0, "total_usage": 5.0}
+            })))
+            .mount(&server)
+            .await;
         Mock::given(path("/paid/audio/speech"))
-            .and(body_string_contains("Не получилось."))
-            .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![0u8; 480]))
+            .respond_with(speech())
             .expect(1)
             .mount(&server)
             .await;
+        Mock::given(path("/paid/audio/transcriptions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"text": "x"})))
+            .expect(0)
+            .mount(&server)
+            .await;
         let b = brain(&server);
-        let first = b.error_reply().await.unwrap();
-        let second = b.error_reply().await.unwrap();
-        assert_eq!(first, second);
-        assert_eq!(first.text, "Не получилось.");
+        let balances = b.refresh_balances().await;
+        assert_eq!(balances.len(), 1, "only providers with balance_check");
+        assert_eq!(balances[0].1, Ok(0.0));
+
+        let err = b.transcribe(b"ogg").await.unwrap_err();
+        assert_eq!(err.0[0].error, ProviderError::NoCredits);
+        assert_eq!(Phrase::for_failure(&err), Phrase::NoBalance);
+        assert!(b.voice("free model still works").await.is_ok());
+    }
+
+    #[test]
+    fn other_failures_get_the_generic_phrase() {
+        let err = ChainError(vec![Attempt {
+            route: "r".into(),
+            error: ProviderError::Timeout,
+        }]);
+        assert_eq!(Phrase::for_failure(&err), Phrase::Error);
+    }
+
+    #[tokio::test]
+    async fn phrases_are_recorded_once_and_survive_restart() {
+        let server = MockServer::start().await;
+        Mock::given(path("/paid/audio/speech"))
+            .and(body_string_contains("Нет денег."))
+            .respond_with(speech())
+            .expect(1)
+            .mount(&server)
+            .await;
+        let cfg = config(&server);
+        let first = brain_with(cfg.clone());
+        let recorded = first.phrase(Phrase::NoBalance).await.unwrap();
+        assert_eq!(first.phrase(Phrase::NoBalance).await.unwrap(), recorded);
+
+        server.reset().await;
+        let restarted = brain_with(cfg.clone());
+        assert_eq!(
+            restarted.phrase(Phrase::NoBalance).await.unwrap(),
+            recorded,
+            "loaded from disk without the network"
+        );
+        std::fs::remove_dir_all(&cfg.assistant.phrases_dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn changed_phrase_text_is_recorded_again() {
+        let server = MockServer::start().await;
+        Mock::given(path("/paid/audio/speech"))
+            .respond_with(speech())
+            .expect(2)
+            .mount(&server)
+            .await;
+        let mut cfg = config(&server);
+        brain_with(cfg.clone()).phrase(Phrase::Error).await.unwrap();
+        cfg.assistant.error_phrase = "Другая фраза.".into();
+        let reply = brain_with(cfg.clone()).phrase(Phrase::Error).await.unwrap();
+        assert_eq!(reply.text, "Другая фраза.");
+        std::fs::remove_dir_all(&cfg.assistant.phrases_dir).unwrap();
     }
 }

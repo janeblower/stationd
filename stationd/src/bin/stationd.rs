@@ -6,13 +6,13 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, bail};
 use futures_util::{Sink, SinkExt, StreamExt};
-use stationd::brain::Brain;
+use stationd::brain::{Brain, Phrase};
 use stationd::config::Config;
-use stationd::fallback::{Attempt, Success};
+use stationd::fallback::{Attempt, ChainError, Success};
 use stationd::providers::http_client;
 use stationd::session::{Effect, Outbound, Reply, Session, UuidIds, VoiceRequest};
 use stationd::wire::{audio_frame, decode_client, encode_server};
@@ -23,6 +23,7 @@ use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 
 /// Shown as the recognized text when speech recognition itself failed.
 const UNHEARD: &str = "…";
+const BALANCE_CHECK_INTERVAL: Duration = Duration::from_secs(600);
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -41,7 +42,8 @@ async fn main() -> anyhow::Result<()> {
         .await
         .with_context(|| format!("bind {listen}"))?;
     log(format_args!("listening on {listen}"));
-    tokio::spawn(prepare_error_reply(brain.clone()));
+    tokio::spawn(prepare_phrases(brain.clone()));
+    tokio::spawn(watch_balances(brain.clone()));
     loop {
         let (stream, peer) = listener.accept().await.context("accept")?;
         let brain = brain.clone();
@@ -54,9 +56,24 @@ async fn main() -> anyhow::Result<()> {
     }
 }
 
-async fn prepare_error_reply(brain: Arc<Brain>) {
-    if let Err(err) = brain.error_reply().await {
-        log(format_args!("error phrase not ready yet: {err}"));
+async fn prepare_phrases(brain: Arc<Brain>) {
+    for phrase in [Phrase::Error, Phrase::NoBalance] {
+        if let Err(err) = brain.phrase(phrase).await {
+            log(format_args!("{phrase:?} phrase not ready yet: {err}"));
+        }
+    }
+}
+
+async fn watch_balances(brain: Arc<Brain>) {
+    let mut every = tokio::time::interval(BALANCE_CHECK_INTERVAL);
+    loop {
+        every.tick().await;
+        for (provider, result) in brain.refresh_balances().await {
+            match result {
+                Ok(left) => log(format_args!("balance {provider}: {left:.4}")),
+                Err(err) => log(format_args!("balance {provider}: check failed: {err}")),
+            }
+        }
     }
 }
 
@@ -134,8 +151,8 @@ fn frame_effects(session: &mut Session<UuidIds>, data: &[u8]) -> Vec<Effect> {
     }
 }
 
-/// Runs the cascade for one request. When nothing can be said, aliced times
-/// out and plays its own error sound.
+/// Runs the cascade for one request. A failed request gets a recorded phrase;
+/// if even that is missing, aliced times out and plays its own error sound.
 async fn handle(brain: Arc<Brain>, req: VoiceRequest, progress: mpsc::UnboundedSender<Progress>) {
     let id = req.message_id;
     let report = |p| {
@@ -163,15 +180,18 @@ async fn handle(brain: Arc<Brain>, req: VoiceRequest, progress: mpsc::UnboundedS
     }
     let reply = match heard {
         Ok(_) => answer(&brain, &id, &text).await,
-        Err(_) => None,
+        Err(err) => Err(err),
     };
     let reply = match reply {
-        Some(reply) => Some(reply),
-        None => brain
-            .error_reply()
-            .await
-            .inspect_err(|err| log(format_args!("{id}: error phrase failed: {err}")))
-            .ok(),
+        Ok(reply) => Some(reply),
+        Err(err) => {
+            let phrase = Phrase::for_failure(&err);
+            brain
+                .phrase(phrase)
+                .await
+                .inspect_err(|e| log(format_args!("{id}: {phrase:?} phrase failed: {e}")))
+                .ok()
+        }
     };
     if let Some(reply) = reply {
         report(Progress::Answered {
@@ -186,23 +206,21 @@ async fn handle(brain: Arc<Brain>, req: VoiceRequest, progress: mpsc::UnboundedS
     report(Progress::Done { id });
 }
 
-async fn answer(brain: &Brain, id: &str, text: &str) -> Option<Reply> {
+async fn answer(brain: &Brain, id: &str, text: &str) -> Result<Reply, ChainError> {
     let started = Instant::now();
     let thought = brain
         .think(text)
         .await
-        .inspect_err(|err| log(format_args!("{id}: llm failed: {err}")))
-        .ok()?;
+        .inspect_err(|err| log(format_args!("{id}: llm failed: {err}")))?;
     log_stage(id, "llm", started, &thought, &thought.value);
     let started = Instant::now();
     let voiced = brain
         .voice(&thought.value)
         .await
-        .inspect_err(|err| log(format_args!("{id}: tts failed: {err}")))
-        .ok()?;
+        .inspect_err(|err| log(format_args!("{id}: tts failed: {err}")))?;
     let size = format!("{} bytes", voiced.value.len());
     log_stage(id, "tts", started, &voiced, &size);
-    Some(Reply {
+    Ok(Reply {
         text: thought.value,
         audio: voiced.value,
     })
