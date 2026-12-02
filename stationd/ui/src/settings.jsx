@@ -1,5 +1,5 @@
 import { createSignal, For, Match, Show, Switch } from "solid-js";
-import { Area, Check, Lines, Num, Text } from "./fields.jsx";
+import { Area, Check, Lines, Num, Pairs, Text } from "./fields.jsx";
 import { cfg, changes, edit, getPath, savedValue, setPath } from "./state.js";
 
 // Settings that are not part of a fallback chain. `when` hides a row until its
@@ -57,6 +57,36 @@ const GROUPS = [
         help: "По одному на строку; пусто — набор по умолчанию. Системные домены (homeassistant, shell_command и подобные) запрещены всегда.",
       },
       { path: "skills.home_assistant.cache_s", when: "skills.home_assistant", kind: "num", label: "Список устройств обновлять раз в, с", placeholder: "30" },
+      {
+        path: "skills.news",
+        kind: "section",
+        label: "Новости (RSS)",
+        help: "Модель сможет пересказывать свежие заголовки.",
+        fresh: () => ({}),
+      },
+      {
+        path: "skills.news.feeds",
+        when: "skills.news",
+        kind: "lines",
+        label: "Ленты",
+        placeholder: "https://rssexport.rbc.ru/rbcnews/news/30/full.rss\nhttps://tass.ru/rss/v2.xml\nhttps://ria.ru/export/rss2/archive/index.xml",
+        help: "Адреса RSS по одному на строку; пусто — РБК, ТАСС и РИА.",
+      },
+      {
+        path: "skills.radio",
+        kind: "section",
+        label: "Радио",
+        help: "Модель сможет включать интернет-радио по названию станции.",
+        fresh: () => ({}),
+      },
+      {
+        path: "skills.radio.stations",
+        when: "skills.radio",
+        kind: "pairs",
+        label: "Станции",
+        placeholder: "Радио Рекорд = https://hls-01-radiorecord.hostingradio.ru/record/112/playlist.m3u8",
+        help: "«Название = адрес» по одному на строку; пусто — набор по умолчанию. Плеер колонки играет HLS (.m3u8), Icecast-потоки не играют.",
+      },
       { path: "skills.timeout_ms", when: "skills", kind: "num", label: "Таймаут навыка, мс", placeholder: "3000", help: "Медленный навык вернёт модели ошибку вместо ответа." },
     ],
   ],
@@ -124,7 +154,6 @@ function Row(props) {
     edit((c) => {
       if (on) return setPath(c, s.path, s.fresh());
       setPath(c, s.path, undefined);
-      if (c.skills && !c.skills.weather && !c.skills.home_assistant) delete c.skills;
     });
   return (
     <div class={["row", { changed: changed() }]}>
@@ -151,6 +180,9 @@ function Row(props) {
           </Match>
           <Match when={s.kind === "area"}>
             <Area class="bare" label={s.label} rows={s.rows} value={value()} placeholder={s.placeholder} onValue={set} />
+          </Match>
+          <Match when={s.kind === "pairs"}>
+            <Pairs class="bare" label={s.label} rows={8} value={value()} placeholder={s.placeholder} onValue={set} />
           </Match>
           <Match when={s.kind === "lines"}>
             <Lines class="bare" label={s.label} rows={8} value={value()} placeholder={s.placeholder} onValue={set} />

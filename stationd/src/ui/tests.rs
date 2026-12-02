@@ -238,6 +238,41 @@ async fn save_replaces_the_config_atomically() {
 }
 
 #[tokio::test]
+async fn skills_without_weather_or_home_assistant_are_kept() {
+    let f = Fixture::new();
+    let mut config = current_config(&f);
+    config["skills"] = json!({
+        "news": {"feeds": ["https://example.org/news.rss"]},
+        "radio": {"stations": {"Тест": "https://example.org/live.m3u8"}}
+    });
+    assert_eq!(f.saved(json!({ "config": config })).await.status, 200);
+    let skills = Config::load(&f.dir.join("config.json"))
+        .unwrap()
+        .skills
+        .unwrap();
+    assert_eq!(skills.news.unwrap().feeds, ["https://example.org/news.rss"]);
+    assert_eq!(
+        skills.radio.unwrap().stations["Тест"],
+        "https://example.org/live.m3u8"
+    );
+    assert!(skills.weather.is_none() && skills.home_assistant.is_none());
+}
+
+#[tokio::test]
+async fn empty_skills_block_is_accepted() {
+    let f = Fixture::new();
+    let mut config = current_config(&f);
+    config["skills"] = json!({});
+    assert_eq!(f.saved(json!({ "config": config })).await.status, 200);
+    assert!(
+        Config::load(&f.dir.join("config.json"))
+            .unwrap()
+            .skills
+            .is_some()
+    );
+}
+
+#[tokio::test]
 async fn keys_for_unknown_providers_are_refused() {
     let f = Fixture::new();
     let resp = f

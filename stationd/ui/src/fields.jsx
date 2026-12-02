@@ -72,6 +72,39 @@ export function Lines(props) {
   );
 }
 
+/** "name = value" per line, taken when the field loses focus; an empty map means "not set". */
+export function Pairs(props) {
+  const [text, setText] = createSignal(() =>
+    Object.entries(props.value ?? {})
+      .map(([k, v]) => `${k} = ${v}`)
+      .join("\n"),
+  );
+  const [error, setError] = createSignal("");
+  return (
+    <Area
+      class={props.class}
+      label={props.label}
+      rows={props.rows ?? 4}
+      placeholder={props.placeholder}
+      value={text()}
+      error={error()}
+      onValue={setText}
+      onCommit={(v) => {
+        const pairs = v
+          .split("\n")
+          .filter((l) => l.trim())
+          .map((l) => {
+            const at = l.indexOf("=");
+            return at < 0 ? [l.trim(), ""] : [l.slice(0, at).trim(), l.slice(at + 1).trim()];
+          });
+        const bad = pairs.find(([name, value]) => !name || !value);
+        setError(bad ? `Нужно «название = адрес»: ${bad.join(" = ")}` : "");
+        if (!bad) props.onValue(pairs.length ? Object.fromEntries(pairs) : undefined);
+      }}
+    />
+  );
+}
+
 export function Check(props) {
   return (
     <label class="check">

@@ -41,8 +41,9 @@ export function put(obj, key, value) {
 }
 
 // Arrays count as one value: a reordered chain is one change, not one per field.
+// An empty object is a value too: a section switched on with server defaults.
 function flatten(value, path, out) {
-  if (value && typeof value === "object" && !Array.isArray(value)) {
+  if (value && typeof value === "object" && !Array.isArray(value) && Object.keys(value).length) {
     for (const k of Object.keys(value)) flatten(value[k], path ? `${path}.${k}` : k, out);
   } else out[path] = JSON.stringify(value);
   return out;
