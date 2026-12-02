@@ -8,9 +8,10 @@
 
 use std::collections::BTreeMap;
 
+use crate::device::{SAY_ACTION, said_text};
 use crate::proto::{
     AliceRequest, AliceResponse, AliceResponseHeader, AsrRecognition, AsrResponseCode, AsrResult,
-    AsrWord, Card, ClientMessage, Close, Directive, EventHeader, InputStartAck, OutputSpeech,
+    AsrWord, Card, ClientMessage, Close, Directive, EventHeader, InputStartAck, OutputSpeech, Push,
     Response, ServerEvent, ServerMessage, SpotterResult, SpotterValidation, StreamControl,
     SynchronizeStateResponse, TtsSpeak, Unit, VoiceResponse, client_event::Event as ClientEv,
     client_message, server_event::Event as ServerEv, server_message, stream_control,
@@ -34,6 +35,12 @@ pub enum Effect {
     Send(Outbound),
     /// The user finished speaking; recognize and answer this request.
     Answer(VoiceRequest),
+    /// A pushed [`crate::device::say_directive`] came back as a request;
+    /// answer it by speaking `text`.
+    Say {
+        message_id: String,
+        text: String,
+    },
     /// aliced cancelled the request; abort any work for it.
     Cancel {
         message_id: String,
@@ -197,6 +204,16 @@ impl<I: IdSource> Session<I> {
         }
     }
 
+    /// Sends `directives` to aliced outside any request.
+    pub fn push(&mut self, directives: Vec<Directive>) -> Outbound {
+        let push = Push {
+            push_ids: vec![self.ids.next_id()],
+            directives,
+        };
+        let id = self.ids.next_id();
+        self.event(&id, None, ServerEv::Push(push))
+    }
+
     fn alice_response(&mut self, req: &VoiceRequest, text: &str) -> AliceResponse {
         AliceResponse {
             header: Some(AliceResponseHeader {
@@ -242,7 +259,8 @@ impl<I: IdSource> Session<I> {
             ClientEv::VoiceInput(req) => self.start_voice(id, header.stream_id, req, now_micros),
             ClientEv::ContinueRequest(r) => self.finish_listening(&r.request_message_id),
             ClientEv::CancelRequest(r) => self.cancel(&r.request_message_id),
-            ClientEv::TextInput(_) | ClientEv::MatchedUser(_) | ClientEv::Ack(_) => Vec::new(),
+            ClientEv::TextInput(req) => self.text_input(id, req),
+            ClientEv::MatchedUser(_) | ClientEv::Ack(_) => Vec::new(),
         }
     }
 
@@ -277,6 +295,29 @@ impl<I: IdSource> Session<I> {
         });
         effects.push(Effect::Send(self.event(&message_id, None, ack)));
         effects
+    }
+
+    fn text_input(&mut self, message_id: String, req: AliceRequest) -> Vec<Effect> {
+        let event = req.request.and_then(|r| r.event).unwrap_or_default();
+        if event.name.as_deref() != Some(SAY_ACTION) {
+            return Vec::new();
+        }
+        let Some(text) = said_text(event.payload.as_ref()) else {
+            return Vec::new();
+        };
+        let header = req.header.unwrap_or_default();
+        let text = text.to_owned();
+        self.in_flight.insert(
+            message_id.clone(),
+            VoiceRequest {
+                message_id: message_id.clone(),
+                stream: 0,
+                request_id: header.request_id,
+                sequence_number: header.sequence_number,
+                audio: Vec::new(),
+            },
+        );
+        vec![Effect::Say { message_id, text }]
     }
 
     fn on_audio(&mut self, stream: u32, data: &[u8]) {
@@ -387,13 +428,18 @@ fn tts_placeholder() -> Directive {
         payload: Some(prost_types::Struct {
             fields: [("channel".to_owned(), channel)].into(),
         }),
+        payload_raw: Vec::new(),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::proto::{AliceRequestHeader, ClientEvent, CloseReason, RequestRef, RequestStat};
+    use crate::device::say_directive;
+    use crate::proto::{
+        AliceEvent, AliceRequestBody, AliceRequestHeader, ClientEvent, CloseReason, RequestRef,
+        RequestStat,
+    };
 
     struct SeqIds(u32);
 
@@ -431,6 +477,7 @@ mod tests {
                     prev_req_id: None,
                     sequence_number: Some(7),
                 }),
+                request: None,
             }),
         )
     }
@@ -501,6 +548,80 @@ mod tests {
             [Effect::Answer(req)] => req.clone(),
             other => panic!("expected single Answer, got {other:?}"),
         }
+    }
+
+    fn text_input(id: &str, name: &str, text: &str) -> ClientFrame {
+        let payload = prost_types::Struct {
+            fields: [(
+                "text".to_owned(),
+                prost_types::Value {
+                    kind: Some(prost_types::value::Kind::StringValue(text.into())),
+                },
+            )]
+            .into(),
+        };
+        event(
+            id,
+            None,
+            ClientEv::TextInput(AliceRequest {
+                header: Some(AliceRequestHeader {
+                    request_id: Some(format!("req-{id}")),
+                    prev_req_id: None,
+                    sequence_number: None,
+                }),
+                request: Some(AliceRequestBody {
+                    event: Some(AliceEvent {
+                        name: Some(name.into()),
+                        payload: Some(payload),
+                    }),
+                }),
+            }),
+        )
+    }
+
+    #[test]
+    fn say_action_comes_back_as_a_request_to_speak() {
+        let mut s = session();
+        let fx = s.on_frame(text_input("t1", SAY_ACTION, "Купить хлеб"), 0);
+        assert_eq!(
+            fx,
+            [Effect::Say {
+                message_id: "t1".into(),
+                text: "Купить хлеб".into()
+            }]
+        );
+        let out = s.reply(
+            "t1",
+            Reply {
+                text: "Купить хлеб".into(),
+                audio: b"OggS".to_vec(),
+            },
+        );
+        assert_eq!(out.len(), 5);
+        let ServerEv::AliceResponse(resp) = server_event(&out[1]).1 else {
+            panic!()
+        };
+        let header = resp.header.as_ref().unwrap();
+        assert_eq!(header.request_id.as_deref(), Some("req-t1"));
+    }
+
+    #[test]
+    fn other_text_input_is_ignored() {
+        let mut s = session();
+        assert!(s.on_frame(text_input("t1", "other", "x"), 0).is_empty());
+    }
+
+    #[test]
+    fn push_carries_directives() {
+        let mut s = session();
+        let d = say_directive("Пора");
+        let out = s.push(vec![d.clone()]);
+        let ServerEv::Push(push) = server_event(&out).1 else {
+            panic!()
+        };
+        assert_eq!(push.directives, [d]);
+        assert_eq!(push.directives[0].directive_type, "server_action");
+        assert_eq!(push.directives[0].name, SAY_ACTION);
     }
 
     #[test]

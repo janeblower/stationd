@@ -16,18 +16,22 @@ use stationd::config::{self, Config};
 use stationd::fallback::{Attempt, ChainError, Success};
 use stationd::journal::log;
 use stationd::local_asr::LocalAsr;
+use stationd::proto::Directive;
 use stationd::providers::http_client;
+use stationd::schedule::Schedule;
 use stationd::session::{Effect, Outbound, Reply, Session, UuidIds, VoiceRequest};
 use stationd::ui;
 use stationd::wire::{audio_frame, decode_client, encode_server};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, broadcast, mpsc};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 
 /// Shown as the recognized text when speech recognition itself failed.
 const UNHEARD: &str = "…";
 const BALANCE_CHECK_INTERVAL: Duration = Duration::from_secs(600);
+const SCHEDULE_TICK: Duration = Duration::from_secs(1);
+const SCHEDULE_FILE: &str = "schedule.json";
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -46,13 +50,17 @@ async fn main() -> anyhow::Result<()> {
         asr: LocalAsr::follow(&settings.log),
         settings: Arc::new(settings),
     });
-    let brain = Arc::new(Brain::new(config, keys, http_client()?));
+    let schedule_path = Path::new(config_path).with_file_name(SCHEDULE_FILE);
+    let tz = jiff::tz::TimeZone::get(&config.timezone).context("timezone")?;
+    let schedule = Arc::new(Schedule::load(Some(schedule_path), tz)?);
+    let brain = Arc::new(Brain::new(config, keys, http_client()?).with_schedule(schedule.clone()));
     let listener = TcpListener::bind(&listen)
         .await
         .with_context(|| format!("bind {listen}"))?;
     log(format_args!("listening on {listen}"));
     tokio::spawn(prepare_phrases(brain.clone()));
     tokio::spawn(watch_balances(brain.clone()));
+    tokio::spawn(fire_schedule(schedule.clone()));
     let restart = Arc::new(Notify::new());
     if let Some(settings) = ui_settings {
         let path = PathBuf::from(config_path);
@@ -61,7 +69,7 @@ async fn main() -> anyhow::Result<()> {
         }
     }
     tokio::select! {
-        result = accept(listener, brain, local) => result,
+        result = accept(listener, brain, schedule, local) => result,
         () = restart.notified() => Err(reexec()),
     }
 }
@@ -69,14 +77,16 @@ async fn main() -> anyhow::Result<()> {
 async fn accept(
     listener: TcpListener,
     brain: Arc<Brain>,
+    schedule: Arc<Schedule>,
     local: Option<Local>,
 ) -> anyhow::Result<()> {
     loop {
         let (stream, peer) = listener.accept().await.context("accept")?;
         let brain = brain.clone();
         let local = local.clone();
+        let pushes = schedule.subscribe();
         tokio::spawn(async move {
-            match serve(stream, brain, local).await {
+            match serve(stream, brain, pushes, local).await {
                 Ok(()) => log(format_args!("{peer}: closed")),
                 Err(err) => log(format_args!("{peer}: {err:#}")),
             }
@@ -132,6 +142,21 @@ async fn prepare_phrases(brain: Arc<Brain>) {
     }
 }
 
+async fn fire_schedule(schedule: Arc<Schedule>) {
+    let mut every = tokio::time::interval(SCHEDULE_TICK);
+    loop {
+        every.tick().await;
+        match schedule.fire_due(jiff::Timestamp::now()) {
+            Ok(fired) => {
+                for e in fired {
+                    log(format_args!("{:?} {} due: {}", e.kind, e.id, e.text));
+                }
+            }
+            Err(err) => log(format_args!("schedule: {err:#}")),
+        }
+    }
+}
+
 async fn watch_balances(brain: Arc<Brain>) {
     let mut every = tokio::time::interval(BALANCE_CHECK_INTERVAL);
     loop {
@@ -169,7 +194,12 @@ struct Local {
     settings: Arc<config::LocalAsr>,
 }
 
-async fn serve(stream: TcpStream, brain: Arc<Brain>, local: Option<Local>) -> anyhow::Result<()> {
+async fn serve(
+    stream: TcpStream,
+    brain: Arc<Brain>,
+    mut pushes: broadcast::Receiver<Vec<Directive>>,
+    local: Option<Local>,
+) -> anyhow::Result<()> {
     let ws = tokio_tungstenite::accept_async(stream)
         .await
         .context("handshake")?;
@@ -195,6 +225,10 @@ async fn serve(stream: TcpStream, brain: Arc<Brain>, local: Option<Local>) -> an
                             let job = handle(brain.clone(), local.clone(), req, progress_tx.clone());
                             tasks.insert(id, tokio::spawn(job));
                         }
+                        Effect::Say { message_id, text } => {
+                            let job = say(brain.clone(), message_id.clone(), text, progress_tx.clone());
+                            tasks.insert(message_id, tokio::spawn(job));
+                        }
                         Effect::Cancel { message_id } => {
                             if let Some(task) = tasks.remove(&message_id) {
                                 task.abort();
@@ -203,6 +237,11 @@ async fn serve(stream: TcpStream, brain: Arc<Brain>, local: Option<Local>) -> an
                         }
                     }
                 }
+            }
+            Ok(directives) = pushes.recv() => {
+                let names: Vec<&str> = directives.iter().map(|d| d.name.as_str()).collect();
+                log(format_args!("push {}", names.join(", ")));
+                send(&mut tx, session.push(directives)).await?;
             }
             Some(progress) = progress_rx.recv() => {
                 let out = match progress {
@@ -285,6 +324,30 @@ async fn handle(
         started.elapsed().as_millis()
     ));
     report(Progress::Done { id });
+}
+
+/// Speaks `text` as the answer to a pushed say action's request.
+async fn say(
+    brain: Arc<Brain>,
+    id: String,
+    text: String,
+    progress: mpsc::UnboundedSender<Progress>,
+) {
+    log(format_args!("{id}: saying {text}"));
+    match brain.voice(&text).await {
+        Ok(voiced) => {
+            let reply = Reply {
+                text,
+                audio: voiced.value,
+            };
+            let _ = progress.send(Progress::Answered {
+                id: id.clone(),
+                reply,
+            });
+        }
+        Err(err) => log(format_args!("{id}: tts failed: {err}")),
+    }
+    let _ = progress.send(Progress::Done { id });
 }
 
 /// The offline recognizer's phrase when it is there and confident enough,

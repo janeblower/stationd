@@ -1,5 +1,7 @@
-//! Tools the model may call while answering: weather and Home Assistant.
+//! Tools the model may call while answering: weather, Home Assistant,
+//! timers and reminders.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use reqwest::Client;
@@ -7,8 +9,10 @@ use serde_json::{Value, json};
 
 use crate::config;
 use crate::providers::ToolCall;
+use crate::schedule::Schedule;
 
 mod home;
+mod timers;
 mod weather;
 
 use home::Home;
@@ -18,6 +22,7 @@ pub struct Skills {
     timeout: Duration,
     weather: Option<Weather>,
     home: Option<Home>,
+    pub(crate) schedule: Option<Arc<Schedule>>,
 }
 
 impl Skills {
@@ -30,6 +35,7 @@ impl Skills {
             home: config
                 .and_then(|c| c.home_assistant.clone())
                 .map(|h| Home::new(http.clone(), h)),
+            schedule: None,
         }
     }
 
@@ -37,6 +43,9 @@ impl Skills {
     /// is there, so a missing token costs no prompt tokens or round trips.
     pub async fn definitions(&self) -> Vec<Value> {
         let mut tools: Vec<Value> = self.weather.iter().map(Weather::definition).collect();
+        if self.schedule.is_some() {
+            tools.extend(timers::definitions());
+        }
         if let Some(home) = self.home.as_ref().filter(|h| h.available()) {
             // Without the list the model still has ha_find.
             let catalog = tokio::time::timeout(self.timeout, home.catalog())
@@ -66,6 +75,13 @@ impl Skills {
             "" => json!({}),
             text => serde_json::from_str(text)?,
         };
+        if let Some(schedule) = &self.schedule
+            && timers::definitions()
+                .iter()
+                .any(|d| d["function"]["name"] == name)
+        {
+            return timers::call(schedule, name, &args);
+        }
         match (name, &self.weather, &self.home) {
             ("get_weather", Some(weather), _) => weather.get(&args).await,
             (_, _, Some(home)) if name.starts_with("ha_") => home.call(name, &args).await,
@@ -97,6 +113,39 @@ mod tests {
         let out: Value =
             serde_json::from_str(&skills.run(&call("get_weather", "{}")).await).unwrap();
         assert!(out["error"].as_str().unwrap().contains("no such tool"));
+    }
+
+    #[tokio::test]
+    async fn timer_tools_appear_with_a_schedule() {
+        let mut skills = Skills::new(None, &Client::new());
+        let schedule = Schedule::load(None, jiff::tz::TimeZone::UTC).unwrap();
+        let schedule = Arc::new(schedule);
+        let _rx = schedule.subscribe();
+        skills.schedule = Some(schedule.clone());
+        let names: Vec<Value> = skills
+            .definitions()
+            .await
+            .iter()
+            .map(|d| d["function"]["name"].clone())
+            .collect();
+        assert_eq!(
+            names,
+            ["set_timer", "set_reminder", "list_timers", "cancel_timer"]
+        );
+        let set: Value =
+            serde_json::from_str(&skills.run(&call("set_timer", r#"{"seconds": 300}"#)).await)
+                .unwrap();
+        assert_eq!(
+            (set["id"].as_u64(), set["seconds_left"].as_i64()),
+            (Some(1), Some(300))
+        );
+        let list: Value =
+            serde_json::from_str(&skills.run(&call("list_timers", "")).await).unwrap();
+        assert_eq!(list["items"][0]["kind"], "timer");
+        let gone = skills.run(&call("cancel_timer", r#"{"id": 1}"#)).await;
+        assert!(!gone.contains("error"), "{gone}");
+        let missing = skills.run(&call("cancel_timer", r#"{"id": 1}"#)).await;
+        assert!(missing.contains("error"), "{missing}");
     }
 
     #[tokio::test]

@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use futures_util::future::join_all;
@@ -16,6 +16,7 @@ use crate::config::{Config, LlmRoute, Secret, SttRoute, TtsRoute};
 use crate::dialog::{Dialog, speakable, system_prompt};
 use crate::fallback::{self, ChainError, Cooldowns, Success};
 use crate::providers::{self, ChatMessage, Completion, Endpoint, ProviderError, Speech, ToolCall};
+use crate::schedule::Schedule;
 use crate::sentences::Splitter;
 use crate::session::Reply;
 use crate::skills::Skills;
@@ -122,6 +123,12 @@ impl Brain {
             },
         )
         .await
+    }
+
+    /// Offers the timer and reminder tools over `schedule`.
+    pub fn with_schedule(mut self, schedule: Arc<Schedule>) -> Self {
+        self.skills.schedule = Some(schedule);
+        self
     }
 
     /// Asks the model, sending each sentence of the answer to `sentences` as

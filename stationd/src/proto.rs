@@ -106,11 +106,28 @@ pub mod client_event {
     }
 }
 
-/// `TAliceRequestProto`, reduced to its header.
+/// `TAliceRequestProto`, reduced to its header and event.
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct AliceRequest {
     #[prost(message, optional, tag = "1")]
     pub header: Option<AliceRequestHeader>,
+    #[prost(message, optional, tag = "3")]
+    pub request: Option<AliceRequestBody>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct AliceRequestBody {
+    #[prost(message, optional, tag = "1")]
+    pub event: Option<AliceEvent>,
+}
+
+/// `NAlice.TEvent`: a server action comes back with its directive's name and payload.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct AliceEvent {
+    #[prost(string, optional, tag = "9")]
+    pub name: Option<String>,
+    #[prost(message, optional, tag = "8")]
+    pub payload: Option<prost_types::Struct>,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
@@ -158,7 +175,10 @@ pub mod server_message {
 pub struct ServerEvent {
     #[prost(message, optional, tag = "1")]
     pub header: Option<EventHeader>,
-    #[prost(oneof = "server_event::Event", tags = "2, 10, 13, 14, 15, 16, 24, 36")]
+    #[prost(
+        oneof = "server_event::Event",
+        tags = "2, 5, 10, 13, 14, 15, 16, 24, 36"
+    )]
     pub event: Option<server_event::Event>,
 }
 
@@ -167,6 +187,8 @@ pub mod server_event {
     pub enum Event {
         #[prost(message, boxed, tag = "2")]
         AliceResponse(Box<super::AliceResponse>),
+        #[prost(message, tag = "5")]
+        Push(super::Push),
         #[prost(message, tag = "10")]
         InputStartAck(super::InputStartAck),
         #[prost(message, tag = "13")]
@@ -182,6 +204,15 @@ pub mod server_event {
         #[prost(message, tag = "36")]
         RequestStatAck(super::Unit),
     }
+}
+
+/// `TPush`: directives the server sends on its own, outside any request.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct Push {
+    #[prost(string, repeated, tag = "1")]
+    pub push_ids: Vec<String>,
+    #[prost(message, repeated, tag = "3")]
+    pub directives: Vec<Directive>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, prost::Message)]
@@ -324,4 +355,40 @@ pub struct Directive {
     pub is_led_silent: bool,
     #[prost(message, optional, tag = "5")]
     pub payload: Option<prost_types::Struct>,
+    /// The typed directive itself; aliced's capabilities read only this one.
+    #[prost(bytes = "vec", tag = "15")]
+    pub payload_raw: Vec<u8>,
+}
+
+/// `TAlarmCapability.TTimerSetDirective`.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct TimerSetDirective {
+    #[prost(string, tag = "1")]
+    pub name: String,
+    #[prost(message, optional, tag = "2")]
+    pub timer: Option<TimerDescription>,
+}
+
+/// `NAlice.NData.TTimerDescription`.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct TimerDescription {
+    #[prost(string, tag = "1")]
+    pub timer_id: String,
+    #[prost(uint64, tag = "2")]
+    pub start_timestamp: u64,
+    #[prost(uint32, tag = "3")]
+    pub duration: u32,
+    #[prost(uint32, tag = "4")]
+    pub remaining: u32,
+    #[prost(string, tag = "10")]
+    pub title: String,
+}
+
+/// `TTimerCancelDirective`, `TTimerStopDirective`.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct TimerIdDirective {
+    #[prost(string, tag = "1")]
+    pub name: String,
+    #[prost(string, tag = "2")]
+    pub timer_id: String,
 }

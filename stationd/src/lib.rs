@@ -1,12 +1,14 @@
 pub mod audio;
 pub mod brain;
 pub mod config;
+pub mod device;
 pub mod dialog;
 pub mod fallback;
 pub mod journal;
 pub mod local_asr;
 pub mod proto;
 pub mod providers;
+pub mod schedule;
 pub mod sentences;
 pub mod session;
 pub mod skills;
