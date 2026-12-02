@@ -5,7 +5,7 @@ use std::time::Duration;
 use reqwest::header::{CONTENT_TYPE, RETRY_AFTER};
 use reqwest::multipart::{Form, Part};
 use reqwest::{Client, RequestBuilder, Response, StatusCode};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::time::Instant;
 
@@ -69,6 +69,10 @@ impl Endpoint<'_> {
 pub struct ChatMessage {
     pub role: Role,
     pub content: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<ToolCall>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -77,6 +81,7 @@ pub enum Role {
     System,
     User,
     Assistant,
+    Tool,
 }
 
 impl ChatMessage {
@@ -84,8 +89,56 @@ impl ChatMessage {
         Self {
             role,
             content: content.into(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
         }
     }
+
+    /// The assistant's turn that asked for `calls` after saying `text`.
+    pub fn calling(text: impl Into<String>, calls: Vec<ToolCall>) -> Self {
+        Self {
+            tool_calls: calls,
+            ..Self::new(Role::Assistant, text)
+        }
+    }
+
+    /// The result of the tool call `id`.
+    pub fn tool_result(id: impl Into<String>, content: impl Into<String>) -> Self {
+        Self {
+            tool_call_id: Some(id.into()),
+            ..Self::new(Role::Tool, content)
+        }
+    }
+}
+
+/// A function call the model asked for, in the OpenAI wire format.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolCall {
+    #[serde(default)]
+    pub id: String,
+    #[serde(rename = "type", default = "function_type")]
+    pub kind: String,
+    pub function: FunctionCall,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FunctionCall {
+    #[serde(default)]
+    pub name: String,
+    /// JSON-encoded arguments, as the model wrote them.
+    #[serde(default)]
+    pub arguments: String,
+}
+
+fn function_type() -> String {
+    "function".into()
+}
+
+/// A finished model turn: what it said and the tools it wants called.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Completion {
+    pub text: String,
+    pub tool_calls: Vec<ToolCall>,
 }
 
 /// Transcribes one Ogg/Opus utterance.
@@ -125,12 +178,30 @@ pub async fn chat(
     ep: Endpoint<'_>,
     route: &LlmRoute,
     messages: &[ChatMessage],
-    mut on_text: impl FnMut(&str),
+    on_text: impl FnMut(&str),
 ) -> Result<String, ProviderError> {
+    chat_with_tools(http, ep, route, messages, &[], on_text)
+        .await
+        .map(|c| c.text)
+}
+
+/// Like [`chat`], offering the model `tools` (OpenAI function definitions);
+/// the calls it asks for come back in the [`Completion`].
+pub async fn chat_with_tools(
+    http: &Client,
+    ep: Endpoint<'_>,
+    route: &LlmRoute,
+    messages: &[ChatMessage],
+    tools: &[Value],
+    mut on_text: impl FnMut(&str),
+) -> Result<Completion, ProviderError> {
     let mut body = route.extra.clone();
     body.insert("model".into(), json!(route.model));
     body.insert("messages".into(), json!(messages));
     body.insert("stream".into(), json!(true));
+    if !tools.is_empty() {
+        body.insert("tools".into(), json!(tools));
+    }
     if let Some(n) = route.max_tokens {
         body.insert("max_tokens".into(), json!(n));
     }
@@ -143,17 +214,23 @@ pub async fn chat(
     let mut resp = timeout_at(first_text_by, send(req.json(&body))).await??;
     if !is_event_stream(&resp) {
         let reply = json_body(resp).await?;
-        let text = reply
-            .pointer("/choices/0/message/content")
+        let message = reply.pointer("/choices/0/message");
+        let text = message
+            .and_then(|m| m.get("content"))
             .and_then(Value::as_str)
             .unwrap_or_default();
+        let calls = message
+            .and_then(|m| m.get("tool_calls"))
+            .and_then(|c| serde_json::from_value(c.clone()).ok())
+            .unwrap_or_default();
         on_text(text);
-        return whole_reply(text.to_owned());
+        return finished(text.to_owned(), calls);
     }
     let mut text = String::new();
+    let mut calls = Vec::new();
     let mut unread = Vec::new();
     loop {
-        let until = if text.is_empty() {
+        let until = if text.is_empty() && calls.is_empty() {
             first_text_by
         } else {
             Instant::now() + pause
@@ -165,20 +242,78 @@ pub async fn chat(
         while let Some(newline) = unread.iter().position(|b| *b == b'\n') {
             let line: Vec<u8> = unread.drain(..=newline).collect();
             match stream_event(&String::from_utf8_lossy(&line))? {
-                StreamEvent::Text(piece) => {
-                    text.push_str(&piece);
-                    on_text(&piece);
+                StreamEvent::Delta(delta) => {
+                    if let Some(piece) = delta
+                        .get("content")
+                        .and_then(Value::as_str)
+                        .filter(|p| !p.is_empty())
+                    {
+                        text.push_str(piece);
+                        on_text(piece);
+                    }
+                    if let Some(fragments) = delta.get("tool_calls").and_then(Value::as_array) {
+                        for fragment in fragments {
+                            merge_tool_call(&mut calls, fragment);
+                        }
+                    }
                 }
-                StreamEvent::Done => return whole_reply(text),
+                StreamEvent::Done => return finished(text, calls),
                 StreamEvent::Other => {}
             }
         }
     }
-    whole_reply(text)
+    finished(text, calls)
+}
+
+/// Most calls a single answer may ask for, so a broken index cannot make us
+/// allocate a huge list.
+const MAX_TOOL_CALLS: usize = 16;
+
+/// Folds one streamed `delta.tool_calls` fragment into `calls`: the first
+/// fragment of a call brings its id and name, later ones more arguments.
+fn merge_tool_call(calls: &mut Vec<ToolCall>, fragment: &Value) {
+    let id = fragment
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let index = match fragment.get("index").and_then(Value::as_u64) {
+        Some(i) => usize::try_from(i).unwrap_or(usize::MAX),
+        // Some providers omit the index; a new id then starts a new call.
+        None => calls
+            .iter()
+            .position(|c| c.id == id)
+            .or_else(|| (id.is_empty() && !calls.is_empty()).then(|| calls.len() - 1))
+            .unwrap_or(calls.len()),
+    };
+    if index >= MAX_TOOL_CALLS {
+        return;
+    }
+    if index >= calls.len() {
+        calls.resize_with(index + 1, || ToolCall {
+            kind: function_type(),
+            ..ToolCall::default()
+        });
+    }
+    let call = &mut calls[index];
+    if !id.is_empty() {
+        call.id = id.to_owned();
+    }
+    let part = |key: &str| {
+        fragment
+            .pointer(&format!("/function/{key}"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+    };
+    let name = part("name");
+    // Some providers repeat the whole name in every fragment.
+    if call.function.name != name {
+        call.function.name.push_str(name);
+    }
+    call.function.arguments.push_str(part("arguments"));
 }
 
 enum StreamEvent {
-    Text(String),
+    Delta(Value),
     Done,
     Other,
 }
@@ -191,26 +326,26 @@ fn stream_event(line: &str) -> Result<StreamEvent, ProviderError> {
     if data == "[DONE]" {
         return Ok(StreamEvent::Done);
     }
-    let chunk: Value = serde_json::from_str(data)
+    let mut chunk: Value = serde_json::from_str(data)
         .map_err(|e| ProviderError::BadResponse(format!("stream chunk: {e}")))?;
     if let Some(err) = reported_error(&chunk) {
         return Err(err);
     }
     Ok(chunk
-        .pointer("/choices/0/delta/content")
-        .and_then(Value::as_str)
-        .filter(|piece| !piece.is_empty())
-        .map_or(StreamEvent::Other, |piece| {
-            StreamEvent::Text(piece.to_owned())
-        }))
+        .pointer_mut("/choices/0/delta")
+        .map_or(StreamEvent::Other, |d| StreamEvent::Delta(d.take())))
 }
 
-fn whole_reply(text: String) -> Result<String, ProviderError> {
+fn finished(text: String, mut tool_calls: Vec<ToolCall>) -> Result<Completion, ProviderError> {
+    tool_calls.retain(|c| !c.function.name.is_empty());
     let text = text.trim();
-    if text.is_empty() {
+    if text.is_empty() && tool_calls.is_empty() {
         return Err(ProviderError::BadResponse("empty completion".into()));
     }
-    Ok(text.to_owned())
+    Ok(Completion {
+        text: text.to_owned(),
+        tool_calls,
+    })
 }
 
 fn is_event_stream(resp: &Response) -> bool {
@@ -549,6 +684,136 @@ mod tests {
         let (pieces, result) = stream_chat(&server, &llm()).await;
         assert_eq!(pieces, ["Зимой ", "холодно."]);
         assert_eq!(result.unwrap(), "Зимой холодно.");
+    }
+
+    fn tool_delta(fragment: Value) -> String {
+        format!(
+            "data: {}",
+            json!({"choices": [{"delta": {"content": null, "tool_calls": [fragment]}}]})
+        )
+    }
+
+    #[tokio::test]
+    async fn tool_calls_are_assembled_from_fragments() {
+        let server = MockServer::start().await;
+        let fragments = [
+            json!({"index": 0, "id": "call_a", "type": "function",
+                   "function": {"name": "get_wea", "arguments": ""}}),
+            json!({"index": 0, "function": {"name": "ther", "arguments": "{\"ci"}}),
+            json!({"index": 1, "id": "call_b", "function": {"name": "ha_find", "arguments": "{}"}}),
+            json!({"index": 0, "function": {"arguments": "ty\": \"Омск\"}"}}),
+        ];
+        let mut events: Vec<String> = fragments.into_iter().map(tool_delta).collect();
+        events.push(format!(
+            "data: {}",
+            json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]})
+        ));
+        events.push("data: [DONE]".into());
+        let events: Vec<&str> = events.iter().map(String::as_str).collect();
+        Mock::given(method("POST"))
+            .and(body_partial_json(json!({"tools": [{"type": "function"}]})))
+            .respond_with(event_stream(&events))
+            .mount(&server)
+            .await;
+        let k = key();
+        let base = server.uri();
+        let ep = Endpoint {
+            base_url: &base,
+            key: &k,
+        };
+        let tools = [json!({"type": "function", "function": {"name": "get_weather"}})];
+        let done = chat_with_tools(&client(), ep, &llm(), &[], &tools, |_| {})
+            .await
+            .unwrap();
+        assert_eq!(done.text, "");
+        let calls: Vec<(&str, &str, &str)> = done
+            .tool_calls
+            .iter()
+            .map(|c| {
+                (
+                    c.id.as_str(),
+                    c.function.name.as_str(),
+                    c.function.arguments.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            calls,
+            [
+                ("call_a", "get_weather", "{\"city\": \"Омск\"}"),
+                ("call_b", "ha_find", "{}")
+            ]
+        );
+        assert_eq!(done.tool_calls[1].kind, "function");
+    }
+
+    #[test]
+    fn fragments_without_index_follow_their_id() {
+        let mut calls = Vec::new();
+        for f in [
+            json!({"id": "a", "function": {"name": "x", "arguments": "{"}}),
+            json!({"function": {"name": "x", "arguments": "}"}}),
+            json!({"id": "b", "function": {"name": "y", "arguments": "{}"}}),
+            json!({"index": 999, "id": "c", "function": {"name": "z"}}),
+        ] {
+            merge_tool_call(&mut calls, &f);
+        }
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].function.name, "x");
+        assert_eq!(calls[0].function.arguments, "{}");
+        assert_eq!(calls[1].id, "b");
+    }
+
+    #[tokio::test]
+    async fn tool_calls_in_a_plain_json_reply() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{"message": {"content": null, "tool_calls": [
+                    {"id": "c1", "type": "function",
+                     "function": {"name": "get_weather", "arguments": "{}"}}
+                ]}}]
+            })))
+            .mount(&server)
+            .await;
+        let k = key();
+        let base = server.uri();
+        let ep = Endpoint {
+            base_url: &base,
+            key: &k,
+        };
+        let done = chat_with_tools(&client(), ep, &llm(), &[], &[], |_| {})
+            .await
+            .unwrap();
+        assert_eq!(done.tool_calls[0].function.name, "get_weather");
+    }
+
+    #[test]
+    fn tool_messages_use_the_openai_shape() {
+        let call = ToolCall {
+            id: "c1".into(),
+            kind: "function".into(),
+            function: FunctionCall {
+                name: "f".into(),
+                arguments: "{}".into(),
+            },
+        };
+        assert_eq!(
+            json!([
+                ChatMessage::calling("", vec![call]),
+                ChatMessage::tool_result("c1", "42")
+            ]),
+            json!([
+                {"role": "assistant", "content": "", "tool_calls": [
+                    {"id": "c1", "type": "function", "function": {"name": "f", "arguments": "{}"}}
+                ]},
+                {"role": "tool", "content": "42", "tool_call_id": "c1"}
+            ])
+        );
+        assert_eq!(
+            json!(ChatMessage::new(Role::User, "u")),
+            json!({"role": "user", "content": "u"})
+        );
     }
 
     #[tokio::test]
