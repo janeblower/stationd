@@ -138,23 +138,93 @@ impl Drop for Decoder {
     }
 }
 
-/// Linear-interpolation resampler, adequate for speech.
+/// Input samples on each side of the interpolated point.
+const SINC_HALF_TAPS: usize = 32;
+/// Rate pairs needing more sub-sample phases than this compute taps per sample instead.
+const MAX_SINC_PHASES: u64 = 1024;
+const KAISER_BETA: f64 = 8.0;
+/// Fraction of the lower Nyquist rate kept; the rest is the filter's transition band.
+const SINC_CUTOFF: f64 = 0.9;
+
+/// Band-limited polyphase resampler: Kaiser-windowed sinc, zero-phase, zero-padded edges.
 pub fn resample(input: &[i16], from: u32, to: u32) -> Vec<i16> {
-    if from == to || input.is_empty() {
+    if from == to || from == 0 || to == 0 || input.is_empty() {
         return input.to_vec();
     }
-    let out_len = (input.len() as u64 * u64::from(to) / u64::from(from)) as usize;
-    let step = f64::from(from) / f64::from(to);
-    (0..out_len)
+    let g = gcd(u64::from(from), u64::from(to));
+    let (up, down) = (u64::from(to) / g, u64::from(from) / g);
+    let cutoff = SINC_CUTOFF * (f64::from(to) / f64::from(from)).min(1.0);
+    let table: Vec<Vec<f32>> = if up <= MAX_SINC_PHASES {
+        (0..up)
+            .map(|p| sinc_taps(p as f64 / up as f64, cutoff))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let padded: Vec<f32> = std::iter::repeat_n(0.0, SINC_HALF_TAPS)
+        .chain(input.iter().map(|&s| f32::from(s)))
+        .chain(std::iter::repeat_n(0.0, SINC_HALF_TAPS))
+        .collect();
+    let out_len = (input.len() as u64 * up / down) as usize;
+    (0..out_len as u64)
         .map(|i| {
-            let pos = i as f64 * step;
-            let idx = pos as usize;
-            let frac = pos - idx as f64;
-            let a = f64::from(input[idx]);
-            let b = f64::from(*input.get(idx + 1).unwrap_or(&input[idx]));
-            (a + (b - a) * frac).round() as i16
+            let (idx, phase) = ((i * down / up) as usize, i * down % up);
+            let computed;
+            let taps = match table.get(phase as usize) {
+                Some(t) => t,
+                None => {
+                    computed = sinc_taps(phase as f64 / up as f64, cutoff);
+                    &computed
+                }
+            };
+            let window = &padded[idx + 1..idx + 1 + 2 * SINC_HALF_TAPS];
+            dot(window, taps).round() as i16
         })
         .collect()
+}
+
+/// Taps for a point `frac` input samples past the window centre, normalised to unity DC gain.
+fn sinc_taps(frac: f64, cutoff: f64) -> Vec<f32> {
+    let half = SINC_HALF_TAPS as f64;
+    let raw: Vec<f64> = (0..2 * SINC_HALF_TAPS)
+        .map(|k| {
+            let d = frac + half - 1.0 - k as f64;
+            let x = std::f64::consts::PI * cutoff * d;
+            let sinc = if x == 0.0 { 1.0 } else { x.sin() / x };
+            let w = (1.0 - (d / half).powi(2)).max(0.0).sqrt();
+            sinc * bessel_i0(KAISER_BETA * w)
+        })
+        .collect();
+    let sum: f64 = raw.iter().sum();
+    raw.iter().map(|&h| (h / sum) as f32).collect()
+}
+
+/// Independent lanes let the compiler vectorise; a single float sum must stay sequential.
+fn dot(a: &[f32], b: &[f32]) -> f32 {
+    let mut lanes = [0.0f32; 8];
+    for (xa, xb) in a.as_chunks::<8>().0.iter().zip(b.as_chunks::<8>().0) {
+        for ((l, x), h) in lanes.iter_mut().zip(xa).zip(xb) {
+            *l += x * h;
+        }
+    }
+    lanes.iter().sum()
+}
+
+fn bessel_i0(x: f64) -> f64 {
+    let q = x * x / 4.0;
+    let (mut term, mut sum) = (1.0, 1.0);
+    for k in 1..50 {
+        term *= q / f64::from(k * k);
+        sum += term;
+        if term < sum * 1e-12 {
+            break;
+        }
+    }
+    sum
+}
+
+fn gcd(a: u64, b: u64) -> u64 {
+    if b == 0 { a } else { gcd(b, a % b) }
 }
 
 /// Converts little-endian 16-bit PCM bytes to samples; a trailing odd byte is dropped.
@@ -253,6 +323,102 @@ mod tests {
         assert!((rms(&out) - rms(&input)).abs() < rms(&input) * 0.02);
         assert_eq!(resample(&input, 48_000, 48_000), input);
         assert!(resample(&[], 44_100, 48_000).is_empty());
+    }
+
+    fn tone(rate: u32, freq: f64, amp: f64, n: usize) -> Vec<f64> {
+        (0..n)
+            .map(|i| (2.0 * std::f64::consts::PI * freq * i as f64 / f64::from(rate)).sin() * amp)
+            .collect()
+    }
+
+    fn quantize(x: &[f64]) -> Vec<i16> {
+        x.iter().map(|&s| s.round() as i16).collect()
+    }
+
+    fn linear_resample(input: &[i16], from: u32, to: u32) -> Vec<i16> {
+        let out_len = (input.len() as u64 * u64::from(to) / u64::from(from)) as usize;
+        let step = f64::from(from) / f64::from(to);
+        (0..out_len)
+            .map(|i| {
+                let pos = i as f64 * step;
+                let idx = pos as usize;
+                let frac = pos - idx as f64;
+                let a = f64::from(input[idx]);
+                let b = f64::from(*input.get(idx + 1).unwrap_or(&input[idx]));
+                (a + (b - a) * frac).round() as i16
+            })
+            .collect()
+    }
+
+    fn rms_error(out: &[i16], ideal: &[f64]) -> f64 {
+        let mid = 200..out.len() - 200;
+        let sum: f64 = mid
+            .clone()
+            .map(|i| (f64::from(out[i]) - ideal[i]).powi(2))
+            .sum();
+        (sum / mid.len() as f64).sqrt()
+    }
+
+    #[test]
+    fn resample_output_length_follows_rate_ratio() {
+        assert_eq!(resample(&[0; 44_101], 44_100, 48_000).len(), 48_001);
+        assert_eq!(resample(&[0; 24_000], 24_000, 48_000).len(), 48_000);
+        assert_eq!(resample(&[0; 12_345], 24_000, 48_000).len(), 24_690);
+    }
+
+    #[test]
+    fn resample_keeps_full_scale_sine_amplitude_and_frequency() {
+        let input = quantize(&tone(44_100, 1000.0, 32_767.0, 44_100));
+        let out = resample(&input, 44_100, 48_000);
+        let peak = out[200..out.len() - 200]
+            .iter()
+            .map(|s| f64::from(s.unsigned_abs()))
+            .fold(0.0, f64::max);
+        let db = 20.0 * (peak / 32_767.0).log10();
+        assert!(db.abs() < 1.0, "{db} dB");
+        let rising = out.windows(2).filter(|w| w[0] < 0 && w[1] >= 0).count();
+        assert!((999..=1001).contains(&rising), "{rising}");
+    }
+
+    #[test]
+    fn resample_tracks_ideal_sine_far_better_than_linear() {
+        for (from, freq) in [
+            (44_100, 1000.0),
+            (44_100, 10_000.0),
+            (24_000, 1000.0),
+            (24_000, 8_000.0),
+        ] {
+            let input = quantize(&tone(from, freq, 16_000.0, from as usize));
+            let ideal = tone(48_000, freq, 16_000.0, 48_000);
+            let sinc = rms_error(&resample(&input, from, 48_000), &ideal);
+            let linear = rms_error(&linear_resample(&input, from, 48_000), &ideal);
+            assert!(
+                sinc * 10.0 < linear,
+                "{from} {freq}: sinc {sinc} linear {linear}"
+            );
+            assert!(sinc < 1.0, "{from} {freq}: sinc {sinc}");
+        }
+    }
+
+    #[test]
+    fn resample_saturates_full_scale_square() {
+        let input: Vec<i16> = (0..4_410)
+            .map(|i| {
+                if (i / 21) % 2 == 0 {
+                    i16::MAX
+                } else {
+                    i16::MIN
+                }
+            })
+            .collect();
+        let out = resample(&input, 44_100, 48_000);
+        for (i, &s) in out.iter().enumerate() {
+            let src_idx = i * 44_100 / 48_000;
+            if (5..16).contains(&(src_idx % 21)) {
+                assert_eq!(s.signum(), input[src_idx].signum(), "sample {i}");
+                assert!(s.unsigned_abs() > 30_000, "sample {i}: {s}");
+            }
+        }
     }
 
     #[test]
