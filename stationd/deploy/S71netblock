@@ -6,11 +6,14 @@
 nets=/data/opt/netblock/yandex-nets
 head=/data/unbound.conf.head
 conf=/etc/unbound/unbound.conf
+# The Yandex app's local control (glagol); useless without Yandex's cloud.
+glagol="! -i lo -p tcp --dport 1961 -j REJECT"
 zones="yandex.net yandex.ru yandex.com ya.ru yastatic.net yandex-team.ru yantp.net adfox.ru yango.com funtechservices.com"
 
 unchain() {
 	for t in iptables ip6tables; do
 		$t -D OUTPUT -j netblock 2>/dev/null
+		$t -D INPUT $glagol 2>/dev/null
 		$t -F netblock 2>/dev/null
 		$t -X netblock 2>/dev/null
 	done
@@ -24,7 +27,8 @@ chain() {
 		?*) iptables -A netblock -d "$net" -j REJECT ;;
 		esac
 	done
-	iptables -A OUTPUT -j netblock && ip6tables -A OUTPUT -j netblock
+	iptables -A OUTPUT -j netblock && ip6tables -A OUTPUT -j netblock &&
+		iptables -I INPUT $glagol && ip6tables -I INPUT $glagol
 }
 
 # The dhcpcd hook builds unbound.conf from $head plus the DHCP servers; maind
@@ -73,7 +77,8 @@ stop)
 	kill $(pidof inetd) 2>/dev/null
 	;;
 status)
-	iptables -nvL netblock && ip6tables -nvL netblock && grep -c local-zone "$conf"
+	iptables -nvL netblock && ip6tables -nvL netblock &&
+		iptables -C INPUT $glagol && ip6tables -C INPUT $glagol && grep -c local-zone "$conf"
 	;;
 *) echo "usage: $0 start|stop|status" >&2; exit 1 ;;
 esac

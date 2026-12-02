@@ -28,7 +28,9 @@ from Yandex, so it cannot report home, fetch updates or take cloud commands:
   and keeps the original as `/data/unbound.conf.head.yandex`;
 - `scbh.yandex.net` resolves to 127.0.0.1, where inetd answers 204: maind's
   InternetWatcher bounces Wi-Fi, and may reboot the speaker, while its
-  `generate_204` check fails.
+  `generate_204` check fails;
+- inbound TCP 1961 (the Yandex app's local control) is refused except on
+  loopback.
 
 `install.sh` also switches chrony from `ntp.yantp.net` to `ru.pool.ntp.org`.
 LAN, loopback, providers, Home Assistant, RSS and radio are not touched.
