@@ -5,6 +5,7 @@ pub mod dialog;
 pub mod fallback;
 pub mod proto;
 pub mod providers;
+pub mod sentences;
 pub mod session;
 pub mod tap;
 pub mod voices;

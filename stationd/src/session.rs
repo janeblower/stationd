@@ -2,7 +2,9 @@
 //!
 //! The session is pure: it turns decoded client frames into protocol replies and
 //! asks the caller to produce answers via [`Effect::Answer`]. The caller later
-//! feeds results back through [`Session::recognized`] and [`Session::reply`].
+//! feeds results back through [`Session::recognized`] and either
+//! [`Session::reply`] or the streaming trio [`Session::begin_reply`],
+//! [`Session::reply_audio`] and [`Session::end_reply`].
 
 use std::collections::BTreeMap;
 
@@ -75,6 +77,8 @@ pub struct Session<I: IdSource> {
     next_stream: u32,
     listening: Option<VoiceRequest>,
     in_flight: BTreeMap<String, VoiceRequest>,
+    /// Requests whose speech is being streamed, with their TTS stream.
+    speaking: BTreeMap<String, u32>,
 }
 
 impl<I: IdSource> Session<I> {
@@ -84,6 +88,7 @@ impl<I: IdSource> Session<I> {
             next_stream: 2,
             listening: None,
             in_flight: BTreeMap::new(),
+            speaking: BTreeMap::new(),
         }
     }
 
@@ -144,33 +149,21 @@ impl<I: IdSource> Session<I> {
 
     /// Sends the answer card and its speech; finishes the request.
     pub fn reply(&mut self, message_id: &str, reply: Reply) -> Vec<Outbound> {
+        let mut out = self.begin_reply(message_id, &reply.text);
+        out.extend(self.reply_audio(message_id, reply.audio));
+        out.extend(self.end_reply(message_id));
+        out
+    }
+
+    /// Sends the answer card and opens the speech stream; the audio follows
+    /// through [`Self::reply_audio`].
+    pub fn begin_reply(&mut self, message_id: &str, text: &str) -> Vec<Outbound> {
         let Some(req) = self.in_flight.remove(message_id) else {
             return Vec::new();
         };
-        let response = AliceResponse {
-            header: Some(AliceResponseHeader {
-                request_id: req.request_id.clone(),
-                response_id: Some(self.ids.next_id()),
-                sequence_number: req.sequence_number,
-                dialog_id: Some(String::new()),
-            }),
-            voice_response: Some(VoiceResponse {
-                output_speech: Some(OutputSpeech {
-                    text: Some(reply.text.clone()),
-                }),
-                should_listen: false,
-                has_voice_response: true,
-            }),
-            response: Some(Response {
-                cards: vec![Card {
-                    card_type: "simple_text".into(),
-                    text: Some(reply.text),
-                    card_id: Some(self.ids.next_id()),
-                }],
-                directives: vec![tts_placeholder()],
-            }),
-        };
+        let response = self.alice_response(&req, text);
         let stream = self.take_stream();
+        self.speaking.insert(req.message_id, stream);
         vec![
             self.event(message_id, None, ServerEv::ServerRequestReady(Unit {})),
             self.event(
@@ -185,12 +178,49 @@ impl<I: IdSource> Session<I> {
                     format: TTS_FORMAT.into(),
                 }),
             ),
-            Outbound::Audio {
-                stream,
-                data: reply.audio,
-            },
-            self.close(stream),
         ]
+    }
+
+    /// Sends the next piece of the reply's Ogg/Opus stream.
+    pub fn reply_audio(&mut self, message_id: &str, data: Vec<u8>) -> Vec<Outbound> {
+        match self.speaking.get(message_id) {
+            Some(&stream) => vec![Outbound::Audio { stream, data }],
+            None => Vec::new(),
+        }
+    }
+
+    /// Closes the speech stream; finishes the request.
+    pub fn end_reply(&mut self, message_id: &str) -> Vec<Outbound> {
+        match self.speaking.remove(message_id) {
+            Some(stream) => vec![self.close(stream)],
+            None => Vec::new(),
+        }
+    }
+
+    fn alice_response(&mut self, req: &VoiceRequest, text: &str) -> AliceResponse {
+        AliceResponse {
+            header: Some(AliceResponseHeader {
+                request_id: req.request_id.clone(),
+                response_id: Some(self.ids.next_id()),
+                sequence_number: req.sequence_number,
+                dialog_id: Some(String::new()),
+            }),
+            voice_response: Some(VoiceResponse {
+                output_speech: Some(OutputSpeech {
+                    text: Some(text.to_owned()),
+                }),
+                should_listen: false,
+                has_voice_response: true,
+            }),
+            response: Some(Response {
+                cards: vec![Card {
+                    card_type: "simple_text".into(),
+                    text: Some(text.to_owned()),
+                    card_id: Some(self.ids.next_id()),
+                }],
+                directives: vec![tts_placeholder()],
+            }),
+        }
     }
 
     fn on_event(&mut self, header: EventHeader, event: ClientEv, now_micros: u64) -> Vec<Effect> {
@@ -227,10 +257,10 @@ impl<I: IdSource> Session<I> {
             .listening
             .take()
             .into_iter()
-            .chain(std::mem::take(&mut self.in_flight).into_values())
-            .map(|old| Effect::Cancel {
-                message_id: old.message_id,
-            })
+            .map(|old| old.message_id)
+            .chain(std::mem::take(&mut self.in_flight).into_keys())
+            .chain(std::mem::take(&mut self.speaking).into_keys())
+            .map(|message_id| Effect::Cancel { message_id })
             .collect();
         let header = req.header.unwrap_or_default();
         self.listening = Some(VoiceRequest {
@@ -304,7 +334,8 @@ impl<I: IdSource> Session<I> {
             .take_if(|r| r.message_id == message_id)
             .is_some();
         let was_in_flight = self.in_flight.remove(message_id).is_some();
-        if was_listening || was_in_flight {
+        let was_speaking = self.speaking.remove(message_id).is_some();
+        if was_listening || was_in_flight || was_speaking {
             vec![Effect::Cancel {
                 message_id: message_id.to_owned(),
             }]
@@ -634,6 +665,104 @@ mod tests {
                 }
             )
             .is_empty()
+        );
+    }
+
+    fn answered(s: &mut Session<SeqIds>, id: &str) {
+        s.on_frame(voice_input(id, 1), 0);
+        s.on_frame(client_close(1), 0);
+        s.recognized(id, "вопрос");
+    }
+
+    fn cancel_frame(id: &str) -> ClientFrame {
+        let cancel = ClientEv::CancelRequest(RequestRef {
+            request_message_id: id.into(),
+        });
+        event("c-cancel", None, cancel)
+    }
+
+    #[test]
+    fn streamed_reply_sends_pieces_on_one_stream_then_closes() {
+        let mut s = session();
+        answered(&mut s, "v1");
+        let begin = s.begin_reply("v1", "Ответ.");
+        assert_eq!(begin.len(), 3);
+        assert!(matches!(
+            server_event(&begin[0]).1,
+            ServerEv::ServerRequestReady(_)
+        ));
+        assert!(matches!(
+            server_event(&begin[1]).1,
+            ServerEv::AliceResponse(_)
+        ));
+        let (tts_header, tts) = server_event(&begin[2]);
+        assert!(matches!(tts, ServerEv::TtsSpeak(_)));
+        assert_eq!(tts_header.stream_id, Some(2));
+        for piece in [b"one".as_slice(), b"two"] {
+            assert_eq!(
+                s.reply_audio("v1", piece.to_vec()),
+                [Outbound::Audio {
+                    stream: 2,
+                    data: piece.to_vec()
+                }]
+            );
+        }
+        let end = s.end_reply("v1");
+        assert_eq!(end.len(), 1);
+        assert_eq!(closed_stream(&end[0]), 2);
+        assert!(s.reply_audio("v1", b"late".to_vec()).is_empty());
+        assert!(s.end_reply("v1").is_empty());
+        assert!(s.begin_reply("v1", "again").is_empty());
+    }
+
+    #[test]
+    fn nothing_is_sent_after_cancel_while_speaking() {
+        let mut s = session();
+        answered(&mut s, "v1");
+        s.begin_reply("v1", "Ответ.");
+        s.reply_audio("v1", b"one".to_vec());
+        let fx = s.on_frame(cancel_frame("v1"), 0);
+        assert_eq!(
+            fx,
+            [Effect::Cancel {
+                message_id: "v1".into()
+            }]
+        );
+        assert!(s.reply_audio("v1", b"two".to_vec()).is_empty());
+        assert!(s.end_reply("v1").is_empty());
+    }
+
+    #[test]
+    fn new_voice_input_cancels_a_speaking_request() {
+        let mut s = session();
+        answered(&mut s, "v1");
+        s.begin_reply("v1", "Ответ.");
+        let fx = s.on_frame(voice_input("v2", 3), 0);
+        assert_eq!(
+            fx[0],
+            Effect::Cancel {
+                message_id: "v1".into()
+            }
+        );
+        assert!(s.reply_audio("v1", b"x".to_vec()).is_empty());
+    }
+
+    #[test]
+    fn requests_do_not_share_streams() {
+        let mut s = session();
+        answered(&mut s, "a");
+        s.begin_reply("a", "x");
+        s.end_reply("a");
+        answered(&mut s, "b");
+        let begin = s.begin_reply("b", "y");
+        assert_eq!(server_event(&begin[2]).0.stream_id, Some(4));
+        assert!(s.reply_audio("a", b"old".to_vec()).is_empty());
+        assert_eq!(
+            s.reply_audio("b", b"new".to_vec()),
+            [Outbound::Audio {
+                stream: 4,
+                data: b"new".to_vec()
+            }]
         );
     }
 

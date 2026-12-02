@@ -18,6 +18,10 @@ use crate::providers::{self, Endpoint, ProviderError};
 use crate::session::Reply;
 use crate::voices::{self, Moment};
 
+mod stream;
+
+pub use stream::Piece;
+
 const SECONDS_PER_DAY: i64 = 86_400;
 
 /// A canned reply, synthesized once and kept on disk so it plays even when
@@ -287,7 +291,7 @@ mod tests {
             .to_string()
     }
 
-    fn config(server: &MockServer) -> Config {
+    pub(super) fn config(server: &MockServer) -> Config {
         let provider = |p: &str| Provider {
             base_url: format!("{}/{p}", server.uri()),
             key_file: String::new(),
@@ -339,7 +343,7 @@ mod tests {
         }
     }
 
-    fn brain_with(config: Config) -> Brain {
+    pub(super) fn brain_with(config: Config) -> Brain {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let keys = [("free", "k1"), ("paid", "k2")]
             .map(|(p, k)| (p.to_owned(), Secret::new(k)))
@@ -356,7 +360,7 @@ mod tests {
             .set_body_json(json!({"choices": [{"message": {"content": text}}]}))
     }
 
-    fn speech() -> ResponseTemplate {
+    pub(super) fn speech() -> ResponseTemplate {
         ResponseTemplate::new(200).set_body_bytes(vec![0u8; 480])
     }
 

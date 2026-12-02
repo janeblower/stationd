@@ -14,6 +14,7 @@ use stationd::brain::{Brain, Phrase};
 use stationd::config::Config;
 use stationd::fallback::{Attempt, ChainError, Success};
 use stationd::providers::http_client;
+use stationd::sentences;
 use stationd::session::{Effect, Outbound, Reply, Session, UuidIds, VoiceRequest};
 use stationd::wire::{audio_frame, decode_client, encode_server};
 use tokio::net::{TcpListener, TcpStream};
@@ -81,7 +82,17 @@ async fn watch_balances(brain: Arc<Brain>) {
 enum Progress {
     Heard { id: String, text: String },
     Answered { id: String, reply: Reply },
+    Speaking { id: String, text: String },
+    Audio { id: String, audio: Vec<u8> },
+    Spoken { id: String },
     Done { id: String },
+}
+
+/// A request left without a spoken answer; `speaking` tells whether its card
+/// and speech stream were already sent.
+struct Unanswered {
+    error: ChainError,
+    speaking: bool,
 }
 
 async fn serve(stream: TcpStream, brain: Arc<Brain>) -> anyhow::Result<()> {
@@ -123,6 +134,9 @@ async fn serve(stream: TcpStream, brain: Arc<Brain>) -> anyhow::Result<()> {
                 let out = match progress {
                     Progress::Heard { id, text } => session.recognized(&id, &text),
                     Progress::Answered { id, reply } => session.reply(&id, reply),
+                    Progress::Speaking { id, text } => session.begin_reply(&id, &text),
+                    Progress::Audio { id, audio } => session.reply_audio(&id, audio),
+                    Progress::Spoken { id } => session.end_reply(&id),
                     Progress::Done { id } => {
                         tasks.remove(&id);
                         Vec::new()
@@ -151,8 +165,7 @@ fn frame_effects(session: &mut Session<UuidIds>, data: &[u8]) -> Vec<Effect> {
     }
 }
 
-/// Runs the cascade for one request. A failed request gets a recorded phrase;
-/// if even that is missing, aliced times out and plays its own error sound.
+/// Runs the cascade for one request. A failed request gets a recorded phrase.
 async fn handle(brain: Arc<Brain>, req: VoiceRequest, progress: mpsc::UnboundedSender<Progress>) {
     let id = req.message_id;
     let report = |p| {
@@ -162,7 +175,7 @@ async fn handle(brain: Arc<Brain>, req: VoiceRequest, progress: mpsc::UnboundedS
     let heard = brain.transcribe(&req.audio).await;
     let text = match &heard {
         Ok(ok) => {
-            log_stage(&id, "stt", started, ok, &ok.value);
+            log_stage(&id, "stt", started.elapsed(), ok, &ok.value);
             ok.value.clone()
         }
         Err(err) => {
@@ -178,26 +191,15 @@ async fn handle(brain: Arc<Brain>, req: VoiceRequest, progress: mpsc::UnboundedS
         report(Progress::Done { id });
         return;
     }
-    let reply = match heard {
-        Ok(_) => answer(&brain, &id, &text).await,
-        Err(err) => Err(err),
+    let failure = match heard {
+        Ok(_) => answer(&brain, &id, &text, started, &report).await,
+        Err(error) => Some(Unanswered {
+            error,
+            speaking: false,
+        }),
     };
-    let reply = match reply {
-        Ok(reply) => Some(reply),
-        Err(err) => {
-            let phrase = Phrase::for_failure(&err);
-            brain
-                .phrase(phrase)
-                .await
-                .inspect_err(|e| log(format_args!("{id}: {phrase:?} phrase failed: {e}")))
-                .ok()
-        }
-    };
-    if let Some(reply) = reply {
-        report(Progress::Answered {
-            id: id.clone(),
-            reply,
-        });
+    if let Some(failure) = failure {
+        apologize(&brain, &id, failure, &report).await;
     }
     log(format_args!(
         "{id}: done in {} ms",
@@ -206,27 +208,108 @@ async fn handle(brain: Arc<Brain>, req: VoiceRequest, progress: mpsc::UnboundedS
     report(Progress::Done { id });
 }
 
-async fn answer(brain: &Brain, id: &str, text: &str) -> Result<Reply, ChainError> {
+/// Thinks and speaks the answer sentence by sentence as the audio gets ready.
+async fn answer(
+    brain: &Brain,
+    id: &str,
+    text: &str,
+    request_started: Instant,
+    report: &impl Fn(Progress),
+) -> Option<Unanswered> {
     let started = Instant::now();
-    let thought = brain
-        .think(text)
-        .await
-        .inspect_err(|err| log(format_args!("{id}: llm failed: {err}")))?;
-    log_stage(id, "llm", started, &thought, &thought.value);
-    let started = Instant::now();
-    let voiced = brain
-        .voice(&thought.value)
-        .await
-        .inspect_err(|err| log(format_args!("{id}: tts failed: {err}")))?;
-    let size = format!("{} bytes", voiced.value.len());
-    log_stage(id, "tts", started, &voiced, &size);
-    Ok(Reply {
-        text: thought.value,
-        audio: voiced.value,
-    })
+    let thought = match brain.think(text).await {
+        Ok(thought) => thought,
+        Err(error) => {
+            log(format_args!("{id}: llm failed: {error}"));
+            let speaking = false;
+            return Some(Unanswered { error, speaking });
+        }
+    };
+    log_stage(id, "llm", started.elapsed(), &thought, &thought.value);
+    report(Progress::Speaking {
+        id: id.to_owned(),
+        text: thought.value.clone(),
+    });
+    speak(brain, id, &thought.value, request_started, report).await
 }
 
-fn log_stage<T>(id: &str, stage: &str, started: Instant, ok: &Success<T>, what: &str) {
+/// Streams the speech of `text`, already announced with `Progress::Speaking`.
+async fn speak(
+    brain: &Brain,
+    id: &str,
+    text: &str,
+    request_started: Instant,
+    report: &impl Fn(Progress),
+) -> Option<Unanswered> {
+    let sentences = sentences::split(text);
+    let total = sentences.len();
+    let mut spoken = 0;
+    let result = brain
+        .voice_stream(&sentences, |piece| {
+            if let Some(voiced) = &piece.voiced {
+                spoken += 1;
+                log_sentence(id, spoken, total, voiced, piece.audio.len());
+                if spoken == 1 {
+                    let ms = request_started.elapsed().as_millis();
+                    log(format_args!("{id}: first audio after {ms} ms"));
+                }
+            }
+            let audio = piece.audio;
+            report(Progress::Audio {
+                id: id.to_owned(),
+                audio,
+            });
+        })
+        .await;
+    match result {
+        Err(error) if spoken == 0 => {
+            log(format_args!("{id}: tts failed: {error}"));
+            return Some(Unanswered {
+                error,
+                speaking: true,
+            });
+        }
+        Err(error) => log(format_args!(
+            "{id}: tts stopped after {spoken}/{total} sentences: {error}"
+        )),
+        Ok(()) => {}
+    }
+    report(Progress::Spoken { id: id.to_owned() });
+    None
+}
+
+/// Plays the recorded phrase that explains the failure. If even that is
+/// missing, aliced times out and plays its own error sound.
+async fn apologize(brain: &Brain, id: &str, failure: Unanswered, report: &impl Fn(Progress)) {
+    let phrase = Phrase::for_failure(&failure.error);
+    let reply = brain
+        .phrase(phrase)
+        .await
+        .inspect_err(|e| log(format_args!("{id}: {phrase:?} phrase failed: {e}")))
+        .ok();
+    let id = id.to_owned();
+    match (reply, failure.speaking) {
+        (Some(reply), false) => report(Progress::Answered { id, reply }),
+        (reply, true) => {
+            if let Some(reply) = reply {
+                let audio = reply.audio;
+                report(Progress::Audio {
+                    id: id.clone(),
+                    audio,
+                });
+            }
+            report(Progress::Spoken { id });
+        }
+        (None, false) => {}
+    }
+}
+
+fn log_sentence(id: &str, n: usize, total: usize, voiced: &Success<Duration>, bytes: usize) {
+    let stage = format!("tts {n}/{total}");
+    log_stage(id, &stage, voiced.value, voiced, &format!("{bytes} bytes"));
+}
+
+fn log_stage<T>(id: &str, stage: &str, took: Duration, ok: &Success<T>, what: &str) {
     let skipped: Vec<String> = ok
         .failures
         .iter()
@@ -234,7 +317,7 @@ fn log_stage<T>(id: &str, stage: &str, started: Instant, ok: &Success<T>, what: 
         .collect();
     log(format_args!(
         "{id}: {stage} {} ms via {}{}: {what}",
-        started.elapsed().as_millis(),
+        took.as_millis(),
         ok.route,
         if skipped.is_empty() {
             String::new()

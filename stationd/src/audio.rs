@@ -239,37 +239,80 @@ pub fn pcm_from_le_bytes(bytes: &[u8]) -> Vec<i16> {
 
 /// Encodes mono PCM at `rate` into a complete Ogg/Opus stream.
 pub fn encode_ogg_opus(pcm: &[i16], rate: u32, serial: u32) -> Result<Vec<u8>, AudioError> {
-    let samples = resample(pcm, rate, OPUS_RATE);
-    let mut encoder = Encoder::new()?;
-    let pre_skip = encoder.lookahead()?;
-    let mut writer = PacketWriter::new(Vec::new());
-    writer.write_packet(opus_head(pre_skip), serial, PacketWriteEndInfo::EndPage, 0)?;
-    writer.write_packet(opus_tags(), serial, PacketWriteEndInfo::EndPage, 0)?;
+    let mut stream = OggOpusStream::new(serial)?;
+    let mut ogg = stream.push(pcm, rate)?;
+    ogg.extend(stream.finish()?);
+    Ok(ogg)
+}
 
-    let frames = samples.len().div_ceil(FRAME_SAMPLES).max(1);
-    let mut frame = [0i16; FRAME_SAMPLES];
-    for i in 0..frames {
-        let chunk = samples
-            .get(i * FRAME_SAMPLES..)
-            .map(|rest| &rest[..rest.len().min(FRAME_SAMPLES)])
-            .unwrap_or_default();
-        frame.fill(0);
-        frame[..chunk.len()].copy_from_slice(chunk);
-        let packet = encoder.encode(&frame)?;
-        let last = i + 1 == frames;
-        let granule = if last {
-            u64::from(pre_skip) + samples.len() as u64
-        } else {
-            u64::from(pre_skip) + ((i + 1) * FRAME_SAMPLES) as u64
-        };
-        let info = if last {
-            PacketWriteEndInfo::EndStream
-        } else {
-            PacketWriteEndInfo::NormalPacket
-        };
-        writer.write_packet(packet, serial, info, granule)?;
+/// One Ogg/Opus logical stream built from PCM that arrives in pieces; the
+/// concatenated output of every call is a single valid stream.
+pub struct OggOpusStream {
+    encoder: Encoder,
+    writer: PacketWriter<'static, Vec<u8>>,
+    serial: u32,
+    pre_skip: u16,
+    /// 48 kHz samples not yet encoded. At least one sample stays here after a
+    /// push so that `finish` always has a packet to carry the end-of-stream flag.
+    pending: Vec<i16>,
+    /// 48 kHz samples received so far, encoded or not.
+    total: u64,
+    encoded_frames: u64,
+}
+
+impl OggOpusStream {
+    pub fn new(serial: u32) -> Result<Self, AudioError> {
+        let encoder = Encoder::new()?;
+        let pre_skip = encoder.lookahead()?;
+        let mut writer = PacketWriter::new(Vec::new());
+        writer.write_packet(opus_head(pre_skip), serial, PacketWriteEndInfo::EndPage, 0)?;
+        writer.write_packet(opus_tags(), serial, PacketWriteEndInfo::EndPage, 0)?;
+        Ok(Self {
+            encoder,
+            writer,
+            serial,
+            pre_skip,
+            pending: Vec::new(),
+            total: 0,
+            encoded_frames: 0,
+        })
     }
-    Ok(writer.into_inner())
+
+    /// Adds mono PCM at `rate` and returns the pages completed so far.
+    pub fn push(&mut self, pcm: &[i16], rate: u32) -> Result<Vec<u8>, AudioError> {
+        let samples = resample(pcm, rate, OPUS_RATE);
+        self.total += samples.len() as u64;
+        self.pending.extend_from_slice(&samples);
+        let ready = (self.pending.len().saturating_sub(1)) / FRAME_SAMPLES;
+        for i in 0..ready {
+            let mut frame = [0i16; FRAME_SAMPLES];
+            frame.copy_from_slice(&self.pending[i * FRAME_SAMPLES..(i + 1) * FRAME_SAMPLES]);
+            let packet = self.encoder.encode(&frame)?;
+            self.encoded_frames += 1;
+            let granule = u64::from(self.pre_skip) + self.encoded_frames * FRAME_SAMPLES as u64;
+            let info = if i + 1 == ready {
+                PacketWriteEndInfo::EndPage
+            } else {
+                PacketWriteEndInfo::NormalPacket
+            };
+            self.writer
+                .write_packet(packet, self.serial, info, granule)?;
+        }
+        self.pending.drain(..ready * FRAME_SAMPLES);
+        Ok(std::mem::take(self.writer.inner_mut()))
+    }
+
+    /// Encodes the remaining samples and returns the final pages, the last one
+    /// marked end-of-stream.
+    pub fn finish(mut self) -> Result<Vec<u8>, AudioError> {
+        let mut frame = [0i16; FRAME_SAMPLES];
+        frame[..self.pending.len()].copy_from_slice(&self.pending);
+        let packet = self.encoder.encode(&frame)?;
+        let granule = u64::from(self.pre_skip) + self.total;
+        self.writer
+            .write_packet(packet, self.serial, PacketWriteEndInfo::EndStream, granule)?;
+        Ok(self.writer.into_inner())
+    }
 }
 
 fn opus_head(pre_skip: u16) -> Vec<u8> {
@@ -460,6 +503,77 @@ mod tests {
             "{}",
             rms(steady)
         );
+    }
+
+    fn pages(ogg: &[u8]) -> Vec<(u32, u64, bool, Vec<Vec<u8>>)> {
+        let mut out: Vec<(u32, u64, bool, Vec<Vec<u8>>)> = Vec::new();
+        let mut new_page = true;
+        for p in packets(ogg) {
+            if new_page {
+                out.push((p.stream_serial(), p.absgp_page(), false, Vec::new()));
+            }
+            let page = out.last_mut().unwrap();
+            page.2 |= p.last_in_stream();
+            page.3.push(p.data.clone());
+            new_page = p.last_in_page();
+        }
+        out
+    }
+
+    #[test]
+    fn streamed_pieces_form_one_valid_stream() {
+        let mut stream = OggOpusStream::new(42).unwrap();
+        let mut ogg = Vec::new();
+        let parts = [
+            sine(24_000, 300.0, 0.73),
+            sine(24_000, 500.0, 0.01),
+            sine(24_000, 400.0, 1.3),
+        ];
+        for part in &parts {
+            let chunk = stream.push(part, 24_000).unwrap();
+            let whole_frame = part.len() * 2 > FRAME_SAMPLES;
+            assert_eq!(
+                !chunk.is_empty(),
+                whole_frame,
+                "pages as soon as a frame is ready"
+            );
+            ogg.extend(chunk);
+        }
+        ogg.extend(stream.finish().unwrap());
+
+        let pages = pages(&ogg);
+        assert!(pages.iter().all(|p| p.0 == 42), "single serial");
+        assert!(pages[0].3[0].starts_with(b"OpusHead"));
+        assert!(pages[1].3[0].starts_with(b"OpusTags"));
+        let heads = pages.iter().flat_map(|p| &p.3);
+        assert_eq!(heads.filter(|d| d.starts_with(b"Opus")).count(), 2);
+        let audio = &pages[2..];
+        assert!(audio.len() >= 3);
+        assert!(
+            audio.windows(2).all(|w| w[0].1 < w[1].1),
+            "granules increase"
+        );
+        let eos: Vec<bool> = pages.iter().map(|p| p.2).collect();
+        assert_eq!(eos.iter().filter(|e| **e).count(), 1);
+        assert!(eos[eos.len() - 1], "EOS only on the last page");
+
+        let pre_skip = u64::from(u16::from_le_bytes([pages[0].3[0][10], pages[0].3[0][11]]));
+        let input: usize = parts.iter().map(|p| p.len() * 2).sum();
+        assert_eq!(audio.last().unwrap().1, pre_skip + input as u64);
+        let mut decoder = Decoder::new().unwrap();
+        let decoded: usize = audio
+            .iter()
+            .flat_map(|p| &p.3)
+            .map(|d| decoder.decode(d).unwrap().len())
+            .sum();
+        assert_eq!(decoded, input.div_ceil(FRAME_SAMPLES) * FRAME_SAMPLES);
+    }
+
+    #[test]
+    fn finish_right_after_new_is_a_valid_stream() {
+        let pkts = packets(&OggOpusStream::new(5).unwrap().finish().unwrap());
+        assert_eq!(pkts.len(), 3);
+        assert!(pkts[2].last_in_stream());
     }
 
     #[test]
