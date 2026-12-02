@@ -31,6 +31,9 @@ type Upstream = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    rustls::crypto::ring::default_provider()
+        .install_default()
+        .map_err(|_| anyhow::anyhow!("rustls crypto provider already installed"))?;
     let args: Vec<String> = std::env::args().collect();
     let [_, listen, upstream, out_dir] = args.as_slice() else {
         bail!("usage: uniproxy-tap LISTEN UPSTREAM OUT_DIR");
