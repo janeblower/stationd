@@ -4,6 +4,7 @@
 use std::time::Duration;
 
 use futures_util::{Stream, StreamExt};
+use tokio::sync::mpsc;
 use tokio::time::Instant;
 
 use super::{Brain, rand_serial};
@@ -20,8 +21,9 @@ const LOOKAHEAD: usize = 2;
 #[derive(Debug)]
 pub struct Piece {
     pub audio: Vec<u8>,
-    /// How the sentence in this piece was synthesized and how long it took;
-    /// `None` for the piece that ends the stream.
+    /// How the sentence this piece ends was synthesized and how long it
+    /// took; `None` for pieces in the middle of a sentence and for the piece
+    /// that ends the stream.
     pub voiced: Option<Success<Duration>>,
 }
 
@@ -42,13 +44,8 @@ impl Brain {
         };
         let policy = self.config.voice_policy.as_ref();
         let preferred = voices::ordered(&self.config.tts, policy, self.moment());
-        let (speech, chosen, voiced) = self.speak_sentence(&preferred, &first).await?;
         let ogg = OggOpusStream::new(rand_serial()).map_err(encode_failed)?;
-        let (mut ogg, audio) = encode(ogg, speech).await?;
-        emit(Piece {
-            audio,
-            voiced: Some(voiced),
-        });
+        let (mut ogg, chosen) = self.speak_live(&preferred, &first, ogg, &mut emit).await?;
 
         let same_voice_first: Vec<&TtsRoute> = std::iter::once(chosen)
             .chain(preferred.into_iter().filter(|r| !std::ptr::eq(*r, chosen)))
@@ -80,6 +77,84 @@ impl Brain {
             voiced: None,
         });
         failure.map_or(Ok(()), Err)
+    }
+
+    /// Speaks `text` in the first voice that works, emitting its audio while
+    /// it is still being synthesized. A voice that breaks off after some
+    /// audio went out is not replaced: what was said stays said.
+    async fn speak_live<'a>(
+        &self,
+        routes: &[&'a TtsRoute],
+        text: &str,
+        ogg: OggOpusStream,
+        emit: &mut impl FnMut(Piece),
+    ) -> Result<(OggOpusStream, &'a TtsRoute), ChainError> {
+        let started = Instant::now();
+        let (pcm_tx, mut pcm_rx) = mpsc::unbounded_channel::<Speech>();
+        let synthesis = async move {
+            let label = |r: &&TtsRoute| format!("tts {}", r.name);
+            let result = fallback::run(routes, label, &self.cooldowns, |route| {
+                let pcm_tx = pcm_tx.clone();
+                async move {
+                    let ep = self.paid_endpoint(&route.provider, &route.model)?;
+                    let mut sent = false;
+                    let streamed =
+                        providers::speak_stream(&self.http, ep, route, text, |pcm, rate| {
+                            sent = true;
+                            let speech = Speech {
+                                pcm: pcm.to_vec(),
+                                rate,
+                            };
+                            let _ = pcm_tx.send(speech);
+                        })
+                        .await;
+                    match streamed {
+                        Ok(_) => Ok((*route, None)),
+                        Err(err) if !sent => Err(err),
+                        Err(err) => Ok((*route, Some(err))),
+                    }
+                }
+            })
+            .await;
+            drop(pcm_tx);
+            result
+        };
+        let playback = async move {
+            let mut ogg = ogg;
+            while let Some(mut speech) = pcm_rx.recv().await {
+                // One response has one rate, and only one response is sent.
+                while let Ok(more) = pcm_rx.try_recv() {
+                    speech.pcm.extend(more.pcm);
+                }
+                let (more, audio) = encode(ogg, speech).await?;
+                ogg = more;
+                if !audio.is_empty() {
+                    emit(Piece {
+                        audio,
+                        voiced: None,
+                    });
+                }
+            }
+            Ok::<_, ChainError>((ogg, emit))
+        };
+        let (synthesized, played) = tokio::join!(synthesis, playback);
+        let (ogg, emit) = played?;
+        let ok = synthesized?;
+        let (route, cut) = ok.value;
+        let mut failures = ok.failures;
+        failures.extend(cut.map(|error| Attempt {
+            route: format!("tts {} broke off", route.name),
+            error,
+        }));
+        emit(Piece {
+            audio: Vec::new(),
+            voiced: Some(Success {
+                value: started.elapsed(),
+                route: ok.route,
+                failures,
+            }),
+        });
+        Ok((ogg, route))
     }
 
     async fn speak_sentence<'a>(
@@ -166,9 +241,14 @@ mod tests {
         (pieces, result)
     }
 
-    fn routes(pieces: &[Piece]) -> Vec<Option<String>> {
+    /// The voice of each spoken sentence, in order.
+    fn routes(pieces: &[Piece]) -> Vec<String> {
         let route = |p: &Piece| p.voiced.as_ref().map(|v| v.route.clone());
-        pieces.iter().map(route).collect()
+        pieces.iter().filter_map(route).collect()
+    }
+
+    fn voiced(pieces: &[Piece]) -> Vec<&Success<Duration>> {
+        pieces.iter().filter_map(|p| p.voiced.as_ref()).collect()
     }
 
     fn assert_one_ogg_stream(pieces: &[Piece]) {
@@ -199,8 +279,7 @@ mod tests {
 
         let (pieces, result) = speak(&b, &[S1, S2]).await;
         result.unwrap();
-        let alt = Some("tts alt".to_owned());
-        assert_eq!(routes(&pieces), [alt.clone(), alt, None]);
+        assert_eq!(routes(&pieces), ["tts alt", "tts alt"]);
         assert_one_ogg_stream(&pieces);
         let bodies = bodies(&server).await;
         assert_eq!(
@@ -221,11 +300,8 @@ mod tests {
 
         let (pieces, result) = speak(&b, &[S1, S2]).await;
         result.unwrap();
-        assert_eq!(
-            routes(&pieces),
-            [Some("tts main".into()), Some("tts alt".into()), None]
-        );
-        let failed = &pieces[1].voiced.as_ref().unwrap().failures;
+        assert_eq!(routes(&pieces), ["tts main", "tts alt"]);
+        let failed = &voiced(&pieces)[1].failures;
         assert_eq!(failed[0].route, "tts main");
         assert_one_ogg_stream(&pieces);
     }
@@ -239,7 +315,7 @@ mod tests {
 
         let (pieces, result) = speak(&b, &[S1, S2]).await;
         assert_eq!(result.unwrap_err().0.len(), 2);
-        assert_eq!(routes(&pieces), [Some("tts main".into()), None]);
+        assert_eq!(routes(&pieces), ["tts main"]);
         assert_one_ogg_stream(&pieces);
     }
 
@@ -276,7 +352,7 @@ mod tests {
         let b = two_voices(&server);
         let (pieces, result) = speak(&b, &[S1, S2, S1, S2, S1]).await;
         result.unwrap();
-        assert_eq!(pieces.len(), 6);
+        assert_eq!(voiced(&pieces).len(), 5);
 
         let arrivals = arrivals.lock().unwrap().clone();
         let busy = DELAY - Duration::from_millis(50);

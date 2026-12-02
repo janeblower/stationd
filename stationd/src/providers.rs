@@ -244,6 +244,26 @@ pub async fn speak(
     route: &TtsRoute,
     text: &str,
 ) -> Result<Speech, ProviderError> {
+    let mut pcm = Vec::new();
+    let rate = speak_stream(http, ep, route, text, |piece, _| {
+        pcm.extend_from_slice(piece)
+    })
+    .await?;
+    Ok(Speech { pcm, rate })
+}
+
+/// Synthesizes `text`, handing the PCM to `on_pcm` as it arrives together
+/// with its sample rate, which it also returns.
+///
+/// `route.timeout_ms` bounds the wait for the first audio and every pause
+/// after it, not the whole speech.
+pub async fn speak_stream(
+    http: &Client,
+    ep: Endpoint<'_>,
+    route: &TtsRoute,
+    text: &str,
+    mut on_pcm: impl FnMut(&[i16], u32),
+) -> Result<u32, ProviderError> {
     let mut body = json!({
         "model": route.model,
         "input": text,
@@ -256,17 +276,37 @@ pub async fn speak(
     if let Some(instructions) = &route.instructions {
         body["instructions"] = json!(instructions);
     }
-    let req = ep.post(http, "audio/speech", route.timeout_ms);
-    let resp = send(req.json(&body)).await?;
+    let pause = Duration::from_millis(route.timeout_ms);
+    let first_audio_by = Instant::now() + pause;
+    let req = ep.post(http, "audio/speech", ANSWER_LIMIT_MS);
+    let mut resp = timeout_at(first_audio_by, send(req.json(&body))).await??;
     let rate = content_type_rate(&resp).unwrap_or(route.pcm_rate);
-    let bytes = resp.bytes().await?;
-    if bytes.len() < 2 {
+    let mut odd_byte: Option<u8> = None;
+    let mut samples = 0usize;
+    loop {
+        let until = if samples == 0 {
+            first_audio_by
+        } else {
+            Instant::now() + pause
+        };
+        let Some(chunk) = timeout_at(until, resp.chunk()).await?? else {
+            break;
+        };
+        let mut bytes: Vec<u8> = odd_byte.take().into_iter().collect();
+        bytes.extend_from_slice(&chunk);
+        if bytes.len() % 2 == 1 {
+            odd_byte = bytes.pop();
+        }
+        let pcm = pcm_from_le_bytes(&bytes);
+        if !pcm.is_empty() {
+            samples += pcm.len();
+            on_pcm(&pcm, rate);
+        }
+    }
+    if samples == 0 {
         return Err(ProviderError::BadResponse("empty audio".into()));
     }
-    Ok(Speech {
-        pcm: pcm_from_le_bytes(&bytes),
-        rate,
-    })
+    Ok(rate)
 }
 
 fn content_type_rate(resp: &Response) -> Option<u32> {

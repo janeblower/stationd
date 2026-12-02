@@ -268,7 +268,7 @@ async fn answer(
     let thinking = async move {
         let thought = brain.think(text, &said_tx).await;
         drop(said_tx);
-        thought
+        (thought, started.elapsed())
     };
     let announced = AtomicBool::new(false);
     // The answer card goes out with the first sentence: aliced needs it
@@ -283,13 +283,13 @@ async fn answer(
             });
         }
     });
-    let (thought, unspoken) = tokio::join!(
+    let ((thought, thinking_took), unspoken) = tokio::join!(
         thinking,
         speak(brain, id, sentences, request_started, report)
     );
     match thought {
         Ok(thought) => {
-            log_stage(id, "llm", started.elapsed(), &thought, &thought.value.text);
+            log_stage(id, "llm", thinking_took, &thought, &thought.value.text);
             if let Some(err) = &thought.value.cut {
                 log(format_args!("{id}: llm broke off: {err}"));
             }
@@ -316,15 +316,22 @@ async fn speak(
     report: &impl Fn(Progress),
 ) -> Option<ChainError> {
     let mut spoken = 0;
+    let mut sentence_bytes = 0;
+    let mut audio_sent = false;
     let result = brain
         .voice_stream(sentences, |piece| {
+            sentence_bytes += piece.audio.len();
             if let Some(voiced) = &piece.voiced {
                 spoken += 1;
-                log_sentence(id, spoken, voiced, piece.audio.len());
-                if spoken == 1 {
-                    let ms = request_started.elapsed().as_millis();
-                    log(format_args!("{id}: first audio after {ms} ms"));
-                }
+                log_sentence(id, spoken, voiced, std::mem::take(&mut sentence_bytes));
+            }
+            if piece.audio.is_empty() {
+                return;
+            }
+            if !audio_sent {
+                audio_sent = true;
+                let ms = request_started.elapsed().as_millis();
+                log(format_args!("{id}: first audio after {ms} ms"));
             }
             let audio = piece.audio;
             report(Progress::Audio {
@@ -334,7 +341,7 @@ async fn speak(
         })
         .await;
     match result {
-        Err(error) if spoken == 0 => {
+        Err(error) if !audio_sent => {
             log(format_args!("{id}: tts failed: {error}"));
             return Some(error);
         }

@@ -148,39 +148,106 @@ const SINC_CUTOFF: f64 = 0.9;
 
 /// Band-limited polyphase resampler: Kaiser-windowed sinc, zero-phase, zero-padded edges.
 pub fn resample(input: &[i16], from: u32, to: u32) -> Vec<i16> {
-    if from == to || from == 0 || to == 0 || input.is_empty() {
-        return input.to_vec();
+    if input.is_empty() {
+        return Vec::new();
     }
-    let g = gcd(u64::from(from), u64::from(to));
-    let (up, down) = (u64::from(to) / g, u64::from(from) / g);
-    let cutoff = SINC_CUTOFF * (f64::from(to) / f64::from(from)).min(1.0);
-    let table: Vec<Vec<f32>> = if up <= MAX_SINC_PHASES {
-        (0..up)
-            .map(|p| sinc_taps(p as f64 / up as f64, cutoff))
-            .collect()
-    } else {
-        Vec::new()
-    };
-    let padded: Vec<f32> = std::iter::repeat_n(0.0, SINC_HALF_TAPS)
-        .chain(input.iter().map(|&s| f32::from(s)))
-        .chain(std::iter::repeat_n(0.0, SINC_HALF_TAPS))
-        .collect();
-    let out_len = (input.len() as u64 * up / down) as usize;
-    (0..out_len as u64)
-        .map(|i| {
-            let (idx, phase) = ((i * down / up) as usize, i * down % up);
+    let mut resampler = Resampler::new(from, to);
+    let mut out = resampler.push(input);
+    out.extend(resampler.finish());
+    out
+}
+
+/// [`resample`] for input that arrives in pieces: the concatenated output
+/// equals one call on the concatenated input.
+pub struct Resampler {
+    up: u64,
+    down: u64,
+    cutoff: f64,
+    table: Vec<Vec<f32>>,
+    /// Input preceded by `SINC_HALF_TAPS` zeros; `window[0]` sits at that
+    /// padded position `consumed`.
+    window: Vec<f32>,
+    consumed: usize,
+    received: u64,
+    produced: u64,
+}
+
+impl Resampler {
+    pub fn new(from: u32, to: u32) -> Self {
+        let (from, to) = if from == 0 || to == 0 {
+            (1, 1)
+        } else {
+            (from, to)
+        };
+        let g = gcd(u64::from(from), u64::from(to));
+        let (up, down) = (u64::from(to) / g, u64::from(from) / g);
+        let cutoff = SINC_CUTOFF * (f64::from(to) / f64::from(from)).min(1.0);
+        let table = if up <= MAX_SINC_PHASES && up != down {
+            (0..up)
+                .map(|p| sinc_taps(p as f64 / up as f64, cutoff))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Self {
+            up,
+            down,
+            cutoff,
+            table,
+            window: vec![0.0; SINC_HALF_TAPS],
+            consumed: 0,
+            received: 0,
+            produced: 0,
+        }
+    }
+
+    /// Adds input and returns the output samples it completed.
+    pub fn push(&mut self, input: &[i16]) -> Vec<i16> {
+        if self.up == self.down {
+            return input.to_vec();
+        }
+        self.received += input.len() as u64;
+        self.window.extend(input.iter().map(|&s| f32::from(s)));
+        self.produce(u64::MAX)
+    }
+
+    /// Returns the output still held back for the filter's look-ahead.
+    pub fn finish(mut self) -> Vec<i16> {
+        if self.up == self.down {
+            return Vec::new();
+        }
+        self.window.extend(std::iter::repeat_n(0.0, SINC_HALF_TAPS));
+        let total = self.received * self.up / self.down;
+        self.produce(total)
+    }
+
+    fn produce(&mut self, limit: u64) -> Vec<i16> {
+        let mut out = Vec::new();
+        while self.produced < limit {
+            let i = self.produced;
+            let (idx, phase) = ((i * self.down / self.up) as usize, i * self.down % self.up);
+            let end = idx + 1 + 2 * SINC_HALF_TAPS;
+            if end > self.consumed + self.window.len() {
+                break;
+            }
             let computed;
-            let taps = match table.get(phase as usize) {
+            let taps = match self.table.get(phase as usize) {
                 Some(t) => t,
                 None => {
-                    computed = sinc_taps(phase as f64 / up as f64, cutoff);
+                    computed = sinc_taps(phase as f64 / self.up as f64, self.cutoff);
                     &computed
                 }
             };
-            let window = &padded[idx + 1..idx + 1 + 2 * SINC_HALF_TAPS];
-            dot(window, taps).round() as i16
-        })
-        .collect()
+            let window = &self.window[idx + 1 - self.consumed..end - self.consumed];
+            out.push(dot(window, taps).round() as i16);
+            self.produced += 1;
+        }
+        let next = (self.produced * self.down / self.up) as usize + 1;
+        let drop = next.saturating_sub(self.consumed).min(self.window.len());
+        self.window.drain(..drop);
+        self.consumed += drop;
+        out
+    }
 }
 
 /// Taps for a point `frac` input samples past the window centre, normalised to unity DC gain.
@@ -252,6 +319,7 @@ pub struct OggOpusStream {
     writer: PacketWriter<'static, Vec<u8>>,
     serial: u32,
     pre_skip: u16,
+    resampler: Option<(u32, Resampler)>,
     /// 48 kHz samples not yet encoded. At least one sample stays here after a
     /// push so that `finish` always has a packet to carry the end-of-stream flag.
     pending: Vec<i16>,
@@ -272,15 +340,37 @@ impl OggOpusStream {
             writer,
             serial,
             pre_skip,
+            resampler: None,
             pending: Vec::new(),
             total: 0,
             encoded_frames: 0,
         })
     }
 
-    /// Adds mono PCM at `rate` and returns the pages completed so far.
+    /// Adds mono PCM at `rate` and returns the pages completed so far. The
+    /// PCM may arrive in pieces of any size.
     pub fn push(&mut self, pcm: &[i16], rate: u32) -> Result<Vec<u8>, AudioError> {
-        let samples = resample(pcm, rate, OPUS_RATE);
+        let samples = match &mut self.resampler {
+            Some((current, resampler)) if *current == rate => resampler.push(pcm),
+            _ => {
+                let mut resampler = Resampler::new(rate, OPUS_RATE);
+                let mut samples = self.flush_resampler();
+                samples.extend(resampler.push(pcm));
+                self.resampler = Some((rate, resampler));
+                samples
+            }
+        };
+        self.encode(samples)
+    }
+
+    fn flush_resampler(&mut self) -> Vec<i16> {
+        self.resampler
+            .take()
+            .map(|(_, r)| r.finish())
+            .unwrap_or_default()
+    }
+
+    fn encode(&mut self, samples: Vec<i16>) -> Result<Vec<u8>, AudioError> {
         self.total += samples.len() as u64;
         self.pending.extend_from_slice(&samples);
         let ready = (self.pending.len().saturating_sub(1)) / FRAME_SAMPLES;
@@ -305,13 +395,16 @@ impl OggOpusStream {
     /// Encodes the remaining samples and returns the final pages, the last one
     /// marked end-of-stream.
     pub fn finish(mut self) -> Result<Vec<u8>, AudioError> {
+        let rest = self.flush_resampler();
+        let mut ogg = self.encode(rest)?;
         let mut frame = [0i16; FRAME_SAMPLES];
         frame[..self.pending.len()].copy_from_slice(&self.pending);
         let packet = self.encoder.encode(&frame)?;
         let granule = u64::from(self.pre_skip) + self.total;
         self.writer
             .write_packet(packet, self.serial, PacketWriteEndInfo::EndStream, granule)?;
-        Ok(self.writer.into_inner())
+        ogg.extend(self.writer.into_inner());
+        Ok(ogg)
     }
 }
 
@@ -567,6 +660,21 @@ mod tests {
             .map(|d| decoder.decode(d).unwrap().len())
             .sum();
         assert_eq!(decoded, input.div_ceil(FRAME_SAMPLES) * FRAME_SAMPLES);
+    }
+
+    #[test]
+    fn resampling_in_pieces_equals_resampling_at_once() {
+        let pcm = sine(44_100, 440.0, 0.3);
+        let whole = resample(&pcm, 44_100, OPUS_RATE);
+        for piece in [1, 7, 684, 5_000] {
+            let mut r = Resampler::new(44_100, OPUS_RATE);
+            let mut out: Vec<i16> = pcm.chunks(piece).flat_map(|c| r.push(c)).collect();
+            out.extend(r.finish());
+            assert_eq!(out, whole, "pieces of {piece}");
+        }
+        let mut same = Resampler::new(48_000, 48_000);
+        assert_eq!(same.push(&pcm), pcm);
+        assert!(same.finish().is_empty());
     }
 
     #[test]
