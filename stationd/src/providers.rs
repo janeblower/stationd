@@ -139,7 +139,13 @@ fn function_type() -> String {
 pub struct Completion {
     pub text: String,
     pub tool_calls: Vec<ToolCall>,
+    /// The token limit stopped the model mid-turn.
+    pub cut: bool,
 }
+
+/// Floor for `max_tokens` while tools are offered: parallel calls cost about
+/// 50 tokens each, and a cut leaves the last one's JSON unfinished.
+const TOOL_ROUND_MAX_TOKENS: u32 = 1_024;
 
 /// Transcribes one Ogg/Opus utterance.
 pub async fn transcribe(
@@ -203,6 +209,11 @@ pub async fn chat_with_tools(
         body.insert("tools".into(), json!(tools));
     }
     if let Some(n) = route.max_tokens {
+        let n = if tools.is_empty() {
+            n
+        } else {
+            n.max(TOOL_ROUND_MAX_TOKENS)
+        };
         body.insert("max_tokens".into(), json!(n));
     }
     if let Some(t) = route.temperature {
@@ -214,6 +225,7 @@ pub async fn chat_with_tools(
     let mut resp = timeout_at(first_text_by, send(req.json(&body))).await??;
     if !is_event_stream(&resp) {
         let reply = json_body(resp).await?;
+        let cut = is_cut(reply.pointer("/choices/0"));
         let message = reply.pointer("/choices/0/message");
         let text = message
             .and_then(|m| m.get("content"))
@@ -224,10 +236,11 @@ pub async fn chat_with_tools(
             .and_then(|c| serde_json::from_value(c.clone()).ok())
             .unwrap_or_default();
         on_text(text);
-        return finished(text.to_owned(), calls);
+        return finished(text.to_owned(), calls, cut);
     }
     let mut text = String::new();
     let mut calls = Vec::new();
+    let mut cut = false;
     let mut unread = Vec::new();
     loop {
         let until = if text.is_empty() && calls.is_empty() {
@@ -242,7 +255,11 @@ pub async fn chat_with_tools(
         while let Some(newline) = unread.iter().position(|b| *b == b'\n') {
             let line: Vec<u8> = unread.drain(..=newline).collect();
             match stream_event(&String::from_utf8_lossy(&line))? {
-                StreamEvent::Delta(delta) => {
+                StreamEvent::Choice(choice) => {
+                    cut |= is_cut(Some(&choice));
+                    let Some(delta) = choice.get("delta") else {
+                        continue;
+                    };
                     if let Some(piece) = delta
                         .get("content")
                         .and_then(Value::as_str)
@@ -257,12 +274,19 @@ pub async fn chat_with_tools(
                         }
                     }
                 }
-                StreamEvent::Done => return finished(text, calls),
+                StreamEvent::Done => return finished(text, calls, cut),
                 StreamEvent::Other => {}
             }
         }
     }
-    finished(text, calls)
+    finished(text, calls, cut)
+}
+
+fn is_cut(choice: Option<&Value>) -> bool {
+    choice
+        .and_then(|c| c.get("finish_reason"))
+        .and_then(Value::as_str)
+        == Some("length")
 }
 
 /// Most calls a single answer may ask for, so a broken index cannot make us
@@ -313,7 +337,7 @@ fn merge_tool_call(calls: &mut Vec<ToolCall>, fragment: &Value) {
 }
 
 enum StreamEvent {
-    Delta(Value),
+    Choice(Value),
     Done,
     Other,
 }
@@ -332,19 +356,35 @@ fn stream_event(line: &str) -> Result<StreamEvent, ProviderError> {
         return Err(err);
     }
     Ok(chunk
-        .pointer_mut("/choices/0/delta")
-        .map_or(StreamEvent::Other, |d| StreamEvent::Delta(d.take())))
+        .pointer_mut("/choices/0")
+        .map_or(StreamEvent::Other, |c| StreamEvent::Choice(c.take())))
 }
 
-fn finished(text: String, mut tool_calls: Vec<ToolCall>) -> Result<Completion, ProviderError> {
-    tool_calls.retain(|c| !c.function.name.is_empty());
+fn finished(
+    text: String,
+    mut tool_calls: Vec<ToolCall>,
+    cut: bool,
+) -> Result<Completion, ProviderError> {
+    // Half-written arguments come from a token cut, and some providers also
+    // leave an unfinished call behind before repeating it in full.
+    tool_calls.retain(|c| {
+        let args = c.function.arguments.trim();
+        !c.function.name.is_empty()
+            && (args.is_empty() || serde_json::from_str::<Value>(args).is_ok())
+    });
     let text = text.trim();
     if text.is_empty() && tool_calls.is_empty() {
-        return Err(ProviderError::BadResponse("empty completion".into()));
+        let why = if cut {
+            "cut off by max_tokens"
+        } else {
+            "empty completion"
+        };
+        return Err(ProviderError::BadResponse(why.into()));
     }
     Ok(Completion {
         text: text.to_owned(),
         tool_calls,
+        cut,
     })
 }
 
@@ -745,6 +785,42 @@ mod tests {
             ]
         );
         assert_eq!(done.tool_calls[1].kind, "function");
+    }
+
+    #[tokio::test]
+    async fn calls_cut_off_by_the_token_limit_are_dropped() {
+        let server = MockServer::start().await;
+        let fragments = [
+            json!({"index": 0, "id": "a", "function": {"name": "ha_call", "arguments": "{\"x\": 1}"}}),
+            json!({"index": 1, "id": "b", "function": {"name": "ha_call", "arguments": "{\"x\": "}}),
+        ];
+        let mut events: Vec<String> = fragments.into_iter().map(tool_delta).collect();
+        events.push(format!(
+            "data: {}",
+            json!({"choices": [{"delta": {}, "finish_reason": "length"}]})
+        ));
+        events.push("data: [DONE]".into());
+        let events: Vec<&str> = events.iter().map(String::as_str).collect();
+        Mock::given(method("POST"))
+            .and(body_partial_json(
+                json!({"max_tokens": TOOL_ROUND_MAX_TOKENS}),
+            ))
+            .respond_with(event_stream(&events))
+            .mount(&server)
+            .await;
+        let k = key();
+        let base = server.uri();
+        let ep = Endpoint {
+            base_url: &base,
+            key: &k,
+        };
+        let tools = [json!({"type": "function", "function": {"name": "ha_call"}})];
+        let done = chat_with_tools(&client(), ep, &llm(), &[], &tools, |_| {})
+            .await
+            .unwrap();
+        assert!(done.cut);
+        let ids: Vec<&str> = done.tool_calls.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, ["a"]);
     }
 
     #[test]

@@ -186,6 +186,9 @@ impl Brain {
                     if let Some(rest) = splitter.finish() {
                         say(sentences, &mut said, &rest);
                     }
+                    if done.cut {
+                        lock(used).push(format!("{} cut by max_tokens", label(route)));
+                    }
                     if done.tool_calls.is_empty() || round == MAX_TOOL_ROUNDS {
                         break;
                     }
