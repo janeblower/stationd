@@ -9,6 +9,8 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use crate::voices::VoicePolicy;
+
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
     #[error("read {path}: {source}")]
@@ -32,6 +34,9 @@ pub struct Config {
     pub stt: Vec<SttRoute>,
     pub llm: Vec<LlmRoute>,
     pub tts: Vec<TtsRoute>,
+    /// Picks the preferred voice; without it the `tts` order is used as is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_policy: Option<VoicePolicy>,
     pub assistant: Assistant,
 }
 
@@ -76,6 +81,8 @@ pub struct LlmRoute {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TtsRoute {
+    /// Unique name the voice policy refers to.
+    pub name: String,
     pub provider: String,
     pub model: String,
     pub voice: String,
@@ -168,7 +175,17 @@ impl Config {
             }
         }
         if let Some(r) = self.tts.iter().find(|r| r.pcm_rate == 0) {
-            return invalid(format!("tts {}: pcm_rate must be positive", r.model));
+            return invalid(format!("tts {}: pcm_rate must be positive", r.name));
+        }
+        let mut names = std::collections::BTreeSet::new();
+        if let Some(r) = self.tts.iter().find(|r| !names.insert(r.name.as_str())) {
+            return invalid(format!("tts: duplicate voice name {}", r.name));
+        }
+        if let Some(policy) = &self.voice_policy {
+            policy.validate().map_err(ConfigError::Invalid)?;
+            if let Some(v) = policy.voices().iter().find(|v| !names.contains(v.as_str())) {
+                return invalid(format!("voice_policy: unknown voice {v}"));
+            }
         }
         Ok(())
     }
@@ -221,7 +238,11 @@ mod tests {
         },
         "stt": [{"provider": "openrouter", "model": "openai/gpt-4o-mini-transcribe", "language": "ru"}],
         "llm": [{"provider": "openrouter", "model": "m", "extra": {"reasoning": {"enabled": false}}}],
-        "tts": [{"provider": "openrouter", "model": "t", "voice": "v", "pcm_rate": 44100}],
+        "tts": [
+            {"name": "a", "provider": "openrouter", "model": "t", "voice": "v", "pcm_rate": 44100},
+            {"name": "b", "provider": "openrouter", "model": "t", "voice": "w", "pcm_rate": 44100}
+        ],
+        "voice_policy": {"mode": "random", "pool": ["a", "b"]},
         "assistant": {"system_prompt": "p", "error_phrase": "e", "no_balance_phrase": "b"}
     }"#;
 
@@ -267,6 +288,34 @@ mod tests {
         let mut c = sample();
         c.tts.clear();
         assert!(c.validate().unwrap_err().to_string().contains("tts"));
+    }
+
+    #[test]
+    fn rejects_duplicate_voice_names() {
+        let mut c = sample();
+        c.tts[1].name = "a".into();
+        assert!(
+            c.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("duplicate voice name a")
+        );
+    }
+
+    #[test]
+    fn rejects_policy_with_unknown_voice() {
+        let mut c = sample();
+        c.voice_policy = Some(VoicePolicy::Fixed { voice: "zz".into() });
+        assert!(
+            c.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("unknown voice zz")
+        );
+        c.voice_policy = Some(VoicePolicy::Weekdays {
+            days: vec!["a".into()],
+        });
+        assert!(c.validate().is_err());
     }
 
     #[test]

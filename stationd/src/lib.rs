@@ -7,6 +7,7 @@ pub mod proto;
 pub mod providers;
 pub mod session;
 pub mod tap;
+pub mod voices;
 pub mod wire;
 
 #[cfg(test)]

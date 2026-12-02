@@ -298,6 +298,7 @@ mod tests {
 
     fn tts() -> TtsRoute {
         TtsRoute {
+            name: "nadine".into(),
             provider: "p".into(),
             model: "heygen".into(),
             voice: "nadine".into(),

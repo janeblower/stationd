@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
@@ -15,6 +16,9 @@ use crate::dialog::{Dialog, speakable, system_prompt};
 use crate::fallback::{self, ChainError, Cooldowns, Success};
 use crate::providers::{self, Endpoint, ProviderError};
 use crate::session::Reply;
+use crate::voices::{self, Moment};
+
+const SECONDS_PER_DAY: i64 = 86_400;
 
 /// A canned reply, synthesized once and kept on disk so it plays even when
 /// every provider is down.
@@ -60,6 +64,7 @@ pub struct Brain {
     cooldowns: Cooldowns,
     dialog: Mutex<Dialog>,
     balances: Mutex<BTreeMap<String, f64>>,
+    conversation_seed: AtomicU64,
     error_phrase: OnceCell<Reply>,
     no_balance_phrase: OnceCell<Reply>,
 }
@@ -77,6 +82,7 @@ impl Brain {
             cooldowns: Cooldowns::default(),
             dialog: Mutex::new(dialog),
             balances: Mutex::new(BTreeMap::new()),
+            conversation_seed: AtomicU64::new(random_u64()),
             error_phrase: OnceCell::new(),
             no_balance_phrase: OnceCell::new(),
         }
@@ -99,7 +105,14 @@ impl Brain {
     /// Asks the model and remembers the exchange for follow-up questions.
     pub async fn think(&self, user: &str) -> Result<Success<String>, ChainError> {
         let system = system_prompt(&self.config.assistant.system_prompt, &self.local_now());
-        let messages = self.dialog().messages(system, user, Instant::now());
+        let messages = {
+            let mut dialog = self.dialog();
+            if dialog.is_fresh(Instant::now()) {
+                self.conversation_seed
+                    .store(random_u64(), Ordering::Relaxed);
+            }
+            dialog.messages(system, user, Instant::now())
+        };
         let label = |r: &LlmRoute| format!("llm {}/{}", r.provider, r.model);
         let answer = fallback::run(&self.config.llm, label, &self.cooldowns, |route| {
             let messages = &messages;
@@ -114,24 +127,22 @@ impl Brain {
         Ok(answer)
     }
 
-    /// Synthesizes `text` into a complete Ogg/Opus stream.
+    /// Synthesizes `text` into a complete Ogg/Opus stream, in the voice the
+    /// policy prefers right now.
     pub async fn voice(&self, text: &str) -> Result<Success<Vec<u8>>, ChainError> {
-        let label = |r: &TtsRoute| format!("tts {}/{}", r.provider, r.model);
-        fallback::run(
-            &self.config.tts,
-            label,
-            &self.cooldowns,
-            |route| async move {
-                let ep = self.paid_endpoint(&route.provider, &route.model)?;
-                let speech = providers::speak(&self.http, ep, route, text).await?;
-                tokio::task::spawn_blocking(move || {
-                    encode_ogg_opus(&speech.pcm, speech.rate, rand_serial())
-                })
-                .await
-                .map_err(|e| ProviderError::BadResponse(format!("encoder task: {e}")))?
-                .map_err(|e| ProviderError::BadResponse(format!("encode: {e}")))
-            },
-        )
+        let policy = self.config.voice_policy.as_ref();
+        let routes = voices::ordered(&self.config.tts, policy, self.moment());
+        let label = |r: &&TtsRoute| format!("tts {}", r.name);
+        fallback::run(&routes, label, &self.cooldowns, |route| async move {
+            let ep = self.paid_endpoint(&route.provider, &route.model)?;
+            let speech = providers::speak(&self.http, ep, route, text).await?;
+            tokio::task::spawn_blocking(move || {
+                encode_ogg_opus(&speech.pcm, speech.rate, rand_serial())
+            })
+            .await
+            .map_err(|e| ProviderError::BadResponse(format!("encoder task: {e}")))?
+            .map_err(|e| ProviderError::BadResponse(format!("encode: {e}")))
+        })
         .await
     }
 
@@ -227,6 +238,16 @@ impl Brain {
         })
     }
 
+    fn moment(&self) -> Moment {
+        let now = self.local_now();
+        let local_secs = now.timestamp().as_second() + i64::from(now.offset().seconds());
+        Moment {
+            local_day: local_secs.div_euclid(SECONDS_PER_DAY),
+            weekday: usize::from(now.weekday().to_monday_zero_offset().unsigned_abs()),
+            conversation_seed: self.conversation_seed.load(Ordering::Relaxed),
+        }
+    }
+
     fn local_now(&self) -> jiff::ZonedDateTime {
         let now = jiff::Timestamp::now();
         now.in_tz(&self.config.timezone)
@@ -244,6 +265,10 @@ impl Brain {
 
 fn rand_serial() -> u32 {
     uuid::Uuid::new_v4().as_u128() as u32
+}
+
+fn random_u64() -> u64 {
+    uuid::Uuid::new_v4().as_u128() as u64
 }
 
 #[cfg(test)]
@@ -293,6 +318,7 @@ mod tests {
                 })
                 .into(),
             tts: vec![TtsRoute {
+                name: "main".into(),
                 provider: "paid".into(),
                 model: "tts:free".into(),
                 voice: "v".into(),
@@ -301,6 +327,7 @@ mod tests {
                 speed: None,
                 instructions: None,
             }],
+            voice_policy: None,
             assistant: Assistant {
                 system_prompt: "Будь краток.".into(),
                 error_phrase: "Не получилось.".into(),
@@ -420,6 +447,30 @@ mod tests {
         assert_eq!(err.0[0].error, ProviderError::NoCredits);
         assert_eq!(Phrase::for_failure(&err), Phrase::NoBalance);
         assert!(b.voice("free model still works").await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn voice_policy_picks_the_preferred_voice() {
+        let server = MockServer::start().await;
+        Mock::given(path("/paid/audio/speech"))
+            .and(body_string_contains("\"voice\":\"second\""))
+            .respond_with(speech())
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut cfg = config(&server);
+        let first = cfg.tts[0].clone();
+        cfg.tts.push(TtsRoute {
+            name: "alt".into(),
+            voice: "second".into(),
+            ..first
+        });
+        cfg.voice_policy = Some(voices::VoicePolicy::Fixed {
+            voice: "alt".into(),
+        });
+        let voiced = brain_with(cfg).voice("x").await.unwrap();
+        assert_eq!(voiced.route, "tts alt");
+        assert!(voiced.failures.is_empty());
     }
 
     #[test]

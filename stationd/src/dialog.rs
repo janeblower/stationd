@@ -46,6 +46,12 @@ impl Dialog {
             .collect()
     }
 
+    /// True when no earlier turn is still remembered: a new conversation.
+    pub fn is_fresh(&mut self, now: Instant) -> bool {
+        self.forget_expired(now);
+        self.turns.is_empty()
+    }
+
     pub fn remember(&mut self, user: &str, assistant: &str, now: Instant) {
         if self.max_turns == 0 {
             return;
@@ -142,7 +148,9 @@ mod tests {
         d.remember("c", "3", Instant::now());
         let msgs = d.messages("s".into(), "d", Instant::now());
         assert_eq!(msgs.len(), 6, "only the last two turns are kept");
+        assert!(!d.is_fresh(Instant::now()));
         tokio::time::advance(Duration::from_secs(61)).await;
+        assert!(d.is_fresh(Instant::now()));
         assert_eq!(d.messages("s".into(), "e", Instant::now()).len(), 2);
     }
 
