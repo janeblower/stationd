@@ -374,6 +374,7 @@ mod tests {
                 instructions: None,
             }],
             voice_policy: None,
+            local_asr: None,
             assistant: Assistant {
                 system_prompt: "Будь краток.".into(),
                 error_phrase: "Не получилось.".into(),

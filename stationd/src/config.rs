@@ -37,7 +37,24 @@ pub struct Config {
     /// Picks the preferred voice; without it the `tts` order is used as is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub voice_policy: Option<VoicePolicy>,
+    /// Use the speaker's offline recognizer before cloud speech recognition.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_asr: Option<LocalAsr>,
     pub assistant: Assistant,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalAsr {
+    /// maind's log, where the offline recognizer's phrases appear.
+    #[serde(default = "default_maind_log")]
+    pub log: String,
+    /// Phrases with a lower `acoustic_score` go to cloud recognition instead.
+    #[serde(default = "default_min_score")]
+    pub min_score: f64,
+    /// How long to wait for the phrase once aliced asks for the answer.
+    #[serde(default = "default_local_wait")]
+    pub wait_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -123,6 +140,18 @@ fn default_llm_timeout() -> u64 {
 
 fn default_tts_timeout() -> u64 {
     4_000
+}
+
+fn default_maind_log() -> String {
+    "/data/quasar/daemons_logs/maind.log".into()
+}
+
+fn default_min_score() -> f64 {
+    -0.5
+}
+
+fn default_local_wait() -> u64 {
+    150
 }
 
 fn default_phrases_dir() -> String {
@@ -243,6 +272,7 @@ mod tests {
             {"name": "b", "provider": "openrouter", "model": "t", "voice": "w", "pcm_rate": 44100}
         ],
         "voice_policy": {"mode": "random", "pool": ["a", "b"]},
+        "local_asr": {},
         "assistant": {"system_prompt": "p", "error_phrase": "e", "no_balance_phrase": "b"}
     }"#;
 
@@ -260,6 +290,9 @@ mod tests {
         assert_eq!(c.assistant.history_turns, 6);
         assert_eq!(c.assistant.phrases_dir, "phrases");
         assert!(!c.providers["openrouter"].balance_check);
+        let local = c.local_asr.as_ref().unwrap();
+        assert_eq!(local.log, "/data/quasar/daemons_logs/maind.log");
+        assert_eq!((local.min_score, local.wait_ms), (-0.5, 150));
     }
 
     #[test]

@@ -3,6 +3,7 @@ pub mod brain;
 pub mod config;
 pub mod dialog;
 pub mod fallback;
+pub mod local_asr;
 pub mod proto;
 pub mod providers;
 pub mod sentences;

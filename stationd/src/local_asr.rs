@@ -1,0 +1,245 @@
+//! Text recognized by the speaker's own offline recognizer.
+//!
+//! aliced never sends that text to the server, but maind logs it, a few
+//! dozen milliseconds before aliced asks for the answer:
+//!
+//! ```text
+//! [local_recognizer.cpp:197] LocalRecognizedPhrase: [что за окном]
+//! [local_recognizer.cpp:198] Stats: {..."acoustic_score":-0.0682002,...
+//! [local_request.cpp:222] operator() Vins.VoiceInput, messageId=0ec227ae-..., requestId=...
+//! ```
+//!
+//! so following the log gives the text for free and about a second sooner
+//! than cloud speech recognition.
+
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use tokio::sync::Notify;
+
+const PHRASE: &str = "LocalRecognizedPhrase: [";
+const SCORE: &str = "\"acoustic_score\":";
+const REQUEST: &str = "Vins.VoiceInput, messageId=";
+/// Phrases nobody asked for are dropped after this.
+const KEEP: Duration = Duration::from_secs(60);
+const POLL: Duration = Duration::from_millis(30);
+
+/// One phrase the offline recognizer heard.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Heard {
+    pub text: String,
+    /// Closer to zero is more confident.
+    pub score: Option<f64>,
+}
+
+/// Pairs maind log lines into `(messageId, Heard)`.
+#[derive(Debug, Default)]
+pub struct LogParser {
+    pending: Option<Heard>,
+}
+
+impl LogParser {
+    pub fn line(&mut self, line: &str) -> Option<(String, Heard)> {
+        if let Some(rest) = after(line, PHRASE) {
+            let text = rest.rsplit_once(']').map_or(rest, |(text, _)| text);
+            self.pending = Some(Heard {
+                text: text.trim().to_owned(),
+                score: None,
+            });
+        } else if let Some(rest) = after(line, SCORE) {
+            let number: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_digit() || matches!(c, '-' | '+' | '.' | 'e' | 'E'))
+                .collect();
+            if let Some(heard) = &mut self.pending {
+                heard.score = heard.score.or(number.parse().ok());
+            }
+        } else if let Some(rest) = after(line, REQUEST) {
+            let id = rest.split([',', ' ']).next().unwrap_or_default();
+            let heard = self.pending.take()?;
+            return (!id.is_empty()).then(|| (id.to_owned(), heard));
+        }
+        None
+    }
+}
+
+fn after<'a>(line: &'a str, marker: &str) -> Option<&'a str> {
+    line.find(marker).map(|at| &line[at + marker.len()..])
+}
+
+/// Phrases by request id, filled from the log as it grows.
+#[derive(Debug, Default)]
+pub struct LocalAsr {
+    heard: Mutex<HashMap<String, (Heard, Instant)>>,
+    arrived: Notify,
+}
+
+impl LocalAsr {
+    /// Starts following `log` on a background thread.
+    pub fn follow(log: impl Into<PathBuf>) -> Arc<Self> {
+        let asr = Arc::new(Self::default());
+        let shared = asr.clone();
+        let log = log.into();
+        std::thread::spawn(move || follow(&log, &shared));
+        asr
+    }
+
+    pub fn insert(&self, message_id: String, heard: Heard) {
+        let now = Instant::now();
+        let mut map = self.heard.lock().unwrap_or_else(PoisonError::into_inner);
+        map.retain(|_, (_, at)| now.duration_since(*at) < KEEP);
+        map.insert(message_id, (heard, now));
+        drop(map);
+        self.arrived.notify_waiters();
+    }
+
+    /// The phrase heard for `message_id`, waiting up to `patience` for it.
+    pub async fn take(&self, message_id: &str, patience: Duration) -> Option<Heard> {
+        let deadline = tokio::time::Instant::now() + patience;
+        loop {
+            let arrived = self.arrived.notified();
+            if let Some((heard, _)) = self
+                .heard
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(message_id)
+            {
+                return Some(heard);
+            }
+            tokio::time::timeout_at(deadline, arrived).await.ok()?;
+        }
+    }
+}
+
+/// Reads lines appended to `log`, following it across maind's rotation,
+/// which renames the full file to `.1` and starts a new one.
+fn follow(log: &Path, asr: &LocalAsr) {
+    let mut parser = LogParser::default();
+    let mut partial = Vec::new();
+    let mut opened: Option<(File, u64)> = None;
+    loop {
+        let Some((file, read)) = &mut opened else {
+            opened = File::open(log).ok().and_then(|mut f| {
+                // Only phrases from now on matter.
+                let end = f.seek(SeekFrom::End(0)).ok()?;
+                Some((f, end))
+            });
+            std::thread::sleep(POLL);
+            continue;
+        };
+        let mut chunk = Vec::new();
+        if let Ok(n) = file.read_to_end(&mut chunk) {
+            *read += n as u64;
+        }
+        partial.extend_from_slice(&chunk);
+        while let Some(newline) = partial.iter().position(|b| *b == b'\n') {
+            let line: Vec<u8> = partial.drain(..=newline).collect();
+            if let Some((id, heard)) = parser.line(&String::from_utf8_lossy(&line)) {
+                asr.insert(id, heard);
+            }
+        }
+        let rotated = std::fs::metadata(log).map_or(true, |m| m.len() < *read);
+        if rotated {
+            opened = File::open(log).ok().map(|f| (f, 0));
+            partial.clear();
+        }
+        std::thread::sleep(POLL);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+
+    use super::*;
+
+    const PHRASE_LINE: &str = "[998:1033] [2026-12-02 13:44:22.598] [info] \
+        [local_recognizer.cpp:197] LocalRecognizedPhrase: [что за окном]";
+    const STATS_LINE: &str = "[998:1033] [2026-12-02 13:44:22.599] [info] \
+        [local_recognizer.cpp:198] Stats: {\"id\":\"\",\"variants\":[{\"string\":\"что за окном\",\
+        \"lm_score\":0,\"acoustic_score\":-0.0682002,\"sil_count\":3}]}";
+    const REQUEST_LINE: &str = "[998:1087] [2026-12-02 13:44:22.599] [info] \
+        [local_request.cpp:222] operator() Vins.VoiceInput, \
+        messageId=0ec227ae-873b-4e93-bf12-7faaddc27bd4, requestId=35581c18";
+
+    fn heard(text: &str, score: Option<f64>) -> Heard {
+        Heard {
+            text: text.into(),
+            score,
+        }
+    }
+
+    #[test]
+    fn pairs_the_phrase_with_its_request() {
+        let mut p = LogParser::default();
+        assert_eq!(p.line(PHRASE_LINE), None);
+        assert_eq!(p.line(STATS_LINE), None);
+        assert_eq!(p.line("[info] unrelated"), None);
+        assert_eq!(
+            p.line(REQUEST_LINE),
+            Some((
+                "0ec227ae-873b-4e93-bf12-7faaddc27bd4".into(),
+                heard("что за окном", Some(-0.0682002))
+            ))
+        );
+        assert_eq!(p.line(REQUEST_LINE), None, "one phrase, one request");
+    }
+
+    #[test]
+    fn empty_phrase_and_missing_stats_are_kept_as_is() {
+        let mut p = LogParser::default();
+        p.line("[local_recognizer.cpp:197] LocalRecognizedPhrase: []");
+        let (_, h) = p.line(REQUEST_LINE).unwrap();
+        assert_eq!(h, heard("", None));
+    }
+
+    #[tokio::test]
+    async fn take_waits_for_a_phrase_that_is_late() {
+        let asr = Arc::new(LocalAsr::default());
+        let later = asr.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            later.insert("id".into(), heard("привет", None));
+        });
+        let got = asr.take("id", Duration::from_secs(2)).await;
+        assert_eq!(got, Some(heard("привет", None)));
+        assert_eq!(asr.take("id", Duration::from_millis(10)).await, None);
+    }
+
+    #[test]
+    fn follows_the_log_across_rotation() {
+        let dir = std::env::temp_dir().join(format!("stationd-asr-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("maind.log");
+        std::fs::write(&log, format!("{PHRASE_LINE}\n{REQUEST_LINE}\n")).unwrap();
+        let asr = LocalAsr::follow(&log);
+        std::thread::sleep(POLL * 4);
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let id = "0ec227ae-873b-4e93-bf12-7faaddc27bd4";
+        let wait = Duration::from_secs(2);
+        assert_eq!(
+            rt.block_on(asr.take(id, POLL * 3)),
+            None,
+            "what was logged before start is ignored"
+        );
+
+        let mut f = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+        writeln!(f, "{PHRASE_LINE}\n{REQUEST_LINE}").unwrap();
+        assert!(rt.block_on(asr.take(id, wait)).is_some());
+
+        std::fs::rename(&log, dir.join("maind.log.1")).unwrap();
+        let next = REQUEST_LINE.replace("0ec227ae", "11111111");
+        std::fs::write(&log, format!("{PHRASE_LINE}\n{next}\n")).unwrap();
+        let rotated = rt.block_on(asr.take("11111111-873b-4e93-bf12-7faaddc27bd4", wait));
+        assert_eq!(rotated.map(|h| h.text), Some("что за окном".into()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

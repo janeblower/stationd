@@ -12,8 +12,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, bail};
 use futures_util::{Sink, SinkExt, StreamExt};
 use stationd::brain::{Brain, Phrase};
-use stationd::config::Config;
+use stationd::config::{self, Config};
 use stationd::fallback::{Attempt, ChainError, Success};
+use stationd::local_asr::LocalAsr;
 use stationd::providers::http_client;
 use stationd::session::{Effect, Outbound, Reply, Session, UuidIds, VoiceRequest};
 use stationd::wire::{audio_frame, decode_client, encode_server};
@@ -38,6 +39,10 @@ async fn main() -> anyhow::Result<()> {
     let config = Config::load(Path::new(config_path))?;
     let keys = config.load_keys()?;
     let listen = config.listen.clone();
+    let local = config.local_asr.clone().map(|settings| Local {
+        asr: LocalAsr::follow(&settings.log),
+        settings: Arc::new(settings),
+    });
     let brain = Arc::new(Brain::new(config, keys, http_client()?));
     let listener = TcpListener::bind(&listen)
         .await
@@ -48,8 +53,9 @@ async fn main() -> anyhow::Result<()> {
     loop {
         let (stream, peer) = listener.accept().await.context("accept")?;
         let brain = brain.clone();
+        let local = local.clone();
         tokio::spawn(async move {
-            match serve(stream, brain).await {
+            match serve(stream, brain, local).await {
                 Ok(()) => log(format_args!("{peer}: closed")),
                 Err(err) => log(format_args!("{peer}: {err:#}")),
             }
@@ -95,7 +101,14 @@ struct Unanswered {
     speaking: bool,
 }
 
-async fn serve(stream: TcpStream, brain: Arc<Brain>) -> anyhow::Result<()> {
+/// The speaker's offline recognizer, tried before cloud recognition.
+#[derive(Clone)]
+struct Local {
+    asr: Arc<LocalAsr>,
+    settings: Arc<config::LocalAsr>,
+}
+
+async fn serve(stream: TcpStream, brain: Arc<Brain>, local: Option<Local>) -> anyhow::Result<()> {
     let ws = tokio_tungstenite::accept_async(stream)
         .await
         .context("handshake")?;
@@ -118,7 +131,7 @@ async fn serve(stream: TcpStream, brain: Arc<Brain>) -> anyhow::Result<()> {
                         Effect::Send(out) => send(&mut tx, out).await?,
                         Effect::Answer(req) => {
                             let id = req.message_id.clone();
-                            let job = handle(brain.clone(), req, progress_tx.clone());
+                            let job = handle(brain.clone(), local.clone(), req, progress_tx.clone());
                             tasks.insert(id, tokio::spawn(job));
                         }
                         Effect::Cancel { message_id } => {
@@ -166,13 +179,18 @@ fn frame_effects(session: &mut Session<UuidIds>, data: &[u8]) -> Vec<Effect> {
 }
 
 /// Runs the cascade for one request. A failed request gets a recorded phrase.
-async fn handle(brain: Arc<Brain>, req: VoiceRequest, progress: mpsc::UnboundedSender<Progress>) {
+async fn handle(
+    brain: Arc<Brain>,
+    local: Option<Local>,
+    req: VoiceRequest,
+    progress: mpsc::UnboundedSender<Progress>,
+) {
     let id = req.message_id;
     let report = |p| {
         let _ = progress.send(p);
     };
     let started = Instant::now();
-    let heard = brain.transcribe(&req.audio).await;
+    let heard = hear(&brain, local.as_ref(), &id, &req.audio).await;
     let text = match &heard {
         Ok(ok) => {
             log_stage(&id, "stt", started.elapsed(), ok, &ok.value);
@@ -206,6 +224,35 @@ async fn handle(brain: Arc<Brain>, req: VoiceRequest, progress: mpsc::UnboundedS
         started.elapsed().as_millis()
     ));
     report(Progress::Done { id });
+}
+
+/// The offline recognizer's phrase when it is there and confident enough,
+/// otherwise cloud recognition of `audio`.
+async fn hear(
+    brain: &Brain,
+    local: Option<&Local>,
+    id: &str,
+    audio: &[u8],
+) -> Result<Success<String>, ChainError> {
+    if let Some(Local { asr, settings }) = local {
+        let wait = Duration::from_millis(settings.wait_ms);
+        match asr.take(id, wait).await {
+            Some(h) if !h.text.is_empty() && h.score.is_none_or(|s| s >= settings.min_score) => {
+                let score = h.score.map_or("?".into(), |s| format!("{s:.3}"));
+                return Ok(Success {
+                    value: h.text,
+                    route: format!("local asr, score {score}"),
+                    failures: Vec::new(),
+                });
+            }
+            Some(h) => log(format_args!(
+                "{id}: local phrase [{}] score {:?} not used",
+                h.text, h.score
+            )),
+            None => log(format_args!("{id}: no local phrase")),
+        }
+    }
+    brain.transcribe(audio).await
 }
 
 /// Speaks the answer sentence by sentence while the model is still writing it.
