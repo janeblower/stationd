@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
+use futures_util::future::join_all;
 use reqwest::Client;
 use tokio::sync::{OnceCell, mpsc};
 use tokio::time::Instant;
@@ -14,9 +15,10 @@ use crate::audio::encode_ogg_opus;
 use crate::config::{Config, LlmRoute, Secret, SttRoute, TtsRoute};
 use crate::dialog::{Dialog, speakable, system_prompt};
 use crate::fallback::{self, ChainError, Cooldowns, Success};
-use crate::providers::{self, Endpoint, ProviderError};
+use crate::providers::{self, ChatMessage, Completion, Endpoint, ProviderError, ToolCall};
 use crate::sentences::Splitter;
 use crate::session::Reply;
+use crate::skills::Skills;
 use crate::voices::{self, Moment};
 
 mod stream;
@@ -24,6 +26,9 @@ mod stream;
 pub use stream::Piece;
 
 const SECONDS_PER_DAY: i64 = 86_400;
+/// Tool rounds per answer: find a device, then switch it, then speak.
+const MAX_TOOL_ROUNDS: usize = 3;
+const TOOL_LOG_CHARS: usize = 160;
 
 /// A canned reply, synthesized once and kept on disk so it plays even when
 /// every provider is down.
@@ -68,12 +73,15 @@ pub struct Thought {
     pub text: String,
     /// Why the model stopped before finishing, if it did.
     pub cut: Option<ProviderError>,
+    /// The tools called on the way, for the log.
+    pub tools: Vec<String>,
 }
 
 pub struct Brain {
     config: Config,
     keys: BTreeMap<String, Secret>,
     http: Client,
+    skills: Skills,
     cooldowns: Cooldowns,
     dialog: Mutex<Dialog>,
     balances: Mutex<BTreeMap<String, f64>>,
@@ -89,6 +97,7 @@ impl Brain {
             Duration::from_secs(config.assistant.history_ttl_s),
         );
         Self {
+            skills: Skills::new(config.skills.as_ref(), &http),
             config,
             keys,
             http,
@@ -135,42 +144,88 @@ impl Brain {
             }
             dialog.messages(system, user, Instant::now())
         };
+        let tools = self.skills.definitions();
+        // Shared by every model in the chain, so a fallback model sees the
+        // tools already run instead of switching a light twice.
+        let transcript = Mutex::new(messages);
+        let used = Mutex::new(Vec::new());
         let label = |r: &LlmRoute| format!("llm {}/{}", r.provider, r.model);
         let answer = fallback::run(&self.config.llm, label, &self.cooldowns, |route| {
-            let messages = &messages;
+            let (tools, transcript, used) = (&tools, &transcript, &used);
             async move {
                 let ep = self.paid_endpoint(&route.provider, &route.model)?;
-                let mut splitter = Splitter::default();
                 let mut said = Vec::new();
-                let mut say = |sentence: String| {
-                    let sentence = speakable(&sentence);
-                    if !sentence.is_empty() {
-                        let _ = sentences.send(sentence.clone());
-                        said.push(sentence);
+                for round in 0..=MAX_TOOL_ROUNDS {
+                    let messages = lock(transcript).clone();
+                    let mut splitter = Splitter::default();
+                    let streamed =
+                        providers::chat_with_tools(&self.http, ep, route, &messages, tools, |p| {
+                            for sentence in splitter.push(p) {
+                                say(sentences, &mut said, &sentence);
+                            }
+                        })
+                        .await;
+                    let done = match streamed {
+                        Ok(done) => done,
+                        Err(err) if said.is_empty() => return Err(err),
+                        Err(err) => return Ok(thought(said, Some(err), used)),
+                    };
+                    // Said now, so it plays while the tools run.
+                    if let Some(rest) = splitter.finish() {
+                        say(sentences, &mut said, &rest);
                     }
-                };
-                let streamed = providers::chat(&self.http, ep, route, messages, |piece| {
-                    splitter.push(piece).into_iter().for_each(&mut say);
-                })
-                .await;
-                let cut = match streamed {
-                    Ok(_) => {
-                        splitter.finish().into_iter().for_each(&mut say);
-                        None
+                    if done.tool_calls.is_empty() || round == MAX_TOOL_ROUNDS {
+                        break;
                     }
-                    Err(err) if said.is_empty() => return Err(err),
-                    Err(err) => Some(err),
-                };
-                Ok(Thought {
-                    text: said.join(" "),
-                    cut,
-                })
+                    self.use_tools(done, transcript, used).await;
+                }
+                if said.is_empty() {
+                    return Err(ProviderError::BadResponse("no answer after tools".into()));
+                }
+                Ok(thought(said, None, used))
             }
         })
         .await?;
         self.dialog()
             .remember(user, &answer.value.text, Instant::now());
         Ok(answer)
+    }
+
+    /// Runs the tools the model asked for, all at once, and adds the calls
+    /// and their results to the conversation.
+    async fn use_tools(
+        &self,
+        done: Completion,
+        transcript: &Mutex<Vec<ChatMessage>>,
+        used: &Mutex<Vec<String>>,
+    ) {
+        let calls: Vec<ToolCall> = done
+            .tool_calls
+            .into_iter()
+            .enumerate()
+            .map(|(i, call)| match call.id.is_empty() {
+                true => ToolCall {
+                    id: format!("call_{i}"),
+                    ..call
+                },
+                false => call,
+            })
+            .collect();
+        let started = Instant::now();
+        let results = join_all(calls.iter().map(|c| self.skills.run(c))).await;
+        let ms = started.elapsed().as_millis();
+        lock(used).extend(calls.iter().zip(&results).map(|(c, r)| {
+            let r: String = r.chars().take(TOOL_LOG_CHARS).collect();
+            format!("{}{} {ms} ms: {r}", c.function.name, c.function.arguments)
+        }));
+        let mut transcript = lock(transcript);
+        let replies: Vec<ChatMessage> = calls
+            .iter()
+            .zip(results)
+            .map(|(c, r)| ChatMessage::tool_result(c.id.clone(), r))
+            .collect();
+        transcript.push(ChatMessage::calling(done.text, calls));
+        transcript.extend(replies);
     }
 
     /// Synthesizes `text` into a complete Ogg/Opus stream, in the voice the
@@ -309,6 +364,26 @@ impl Brain {
     }
 }
 
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn say(to: &mpsc::UnboundedSender<String>, said: &mut Vec<String>, sentence: &str) {
+    let sentence = speakable(sentence);
+    if !sentence.is_empty() {
+        let _ = to.send(sentence.clone());
+        said.push(sentence);
+    }
+}
+
+fn thought(said: Vec<String>, cut: Option<ProviderError>, used: &Mutex<Vec<String>>) -> Thought {
+    Thought {
+        text: said.join(" "),
+        cut,
+        tools: lock(used).clone(),
+    }
+}
+
 fn rand_serial() -> u32 {
     uuid::Uuid::new_v4().as_u128() as u32
 }
@@ -375,6 +450,7 @@ mod tests {
             }],
             voice_policy: None,
             local_asr: None,
+            skills: None,
             assistant: Assistant {
                 system_prompt: "Будь краток.".into(),
                 error_phrase: "Не получилось.".into(),
@@ -464,6 +540,145 @@ mod tests {
         ));
         let history = b.dialog().messages("s".into(), "x", Instant::now());
         assert_eq!(history[2].content, answer.value.text);
+    }
+
+    fn tool_call(name: &str, arguments: &str) -> serde_json::Value {
+        json!({"choices": [{"delta": {"tool_calls": [
+            {"index": 0, "id": "call_1", "type": "function",
+             "function": {"name": name, "arguments": arguments}}
+        ]}}]})
+    }
+
+    /// A brain whose Home Assistant lives on `server` under `/ha`.
+    fn brain_with_home(server: &MockServer, timeout_ms: u64) -> Brain {
+        let token = std::env::temp_dir().join(format!("stationd-ha-{}", uuid::Uuid::new_v4()));
+        std::fs::write(&token, "t0k").unwrap();
+        let mut cfg = config(server);
+        cfg.skills = Some(crate::config::Skills {
+            timeout_ms,
+            weather: None,
+            home_assistant: Some(crate::config::HomeAssistantSkill {
+                base_url: format!("{}/ha", server.uri()),
+                token_file: token.display().to_string(),
+                domains: vec!["light".into()],
+                cache_s: 30,
+            }),
+        });
+        brain_with(cfg)
+    }
+
+    const TURN_ON: &str = r#"{"domain":"light","service":"turn_on","entity_id":"light.kitchen"}"#;
+
+    /// The model asks for a tool first and answers once it has the result.
+    async fn mount_two_rounds(server: &MockServer, provider: &str, answer: &str) {
+        Mock::given(path(format!("/{provider}/chat/completions")))
+            .and(body_string_contains("\"role\":\"tool\""))
+            .respond_with(event_stream(&[delta(answer)]))
+            .with_priority(1)
+            .mount(server)
+            .await;
+        Mock::given(path(format!("/{provider}/chat/completions")))
+            .respond_with(event_stream(&[tool_call("ha_call", TURN_ON)]))
+            .with_priority(2)
+            .mount(server)
+            .await;
+    }
+
+    async fn llm_bodies(server: &MockServer) -> Vec<String> {
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.url.path().ends_with("chat/completions"))
+            .map(|r| String::from_utf8_lossy(&r.body).into_owned())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn tool_result_goes_back_to_the_model() {
+        let server = MockServer::start().await;
+        mount_two_rounds(&server, "free", "Включила свет на кухне.").await;
+        Mock::given(path("/ha/api/services/light/turn_on"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {"entity_id": "light.kitchen", "state": "on"}
+            ])))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let b = brain_with_home(&server, 2_000);
+
+        let (said, answer) = think(&b, "Включи свет на кухне").await;
+        let answer = answer.unwrap();
+        assert_eq!(said, ["Включила свет на кухне."]);
+        assert_eq!(answer.value.tools.len(), 1);
+        assert!(answer.value.tools[0].starts_with("ha_call"));
+        let bodies = llm_bodies(&server).await;
+        assert_eq!(bodies.len(), 2);
+        assert!(bodies[0].contains("\"tools\""));
+        assert!(bodies[1].contains(r#"\"state\":\"on\""#), "{}", bodies[1]);
+        let history = b.dialog().messages("s".into(), "x", Instant::now());
+        assert_eq!(history.len(), 4, "tool turns are not remembered");
+    }
+
+    #[tokio::test]
+    async fn slow_tool_times_out_and_the_model_still_answers() {
+        let server = MockServer::start().await;
+        mount_two_rounds(&server, "free", "Не смогла достучаться до дома.").await;
+        Mock::given(path("/ha/api/services/light/turn_on"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(2)))
+            .mount(&server)
+            .await;
+        let b = brain_with_home(&server, 100);
+
+        let (said, answer) = think(&b, "Включи свет").await;
+        assert!(answer.is_ok());
+        assert_eq!(said, ["Не смогла достучаться до дома."]);
+        assert!(llm_bodies(&server).await[1].contains("timed out"));
+    }
+
+    #[tokio::test]
+    async fn fallback_model_reuses_tool_results() {
+        let server = MockServer::start().await;
+        Mock::given(path("/free/chat/completions"))
+            .and(body_string_contains("\"role\":\"tool\""))
+            .respond_with(ResponseTemplate::new(500))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        Mock::given(path("/free/chat/completions"))
+            .respond_with(event_stream(&[tool_call("ha_call", TURN_ON)]))
+            .with_priority(2)
+            .mount(&server)
+            .await;
+        Mock::given(path("/paid/chat/completions"))
+            .and(body_string_contains("\"role\":\"tool\""))
+            .respond_with(completion("Готово."))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(path("/ha/api/services/light/turn_on"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let b = brain_with_home(&server, 2_000);
+
+        let (said, answer) = think(&b, "Включи свет").await;
+        assert_eq!(said, ["Готово."]);
+        assert_eq!(answer.unwrap().route, "llm paid/llm");
+    }
+
+    #[tokio::test]
+    async fn without_skills_no_tools_are_offered() {
+        let server = MockServer::start().await;
+        Mock::given(path("/free/chat/completions"))
+            .respond_with(completion("Ответ."))
+            .mount(&server)
+            .await;
+        let b = brain(&server);
+        think(&b, "Вопрос").await.1.unwrap();
+        assert!(!llm_bodies(&server).await[0].contains("\"tools\""));
     }
 
     pub(super) fn speech() -> ResponseTemplate {

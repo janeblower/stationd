@@ -289,6 +289,9 @@ async fn answer(
     );
     match thought {
         Ok(thought) => {
+            for tool in &thought.value.tools {
+                log(format_args!("{id}: tool {tool}"));
+            }
             log_stage(id, "llm", thinking_took, &thought, &thought.value.text);
             if let Some(err) = &thought.value.cut {
                 log(format_args!("{id}: llm broke off: {err}"));
