@@ -3,7 +3,7 @@
 //! Local Uniproxy replacement: answers aliced's voice requests with the
 //! STT → LLM → TTS cascade described in the config.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -15,7 +15,7 @@ use stationd::brain::{Brain, Phrase};
 use stationd::config::{self, Config};
 use stationd::fallback::{Attempt, ChainError, Success};
 use stationd::journal::log;
-use stationd::local_asr::LocalAsr;
+use stationd::local_asr::{self, LocalAsr};
 use stationd::proto::Directive;
 use stationd::providers::http_client;
 use stationd::schedule::Schedule;
@@ -49,9 +49,19 @@ async fn main() -> anyhow::Result<()> {
     let keys = config.load_keys()?;
     let listen = config.listen.clone();
     let ui_settings = config.ui.clone();
-    let local = config.local_asr.clone().map(|settings| Local {
-        asr: LocalAsr::follow(&settings.log),
-        settings: Arc::new(settings),
+    let local = config.local_asr.clone().map(|settings| {
+        let words = std::fs::read_to_string(&settings.command_words).unwrap_or_else(|err| {
+            log(format_args!(
+                "command words {}: {err}",
+                settings.command_words
+            ));
+            String::new()
+        });
+        Local {
+            asr: LocalAsr::follow(&settings.log),
+            commands: Arc::new(local_asr::command_words(&words)),
+            settings: Arc::new(settings),
+        }
     });
     let schedule_path = Path::new(config_path).with_file_name(SCHEDULE_FILE);
     let tz = jiff::tz::TimeZone::get(&config.timezone).context("timezone")?;
@@ -211,6 +221,7 @@ struct Unanswered {
 struct Local {
     asr: Arc<LocalAsr>,
     settings: Arc<config::LocalAsr>,
+    commands: Arc<HashSet<String>>,
 }
 
 async fn serve(
@@ -377,10 +388,15 @@ async fn hear(
     id: &str,
     audio: &[u8],
 ) -> Result<Success<String>, ChainError> {
-    if let Some(Local { asr, settings }) = local {
+    if let Some(Local {
+        asr,
+        settings,
+        commands,
+    }) = local
+    {
         let wait = Duration::from_millis(settings.wait_ms);
         match asr.take(id, wait).await {
-            Some(h) if !h.text.is_empty() && h.score.is_none_or(|s| s >= settings.min_score) => {
+            Some(h) if local_asr::accepts(&h, settings, commands) => {
                 let score = h.score.map_or("?".into(), |s| format!("{s:.3}"));
                 return Ok(Success {
                     value: h.text,

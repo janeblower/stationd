@@ -127,6 +127,13 @@ pub struct LocalAsr {
     /// Phrases with a lower `acoustic_score` go to cloud recognition instead.
     #[serde(default = "default_min_score")]
     pub min_score: f64,
+    /// The offline recognizer's command vocabulary, one `word id` per line.
+    #[serde(default = "default_command_words")]
+    pub command_words: String,
+    /// Phrases made only of command words are trusted down to this score:
+    /// they are short, and short phrases score low even when right.
+    #[serde(default = "default_command_min_score")]
+    pub command_min_score: f64,
     /// How long to wait for the phrase once aliced asks for the answer.
     #[serde(default = "default_local_wait")]
     pub wait_ms: u64,
@@ -222,7 +229,15 @@ fn default_maind_log() -> String {
 }
 
 fn default_min_score() -> f64 {
-    -0.5
+    -0.8
+}
+
+fn default_command_words() -> String {
+    "/system/vendor/quasar/spotter_models/command/words.txt".into()
+}
+
+fn default_command_min_score() -> f64 {
+    -3.5
 }
 
 fn default_local_wait() -> u64 {
@@ -450,7 +465,9 @@ mod tests {
         assert!(!c.providers["openrouter"].balance_check);
         let local = c.local_asr.as_ref().unwrap();
         assert_eq!(local.log, "/data/quasar/daemons_logs/maind.log");
-        assert_eq!((local.min_score, local.wait_ms), (-0.5, 150));
+        assert_eq!((local.min_score, local.wait_ms), (-0.8, 150));
+        assert_eq!(local.command_min_score, -3.5);
+        assert!(local.command_words.ends_with("command/words.txt"));
     }
 
     #[test]

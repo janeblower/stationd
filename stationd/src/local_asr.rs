@@ -12,7 +12,7 @@
 //! so following the log gives the text for free and about a second sooner
 //! than cloud speech recognition.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -20,6 +20,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use tokio::sync::Notify;
+
+use crate::config;
 
 const PHRASE: &str = "LocalRecognizedPhrase: [";
 const SCORE: &str = "\"acoustic_score\":";
@@ -65,6 +67,26 @@ impl LogParser {
         }
         None
     }
+}
+
+/// Words of the recognizer's `words.txt`, which lists `word id` per line.
+pub fn command_words(list: &str) -> HashSet<String> {
+    list.lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .filter(|word| *word != "SIL")
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Whether `heard` is trustworthy enough to skip cloud recognition.
+pub fn accepts(heard: &Heard, settings: &config::LocalAsr, commands: &HashSet<String>) -> bool {
+    let Some(score) = heard.score else {
+        return !heard.text.is_empty();
+    };
+    let words: Vec<&str> = heard.text.split_whitespace().collect();
+    let command = !words.is_empty() && words.iter().all(|w| commands.contains(*w));
+    !words.is_empty()
+        && (score >= settings.min_score || command && score >= settings.command_min_score)
 }
 
 fn after<'a>(line: &'a str, marker: &str) -> Option<&'a str> {
@@ -187,6 +209,38 @@ mod tests {
             ))
         );
         assert_eq!(p.line(REQUEST_LINE), None, "one phrase, one request");
+    }
+
+    #[test]
+    fn short_commands_are_trusted_at_a_lower_score() {
+        let settings = crate::config::LocalAsr {
+            log: String::new(),
+            min_score: -0.8,
+            command_words: String::new(),
+            command_min_score: -3.5,
+            wait_ms: 0,
+        };
+        let commands = command_words(
+            "SIL 0
+стоп 12
+выключи 19
+свет 20
+SIL 22
+",
+        );
+        assert_eq!(commands.len(), 3);
+        let accepts = |text, score| accepts(&heard(text, score), &settings, &commands);
+        assert!(accepts("выключи все выключатели света в доме", Some(-0.77)));
+        assert!(!accepts(
+            "поставь всем светильником красный цвет",
+            Some(-0.81)
+        ));
+        assert!(accepts("стоп", Some(-3.13)));
+        assert!(accepts("выключи свет", Some(-2.0)));
+        assert!(!accepts("стоп", Some(-3.9)));
+        assert!(!accepts("почему небо голубое", Some(-1.18)));
+        assert!(accepts("привет", None));
+        assert!(!accepts("", Some(0.0)));
     }
 
     #[test]
