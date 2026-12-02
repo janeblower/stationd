@@ -122,9 +122,12 @@ ICY. Поэтому нет «Нашего радио» и «Европы Плю�
 - домены `homeassistant`, `hassio`, `backup`, `recorder`, `logger`,
   `system_log`, `shell_command`, `python_script`, `pyscript`,
   `rest_command` запрещены всегда, конфиг с ними не загрузится;
-- сущности категорий config и diagnostic скрыты и не переключаются.
-  Если реестр сущностей HA не читается, команды умного дома
-  возвращают ошибку и ничего не делают.
+- сущности категорий config и diagnostic скрыты и не переключаются;
+- так же скрыты сущности, в id которых есть `permit_join`,
+  `do_not_disturb`, `child_lock`, `led_indication` или `led_enable`:
+  Zigbee2MQTT не ставит категорию переключателю `permit_join`. Если
+  реестр сущностей HA не читается, остаётся только это правило, а в
+  журнале появляется `ha: entity registry: …`.
 
 ## Чего больше нет
 

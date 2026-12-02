@@ -14,6 +14,7 @@ use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::config::{FORBIDDEN_HA_DOMAINS, HomeAssistantSkill};
+use crate::journal::log;
 
 const MAX_FOUND: usize = 40;
 /// Entities listed in the `ha_call` description; past this the list costs
@@ -33,6 +34,17 @@ const TARGET_KEYS: [&str; 5] = ["entity_id", "area_id", "device_id", "floor_id",
 const REGISTRY_LIST: &str = "config/entity_registry/list_for_display";
 /// Settings and diagnostics of devices, such as Zigbee permit-join switches.
 const INTERNAL_CATEGORIES: [&str; 2] = ["config", "diagnostic"];
+/// Device settings by id: Zigbee2MQTT leaves its permit-join switch without a
+/// category, and these still hold while the registry cannot be read.
+const INTERNAL_ID_PARTS: [&str; 5] = [
+    "permit_join",
+    "do_not_disturb",
+    "child_lock",
+    "led_indication",
+    "led_enable",
+];
+/// A dead websocket must not eat the whole tool timeout on every call.
+const REGISTRY_TIMEOUT: Duration = Duration::from_secs(2);
 const AREAS_TEMPLATE: &str = "{% for s in states %}{{ s.entity_id }}\t\
                               {{ area_name(s.entity_id) or '' }}\n{% endfor %}";
 
@@ -216,8 +228,8 @@ impl Home {
             check_entity_id(id)?;
             self.check_callable(id.split('.').next().unwrap_or_default())?;
         }
-        let internal = self.internal_entities().await?;
-        if let Some(id) = entity_ids.iter().find(|id| internal.contains(**id)) {
+        let internal = self.internal_entities().await;
+        if let Some(id) = entity_ids.iter().find(|id| is_internal(&internal, id)) {
             bail!("{id} is a device setting and may not be changed by voice");
         }
         let mut body = data.cloned().unwrap_or_default();
@@ -280,7 +292,6 @@ impl Home {
         let (states, areas, internal) = tokio::join!(states, areas, internal);
         let states = states?;
         let areas = areas.unwrap_or_default();
-        let internal = internal?;
         let text = |s: &Value, pointer: &str| {
             s.pointer(pointer)
                 .and_then(Value::as_str)
@@ -289,7 +300,7 @@ impl Home {
         };
         let entities: Vec<Entity> = states
             .iter()
-            .filter(|s| !internal.contains(&text(s, "/entity_id")))
+            .filter(|s| !is_internal(&internal, &text(s, "/entity_id")))
             .map(|s| {
                 let id = text(s, "/entity_id");
                 Entity {
@@ -306,17 +317,26 @@ impl Home {
     }
 
     /// Ids of config and diagnostic entities, which voice must not touch.
-    async fn internal_entities(&self) -> anyhow::Result<Arc<HashSet<String>>> {
+    /// Without the registry only [`INTERNAL_ID_PARTS`] guard them: refusing
+    /// every command would leave voice control dead while the allowed
+    /// domains already keep it away from anything worse than a setting.
+    async fn internal_entities(&self) -> Arc<HashSet<String>> {
         let mut cache = self.internal.lock().await;
         let ttl = Duration::from_secs(self.config.cache_s);
         if let Some((at, ids)) = cache.as_ref()
             && at.elapsed() < ttl
         {
-            return Ok(ids.clone());
+            return ids.clone();
         }
-        let ids = Arc::new(self.fetch_internal().await.context("entity registry")?);
+        let fetched = tokio::time::timeout(REGISTRY_TIMEOUT, self.fetch_internal())
+            .await
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("timed out")));
+        let ids = Arc::new(fetched.unwrap_or_else(|err| {
+            log(format_args!("ha: entity registry: {err:#}"));
+            HashSet::new()
+        }));
         *cache = Some((Instant::now(), ids.clone()));
-        Ok(ids)
+        ids
     }
 
     async fn fetch_internal(&self) -> anyhow::Result<HashSet<String>> {
@@ -421,6 +441,10 @@ fn internal_ids(registry: &Value) -> HashSet<String> {
         .collect()
 }
 
+fn is_internal(registry: &HashSet<String>, id: &str) -> bool {
+    registry.contains(id) || INTERNAL_ID_PARTS.iter().any(|part| id.contains(part))
+}
+
 fn is_slug_char(c: char) -> bool {
     c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'
 }
@@ -460,6 +484,7 @@ mod tests {
     }
 
     async fn home(server: &MockServer, token: Option<&str>) -> Home {
+        let _ = rustls::crypto::ring::default_provider().install_default();
         Home {
             registry_url: registry().await,
             ..Home::new(
@@ -585,7 +610,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn config_entities_are_refused_and_an_unknown_registry_refuses_all() {
+    async fn config_entities_are_refused() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
@@ -601,18 +626,35 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("permit_join"), "{err}");
+    }
 
+    #[tokio::test]
+    async fn unreadable_registry_falls_back_to_setting_ids() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/services/light/turn_on"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+            .expect(1)
+            .mount(&server)
+            .await;
         let mut h = home(&server, Some("t0k")).await;
         h.registry_url = "ws://127.0.0.1:9/api/websocket".into();
         let light = json!({"domain": "light", "service": "turn_on", "entity_id": "light.bedroom"});
-        assert!(h.call("ha_call", &light).await.is_err());
+        h.call("ha_call", &light).await.unwrap();
+        for id in [
+            "switch.zigbee2mqtt_bridge_permit_join",
+            "switch.lamp_do_not_disturb",
+        ] {
+            let call = json!({"domain": "switch", "service": "turn_on", "entity_id": id});
+            assert!(h.call("ha_call", &call).await.is_err(), "{id}");
+        }
     }
 
     #[tokio::test]
     async fn registry_refuses_a_wrong_token() {
         let server = MockServer::start().await;
         let h = home(&server, Some("wrong")).await;
-        let err = format!("{:#}", h.internal_entities().await.unwrap_err());
+        let err = format!("{:#}", h.fetch_internal().await.unwrap_err());
         assert!(err.contains("token"), "{err}");
     }
 
