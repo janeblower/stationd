@@ -83,6 +83,16 @@ pub fn audio_stop_directive() -> Directive {
     json_directive("audio_stop", serde_json::json!({}))
 }
 
+/// Sets the volume to `level` on the Yandex scale 0–10.
+pub fn sound_set_level_directive(level: u8) -> Directive {
+    json_directive("sound_set_level", serde_json::json!({"new_level": level}))
+}
+
+pub fn sound_mute_directive(mute: bool) -> Directive {
+    let name = if mute { "sound_mute" } else { "sound_unmute" };
+    json_directive(name, serde_json::json!({}))
+}
+
 fn json_directive(name: &str, payload: serde_json::Value) -> Directive {
     let payload = match json_value(payload).kind {
         Some(Kind::StructValue(s)) => Some(s),
@@ -221,6 +231,19 @@ mod tests {
         };
         assert_eq!(list.values[0].kind, Some(Kind::NumberValue(1.0)));
         assert_eq!(list.values[2].kind, Some(Kind::NullValue(0)));
+    }
+
+    #[test]
+    fn volume_directives_carry_the_level_as_json() {
+        let d = sound_set_level_directive(7);
+        assert_eq!(
+            (d.directive_type.as_str(), d.name.as_str()),
+            ("client_action", "sound_set_level")
+        );
+        let p = d.payload.unwrap();
+        assert_eq!(field(&p, &["new_level"]), Some(&Kind::NumberValue(7.0)));
+        assert_eq!(sound_mute_directive(true).name, "sound_mute");
+        assert_eq!(sound_mute_directive(false).name, "sound_unmute");
     }
 
     #[test]

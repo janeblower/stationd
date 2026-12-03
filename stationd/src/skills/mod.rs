@@ -1,5 +1,5 @@
 //! Tools the model may call while answering: weather, news, Home Assistant,
-//! timers and reminders, radio.
+//! timers and reminders, radio, volume.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -15,6 +15,7 @@ mod home;
 mod news;
 mod radio;
 mod timers;
+mod volume;
 mod weather;
 
 use home::Home;
@@ -60,6 +61,7 @@ impl Skills {
         }
         if self.schedule.is_some() {
             tools.extend(timers::definitions());
+            tools.extend(volume::definitions());
             tools.extend(self.radio.iter().flat_map(radio::definitions));
         }
         if let Some(home) = self.home.as_ref().filter(|h| h.available()) {
@@ -97,6 +99,16 @@ impl Skills {
                 .any(|d| d["function"]["name"] == name)
         {
             return timers::call(schedule, name, &args);
+        }
+        if let Some(schedule) = &self.schedule
+            && volume::is_tool(name)
+        {
+            return volume::call(
+                schedule,
+                std::path::Path::new(volume::QUASAR_DATA),
+                name,
+                &args,
+            );
         }
         if let (Some(schedule), Some(radio)) = (&self.schedule, &self.radio)
             && radio::is_tool(name)
@@ -183,7 +195,15 @@ mod tests {
             .collect();
         assert_eq!(
             names,
-            ["set_timer", "set_reminder", "list_timers", "cancel_timer"]
+            [
+                "set_timer",
+                "set_reminder",
+                "list_timers",
+                "cancel_timer",
+                "set_volume",
+                "mute_sound",
+                "get_volume"
+            ]
         );
         let set: Value =
             serde_json::from_str(&skills.run(&call("set_timer", r#"{"seconds": 300}"#)).await)
