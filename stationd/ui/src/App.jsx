@@ -244,7 +244,7 @@ export function App() {
                   <Overview guard={guard} />
                 </Match>
                 <Match when={page() === "connections"}>
-                  <Connections refresh={refreshHealth} />
+                  <Connections refresh={refreshHealth} guard={guard} />
                 </Match>
                 <Match when={page() === "tools"}>
                   <Tools guard={guard} refresh={loadHealth} />

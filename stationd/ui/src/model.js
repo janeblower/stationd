@@ -5,14 +5,45 @@ import { api } from "./api.js";
 export const [builtins, setBuiltins] = createSignal([]);
 // Connection id -> {state, error} in the running stationd.
 export const [health, setHealth] = createSignal({});
+// MCP connection id -> its tools as last listed, or null before the first listing.
+export const [mcpLists, setMcpLists] = createSignal({});
 
 export async function loadCatalog() {
   setBuiltins((await (await api("/api/catalog")).json()).plugins);
 }
 
 export async function loadHealth() {
-  setHealth((await (await api("/api/connections")).json()).connections);
+  const data = await (await api("/api/connections")).json();
+  setHealth(data.connections);
+  setMcpLists((lists) => ({ ...lists, ...data.mcp }));
 }
+
+/** A list fetched just now from the UI wins until the next load. */
+export const setMcpList = (id, tools) => setMcpLists((lists) => ({ ...lists, [id]: tools }));
+
+// Tools of an MCP connection: those the server lists, then those skills name
+// that it no longer lists (or that are not known yet).
+function mcpTools(p, plugin, cid) {
+  const listed = mcpLists()[cid];
+  const tools = (listed ?? []).map((t) => ({
+    name: t.name,
+    remote: t.remote,
+    title: t.title,
+    description: t.description,
+    parameters: t.parameters,
+    uses: [cid],
+    kind: "mcp",
+    params: Object.keys(t.parameters?.properties ?? {}),
+    plugin,
+  }));
+  const named = Object.values(p.skills ?? {}).flatMap((s) => s.tools ?? []);
+  const gone = [...new Set(named)].filter((n) => n.startsWith(`${cid}__`) && !tools.some((t) => t.name === n));
+  return [
+    ...tools,
+    ...gone.map((name) => ({ name, uses: [cid], kind: "mcp", params: [], plugin, missing: listed ? "gone" : "unlisted" })),
+  ];
+}
+
 
 export const isBuiltin = (id) => builtins().some((b) => b.id === id);
 
@@ -50,7 +81,11 @@ function userPlugin(id, p) {
       plugin: id,
       configured: true,
     })),
-    tools: Object.entries(p.tools ?? {}).map(([name, t]) => ({
+    tools: [
+      ...Object.entries(p.connections ?? {})
+        .filter(([, c]) => c.type === "mcp")
+        .flatMap(([cid]) => mcpTools(p, id, cid)),
+      ...Object.entries(p.tools ?? {}).map(([name, t]) => ({
       name,
       uses: t.uses ?? [],
       description: t.description,
@@ -58,7 +93,8 @@ function userPlugin(id, p) {
       script: t.implementation?.script,
       params: Object.keys(t.parameters?.properties ?? {}),
       plugin: id,
-    })),
+      })),
+    ],
     skills: Object.entries(p.skills ?? {}).map(([sid, s]) => ({
       id: sid,
       plugin: id,
@@ -110,6 +146,14 @@ export function blockers(c, name) {
   return tool.uses.filter((u) => ["off", "down"].includes(connectionState(c, u)));
 }
 
+export const MISSING = {
+  gone: "нет на MCP-сервере",
+  unlisted: "список инструментов ещё не получен",
+};
+
+/** Why an MCP tool cannot be offered, as text, or "". */
+export const missing = (c, name) => MISSING[all(c, "tools").find((t) => t.name === name)?.missing] ?? "";
+
 export const SKILL_STATES = {
   off: "выключен",
   ok: "работает",
@@ -119,7 +163,7 @@ export const SKILL_STATES = {
 
 export function skillState(c, s) {
   if (!s.enabled) return "off";
-  const usable = s.tools.filter((n) => !blockers(c, n).length && all(c, "tools").some((t) => t.name === n));
+  const usable = s.tools.filter((n) => !blockers(c, n).length && all(c, "tools").some((t) => t.name === n && !t.missing));
   if (usable.length === s.tools.length) return "ok";
   return usable.length ? "degraded" : "broken";
 }

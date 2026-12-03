@@ -1,7 +1,7 @@
 import { createSignal, For, Show, snapshot } from "solid-js";
 import { api } from "./api.js";
 import { Area, Check, Json, Lines, Num, Pairs, Pick, Text } from "./fields.jsx";
-import { all } from "./model.js";
+import { all, setMcpList } from "./model.js";
 import { cfg, connKeys, edit, getPath, newConnKeys, prune, put, setNewConnKeys, setPath } from "./state.js";
 
 const METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE"];
@@ -31,11 +31,11 @@ export function newPlugin() {
   edit((c) => setPath(c, at(id), { title }));
 }
 
-export function addConnection(plugin) {
-  const id = askId("Id подключения");
+export function addConnection(plugin, type = "http") {
+  const id = askId(type === "mcp" ? "Id MCP-сервера (станет началом имён его инструментов)" : "Id подключения");
   if (!id) return;
   if (all(cfg, "connections").some((c) => c.id === id)) return alert(`Подключение ${id} уже есть`);
-  edit((c) => setPath(c, at(plugin, "connections", id), { type: "http", base_url: "https://" }));
+  edit((c) => setPath(c, at(plugin, "connections", id), { type, base_url: "https://" }));
   location.hash = "#connections";
 }
 
@@ -80,6 +80,7 @@ export function HttpConnectionEditor(props) {
       return "";
     }
   };
+  const mcp = () => v("type") === "mcp";
   const remove = () => {
     if (!confirm(`Удалить подключение «${props.id}»? Его инструменты перестанут проходить проверку.`)) return;
     setNewConnKeys((k) => void delete k[props.id]);
@@ -91,7 +92,13 @@ export function HttpConnectionEditor(props) {
   return (
     <div class="pad">
       <div class="grid">
-        <Text class="wide" label="Базовый адрес" placeholder="https://api.example.com/v1" value={v("base_url")} onValue={set("base_url")} />
+        <Text
+          class="wide"
+          label={mcp() ? "Адрес MCP-сервера" : "Базовый адрес"}
+          placeholder={mcp() ? "http://homeassistant.local:8123/api/mcp" : "https://api.example.com/v1"}
+          value={v("base_url")}
+          onValue={set("base_url")}
+        />
         <Lines
           label="Разрешённые хосты"
           rows={2}
@@ -99,7 +106,9 @@ export function HttpConnectionEditor(props) {
           value={v("allowed_hosts")}
           onValue={set("allowed_hosts")}
         />
-        <Text label="Путь проверки" placeholder="/health" value={v("health_path")} onValue={set("health_path")} />
+        <Show when={!mcp()}>
+          <Text label="Путь проверки" placeholder="/health" value={v("health_path")} onValue={set("health_path")} />
+        </Show>
         <Check
           label="Разрешить домашнюю сеть"
           value={v("allow_private")}
@@ -125,7 +134,18 @@ export function HttpConnectionEditor(props) {
           </div>
         </Show>
       </div>
-      <p class="hint">
+      <Show when={mcp()}>
+        <p class="hint">
+          stationd говорит с сервером по MCP Streamable HTTP: сначала ревизией 2026-07-28, а со старым сервером — через
+          initialize и сессию. Подключение на связи, пока сервер отдаёт список инструментов; список обновляется раз в
+          минуту и по уведомлению сервера. Описания инструментов пишет сервер: модель получает их с пометкой, что это
+          слова внешнего сервера, не длиннее 600 знаков. Для Home Assistant: адрес …/api/mcp, авторизация Bearer,
+          секрет — долгоживущий токен. Хосты и домашняя сеть — как у HTTP-подключений; секрет хранится на колонке и
+          не попадает в экспорт.
+        </p>
+        <McpList plugin={props.plugin} id={props.id} guard={props.guard} />
+      </Show>
+      <p class="hint" hidden={mcp()}>
         Хосты — те, к которым инструменты могут обращаться; пусто — только хост базового адреса. Путь проверки должен
         отвечать 2xx; без него подключение на связи, если базовый адрес отвечает на HEAD без ошибки 5xx. Домашнюю сеть
         (192.168.*, 10.*, localhost и подобные) разрешайте только для своего сервера. Секрет хранится в файле на
@@ -266,8 +286,73 @@ export function HttpToolEditor(props) {
   );
 }
 
+/** The tools an MCP server lists, fetched now with the edited connection. */
+function McpList(props) {
+  const tools = () => all(cfg, "tools").filter((t) => t.kind === "mcp" && t.uses[0] === props.id);
+  const [busy, setBusy] = createSignal(false);
+  const refresh = () =>
+    props.guard(async () => {
+      setBusy(true);
+      try {
+        const resp = await api("/api/mcp/tools", {
+          config: snapshot(cfg),
+          connection: props.id,
+          key: newConnKeys[props.id],
+        });
+        setMcpList(props.id, (await resp.json()).tools);
+      } finally {
+        setBusy(false);
+      }
+    });
+  return (
+    <div class="tryout">
+      <div class="bar">
+        <span class="hint grow">
+          Инструменты сервера: {tools().filter((t) => !t.missing).length || "нет"}. Добавляйте их в навыки на странице{" "}
+          <a href="#skills">Навыки</a>; проверить можно на странице <a href="#tools">Инструменты</a>.
+        </span>
+        <button disabled={busy()} onClick={refresh}>
+          {busy() ? "Запрашиваю…" : "Обновить список"}
+        </button>
+      </div>
+      <For each={tools()}>{(t) => <McpToolInfo tool={t} />}</For>
+    </div>
+  );
+}
+
+export function McpToolInfo(props) {
+  return (
+    <div class="about">
+      <span>
+        <code class="name">{props.tool.name}</code>{" "}
+        <Show when={props.tool.missing}>
+          <span class="badge bad">{props.tool.missing === "gone" ? "нет на сервере" : "не получен"}</span>
+        </Show>
+        <Show when={props.tool.title}>
+          <b>{props.tool.title}</b>
+        </Show>
+      </span>
+      <Show when={props.tool.description}>
+        <span class="hint">{props.tool.description}</span>
+      </Show>
+      <Show when={props.tool.parameters}>
+        <details>
+          <summary class="hint">Схема параметров ({props.tool.remote})</summary>
+          <pre class="raw">{JSON.stringify(props.tool.parameters, null, 2)}</pre>
+        </details>
+      </Show>
+    </div>
+  );
+}
+
+/** «Проверить» for an MCP tool: one call with the edited connection. */
+export function McpTryOut(props) {
+  return <TryOut name={props.tool.name} params={props.tool.params} conn={props.tool.uses[0]} guard={props.guard} />;
+}
+
 function TryOut(props) {
-  const params = () => Object.keys(getPath(cfg, at(props.plugin, "tools", props.name, "parameters", "properties")) ?? {});
+  const params = () =>
+    props.params ?? Object.keys(getPath(cfg, at(props.plugin, "tools", props.name, "parameters", "properties")) ?? {});
   const [args, setArgs] = createSignal("");
   const [out, setOut] = createSignal(null);
   const [busy, setBusy] = createSignal(false);
@@ -279,7 +364,7 @@ function TryOut(props) {
       } catch {
         throw new Error("Тестовые аргументы — не JSON");
       }
-      const conn = getPath(cfg, at(props.plugin, "tools", props.name, "uses"))?.[0];
+      const conn = props.conn ?? getPath(cfg, at(props.plugin, "tools", props.name, "uses"))?.[0];
       setBusy(true);
       try {
         const resp = await api("/api/tools/test", {
@@ -304,7 +389,11 @@ function TryOut(props) {
         onValue={setArgs}
       />
       <div class="bar">
-        <span class="hint grow">Запрос уходит один раз с правками из формы, ещё не сохранёнными; секрет в выводе скрыт.</span>
+        <span class="hint grow">
+          {props.params
+            ? "Инструмент вызывается на сервере по-настоящему, один раз, с правками из формы; секрет в выводе скрыт."
+            : "Запрос уходит один раз с правками из формы, ещё не сохранёнными; секрет в выводе скрыт."}
+        </span>
         <button class="primary" disabled={busy()} onClick={run}>
           {busy() ? "Проверяю…" : "Проверить"}
         </button>
@@ -317,9 +406,11 @@ function TryOut(props) {
               <dd>
                 <pre class="raw">
                   {[
-                    `${out().request.method} ${out().request.url}`,
-                    ...Object.entries(out().request.headers).map(([k, v]) => `${k}: ${v}`),
+                    `${out().request.method} ${out().request.url ?? out().request.name}`,
+                    ...Object.entries(out().request.headers ?? {}).map(([k, v]) => `${k}: ${v}`),
                     ...(out().request.body === undefined ? [] : ["", shown(out().request.body)]),
+                    ...(out().request.arguments === undefined ? [] : ["", shown(out().request.arguments)]),
+                    ...(out().request.arguments === undefined ? [] : ["", shown(out().request.arguments)]),
                   ].join("\n")}
                 </pre>
               </dd>
@@ -369,6 +460,7 @@ export function SkillEditor(props) {
     });
   const toolInfo = (name) => all(cfg, "tools").find((t) => t.name === name);
   const schemaType = (tool, param) =>
+    toolInfo(tool)?.parameters?.properties?.[param]?.type ??
     getPath(cfg, at(toolInfo(tool)?.plugin ?? "", "tools", tool, "parameters", "properties", param, "type"));
   const pins = (tool) =>
     Object.fromEntries(

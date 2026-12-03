@@ -8,6 +8,7 @@ import {
   all,
   blockers,
   connectionTitle,
+  missing,
   plugins,
   skillState,
 } from "./model.js";
@@ -106,6 +107,9 @@ function PluginGroup(props) {
           <button class="small" onClick={() => addConnection(props.id)}>
             + Подключение
           </button>
+          <button class="small" onClick={() => addConnection(props.id, "mcp")}>
+            + MCP-сервер
+          </button>
           <button class="small" onClick={() => addTool(props.id)}>
             + Инструмент
           </button>
@@ -133,6 +137,7 @@ function SkillCard(props) {
   const state = () => skillState(cfg, s());
   const changed = () => JSON.stringify(s()) !== JSON.stringify(findSkill(savedConfig(), props.id));
   const blocked = () => [...new Set(s().tools.flatMap((t) => blockers(cfg, t)))];
+  const absent = () => s().tools.filter((t) => missing(cfg, t));
   return (
     <article class={["card", "skill", { changed: changed(), off: state() !== "ok" }]}>
       <div class="bar">
@@ -144,6 +149,11 @@ function SkillCard(props) {
         <p class="bad">
           {state() === "broken" ? "Не работает" : "Работает частично"}: подключение «{blocked().map((c) => connectionTitle(cfg, c)).join("», «")}» не
           настроено или недоступно — <a href="#connections">проверить</a>.
+        </p>
+      </Show>
+      <Show when={s().enabled && absent().length}>
+        <p class="bad">
+          Не предлагаются: {absent().map((t) => `${t} — ${missing(cfg, t)}`).join("; ")}.
         </p>
       </Show>
       <ul class="examples">
@@ -167,7 +177,7 @@ function SkillCard(props) {
           {(t, i) => (
             <>
               {i() ? ", " : ""}
-              <a href="#tools" class={{ bad: s().enabled && blockers(cfg, t).length }}>
+              <a href="#tools" class={{ bad: s().enabled && (blockers(cfg, t).length || missing(cfg, t)) }}>
                 <code>{t}</code>
               </a>
             </>
@@ -297,7 +307,7 @@ function ImportPreview(props) {
   const p = props.p;
   const list = (obj) => Object.keys(obj ?? {});
   const conns = Object.entries(p.plugin.connections ?? {}).map(
-    ([id, c]) => `${id} (${c.base_url}${c.allow_private ? ", домашняя сеть" : ""}${c.auth ? ", нужен секрет" : ""})`,
+    ([id, c]) => `${id} (${c.type === "mcp" ? "MCP-сервер " : ""}${c.base_url}${c.allow_private ? ", домашняя сеть" : ""}${c.auth ? ", нужен секрет" : ""})`,
   );
   const skills = Object.entries(p.plugin.skills ?? {}).map(([id, s]) => `${s.title} (${id}: ${(s.tools ?? []).join(", ") || "только инструкция"})`);
   const add = () => {

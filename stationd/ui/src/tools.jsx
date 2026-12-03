@@ -1,8 +1,8 @@
 import { createSignal, For, Show, onSettled } from "solid-js";
 import { api } from "./api.js";
 import { StateBadge } from "./connections.jsx";
-import { HttpToolEditor, ScriptToolEditor } from "./plugedit.jsx";
-import { all, blockers, connectionState, connectionTitle, health, skillsUsing } from "./model.js";
+import { HttpToolEditor, McpToolInfo, McpTryOut, ScriptToolEditor } from "./plugedit.jsx";
+import { all, blockers, connectionState, connectionTitle, health, missing, skillsUsing } from "./model.js";
 import { cfg } from "./state.js";
 
 export function Tools(props) {
@@ -49,6 +49,7 @@ function Tool(props) {
   const skills = () => skillsUsing(cfg, tool()?.name ?? props.name);
   const why = () => {
     if (!props.off) return "";
+    if (missing(cfg, props.name)) return missing(cfg, props.name);
     const blocked = blockers(cfg, tool()?.name ?? props.name);
     if (blocked.length) return `подключение: ${blocked.map((c) => connectionTitle(cfg, c)).join(", ")}`;
     return skills().some((s) => s.enabled) ? "" : "навык выключен";
@@ -93,6 +94,13 @@ function Tool(props) {
         <details class="wide">
           <summary>Изменить и проверить</summary>
           <HttpToolEditor plugin={tool().plugin} name={tool().name} guard={props.guard} />
+        </details>
+      </Show>
+      <Show when={tool()?.kind === "mcp" && !tool().missing && props.editor}>
+        <details class="wide">
+          <summary>Схема и проверка</summary>
+          <McpToolInfo tool={tool()} />
+          <McpTryOut tool={tool()} guard={props.guard} />
         </details>
       </Show>
       <Show when={tool()?.kind === "ha_script" && props.editor}>

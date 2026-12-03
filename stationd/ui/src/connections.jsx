@@ -80,7 +80,7 @@ export function Connections(props) {
         </p>
         <button onClick={props.refresh}>Обновить</button>
       </div>
-      <For each={ids()}>{(id) => <Connection id={id} />}</For>
+      <For each={ids()}>{(id) => <Connection id={id} guard={props.guard} />}</For>
     </section>
   );
 }
@@ -131,8 +131,8 @@ function Connection(props) {
         </Show>
       </p>
       <For each={rows()}>{(s) => <Row s={s} />}</For>
-      <Show when={c().type === "http" && c().plugin}>
-        <HttpConnectionEditor plugin={c().plugin} id={props.id} />
+      <Show when={["http", "mcp"].includes(c().type) && c().plugin}>
+        <HttpConnectionEditor plugin={c().plugin} id={props.id} guard={props.guard} />
       </Show>
     </details>
   );
