@@ -1,5 +1,6 @@
 import { createSignal, For, Match, Show, Switch } from "solid-js";
 import { Area, Check, Lines, Num, Pairs, Text } from "./fields.jsx";
+import { Fillers } from "./fillers.jsx";
 import { cfg, changes, edit, getPath, prune, savedValue, setPath } from "./state.js";
 
 // Settings that are not part of a fallback chain. `when` hides a row until its
@@ -73,6 +74,9 @@ export function Settings() {
           </Show>
         )}
       </For>
+      <Show when={!query()}>
+        <Fillers />
+      </Show>
     </section>
   );
 }

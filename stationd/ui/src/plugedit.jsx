@@ -2,6 +2,7 @@ import { createSignal, For, Show, snapshot } from "solid-js";
 import { AuthError, api } from "./api.js";
 import { ask } from "./dialog.jsx";
 import { Area, Check, Json, Lines, ListEditor, Num, Pairs, ParamsEditor, Pick, Text } from "./fields.jsx";
+import { FILLER_CATEGORIES, FILLER_LABELS } from "./fillers.jsx";
 import { CONNECTION_STATES, all, connectionState, connectionTitle, plugins, setMcpList } from "./model.js";
 import { cfg, connKeys, edit, getPath, newConnKeys, prune, put, setNewConnKeys, setPath } from "./state.js";
 
@@ -203,11 +204,28 @@ export function ScriptToolEditor(props) {
         вернул через stop с response_variable. Повторный импорт обновит параметры, а описание — только если вы его не
         меняли.
       </p>
+      <FillerPick bind={cfgBind(at(props.plugin, "tools", props.name))} />
       <div class="bar end">
         <button class="ghost danger" onClick={() => removeTool(props.plugin, props.name)}>
           Удалить инструмент…
         </button>
       </div>
+    </div>
+  );
+}
+
+/** The filler said while the tool runs; unset, it follows from the kind of tool. */
+function FillerPick(props) {
+  return (
+    <div class="grid">
+      <Pick
+        label="Фраза, пока работает"
+        empty="по виду инструмента"
+        options={[...FILLER_CATEGORIES, "none"]}
+        labels={FILLER_LABELS}
+        value={props.bind.v("filler")}
+        onValue={props.bind.set("filler")}
+      />
     </div>
   );
 }
@@ -325,6 +343,7 @@ export function RhaiToolEditor(props) {
     <div class="pad">
       <RhaiToolFields bind={cfgBind(at(props.plugin, "tools", props.name))} />
       <TryOut plugin={props.plugin} name={props.name} guard={props.guard} rhai />
+      <FillerPick bind={cfgBind(at(props.plugin, "tools", props.name))} />
       <div class="bar end">
         <button class="ghost danger" onClick={() => removeTool(props.plugin, props.name)}>
           Удалить инструмент…
@@ -397,6 +416,7 @@ export function HttpToolEditor(props) {
     <div class="pad">
       <HttpToolFields bind={cfgBind(at(props.plugin, "tools", props.name))} />
       <TryOut plugin={props.plugin} name={props.name} guard={props.guard} />
+      <FillerPick bind={cfgBind(at(props.plugin, "tools", props.name))} />
       <div class="bar end">
         <button class="ghost danger" onClick={() => removeTool(props.plugin, props.name)}>
           Удалить инструмент…

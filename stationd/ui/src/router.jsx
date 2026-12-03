@@ -1,6 +1,7 @@
 import { createSignal, For, Show } from "solid-js";
 import { ask } from "./dialog.jsx";
 import { Check, Num, Pick, Text } from "./fields.jsx";
+import { FILLER_CATEGORIES, FILLER_LABELS } from "./fillers.jsx";
 import { all, routerDefaults } from "./model.js";
 import { cfg, edit, kindOf, put } from "./state.js";
 
@@ -193,7 +194,14 @@ function RouteCard(props) {
       <div class="grid">
         <Text class="wide" label="Описание для модели выбора" value={route().description} onValue={write(at, "description")} />
         <Pick label="Сразу вызвать инструмент" empty="нет" options={tools()} value={route().call} onValue={write(at, "call")} />
-        <Text label="Сразу сказать" placeholder="Ищу." value={route().filler} onValue={write(at, "filler")} />
+        <Pick
+          label="Сразу сказать фразу"
+          empty="нет"
+          options={FILLER_CATEGORIES}
+          labels={FILLER_LABELS}
+          value={route().filler}
+          onValue={write(at, "filler")}
+        />
       </div>
       <Check
         label="Все инструменты"
