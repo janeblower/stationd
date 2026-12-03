@@ -70,7 +70,7 @@ export function KindFields(props) {
     <Switch>
       <Match when={kindOf(p()) === "openai"}>
         <Text class="wide" label="Адрес API" value={p().base_url} error={props.error} onValue={set("base_url")} />
-        <Check label="Проверять баланс (OpenRouter /credits)" value={p().balance_check} onValue={set("balance_check")} />
+        <Check label="Проверять баланс" value={p().balance_check} onValue={set("balance_check")} />
       </Match>
       <Match when={kindOf(p()) === "wyoming"}>
         <Text class="wide" label="Адрес, хост:порт" placeholder="192.168.1.10:10300" value={p().address} error={props.error} onValue={set("address")} />
@@ -185,7 +185,7 @@ export function CheckProvider(props) {
       <div class="bar">
         <span class="hint grow">
           {kindOf(p()) === "openai"
-            ? "Проверка ключом запущенного stationd: сначала сохраните провайдера."
+            ? "Распознаёт короткую запись и синтезирует фразу сохранённым ключом."
             : "Распознаёт короткую встроенную запись и синтезирует фразу."}
         </span>
         <button type="button" disabled={busy()} onClick={run}>

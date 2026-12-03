@@ -91,6 +91,7 @@ function builtinPlugin(b, p) {
 }
 
 function userPlugin(id, p) {
+  const single = Object.keys(p.connections ?? {}).length === 1;
   return {
     id,
     title: p.title ?? id,
@@ -99,7 +100,7 @@ function userPlugin(id, p) {
     connections: Object.entries(p.connections ?? {}).map(([cid, c]) => ({
       id: cid,
       type: c.type,
-      title: cid,
+      title: single ? (p.title ?? cid) : `${p.title ?? id}: ${cid}`,
       description: c.base_url ? `${p.title ?? id}: ${c.base_url}` : "",
       plugin: id,
       configured: true,

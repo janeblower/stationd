@@ -1,7 +1,7 @@
 import { createSignal, For, Show, onSettled } from "solid-js";
 import { api } from "./api.js";
 import { say } from "./dialog.jsx";
-import { Check, Num, Pick } from "./fields.jsx";
+import { Check, More, Num, Pick } from "./fields.jsx";
 import { cfg, edit, prune, setPath } from "./state.js";
 
 const MODES = ["off", "log", "on"];
@@ -60,12 +60,15 @@ export function UserVoice() {
   return (
     <details class="group" open>
       <summary>Голос пользователя</summary>
-      <p class="hint">
-        stationd меряет каждую фразу: длительность, долю звонких кадров, наклон спектра, шум до и после речи и темп. Шёпот
-        и темп сравниваются с обычной речью этого пользователя (медиана последних фраз). Пока пороги не откалиброваны,
-        шёпот и отсев ложных срабатываний только пишутся в журнал. Голосовые команды «говори шёпотом» и «выключи шёпот»
-        работают сразу.
-      </p>
+      <div class="pad">
+        <p class="hint">Как stationd учитывает шёпот, шум и темп речи пользователя.</p>
+        <More>
+          stationd меряет каждую фразу: длительность, долю звонких кадров, наклон спектра, шум до и после речи и темп.
+          Шёпот и темп сравниваются с обычной речью этого пользователя (медиана последних фраз). Пока пороги не
+          откалиброваны, шёпот и отсев ложных срабатываний только пишутся в журнал. Голосовые команды «говори шёпотом» и
+          «выключи шёпот» работают сразу.
+        </More>
+      </div>
       <For each={FEATURES}>
         {([key, label, fallback, help]) => (
           <div class="row">
@@ -86,18 +89,22 @@ export function UserVoice() {
           </div>
         )}
       </For>
+      <div class="pad">
       <Check
         label="Шептать всю ночь, пока включён ночной режим"
         value={!!value("whisper_at_night")}
         onValue={(on) => set("whisper_at_night", on || undefined)}
       />
-      <div class="grid">
-        <For each={THRESHOLDS}>
-          {([key, label, placeholder]) => (
-            <Num label={label} placeholder={placeholder} value={value(key)} onValue={(v) => set(key, v)} />
-          )}
-        </For>
-      </div>
+      <details class="sub">
+        <summary>Пороги</summary>
+        <div class="grid">
+          <For each={THRESHOLDS}>
+            {([key, label, placeholder]) => (
+              <Num label={label} placeholder={placeholder} value={value(key)} onValue={(v) => set(key, v)} />
+            )}
+          </For>
+        </div>
+      </details>
       <div class="bar">
         <Check
           label="Запись для калибровки"
@@ -105,7 +112,7 @@ export function UserVoice() {
           onValue={(on) => set("calibration", on || undefined)}
         />
         <Check
-          label="Сохранять звук фраз (последние 30, папка debug)"
+          label="Сохранять звук последних 30 фраз"
           value={!!value("save_audio")}
           disabled={!value("calibration")}
           onValue={(on) => set("save_audio", on || undefined)}
@@ -143,6 +150,7 @@ export function UserVoice() {
           </table>
         </div>
       </Show>
+      </div>
     </details>
   );
 }

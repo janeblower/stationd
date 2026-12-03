@@ -41,10 +41,7 @@ export function Providers(props) {
   return (
     <section>
       <div class="bar">
-        <p class="hint grow">
-          Ключи хранятся в файлах на колонке (права 600) и сюда никогда не возвращаются. Новый ключ запишется в
-          файл при сохранении.
-        </p>
+        <p class="hint grow">Ключи хранятся в файлах на колонке и сюда не возвращаются.</p>
         <button onClick={check}>Проверить связь и балансы</button>
       </div>
       <For each={providerNames()}>
@@ -64,9 +61,9 @@ export function Providers(props) {
                     {newKeys[n] ? "ключ будет заменён" : keys[n] ? "ключ задан" : "нет ключа"}
                   </span>
                 </Show>
-                <span class="grow" />
+                <span class="hint grow">{used().length ? `в цепочках: ${used().join(", ")}` : "не используется"}</span>
                 <button
-                  class="ghost danger"
+                  class="small ghost danger"
                   disabled={used().length > 0}
                   title={used().length ? "Сначала уберите провайдера из цепочек" : ""}
                   onClick={async () => {
@@ -84,15 +81,17 @@ export function Providers(props) {
                 </button>
               </div>
               <dl class="facts">
-                <div>
-                  <dt>Используется</dt>
-                  <dd>{used().join(", ") || "нигде"}</dd>
-                </div>
                 <Show when={balance()}>
                   <div>
                     <dt>Баланс</dt>
                     <dd>
-                      {balance().error ? <span class="bad">{balance().error}</span> : `$${balance().balance.toFixed(2)}`}
+                      {balance().error ? (
+                        <span class="bad" title={balance().error}>
+                          не удалось узнать
+                        </span>
+                      ) : (
+                        `$${balance().balance.toFixed(2)}`
+                      )}
                     </dd>
                   </div>
                 </Show>
@@ -124,7 +123,7 @@ export function Providers(props) {
                     onValue={set("decisions_path")}
                   />
                   <Check
-                    label="Держать соединение (HEAD раз в 45 с)"
+                    label="Держать соединение открытым"
                     value={p()?.keep_warm !== false}
                     onValue={(on) => edit((s) => put(s.providers[n], "keep_warm", on ? undefined : false))}
                   />

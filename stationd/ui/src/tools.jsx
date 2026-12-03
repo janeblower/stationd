@@ -54,9 +54,8 @@ export function Tools(props) {
     <section>
       <div class="bar">
         <p class="hint grow">
-          Функции, которые модель видит сейчас, с описаниями ровно в том виде, в каком она их получает. Инструмент
-          предлагается, пока он есть во включённом навыке и все его подключения на связи. Список берётся у
-          запущенного stationd, поэтому несохранённые правки в нём ещё не видны.
+          Функции, которые модель видит сейчас, с описаниями в том виде, в каком она их получает. Несохранённые правки
+          здесь ещё не видны.
         </p>
         <button onClick={refresh}>Обновить</button>
         <button class="primary" onClick={() => setAdding(true)}>
@@ -66,22 +65,26 @@ export function Tools(props) {
       <Show when={adding()}>
         <ToolDialog guard={props.guard} onClose={() => setAdding(false)} />
       </Show>
-      <Show when={offered()} fallback={<p class="hint">Загрузка…</p>}>
-        <For each={offered()}>
-          {(t) => (
-            <Tool
-              name={t.name}
-              description={t.description}
-              parameters={t.parameters}
-              guard={props.guard}
-              editor={live(base(t.name))?.name === t.name}
-            />
-          )}
-        </For>
+      <Show when={offered()} fallback={<p class="hint" role="status">Загрузка…</p>}>
+        <div class="list">
+          <For each={offered()} fallback={<p class="empty">Модели сейчас не предлагается ни один инструмент.</p>}>
+            {(t) => (
+              <Tool
+                name={t.name}
+                description={t.description}
+                parameters={t.parameters}
+                guard={props.guard}
+                editor={live(base(t.name))?.name === t.name}
+              />
+            )}
+          </For>
+        </div>
         <Show when={missing().length}>
           <h3>Сейчас не предлагаются</h3>
           <p class="hint">Ни один включённый навык их не использует, либо подключение не настроено или недоступно.</p>
-          <For each={missing()}>{(n) => <Tool name={n} off guard={props.guard} editor />}</For>
+          <div class="list">
+            <For each={missing()}>{(n) => <Tool name={n} off guard={props.guard} editor />}</For>
+          </div>
         </Show>
       </Show>
     </section>

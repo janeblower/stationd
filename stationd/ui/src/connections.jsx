@@ -102,6 +102,16 @@ const ROWS = {
   device: [{ path: "listen", readOnly: true, label: "Адрес для aliced", help: "Сюда подключается голосовой клиент колонки; через это соединение stationd отправляет ей директивы." }],
 };
 
+// The commonest health errors, said in the panel's language; the rest stay as stationd wrote them.
+const HEALTH_ERRORS = [
+  [/secret is not set/, "не задан секрет — введите его в поле «Новый секрет»"],
+  [/is in a private network/, "адрес в домашней сети, а подключению это не разрешено"],
+];
+const healthError = (e) => HEALTH_ERRORS.find(([re]) => re.test(e ?? ""))?.[1] ?? e;
+
+/** The settings a built-in http connection starts from, or undefined. */
+export const builtinConnectionDefaults = (id) => ROWS[id]?.[0]?.fresh?.();
+
 export function Connections(props) {
   // Ids, not objects: the objects are rebuilt on every edit, which would remount the editors.
   const ids = () => all(cfg, "connections").map((c) => c.id);
@@ -110,9 +120,8 @@ export function Connections(props) {
     <section>
       <div class="bar">
         <p class="hint grow">
-          К чему подключается stationd. Состояние проверяет запущенный stationd раз в минуту; новое подключение
-          проверяется после сохранения. Если подключение недоступно, его инструменты не предлагаются модели, а
-          навыки помечаются на странице <a href="#skills">Навыки</a>.
+          Состояние проверяется раз в минуту, новое подключение — после сохранения. Пока подключение недоступно, его
+          инструменты не предлагаются модели.
         </p>
         <button onClick={props.refresh}>Обновить</button>
         <button class="primary" onClick={() => setAdding(true)}>
@@ -154,7 +163,7 @@ function Connection(props) {
         <p class="hint pad">{c().description}</p>
       </Show>
       <Show when={state() === "down"}>
-        <p class="bad pad">Ошибка проверки: {health()[props.id]?.error}</p>
+        <p class="bad pad">Ошибка проверки: {healthError(health()[props.id]?.error)}</p>
       </Show>
       <p class="hint pad">
         Инструменты:{" "}

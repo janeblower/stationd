@@ -73,7 +73,7 @@ export function Actions(props) {
       <div class="bar end">
         <span class="grow" />
         <button type="button" onClick={props.onClose}>
-          Отмена
+          Отменить
         </button>
         <button class="primary" disabled={props.busy || props.disabled}>
           {props.busy ? "Проверяю…" : (props.action ?? "Добавить")}

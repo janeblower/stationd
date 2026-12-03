@@ -2,7 +2,7 @@ import { createSignal, For, Show, onSettled } from "solid-js";
 import { api } from "./api.js";
 import { POLICY_MODES } from "./chains.jsx";
 import { Limits } from "./limits.jsx";
-import { all, connectionState, skillState } from "./model.js";
+import { CONNECTION_STATES, all, connectionState, health, skillState } from "./model.js";
 import { cfg, changes } from "./state.js";
 
 const route = (r) => (r ? `${r.provider} · ${r.model}` : "не задано");
@@ -21,18 +21,13 @@ export function Overview(props) {
   });
 
   const features = () => [
-    ["Офлайн-распознавание колонки", !!cfg.local_asr, "#chains"],
+    ["Офлайн-распознавание", !!cfg.local_asr, "#chains"],
     ["Выбор голоса по правилу", !!cfg.voice_policy, "#chains"],
     ["Маршрутизатор", !!cfg.router?.enabled, "#router"],
-    ...all(cfg, "connections")
-      .filter((c) => c.type !== "device")
-      .map((c) => [c.title, connectionState(cfg, c.id) !== "off", "#connections"]),
-    ["Навыков работает", all(cfg, "skills").filter((s) => skillState(cfg, s) === "ok").length, "#skills"],
   ];
-  const technical = () => {
-    const { log, ...rest } = status() ?? {};
-    return JSON.stringify(rest, null, 2);
-  };
+  const connections = () => all(cfg, "connections").filter((c) => c.type !== "device");
+  const skillsOk = () => all(cfg, "skills").filter((s) => skillState(cfg, s) === "ok").length;
+  const seconds = (ms) => `${Math.ceil(ms / 1000)} с`;
 
   return (
     <section>
@@ -48,7 +43,15 @@ export function Overview(props) {
             {(b) => (
               <div>
                 <dt>Баланс {b.provider}</dt>
-                <dd>{b.error ? <span class="bad">{b.error}</span> : `$${b.balance.toFixed(2)}`}</dd>
+                <dd>
+                  {b.error ? (
+                    <span class="bad" title={b.error}>
+                      не удалось узнать
+                    </span>
+                  ) : (
+                    `$${b.balance.toFixed(2)}`
+                  )}
+                </dd>
               </div>
             )}
           </For>
@@ -73,6 +76,14 @@ export function Overview(props) {
               </Show>
             </dd>
           </div>
+          <Show when={status()?.cooldowns?.length}>
+            <div>
+              <dt>На паузе после ошибки</dt>
+              <dd>
+                <For each={status().cooldowns}>{(c) => <div>{c.route} — {seconds(c.remaining_ms)}</div>}</For>
+              </dd>
+            </div>
+          </Show>
           <div>
             <dt>Настройки</dt>
             <dd>{changes().length ? `несохранённых правок: ${changes().length}` : "сохранённые действуют"}</dd>
@@ -106,18 +117,28 @@ export function Overview(props) {
         <For each={features()}>
           {([name, on, href]) => (
             <a class={["chip", { off: !on }]} href={href}>
-              {name}: {typeof on === "number" ? `${on} из ${all(cfg, "skills").length}` : on ? "включено" : "выключено"}
+              {name}: {on ? "включено" : "выключено"}
             </a>
           )}
         </For>
+        <a class="chip" href="#skills">
+          Навыков работает: {skillsOk()} из {all(cfg, "skills").length}
+        </a>
       </div>
 
-      <Show when={status()}>
-        <details class="card">
-          <summary>Техническое состояние</summary>
-          <pre class="raw">{technical()}</pre>
-        </details>
-      </Show>
+      <h3>Подключения</h3>
+      <div class="chips">
+        <For each={connections()}>
+          {(c) => {
+            const state = () => connectionState(cfg, c.id);
+            return (
+              <a class={["chip", state()]} href="#connections" title={health()[c.id]?.error ?? ""}>
+                {c.title}: {CONNECTION_STATES[state()]}
+              </a>
+            );
+          }}
+        </For>
+      </div>
     </section>
   );
 }

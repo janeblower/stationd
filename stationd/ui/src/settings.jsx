@@ -35,7 +35,14 @@ const GROUPS = [
 ];
 
 const OPEN_BY_DEFAULT = 2;
-const shown = (v) => (v === undefined ? "не задано" : typeof v === "string" ? v : JSON.stringify(v));
+const shown = (v) =>
+  v === undefined
+    ? "не задано"
+    : Array.isArray(v)
+      ? v.join(", ")
+      : v && typeof v === "object"
+        ? Object.keys(v).join(", ")
+        : String(v);
 
 export function Settings() {
   const [query, setQuery] = createSignal("");
@@ -57,10 +64,18 @@ export function Settings() {
           onInput={(e) => setQuery(e.currentTarget.value)}
         />
       </div>
-      <p class="hint">
-        {query() ? `Найдено настроек: ${total()}` : "Ключи и токены здесь не показываются."} Подключения к Home
-        Assistant, погоде, RSS и радио — на странице <a href="#connections">Подключения</a>, включение навыков — на
-        странице <a href="#skills">Навыки</a>. Каждое сохранение перезапускает stationd.
+      <p class="hint" aria-live="polite">
+        <Show
+          when={query()}
+          fallback={
+            <>
+              Подключения настраиваются на странице <a href="#connections">Подключения</a>, навыки — на странице{" "}
+              <a href="#skills">Навыки</a>.
+            </>
+          }
+        >
+          Найдено настроек: {total()}
+        </Show>
       </p>
       <For each={GROUPS}>
         {([title, rows], i) => (
@@ -101,7 +116,6 @@ export function Row(props) {
         <Show when={s.help}>
           <span class="hint">{s.help}</span>
         </Show>
-        <code>{s.path}</code>
         <Show when={s.readOnly}>
           <span class="badge">только в файле на колонке</span>
         </Show>

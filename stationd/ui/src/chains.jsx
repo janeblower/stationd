@@ -57,10 +57,6 @@ export function Chains(props) {
         <ChainsGraph onOpen={openRoute} />
         <GraphLegend />
       </div>
-      <p class="hint">
-        В каждой цепочке сначала пробуется первый маршрут. Следующий — если предыдущий не ответил вовремя или
-        ответил ошибкой. Правки собираются в общий список и применяются кнопкой «Сохранить» внизу.
-      </p>
 
       <h2>Распознавание речи</h2>
       <LocalAsr />
@@ -90,9 +86,9 @@ export function Chains(props) {
         title={routeTitle}
         summary={(r) => [
           ms(r.timeout_ms, 6000),
-          r.max_tokens && `max_tokens ${r.max_tokens}`,
-          r.temperature !== undefined && `temperature ${r.temperature}`,
-          r.extra && Object.keys(r.extra).length && "доп. поля",
+          r.max_tokens && `до ${r.max_tokens} токенов`,
+          r.temperature !== undefined && `температура ${r.temperature}`,
+          r.extra && Object.keys(r.extra).length && "доп. поля запроса",
         ]}
         check={needRoute}
       >
@@ -101,8 +97,8 @@ export function Chains(props) {
             <Pick label="Провайдер" options={providerNames("llm")} value={r.provider} onValue={set("provider")} />
             <Text label="Модель" value={r.model} onValue={set("model")} />
             <Num label="Таймаут, мс" placeholder="6000" value={r.timeout_ms} onValue={set("timeout_ms")} />
-            <Num label="max_tokens" value={r.max_tokens} onValue={set("max_tokens")} />
-            <Num label="temperature" value={r.temperature} onValue={set("temperature")} />
+            <Num label="Ответ не длиннее, токенов" value={r.max_tokens} onValue={set("max_tokens")} />
+            <Num label="Температура" value={r.temperature} onValue={set("temperature")} />
             <Extra value={r.extra} onValue={set("extra")} />
           </>
         )}
@@ -268,7 +264,7 @@ function RouteDialog(props) {
           </Show>
           <span class="grow" />
           <button type="button" onClick={props.onClose}>
-            Отмена
+            Отменить
           </button>
           <button class="primary">Готово</button>
         </div>
@@ -294,13 +290,13 @@ function LocalAsr() {
         <div class="grid">
           <Text
             class="wide"
-            label="Лог maind"
+            label="Файл журнала распознавания (maind)"
             placeholder="/data/quasar/daemons_logs/maind.log"
             value={cfg.local_asr?.log}
             onValue={(v) => edit((s) => void put(s.local_asr, "log", v))}
           />
           <Num
-            label="Мин. acoustic_score"
+            label="Порог уверенности"
             placeholder="-0.5"
             value={cfg.local_asr?.min_score}
             onValue={(v) => edit((s) => void put(s.local_asr, "min_score", v))}

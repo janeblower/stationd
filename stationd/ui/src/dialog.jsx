@@ -99,7 +99,7 @@ export function AskHost() {
             <div class="bar end">
               <span class="grow" />
               <button type="button" autofocus onClick={() => answer(false)}>
-                Отмена
+                Отменить
               </button>
               <button type="button" class={a.safe ? "primary" : "destructive"} onClick={() => answer(true)}>
                 {a.action}

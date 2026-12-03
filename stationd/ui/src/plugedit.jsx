@@ -1,7 +1,7 @@
 import { createSignal, For, Show, snapshot } from "solid-js";
 import { AuthError, api } from "./api.js";
 import { ask } from "./dialog.jsx";
-import { Area, Check, Json, Lines, ListEditor, Num, Pairs, ParamsEditor, Pick, Text } from "./fields.jsx";
+import { Area, Check, Json, Lines, ListEditor, More, Num, Pairs, ParamsEditor, Pick, Text } from "./fields.jsx";
 import { FILLER_CATEGORIES, FILLER_LABELS } from "./fillers.jsx";
 import { CONNECTION_STATES, all, connectionState, connectionTitle, plugins, setMcpList } from "./model.js";
 import { cfg, connKeys, edit, getPath, newConnKeys, prune, put, setNewConnKeys, setPath } from "./state.js";
@@ -75,16 +75,18 @@ export function HttpConnectionFields(props) {
         <Show when={!props.mcp}>
           <Text label="Путь проверки" placeholder="/health" value={v("health_path")} onValue={set("health_path")} />
         </Show>
-        <Check
-          label="Разрешить домашнюю сеть"
-          value={v("allow_private")}
-          onValue={(on) => set("allow_private")(on || undefined)}
-        />
-        <Check
-          label="Нужна авторизация"
-          value={!!v("auth")}
-          onValue={(on) => set("auth")(on ? { header: "Authorization", scheme: "Bearer" } : undefined)}
-        />
+        <div class="chips wide">
+          <Check
+            label="Разрешить домашнюю сеть"
+            value={v("allow_private")}
+            onValue={(on) => set("allow_private")(on || undefined)}
+          />
+          <Check
+            label="Нужна авторизация"
+            value={!!v("auth")}
+            onValue={(on) => set("auth")(on ? { header: "Authorization", scheme: "Bearer" } : undefined)}
+          />
+        </div>
         <Show when={v("auth")}>
           <Text label="Заголовок" placeholder="Authorization" value={v("auth")?.header} onValue={set("auth", "header")} />
           <Text label="Схема" placeholder="Bearer" value={v("auth")?.scheme} onValue={set("auth", "scheme")} />
@@ -96,7 +98,7 @@ export function HttpConnectionFields(props) {
             onValue={(val) => props.secret.set(val.trim())}
           />
           <Show when={props.badge}>
-            <div>{props.badge}</div>
+            <div class="fbadge">{props.badge}</div>
           </Show>
         </Show>
       </div>
@@ -106,7 +108,7 @@ export function HttpConnectionFields(props) {
           Включайте, только если сервер — ваш и стоит дома.
         </p>
       </Show>
-      <p class="hint">
+      <More>
         {props.mcp
           ? "stationd говорит с сервером по MCP Streamable HTTP: сначала ревизией 2026-07-28, а со старым сервером — через " +
             "initialize и сессию. Подключение на связи, пока сервер отдаёт список инструментов; список обновляется раз в " +
@@ -118,7 +120,7 @@ export function HttpConnectionFields(props) {
             "отвечать 2xx; без него подключение на связи, если базовый адрес отвечает на HEAD без ошибки 5xx. Секрет " +
             "хранится в файле на колонке, сюда не возвращается и не попадает в экспорт пакета; схема «Bearer» даёт " +
             "заголовок «Bearer секрет», пустая схема — один секрет."}
-      </p>
+      </More>
     </>
   );
 }
@@ -198,12 +200,12 @@ export function ScriptToolEditor(props) {
           onValue={(on) => set("implementation", "response")(on || undefined)}
         />
       </div>
-      <p class="hint">
+      <More>
         Без ответа скрипт запускается через script.turn_on и работает дальше сам, а модель сразу узнаёт, что он
         запущен. С ответом stationd ждёт конца скрипта (не дольше таймаута инструмента) и отдаёт модели то, что скрипт
         вернул через stop с response_variable. Повторный импорт обновит параметры, а описание — только если вы его не
         меняли.
-      </p>
+      </More>
       <FillerPick bind={cfgBind(at(props.plugin, "tools", props.name))} />
       <div class="bar end">
         <button class="ghost danger" onClick={() => removeTool(props.plugin, props.name)}>
@@ -326,7 +328,7 @@ export function RhaiToolFields(props) {
       <p class="hint">Подключения, к которым скрипт может обращаться (остальные ему недоступны):</p>
       <div class="chips">
         <For each={reachable()}>
-          {(id) => <Check label={id} value={uses().includes(id)} onValue={(on) => toggleUse(id, on)} />}
+          {(id) => <Check label={connectionTitle(cfg, id)} value={uses().includes(id)} onValue={(on) => toggleUse(id, on)} />}
         </For>
       </div>
       <CodeArea
@@ -336,12 +338,14 @@ export function RhaiToolFields(props) {
         error={problem()?.error}
         errorLine={problem()?.line}
       />
-      <p class="hint">{HOST_API}</p>
-      <p class="hint">
-        Скрипт работает в песочнице: не больше миллиона операций и таймаута инструмента, строки до 64 КБ, массивы до
-        4096, карты до 1024 элементов, 32 вызова внешних функций; eval, модули и файлы недоступны. Секреты
-        подключений скрипт не видит: stationd добавляет их сам.
-      </p>
+      <More label="Что доступно скрипту">
+        <p>{HOST_API}</p>
+        <p>
+          Скрипт работает в песочнице: не больше миллиона операций и таймаута инструмента, строки до 64 КБ, массивы до
+          4096, карты до 1024 элементов, 32 вызова внешних функций; eval, модули и файлы недоступны. Секреты
+          подключений скрипт не видит: stationd добавляет их сам.
+        </p>
+      </More>
     </>
   );
 }
@@ -414,7 +418,7 @@ export function HttpToolFields(props) {
         <Num label="Таймаут, мс" placeholder="как у всех инструментов" value={impl("timeout_ms")} onValue={setImpl("timeout_ms")} />
         <Num label="Предел ответа, байт" placeholder="262144" value={impl("max_bytes")} onValue={setImpl("max_bytes")} />
       </div>
-      <p class="hint">{PLACEHOLDER_HINT}</p>
+      <More label="Как подставляются параметры">{PLACEHOLDER_HINT}</More>
     </>
   );
 }
@@ -754,11 +758,11 @@ export function SkillFields(props) {
           />
         )}
       </For>
-      <p class="hint">
+      <More label="Что такое закреплённые параметры">
         Закреплённый параметр модель не видит: stationd подставляет его сам. Если один инструмент закреплён в
         нескольких включённых навыках по-разному, модель получает его отдельно для каждого навыка под именем
         «инструмент__навык».
-      </p>
+      </More>
     </>
   );
 }

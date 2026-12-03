@@ -1,7 +1,7 @@
 import { createSignal, For, Show, onCleanup, onSettled, snapshot } from "solid-js";
 import { api } from "./api.js";
 import { say } from "./dialog.jsx";
-import { Check, ListEditor, Num } from "./fields.jsx";
+import { Check, ListEditor, More, Num } from "./fields.jsx";
 import { cfg, edit, prune, setPath } from "./state.js";
 
 export const FILLER_CATEGORIES = ["search", "music", "action", "generic"];
@@ -49,13 +49,20 @@ export function Fillers() {
 
   return (
     <details class="group" open>
-      <summary>Фразы</summary>
-      <p class="hint">
-        Короткая фраза сразу после вопроса, пока готовится медленный ответ: поиск, музыка, долгий инструмент или долгое
-        молчание. Озвучиваются заранее основным голосом и звучат без задержки; при другом голосе ответа не звучат.
-      </p>
-      <div class="bar">
+      <summary>Фразы-заполнители</summary>
+      <div class="pad">
+      <p class="hint">Звучат сразу после вопроса, пока готовится медленный ответ.</p>
+      <More>
+        Поиск, музыка, долгий инструмент или долгое молчание. Фразы озвучиваются заранее основным голосом и звучат без
+        задержки; при другом голосе ответа не звучат.
+      </More>
+      <div class="grid">
         <Check label="Говорить фразы-заполнители" value={enabled()} onValue={(on) => set("enabled", on ? undefined : false)} />
+        <Check
+          label="Стандартные фразы"
+          value={!custom()}
+          onValue={(on) => set("phrases", on ? undefined : structuredClone(snapshot(standard())))}
+        />
         <Num
           label="Тишина до общей фразы, мс"
           placeholder="1200"
@@ -63,11 +70,6 @@ export function Fillers() {
           onValue={(v) => set("watchdog_ms", v)}
         />
       </div>
-      <Check
-        label="Сгенерировать стандартные фразы"
-        value={!custom()}
-        onValue={(on) => set("phrases", on ? undefined : structuredClone(snapshot(standard())))}
-      />
       <For each={FILLER_CATEGORIES}>
         {(c) => (
           <Show
@@ -103,6 +105,7 @@ export function Fillers() {
         </span>
         <button onClick={load}>Обновить</button>
         <button onClick={regenerate}>Озвучить заново</button>
+      </div>
       </div>
     </details>
   );

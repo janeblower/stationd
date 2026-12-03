@@ -1,5 +1,15 @@
 import { createSignal, For, Show, snapshot } from "solid-js";
 
+/** A long explanation, folded behind «Подробнее» so the form stays short. */
+export function More(props) {
+  return (
+    <details class={["more", props.class]}>
+      <summary>{props.label ?? "Подробнее"}</summary>
+      <div class="hint">{props.children}</div>
+    </details>
+  );
+}
+
 export function Text(props) {
   return (
     <label class={["f", props.class]}>
