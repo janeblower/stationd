@@ -367,7 +367,14 @@ impl Skills {
     pub async fn run(&self, call: &ToolCall) -> String {
         match self.dispatch(call).await {
             Ok(value) => value.to_string(),
-            Err(err) => json!({ "error": format!("{err:#}") }).to_string(),
+            Err(err) => {
+                let error = format!("{err:#}");
+                let mut cut: String = error.chars().take(web::RESULT_MAX_CHARS).collect();
+                if cut.len() < error.len() {
+                    cut.push('…');
+                }
+                json!({ "error": cut }).to_string()
+            }
         }
     }
 
@@ -874,5 +881,24 @@ mod tests {
         assert_eq!(skills.run(&call("double", "{}")).await, "42");
         let out = skills.run(&call("lights", "{}")).await;
         assert!(out.contains("no such tool"), "{out}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn long_errors_are_cut_before_the_model() {
+        let skills = skills(
+            json!({"calc": {"title": "c",
+                "tools": {"fail": {"description": "d",
+                    "implementation": {"kind": "rhai",
+                        "script": "let s = \"\"; for i in 0..9000 { s += \"x\"; } throw s;"}}},
+                "skills": {"calc": {"title": "c", "tools": ["fail"]}}}}),
+            3_000,
+        );
+        let out: Value = serde_json::from_str(&skills.run(&call("fail", "{}")).await).unwrap();
+        let error = out["error"].as_str().unwrap();
+        assert!(
+            error.chars().count() <= web::RESULT_MAX_CHARS + 1,
+            "{}",
+            error.len()
+        );
     }
 }
