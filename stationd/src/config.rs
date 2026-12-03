@@ -3,7 +3,7 @@
 //! API keys never appear in the config itself; each provider names a file that
 //! holds its key, so the config can be shown and edited without exposing them.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::Path;
 
@@ -41,7 +41,8 @@ pub struct Config {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_asr: Option<LocalAsr>,
     pub assistant: Assistant,
-    /// Tools the model may call: weather, Home Assistant.
+    /// Tools the model may call: weather, Home Assistant, news, radio,
+    /// timers, reminders, volume.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skills: Option<Skills>,
     /// The web UI for editing this config; without it the UI is off.
@@ -64,12 +65,19 @@ pub const FORBIDDEN_HA_DOMAINS: [&str; 10] = [
     "rest_command",
 ];
 
+/// Skills that `skills.disabled` can switch off.
+pub const SKILL_NAMES: [&str; 6] = ["weather", "news", "radio", "timers", "reminders", "volume"];
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Skills {
     /// Bounds each tool call; a slow tool returns an error to the model.
     #[serde(default = "default_skill_timeout")]
     pub timeout_ms: u64,
+    /// Skills from `SKILL_NAMES` switched off; their settings stay in place.
+    /// Home Assistant skills are switched by `home_assistant.domains`.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub disabled: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub weather: Option<WeatherSkill>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -415,6 +423,13 @@ impl Config {
 
 impl Skills {
     fn validate(&self) -> Result<(), String> {
+        if let Some(name) = self
+            .disabled
+            .iter()
+            .find(|n| !SKILL_NAMES.contains(&n.as_str()))
+        {
+            return Err(format!("skills.disabled: unknown skill {name}"));
+        }
         if let Some(w) = &self.weather
             && !((-90.0..=90.0).contains(&w.latitude) && (-180.0..=180.0).contains(&w.longitude))
         {
@@ -615,6 +630,23 @@ mod tests {
             .unwrap()
             .latitude = 91.0;
         assert!(c.validate().is_err());
+    }
+
+    #[test]
+    fn skills_can_be_switched_off_by_name() {
+        let c = sample();
+        assert!(c.skills.as_ref().unwrap().disabled.is_empty());
+        assert!(!serde_json::to_string(&c).unwrap().contains("disabled"));
+        let text = SAMPLE.replace(
+            "\"skills\": {",
+            "\"skills\": {\"disabled\": [\"timers\", \"volume\"],",
+        );
+        let mut c: Config = serde_json::from_str(&text).unwrap();
+        c.validate().unwrap();
+        let skills = c.skills.as_mut().unwrap();
+        assert!(skills.disabled.contains("volume"));
+        skills.disabled.insert("alarm".into());
+        assert!(c.validate().unwrap_err().to_string().contains("alarm"));
     }
 
     #[test]

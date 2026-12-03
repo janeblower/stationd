@@ -20,7 +20,10 @@ impl Fixture {
         std::fs::write(&config_path, config_json(&dir)).unwrap();
         let config = Config::load(&config_path).unwrap();
         let keys = [("openrouter".to_owned(), Secret::new(OLD_KEY))].into();
-        let brain = Arc::new(Brain::new(config, keys, http_client().unwrap()));
+        let schedule = crate::schedule::Schedule::load(None, jiff::tz::TimeZone::UTC).unwrap();
+        let brain =
+            Brain::new(config, keys, http_client().unwrap()).with_schedule(Arc::new(schedule));
+        let brain = Arc::new(brain);
         Self {
             server: Server::new(config_path, PASSWORD, brain),
             dir,
@@ -120,6 +123,7 @@ async fn api_requires_a_session() {
         request("GET", "/api/config", None),
         request("GET", "/api/status", Some("stationd_session=1.abc")),
         request("GET", "/api/log", None),
+        request("GET", "/api/tools", None),
         post("/api/config", json!({}), None),
         post("/api/preview", json!({}), None),
     ] {
@@ -347,6 +351,32 @@ async fn log_is_served_without_touching_providers() {
     assert!(
         log.iter()
             .any(|l| l.as_str().unwrap().ends_with("ui log test line"))
+    );
+}
+
+#[tokio::test]
+async fn tools_are_what_the_model_is_offered() {
+    let f = Fixture::new();
+    let cookie = f.session().await;
+    let resp = f
+        .server
+        .handle(&request("GET", "/api/tools", Some(&cookie)))
+        .await;
+    assert_eq!(resp.status, 200);
+    let body = body_json(&resp);
+    let tools = body["tools"].as_array().unwrap();
+    let names: Vec<&str> = tools
+        .iter()
+        .filter_map(|t| t["function"]["name"].as_str())
+        .collect();
+    assert!(
+        names.contains(&"set_timer") && names.contains(&"get_volume"),
+        "{names:?}"
+    );
+    assert!(
+        tools
+            .iter()
+            .all(|t| t["function"]["description"].is_string())
     );
 }
 

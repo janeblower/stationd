@@ -99,6 +99,9 @@ impl Server {
             ("GET", "/api/status") => self.status().await,
             // The log view polls this; /api/status would query every balance each time.
             ("GET", "/api/log") => Response::json(200, &json!({ "log": journal::recent() })),
+            ("GET", "/api/tools") => {
+                Response::json(200, &json!({ "tools": self.brain.tools().await }))
+            }
             _ => Response::error(404, "not found"),
         }
     }

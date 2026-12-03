@@ -1,6 +1,7 @@
 //! Tools the model may call while answering: weather, news, Home Assistant,
 //! timers and reminders, radio, volume.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -28,6 +29,7 @@ pub struct Skills {
     home: Option<Home>,
     news: Option<News>,
     radio: Option<config::RadioSkill>,
+    disabled: BTreeSet<String>,
     pub(crate) schedule: Option<Arc<Schedule>>,
 }
 
@@ -48,6 +50,7 @@ impl Skills {
                 .and_then(|c| c.news.clone())
                 .map(|n| News::new(http.clone(), n, timeout)),
             radio: config.and_then(|c| c.radio.clone()),
+            disabled: config.map(|c| c.disabled.clone()).unwrap_or_default(),
             schedule: None,
         }
     }
@@ -72,7 +75,28 @@ impl Skills {
                 .and_then(Result::ok);
             tools.extend(home.definitions(catalog.as_deref()));
         }
+        tools.retain(|t| {
+            t["function"]["name"]
+                .as_str()
+                .is_some_and(|n| self.enabled(n))
+        });
         tools
+    }
+
+    /// Whether the skill behind `tool` is on; the timer list serves both
+    /// timers and reminders.
+    fn enabled(&self, tool: &str) -> bool {
+        let on = |skill: &str| !self.disabled.contains(skill);
+        match tool {
+            "get_weather" => on("weather"),
+            "get_news" => on("news"),
+            "play_radio" | "stop_radio" => on("radio"),
+            "set_timer" => on("timers"),
+            "set_reminder" => on("reminders"),
+            "list_timers" | "cancel_timer" => on("timers") || on("reminders"),
+            _ if volume::is_tool(tool) => on("volume"),
+            _ => true,
+        }
     }
 
     /// Runs `call` and returns its result for the model. Failures come back
@@ -89,6 +113,9 @@ impl Skills {
 
     async fn dispatch(&self, call: &ToolCall) -> anyhow::Result<Value> {
         let name = call.function.name.as_str();
+        if !self.enabled(name) {
+            anyhow::bail!("no such tool: {name}");
+        }
         let args: Value = match call.function.arguments.trim() {
             "" => json!({}),
             text => serde_json::from_str(text)?,
@@ -166,6 +193,7 @@ mod tests {
     async fn news_tool_appears_when_configured() {
         let config = config::Skills {
             timeout_ms: 300,
+            disabled: Default::default(),
             weather: None,
             home_assistant: None,
             news: Some(config::NewsSkill {
@@ -222,9 +250,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn disabled_skills_offer_no_tools_and_refuse_calls() {
+        let config = config::Skills {
+            timeout_ms: 300,
+            disabled: ["timers", "volume"].map(String::from).into(),
+            weather: None,
+            home_assistant: None,
+            news: None,
+            radio: None,
+        };
+        let mut skills = Skills::new(Some(&config), &client());
+        let schedule = Arc::new(Schedule::load(None, jiff::tz::TimeZone::UTC).unwrap());
+        let _rx = schedule.subscribe();
+        skills.schedule = Some(schedule);
+        let names: Vec<Value> = skills
+            .definitions()
+            .await
+            .iter()
+            .map(|d| d["function"]["name"].clone())
+            .collect();
+        assert_eq!(names, ["set_reminder", "list_timers", "cancel_timer"]);
+        for name in ["set_timer", "set_volume"] {
+            let out = skills
+                .run(&call(name, r#"{"seconds": 60, "level": 3}"#))
+                .await;
+            assert!(out.contains("no such tool"), "{out}");
+        }
+    }
+
+    #[tokio::test]
     async fn radio_tools_need_a_schedule_and_push_to_the_speaker() {
         let config = config::Skills {
             timeout_ms: 300,
+            disabled: Default::default(),
             weather: None,
             home_assistant: None,
             news: None,
@@ -259,6 +317,7 @@ mod tests {
         let token = std::env::temp_dir().join(format!("stationd-ha-{}", uuid::Uuid::new_v4()));
         let config = config::Skills {
             timeout_ms: 1_000,
+            disabled: Default::default(),
             weather: None,
             home_assistant: Some(config::HomeAssistantSkill {
                 base_url: "http://127.0.0.1:9".into(),

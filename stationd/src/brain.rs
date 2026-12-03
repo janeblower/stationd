@@ -132,6 +132,11 @@ impl Brain {
         self
     }
 
+    /// The tool definitions the model would be offered now.
+    pub async fn tools(&self) -> Vec<serde_json::Value> {
+        self.skills.definitions().await
+    }
+
     /// Asks the model, sending each sentence of the answer to `sentences` as
     /// soon as it is written, and remembers the exchange for follow-up
     /// questions.
@@ -617,6 +622,7 @@ mod tests {
         let mut cfg = config(server);
         cfg.skills = Some(crate::config::Skills {
             timeout_ms,
+            disabled: Default::default(),
             weather: None,
             home_assistant: None,
             news: Some(crate::config::NewsSkill {
