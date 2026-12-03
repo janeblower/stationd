@@ -145,10 +145,11 @@ JSON-схема параметров. Модель решает сама, ког
 Плагин — объект в `plugins` конфига. Встроенный плагин задаёт только
 `connections` и `skills` (`enabled`, а у навыков Home Assistant ещё
 `ha_domains`). Свой плагин может добавить подключения `http` и `mcp`, инструменты
-`http`, инструменты `ha_script` (скрипты Home Assistant) и навыки из своих,
+`http`, инструменты `ha_script` (скрипты Home Assistant), инструменты `rhai`
+(скрипты в песочнице) и навыки из своих,
 встроенных и MCP-инструментов. Как его написать,
 формат и правила безопасности — в [plugins.md](plugins.md), пример —
 [examples/plugins/currency.json](examples/plugins/currency.json).
 
 Инструменты MCP-сервера в `tools` не пишутся, их перечисляет сервер; вид
-`mcp` в `tools` и вид `rhai` конфиг не загружает.
+`mcp` в `tools` конфиг не загружает.
