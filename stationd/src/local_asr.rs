@@ -84,7 +84,8 @@ pub fn accepts(heard: &Heard, settings: &config::LocalAsr, commands: &HashSet<St
         return !heard.text.is_empty();
     };
     let words: Vec<&str> = heard.text.split_whitespace().collect();
-    let command = !words.is_empty() && words.iter().all(|w| commands.contains(*w));
+    // A lone word at a low score is too often a fragment, such as «включи».
+    let command = words.len() >= 2 && words.iter().all(|w| commands.contains(*w));
     !words.is_empty()
         && (score >= settings.min_score || command && score >= settings.command_min_score)
 }
@@ -212,7 +213,7 @@ mod tests {
     }
 
     #[test]
-    fn short_commands_are_trusted_at_a_lower_score() {
+    fn short_commands_of_two_words_are_trusted_at_a_lower_score() {
         let settings = crate::config::LocalAsr {
             log: String::new(),
             min_score: -0.8,
@@ -235,9 +236,14 @@ SIL 22
             "поставь всем светильником красный цвет",
             Some(-0.81)
         ));
-        assert!(accepts("стоп", Some(-3.13)));
         assert!(accepts("выключи свет", Some(-2.0)));
-        assert!(!accepts("стоп", Some(-3.9)));
+        assert!(!accepts("выключи свет", Some(-3.9)));
+        assert!(
+            !accepts("стоп", Some(-3.13)),
+            "one word needs the normal score"
+        );
+        assert!(!accepts("выключи", Some(-1.447)));
+        assert!(accepts("стоп", Some(-0.5)));
         assert!(!accepts("почему небо голубое", Some(-1.18)));
         assert!(accepts("привет", None));
         assert!(!accepts("", Some(0.0)));
