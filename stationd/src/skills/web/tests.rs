@@ -261,3 +261,30 @@ async fn probes_check_the_health_path_or_any_answer() {
     assert!(probe(&checked).await.is_err());
     assert!(probe(&api(&server.uri(), json!({}))).await.is_err());
 }
+
+#[tokio::test]
+async fn an_echoed_secret_is_hidden_from_the_result_and_errors() {
+    let server = MockServer::start().await;
+    Mock::given(path("/echo"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"auth": "Bearer s3cret"})))
+        .mount(&server)
+        .await;
+    Mock::given(path("/fail"))
+        .respond_with(ResponseTemplate::new(400).set_body_string("bad token s3cret"))
+        .mount(&server)
+        .await;
+    let mut api = api(
+        &server.uri(),
+        json!({"allow_private": true, "auth": {"scheme": "Bearer"}}),
+    );
+    api.key = Some("s3cret".into());
+    let out = call(&api, &tool(json!({"url": "/echo"})), &json!({})).await;
+    let shown = out.result.unwrap().to_string();
+    assert!(
+        !shown.contains("s3cret") && shown.contains("•••"),
+        "{shown}"
+    );
+    let out = call(&api, &tool(json!({"url": "/fail"})), &json!({})).await;
+    let err = format!("{:#}", out.result.unwrap_err());
+    assert!(!err.contains("s3cret"), "{err}");
+}

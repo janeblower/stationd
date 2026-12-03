@@ -211,7 +211,28 @@ async fn send(api: &Api, p: Prepared, max: u64) -> anyhow::Result<(StatusCode, V
     let resp = open(api, p.method, p.url, &p.headers, p.body).await?;
     let status = resp.status();
     let (bytes, cut) = read_limited(resp, max).await?;
-    Ok((status, bytes, cut))
+    Ok((status, hide(api, bytes)?, cut))
+}
+
+/// `body` with every copy of the connection's secret hidden, as a server
+/// may echo the request back.
+fn hide(api: &Api, body: Vec<u8>) -> anyhow::Result<Vec<u8>> {
+    let Some(secret) = api.secret()? else {
+        return Ok(body);
+    };
+    let secret = secret.as_bytes();
+    let mut out = Vec::with_capacity(body.len());
+    let mut rest = body.as_slice();
+    while !rest.is_empty() {
+        if rest.starts_with(secret) {
+            out.extend_from_slice(HIDDEN.as_bytes());
+            rest = &rest[secret.len()..];
+        } else {
+            out.push(rest[0]);
+            rest = &rest[1..];
+        }
+    }
+    Ok(out)
 }
 
 /// Sends a request with the connection's secret, following redirects only
@@ -342,10 +363,7 @@ pub async fn script_request(
     let resp = open(api, method, url, &[], body).await?;
     let status = resp.status().as_u16();
     let (bytes, cut) = read_limited(resp, max).await?;
-    let mut text = String::from_utf8_lossy(&bytes).into_owned();
-    if let Some(secret) = api.secret()? {
-        text = text.replace(&secret, HIDDEN);
-    }
+    let text = String::from_utf8_lossy(&hide(api, bytes)?).into_owned();
     let value = match serde_json::from_str(&text) {
         Ok(value) if !cut => value,
         _ => Value::String(text),
