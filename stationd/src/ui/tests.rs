@@ -1,6 +1,7 @@
 use super::*;
 use crate::config::Secret;
 use crate::providers::{ProviderError, http_client};
+use crate::speech::convert::wav;
 
 const PASSWORD: &str = "correct horse";
 const OLD_KEY: &str = "sk-old-0123456789";
@@ -1144,4 +1145,61 @@ async fn the_rhai_example_imports_and_advises_from_the_forecast() {
         out["result"]["advice"],
         "земля ещё влажная, поливать не нужно"
     );
+}
+
+#[tokio::test]
+async fn speech_check_tries_an_unsaved_engine() {
+    let f = Fixture::new();
+    let cookie = f.session().await;
+    let (address, _seen) = crate::speech::wyoming::fake::serve().await;
+    let mut config = current_config(&f);
+    config["providers"]["piper"] = json!({"kind": "wyoming", "address": address});
+    let check = |stage: &str| {
+        post(
+            "/api/speech/check",
+            json!({"config": config.clone(), "provider": "piper", "stage": stage}),
+            Some(&cookie),
+        )
+    };
+    let resp = f.server.handle(&check("stt")).await;
+    assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
+    let heard = body_json(&resp);
+    assert!(heard["text"].as_str().unwrap().ends_with("samples"));
+    assert_eq!(heard["expected"], crate::speech::TEST_CLIP_TEXT);
+    let said = body_json(&f.server.handle(&check("tts")).await);
+    assert_eq!(said["format"], "PCM 16 бит, моно, 22050 Гц");
+    assert_eq!(said["duration_ms"], 0, "4 samples are under a millisecond");
+    let resp = f
+        .server
+        .handle(&post(
+            "/api/speech/health",
+            json!({ "config": config }),
+            Some(&cookie),
+        ))
+        .await;
+    let health = body_json(&resp);
+    assert_eq!(health["providers"]["piper"]["ok"], true);
+    assert!(health["providers"].get("openrouter").is_none());
+}
+
+#[tokio::test]
+async fn engines_without_keys_save_and_keys_for_them_are_refused() {
+    let f = Fixture::new();
+    let mut config = current_config(&f);
+    config["providers"]["piper"] = json!({"kind": "wyoming", "address": "127.0.0.1:10200"});
+    let resp = f
+        .saved(json!({ "config": config.clone(), "keys": {"piper": "x"} }))
+        .await;
+    assert_eq!(resp.status, 400);
+    assert!(String::from_utf8_lossy(&resp.body).contains("takes no key"));
+    let resp = f.saved(json!({ "config": config })).await;
+    assert_eq!(resp.status, 200);
+    let cookie = f.session().await;
+    let view = body_json(
+        &f.server
+            .handle(&request("GET", "/api/config", Some(&cookie)))
+            .await,
+    );
+    assert_eq!(view["config"]["providers"]["openrouter"]["kind"], "openai");
+    assert_eq!(view["keys"], json!({"openrouter": true}));
 }

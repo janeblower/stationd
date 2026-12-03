@@ -12,7 +12,7 @@ use tokio::sync::{OnceCell, mpsc};
 use tokio::time::Instant;
 
 use crate::audio::encode_ogg_opus;
-use crate::config::{Config, LlmRoute, Secret, SttRoute, TtsRoute};
+use crate::config::{Config, LlmRoute, Provider, Secret, SttRoute, TtsRoute};
 use crate::dialog::{Dialog, speakable, system_prompt};
 use crate::fallback::{self, ChainError, Cooldowns, Success};
 use crate::providers::{self, ChatMessage, Completion, Endpoint, ProviderError, Speech, ToolCall};
@@ -21,6 +21,7 @@ use crate::sentences::Splitter;
 use crate::session::Reply;
 use crate::skills::night::{Night, quieter};
 use crate::skills::{Health, Skills};
+use crate::speech;
 use crate::voices::{self, Moment};
 
 mod stream;
@@ -120,15 +121,9 @@ impl Brain {
 
     pub async fn transcribe(&self, ogg: &[u8]) -> Result<Success<String>, ChainError> {
         let label = |r: &SttRoute| format!("stt {}/{}", r.provider, r.model);
-        fallback::run(
-            &self.config.stt,
-            label,
-            &self.cooldowns,
-            |route| async move {
-                let ep = self.paid_endpoint(&route.provider, &route.model)?;
-                providers::transcribe(&self.http, ep, route, ogg.to_vec()).await
-            },
-        )
+        fallback::run(&self.config.stt, label, &self.cooldowns, |route| {
+            self.hear(&self.config, route, ogg)
+        })
         .await
     }
 
@@ -346,8 +341,7 @@ impl Brain {
         let routes = voices::ordered(&self.config.tts, policy, self.moment());
         let label = |r: &&TtsRoute| format!("tts {}", r.name);
         fallback::run(&routes, label, &self.cooldowns, |route| async move {
-            let ep = self.paid_endpoint(&route.provider, &route.model)?;
-            let mut speech = providers::speak(&self.http, ep, route, text).await?;
+            let mut speech = self.speak(&self.config, route, text, true).await?;
             let gain = self.tts_gain();
             tokio::task::spawn_blocking(move || {
                 quieter(&mut speech.pcm, gain);
@@ -363,7 +357,73 @@ impl Brain {
     /// Synthesizes `text` with exactly `route`, no fallback, so a voice can be
     /// heard before it is saved. The route's provider must already be running.
     pub async fn preview(&self, route: &TtsRoute, text: &str) -> Result<Speech, ProviderError> {
-        providers::speak(&self.http, self.endpoint(&route.provider)?, route, text).await
+        self.speak(&self.config, route, text, false).await
+    }
+
+    /// Recognizes `ogg` with exactly `route`. OpenAI-compatible providers
+    /// are the running ones; other engines are looked up in `config`, so
+    /// one can be tried before it is saved.
+    pub async fn hear(
+        &self,
+        config: &Config,
+        route: &SttRoute,
+        ogg: &[u8],
+    ) -> Result<String, ProviderError> {
+        match config.providers.get(&route.provider) {
+            Some(Provider::Openai(_)) | None => {
+                let ep = self.paid_endpoint(&route.provider, &route.model)?;
+                providers::transcribe(&self.http, ep, route, ogg.to_vec()).await
+            }
+            Some(engine) => speech::transcribe(self.engines(config), engine, route, ogg).await,
+        }
+    }
+
+    /// Synthesizes `text` with exactly `route`; see [`Self::hear`]. `paid`
+    /// refuses paid models of a provider whose balance ran out.
+    pub async fn speak(
+        &self,
+        config: &Config,
+        route: &TtsRoute,
+        text: &str,
+        paid: bool,
+    ) -> Result<Speech, ProviderError> {
+        let mut pcm = Vec::new();
+        let rate = self
+            .speak_stream(config, route, text, paid, |piece, _| {
+                pcm.extend_from_slice(piece)
+            })
+            .await?;
+        Ok(Speech { pcm, rate })
+    }
+
+    async fn speak_stream(
+        &self,
+        config: &Config,
+        route: &TtsRoute,
+        text: &str,
+        paid: bool,
+        on_pcm: impl FnMut(&[i16], u32),
+    ) -> Result<u32, ProviderError> {
+        match config.providers.get(&route.provider) {
+            Some(Provider::Openai(_)) | None => {
+                let ep = if paid {
+                    self.paid_endpoint(&route.provider, &route.model)?
+                } else {
+                    self.endpoint(&route.provider)?
+                };
+                providers::speak_stream(&self.http, ep, route, text, on_pcm).await
+            }
+            Some(engine) => {
+                speech::speak_stream(self.engines(config), engine, route, text, on_pcm).await
+            }
+        }
+    }
+
+    pub(crate) fn engines<'a>(&'a self, config: &'a Config) -> speech::Ctx<'a> {
+        speech::Ctx {
+            http: &self.http,
+            config,
+        }
     }
 
     /// The canned reply, from memory, from disk, or synthesized and saved.
@@ -423,6 +483,7 @@ impl Brain {
             .llm
             .first()
             .and_then(|r| self.config.providers.get(&r.provider))
+            .and_then(Provider::openai)
         else {
             return Ok(());
         };
@@ -438,7 +499,7 @@ impl Brain {
     pub async fn refresh_balances(&self) -> Vec<(String, Result<f64, ProviderError>)> {
         let mut results = Vec::new();
         for (name, provider) in &self.config.providers {
-            if !provider.balance_check {
+            if !provider.openai().is_some_and(|p| p.balance_check) {
                 continue;
             }
             let result = match self.endpoint(name) {
@@ -469,7 +530,12 @@ impl Brain {
 
     fn endpoint(&self, provider: &str) -> Result<Endpoint<'_>, ProviderError> {
         let missing = || ProviderError::Transport(format!("provider {provider} is not configured"));
-        let p = self.config.providers.get(provider).ok_or_else(missing)?;
+        let p = self
+            .config
+            .providers
+            .get(provider)
+            .and_then(Provider::openai)
+            .ok_or_else(missing)?;
         let key = self.keys.get(provider).ok_or_else(missing)?;
         Ok(Endpoint {
             base_url: &p.base_url,
@@ -533,7 +599,7 @@ fn random_u64() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{Assistant, Provider};
+    use crate::config::{Assistant, OpenAiProvider};
     use crate::fallback::Attempt;
     use serde_json::json;
     use wiremock::matchers::{body_string_contains, method, path};
@@ -547,10 +613,12 @@ mod tests {
     }
 
     pub(super) fn config(server: &MockServer) -> Config {
-        let provider = |p: &str| Provider {
-            base_url: format!("{}/{p}", server.uri()),
-            key_file: String::new(),
-            balance_check: p == "paid",
+        let provider = |p: &str| {
+            Provider::Openai(OpenAiProvider {
+                base_url: format!("{}/{p}", server.uri()),
+                key_file: String::new(),
+                balance_check: p == "paid",
+            })
         };
         Config {
             listen: "127.0.0.1:0".into(),
@@ -581,6 +649,7 @@ mod tests {
                 provider: "paid".into(),
                 model: "tts:free".into(),
                 voice: "v".into(),
+                language: None,
                 pcm_rate: 24_000,
                 timeout_ms: 2_000,
                 speed: None,
@@ -1020,5 +1089,52 @@ mod tests {
         let reply = brain_with(cfg.clone()).phrase(Phrase::Error).await.unwrap();
         assert_eq!(reply.text, "Другая фраза.");
         std::fs::remove_dir_all(&cfg.assistant.phrases_dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn self_hosted_engines_share_chains_with_openai_routes() {
+        let server = MockServer::start().await;
+        Mock::given(path("/paid/audio/transcriptions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"text": "облако"})))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let (wyoming, _seen) = crate::speech::wyoming::fake::serve().await;
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead = closed.local_addr().unwrap().to_string();
+        drop(closed);
+        let mut cfg = config(&server);
+        for (name, address) in [("dead", dead), ("wy", wyoming)] {
+            cfg.providers.insert(
+                name.into(),
+                Provider::Wyoming(crate::config::WyomingProvider { address }),
+            );
+        }
+        let local = |provider: &str| SttRoute {
+            provider: provider.into(),
+            model: String::new(),
+            language: Some("ru".into()),
+            timeout_ms: 300,
+        };
+        cfg.stt.splice(0..0, [local("dead"), local("wy")]);
+        let piper = TtsRoute {
+            name: "piper".into(),
+            provider: "wy".into(),
+            model: String::new(),
+            voice: "ru_RU-irina".into(),
+            language: None,
+            ..cfg.tts[0].clone()
+        };
+        cfg.tts.insert(0, piper);
+        cfg.validate().unwrap();
+        let b = brain_with(cfg);
+
+        let heard = b.transcribe(crate::speech::TEST_CLIP).await.unwrap();
+        assert!(heard.value.ends_with("samples"), "{}", heard.value);
+        assert_eq!(heard.route, "stt wy/");
+        assert_eq!(heard.failures[0].route, "stt dead/");
+        let voiced = b.voice("Привет").await.unwrap();
+        assert_eq!(voiced.route, "tts piper");
+        assert_eq!(&voiced.value[..4], b"OggS");
     }
 }

@@ -6,6 +6,7 @@
 
 mod auth;
 pub mod http;
+mod speech;
 pub mod tls;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -24,7 +25,7 @@ use tokio::sync::Notify;
 use tokio_rustls::TlsAcceptor;
 
 use crate::brain::Brain;
-use crate::config::{BUILTIN, Config, Connection, Implementation, TtsRoute};
+use crate::config::{BUILTIN, Config, Connection, Implementation, Provider, TtsRoute};
 use crate::journal::{self, log};
 use crate::skills::{mcp, rhai_tool, scripts, web};
 use auth::{Auth, SESSION_TTL_S};
@@ -174,6 +175,9 @@ impl Server {
                 Err(err) => Response::error(502, &format!("{err:#}")),
             },
             ("POST", "/api/ha/scripts/import") => self.import_scripts(req).await,
+            ("POST", "/api/speech/check") => self.check_speech(req).await,
+            ("POST", "/api/speech/health") => self.speech_health(req).await,
+            ("POST", "/api/speech/ha") => self.ha_speech_entities(req).await,
             _ => Response::error(404, "not found"),
         }
     }
@@ -201,7 +205,9 @@ impl Server {
                 let keys: BTreeMap<&str, bool> = config
                     .providers
                     .iter()
-                    .map(|(name, p)| (name.as_str(), key_present(&p.key_file)))
+                    .filter_map(|(name, p)| {
+                        Some((name.as_str(), key_present(&p.openai()?.key_file)))
+                    })
                     .collect();
                 let connection_keys: BTreeMap<&str, bool> = http_connections(&config)
                     .filter(|(_, h)| h.auth.is_some())
@@ -256,8 +262,16 @@ impl Server {
             .filter(|(_, key)| !key.is_empty())
             .collect();
         for (name, key) in &keys {
-            if !config.providers.contains_key(name) {
-                return Err(Response::error(400, &format!("unknown provider {name}")));
+            if config
+                .providers
+                .get(name)
+                .and_then(Provider::openai)
+                .is_none()
+            {
+                return Err(Response::error(
+                    400,
+                    &format!("provider {name} takes no key"),
+                ));
             }
             if key.chars().any(|c| c.is_whitespace() || c.is_control()) {
                 return Err(Response::error(
@@ -269,6 +283,7 @@ impl Server {
         if let Some((name, _)) = config
             .providers
             .iter()
+            .filter_map(|(name, p)| Some((name, p.openai()?)))
             .find(|(name, p)| !keys.contains_key(*name) && !key_present(&p.key_file))
         {
             return Err(Response::error(400, &format!("{name}: API key is not set")));
@@ -301,7 +316,10 @@ impl Server {
                 .map_err(|e| failed(&format!("connection {id} secret"), e))?;
         }
         for (name, key) in &keys {
-            let path = &config.providers[name].key_file;
+            let Some(p) = config.providers.get(name).and_then(Provider::openai) else {
+                continue;
+            };
+            let path = &p.key_file;
             write_atomic(Path::new(path), format!("{key}\n").as_bytes(), true)
                 .map_err(|e| failed(path, e))?;
         }
@@ -533,7 +551,11 @@ impl Server {
             return Response::error(400, &format!("text must be 1..{PREVIEW_MAX_CHARS} chars"));
         }
         match self.brain.preview(&preview.route, text).await {
-            Ok(speech) => Response::new(200, "audio/wav", wav(&speech.pcm, speech.rate)),
+            Ok(speech) => Response::new(
+                200,
+                "audio/wav",
+                crate::speech::convert::wav(&speech.pcm, speech.rate),
+            ),
             Err(err) => Response::error(502, &err.to_string()),
         }
     }
@@ -822,26 +844,6 @@ fn write_atomic(path: &Path, data: &[u8], private: bool) -> std::io::Result<()> 
 }
 
 /// 16-bit mono PCM as a WAV file, which every browser plays.
-fn wav(pcm: &[i16], rate: u32) -> Vec<u8> {
-    let data_len = u32::try_from(pcm.len() * 2).unwrap_or(u32::MAX);
-    let mut out = Vec::with_capacity(44 + pcm.len() * 2);
-    out.extend_from_slice(b"RIFF");
-    out.extend_from_slice(&data_len.saturating_add(36).to_le_bytes());
-    out.extend_from_slice(b"WAVEfmt ");
-    out.extend_from_slice(&16u32.to_le_bytes());
-    out.extend_from_slice(&1u16.to_le_bytes());
-    out.extend_from_slice(&1u16.to_le_bytes());
-    out.extend_from_slice(&rate.to_le_bytes());
-    out.extend_from_slice(&rate.saturating_mul(2).to_le_bytes());
-    out.extend_from_slice(&2u16.to_le_bytes());
-    out.extend_from_slice(&16u16.to_le_bytes());
-    out.extend_from_slice(b"data");
-    out.extend_from_slice(&data_len.to_le_bytes());
-    pcm.iter()
-        .for_each(|s| out.extend_from_slice(&s.to_le_bytes()));
-    out
-}
-
 fn now_s() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

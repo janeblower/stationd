@@ -11,7 +11,7 @@ use super::{Brain, rand_serial};
 use crate::audio::{AudioError, OggOpusStream};
 use crate::config::TtsRoute;
 use crate::fallback::{self, Attempt, ChainError, Success};
-use crate::providers::{self, ProviderError, Speech};
+use crate::providers::{ProviderError, Speech};
 use crate::voices;
 
 /// Synthesis requests in flight at once; free models are rate-limited.
@@ -96,10 +96,9 @@ impl Brain {
             let result = fallback::run(routes, label, &self.cooldowns, |route| {
                 let pcm_tx = pcm_tx.clone();
                 async move {
-                    let ep = self.paid_endpoint(&route.provider, &route.model)?;
                     let mut sent = false;
-                    let streamed =
-                        providers::speak_stream(&self.http, ep, route, text, |pcm, rate| {
+                    let streamed = self
+                        .speak_stream(&self.config, route, text, true, |pcm, rate| {
                             sent = true;
                             let speech = Speech {
                                 pcm: pcm.to_vec(),
@@ -165,8 +164,7 @@ impl Brain {
         let started = Instant::now();
         let label = |r: &&TtsRoute| format!("tts {}", r.name);
         let ok = fallback::run(routes, label, &self.cooldowns, |route| async move {
-            let ep = self.paid_endpoint(&route.provider, &route.model)?;
-            let speech = providers::speak(&self.http, ep, route, text).await?;
+            let speech = self.speak(&self.config, route, text, true).await?;
             Ok((speech, *route))
         })
         .await?;

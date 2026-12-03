@@ -13,6 +13,7 @@ use crate::voices::VoicePolicy;
 
 mod legacy;
 mod plugins;
+mod speech;
 
 pub use plugins::{
     BUILTIN, Connection, DEVICE, HA, HTTP_MAX_BYTES, HTTP_METHODS, HaScriptTool,
@@ -20,6 +21,10 @@ pub use plugins::{
     OpenMeteoConnection, Plan, Plugin, RHAI_MAX_SCRIPT_BYTES, RadioConnection, RhaiTool,
     RssConnection, Settings, Skill, Tool, connection_key_file, fill, parse_manifest, split_mcp,
     whole_placeholder,
+};
+pub use speech::{
+    AudioFormat, HaSpeech, HttpSpeech, HttpStt, HttpTts, OpenAiProvider, Provider, Stage, SttAudio,
+    TtsResponse, Upload, WebsocketProvider, WsProtocol, WyomingProvider, connection,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -147,19 +152,11 @@ pub struct LocalAsr {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Provider {
-    /// OpenAI-compatible API root, e.g. `https://openrouter.ai/api/v1`.
-    pub base_url: String,
-    pub key_file: String,
-    /// The provider reports its balance at `GET {base_url}/credits` (OpenRouter).
-    #[serde(default)]
-    pub balance_check: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct SttRoute {
     pub provider: String,
+    /// Ignored by kinds that have no models; for `home_assistant` it is the
+    /// STT entity or provider.
+    #[serde(default)]
     pub model: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub language: Option<String>,
@@ -189,9 +186,16 @@ pub struct TtsRoute {
     /// Unique name the voice policy refers to.
     pub name: String,
     pub provider: String,
+    /// For `home_assistant`, the TTS entity or engine.
+    #[serde(default)]
     pub model: String,
+    #[serde(default)]
     pub voice: String,
-    /// Sample rate of the raw 16-bit mono PCM the model returns.
+    /// Asked of engines that pick a voice by language.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    /// Sample rate of raw 16-bit mono PCM without a stated rate; WAV and
+    /// Wyoming audio carry their own.
     pub pcm_rate: u32,
     #[serde(default = "default_tts_timeout")]
     pub timeout_ms: u64,
@@ -332,24 +336,41 @@ impl Config {
             return invalid(format!("unknown timezone {}", self.timezone));
         }
         for (name, p) in &self.providers {
-            if !(p.base_url.starts_with("https://") || p.base_url.starts_with("http://")) {
-                return invalid(format!("provider {name}: base_url must be http(s)"));
-            }
+            p.validate(&self.plugins)
+                .or_else(|e| invalid(format!("provider {name}: {e}")))?;
         }
         let chains = [
             (
                 "stt",
+                Stage::Stt,
                 self.stt.iter().map(|r| &r.provider).collect::<Vec<_>>(),
             ),
-            ("llm", self.llm.iter().map(|r| &r.provider).collect()),
-            ("tts", self.tts.iter().map(|r| &r.provider).collect()),
+            (
+                "llm",
+                Stage::Llm,
+                self.llm.iter().map(|r| &r.provider).collect(),
+            ),
+            (
+                "tts",
+                Stage::Tts,
+                self.tts.iter().map(|r| &r.provider).collect(),
+            ),
         ];
-        for (stage, providers) in chains {
+        for (name, stage, providers) in chains {
             if providers.is_empty() {
-                return invalid(format!("{stage}: at least one route is required"));
+                return invalid(format!("{name}: at least one route is required"));
             }
-            if let Some(p) = providers.iter().find(|p| !self.providers.contains_key(**p)) {
-                return invalid(format!("{stage}: unknown provider {p}"));
+            for p in providers {
+                match self.providers.get(p) {
+                    None => return invalid(format!("{name}: unknown provider {p}")),
+                    Some(kind) if !kind.serves(stage) => {
+                        return invalid(format!(
+                            "{name}: provider {p} ({}) cannot serve it",
+                            kind.kind()
+                        ));
+                    }
+                    Some(_) => {}
+                }
             }
         }
         if let Some(r) = self.tts.iter().find(|r| r.pcm_rate == 0) {
@@ -377,10 +398,11 @@ impl Config {
         plugins::connection_key_file(&self.dir, id)
     }
 
-    /// Reads every provider's key file.
+    /// Reads the key file of every OpenAI-compatible provider.
     pub fn load_keys(&self) -> Result<BTreeMap<String, Secret>, ConfigError> {
         self.providers
             .iter()
+            .filter_map(|(name, p)| Some((name, p.openai()?)))
             .map(|(name, p)| {
                 let key =
                     std::fs::read_to_string(&p.key_file).map_err(|source| ConfigError::Read {
@@ -453,7 +475,7 @@ mod tests {
         assert_eq!(c.llm[0].extra["reasoning"]["enabled"], false);
         assert_eq!(c.assistant.history_turns, 6);
         assert_eq!(c.assistant.phrases_dir, "phrases");
-        assert!(!c.providers["openrouter"].balance_check);
+        assert!(!c.providers["openrouter"].openai().unwrap().balance_check);
         let local = c.local_asr.as_ref().unwrap();
         assert_eq!(local.log, "/data/quasar/daemons_logs/maind.log");
         assert_eq!((local.min_score, local.wait_ms), (-0.8, 150));
@@ -597,6 +619,95 @@ mod tests {
             tls: UiTls::default(),
         });
         assert!(c.validate().unwrap_err().to_string().contains("ui:"));
+    }
+
+    #[test]
+    fn speech_kinds_serve_only_their_stages() {
+        let mut c = sample();
+        let ws: Provider =
+            serde_json::from_value(serde_json::json!({"kind": "websocket", "url": "ws://h:2700"}))
+                .unwrap();
+        c.providers.insert("vosk".into(), ws);
+        c.stt[0].provider = "vosk".into();
+        c.validate().unwrap();
+        c.tts[0].provider = "vosk".into();
+        let err = c.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("tts: provider vosk (websocket) cannot serve it"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn speech_providers_need_their_connections() {
+        let mut c = sample();
+        let ha: Provider =
+            serde_json::from_value(serde_json::json!({"kind": "home_assistant"})).unwrap();
+        c.providers.insert("ha".into(), ha);
+        c.validate().unwrap();
+        let elsewhere: Provider = serde_json::from_value(
+            serde_json::json!({"kind": "home_assistant", "connection": "nope"}),
+        )
+        .unwrap();
+        c.providers.insert("ha".into(), elsewhere);
+        assert!(
+            c.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("provider ha")
+        );
+        let http: Provider = serde_json::from_value(
+            serde_json::json!({"kind": "http", "connection": "home_assistant", "stt": {"url": "/"}}),
+        )
+        .unwrap();
+        c.providers.insert("ha".into(), http);
+        assert!(
+            c.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("no http connection")
+        );
+    }
+
+    #[test]
+    fn documented_http_speech_example_validates() {
+        let mut v: serde_json::Value = serde_json::from_str(SAMPLE).unwrap();
+        v.as_object_mut().unwrap().remove("skills");
+        v["plugins"] = serde_json::json!({"speech": {"title": "Речь", "connections": {"whisper_cpp":
+            {"type": "http", "base_url": "http://192.168.1.10:8080", "allow_private": true}}}});
+        v["providers"]["whisper-cpp"] = serde_json::json!({"kind": "http",
+            "connection": "whisper_cpp", "stt": {"url": "/inference",
+            "fields": {"response_format": "json", "language": "{lang}"}, "transcript": "/text"}});
+        v["stt"] = serde_json::json!([{"provider": "whisper-cpp", "language": "ru"}]);
+        Config::from_json(&v.to_string())
+            .unwrap()
+            .validate()
+            .unwrap();
+    }
+
+    #[test]
+    fn only_openai_providers_have_keys() {
+        let mut c = sample();
+        let wy: Provider =
+            serde_json::from_value(serde_json::json!({"kind": "wyoming", "address": "h:10300"}))
+                .unwrap();
+        c.providers.insert("wy".into(), wy);
+        let dir = std::env::temp_dir().join(format!("stationd-keys-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = dir.join("or");
+        std::fs::write(
+            &key, "k
+",
+        )
+        .unwrap();
+        let Some(Provider::Openai(or)) = c.providers.get_mut("openrouter") else {
+            panic!("openai")
+        };
+        or.key_file = key.display().to_string();
+        assert_eq!(
+            c.load_keys().unwrap().keys().collect::<Vec<_>>(),
+            ["openrouter"]
+        );
     }
 
     #[test]

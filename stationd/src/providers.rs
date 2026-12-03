@@ -611,6 +611,7 @@ mod tests {
             provider: "p".into(),
             model: "heygen".into(),
             voice: "nadine".into(),
+            language: None,
             pcm_rate: 44_100,
             timeout_ms: 2_000,
             speed: None,

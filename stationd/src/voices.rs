@@ -92,6 +92,7 @@ mod tests {
             provider: "p".into(),
             model: "m".into(),
             voice: name.into(),
+            language: None,
             pcm_rate: 44_100,
             timeout_ms: 1_000,
             speed: None,
