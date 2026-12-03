@@ -401,6 +401,27 @@ async fn connections_report_their_health() {
 }
 
 #[tokio::test]
+async fn fillers_show_their_phrases_and_can_be_made_again() {
+    let f = Fixture::new();
+    let cookie = f.session().await;
+    let resp = f
+        .server
+        .handle(&request("GET", "/api/fillers", Some(&cookie)))
+        .await;
+    let body = body_json(&resp);
+    assert_eq!(
+        body["categories"]["search"][0],
+        json!({"text": "Ищу.", "ready": false})
+    );
+    assert_eq!(body["standard"]["music"][1], "Сейчас включу.");
+    let resp = f
+        .server
+        .handle(&post("/api/fillers/regenerate", json!({}), Some(&cookie)))
+        .await;
+    assert_eq!(resp.status, 202);
+}
+
+#[tokio::test]
 async fn imported_plugins_are_checked_without_saving() {
     let f = Fixture::new();
     let cookie = f.session().await;

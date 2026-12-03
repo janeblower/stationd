@@ -7,6 +7,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use super::tests::{FEED, brain_with, completion, config, event_stream, llm_bodies, tool_call};
 use super::*;
+use crate::providers::Speech;
 use crate::router::CHAT;
 
 /// News and weather plugins, and a router that asks `server`'s `/decide`
@@ -35,7 +36,7 @@ fn routed(server: &MockServer, router: serde_json::Value) -> Brain {
 fn routes() -> serde_json::Value {
     json!({"routes": {
         "news": {"description": "новости", "skills": ["news"]},
-        "lookup": {"description": "поиск", "skills": ["news"], "call": "get_news", "filler": "Ищу."},
+        "lookup": {"description": "поиск", "skills": ["news"], "call": "get_news", "filler": "search"},
         "chat": {"description": "разговор"}
     }, "rules": [
         {"pattern": "^прочитай новости$", "route": "news", "tool": "get_news", "say": "Вот новости."},
@@ -180,6 +181,7 @@ async fn a_route_with_a_call_runs_it_first_and_the_model_only_answers() {
         .mount(&server)
         .await;
     let b = routed(&server, routes());
+    ready(&b, &["Ищу."]);
     let (_, said, thought) = think_routed(&b, "что случилось сегодня").await;
     assert_eq!(said, ["Ищу.", "В Москве снег."]);
     assert_eq!(thought.text, "Ищу. В Москве снег.");
@@ -216,15 +218,135 @@ async fn the_model_does_not_repeat_the_music_filler() {
     .unwrap();
     let schedule = crate::schedule::Schedule::load(None, jiff::tz::TimeZone::UTC).unwrap();
     let b = brain_with(cfg).with_schedule(Arc::new(schedule));
+    ready(&b, &["Включаю."]);
     let (said, _) = super::tests::think(&b, "Включи Кино Группа крови").await;
-    assert_eq!(said[0], "Включаю Кино Группа крови.");
-    assert_eq!(said[1], "«Группа крови» группы Кино.");
+    assert_eq!(said, ["Включаю.", "«Группа крови» группы Кино."]);
     let bodies = llm_bodies(&server).await;
     assert!(
-        bodies[1].contains(r#""content":"Включаю Кино Группа крови.""#),
+        bodies[1].contains(r#""content":"Включаю.""#),
         "{}",
         bodies[1]
     );
+}
+
+/// Filler audio of `texts` in the test config's only voice.
+fn ready(b: &Brain, texts: &[&str]) {
+    for text in texts {
+        let speech = Speech {
+            pcm: vec![0; 240],
+            rate: 24_000,
+        };
+        b.fillers.put("main", text, speech);
+    }
+}
+
+#[tokio::test]
+async fn a_silent_answer_gets_one_generic_filler() {
+    let server = MockServer::start().await;
+    Mock::given(path("/free/chat/completions"))
+        .respond_with(completion("Ответ.").set_delay(Duration::from_millis(400)))
+        .mount(&server)
+        .await;
+    let mut cfg = config(&server);
+    cfg.fillers = Some(crate::fillers::Settings {
+        watchdog_ms: 100,
+        ..Default::default()
+    });
+    let b = brain_with(cfg);
+    ready(&b, &["Секунду.", "Ищу."]);
+    let (said, answer) = super::tests::think(&b, "Вопрос").await;
+    assert_eq!(said, ["Секунду.", "Ответ."]);
+    assert_eq!(answer.unwrap().value.text, "Секунду. Ответ.");
+}
+
+#[tokio::test]
+async fn a_slow_route_says_its_filler_once_and_quick_answers_none() {
+    let server = MockServer::start().await;
+    Mock::given(path("/decide"))
+        .respond_with(decided("lookup", 0.9))
+        .mount(&server)
+        .await;
+    rss(&server, 200).await;
+    Mock::given(path("/free/chat/completions"))
+        .respond_with(completion("Снег.").set_delay(Duration::from_millis(300)))
+        .mount(&server)
+        .await;
+    let mut router = routes();
+    router["routes"]["chat"]["filler"] = json!("none");
+    let b = routed(&server, router);
+    ready(&b, &["Ищу.", "Секунду.", "Сейчас."]);
+    let (_, said, _) = think_routed(&b, "что случилось").await;
+    assert_eq!(said, ["Ищу.", "Снег."], "the watchdog adds nothing");
+
+    let b = brain_with(config(&server));
+    ready(&b, &["Секунду."]);
+    let (said, _) = super::tests::think(&b, "Вопрос").await;
+    assert_eq!(said, ["Снег."], "answered before the watchdog");
+}
+
+#[tokio::test]
+async fn no_filler_without_audio_in_the_answering_voice() {
+    let server = MockServer::start().await;
+    Mock::given(path("/free/chat/completions"))
+        .respond_with(completion("Ответ.").set_delay(Duration::from_millis(300)))
+        .mount(&server)
+        .await;
+    let mut cfg = config(&server);
+    cfg.fillers = Some(crate::fillers::Settings {
+        watchdog_ms: 50,
+        ..Default::default()
+    });
+    let b = brain_with(cfg);
+    let speech = Speech {
+        pcm: vec![0; 240],
+        rate: 24_000,
+    };
+    b.fillers.put("other", "Секунду.", speech);
+    let (said, _) = super::tests::think(&b, "Вопрос").await;
+    assert_eq!(said, ["Ответ."]);
+}
+
+#[tokio::test]
+async fn filler_audio_is_made_once_kept_on_disk_and_remade_for_new_text() {
+    let server = MockServer::start().await;
+    Mock::given(path("/paid/audio/speech"))
+        .respond_with(super::tests::speech())
+        .expect(2)
+        .mount(&server)
+        .await;
+    let dir = std::env::temp_dir().join(format!("stationd-fill-{}", uuid::Uuid::new_v4()));
+    let mut cfg = config(&server);
+    cfg.dir = dir.clone();
+    let only = |text: &str| crate::fillers::Settings {
+        phrases: Some([("generic".to_owned(), vec![text.to_owned()])].into()),
+        ..Default::default()
+    };
+    cfg.fillers = Some(only("Секунду."));
+    let b = brain_with(cfg.clone());
+    assert_eq!(b.prepare_fillers().await, Ok(1));
+    assert_eq!(b.prepare_fillers().await, Ok(0));
+    assert!(b.filler_speech("Секунду.").is_some());
+    let manifest = std::fs::read_to_string(dir.join("fillers/main/manifest.json")).unwrap();
+    assert!(manifest.contains("Секунду.") && manifest.contains("tts:free"));
+
+    let restarted = brain_with(cfg.clone());
+    assert_eq!(restarted.prepare_fillers().await, Ok(0), "read from disk");
+    assert!(restarted.filler_speech("Секунду.").is_some());
+
+    cfg.fillers = Some(only("Минутку."));
+    let edited = brain_with(cfg);
+    assert_eq!(edited.prepare_fillers().await, Ok(1));
+    let files: Vec<_> = std::fs::read_dir(dir.join("fillers/main"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().extension().is_some_and(|x| x == "pcm"))
+        .collect();
+    assert_eq!(files.len(), 1, "the old phrase's audio is gone");
+    assert_eq!(
+        edited.filler_status()["categories"]["generic"][0]["ready"],
+        true
+    );
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

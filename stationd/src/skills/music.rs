@@ -64,22 +64,6 @@ pub fn is_tool(name: &str) -> bool {
     )
 }
 
-/// Said at once when `play_music` is called, so resolving is not silence.
-pub fn filler(args: &Value) -> String {
-    let query: String = args
-        .get("query")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .trim()
-        .chars()
-        .take(60)
-        .collect();
-    match query.as_str() {
-        "" => "Включаю.".to_owned(),
-        q => format!("Включаю {q}."),
-    }
-}
-
 #[derive(Debug, Clone, PartialEq)]
 struct Track {
     /// The player's stream id: played again, the same id resumes.
@@ -364,14 +348,5 @@ mod tests {
             .await
             .unwrap_err();
         assert!(gone.downcast_ref::<Down>().is_some(), "{gone:#}");
-    }
-
-    #[test]
-    fn filler_names_the_request() {
-        assert_eq!(
-            filler(&json!({"query": "что-нибудь спокойное"})),
-            "Включаю что-нибудь спокойное."
-        );
-        assert_eq!(filler(&json!({})), "Включаю.");
     }
 }

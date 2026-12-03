@@ -4,6 +4,7 @@ pub mod config;
 pub mod device;
 pub mod dialog;
 pub mod fallback;
+pub mod fillers;
 pub mod journal;
 pub mod local_asr;
 pub mod proto;

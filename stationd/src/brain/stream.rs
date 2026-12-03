@@ -31,11 +31,12 @@ type Spoken<'a> = (Speech, &'a TtsRoute, Success<Duration>);
 
 impl Brain {
     /// Speaks `sentences`, as they arrive, in one voice as a single Ogg/Opus
-    /// stream, handing each piece to `emit` as soon as it is ready. If the
-    /// first sentence fails nothing is emitted; a later failure still ends
-    /// the stream.
-    pub async fn voice_stream(
-        &self,
+    /// stream, handing each piece to `emit` as soon as it is ready. A first
+    /// sentence that is a filler plays from its ready audio, and the answer
+    /// goes on in the filler's voice. If the first sentence fails nothing is
+    /// emitted; a later failure still ends the stream.
+    pub async fn voice_stream<'a>(
+        &'a self,
         mut sentences: impl Stream<Item = String> + Unpin,
         mut emit: impl FnMut(Piece),
     ) -> Result<(), ChainError> {
@@ -45,11 +46,52 @@ impl Brain {
         let policy = self.config.voice_policy.as_ref();
         let preferred = voices::ordered(&self.config.tts, policy, self.moment());
         let ogg = OggOpusStream::new(rand_serial()).map_err(encode_failed)?;
-        let (mut ogg, chosen) = self.speak_live(&preferred, &first, ogg, &mut emit).await?;
+        let same_voice_first = |chosen: &'a TtsRoute| -> Vec<&'a TtsRoute> {
+            std::iter::once(chosen)
+                .chain(
+                    preferred
+                        .iter()
+                        .copied()
+                        .filter(|r| !std::ptr::eq(*r, chosen)),
+                )
+                .collect()
+        };
+        let (mut ogg, chosen) = match self.filler_speech(&first) {
+            Some((voice, filler)) => {
+                let (ogg, audio) = encode(ogg, (*filler).clone(), self.tts_gain()).await?;
+                emit(Piece {
+                    audio,
+                    voiced: Some(Success {
+                        value: Duration::ZERO,
+                        route: format!("filler {}", voice.name),
+                        failures: Vec::new(),
+                    }),
+                });
+                match sentences.next().await {
+                    None => (ogg, voice),
+                    Some(text) => {
+                        let order = same_voice_first(voice);
+                        let (ogg, spoken) = self.speak_live(&order, &text, ogg, &mut emit).await?;
+                        match spoken {
+                            Ok(chosen) => (ogg, chosen),
+                            Err(err) => {
+                                emit(Piece {
+                                    audio: ogg.finish().map_err(encode_failed)?,
+                                    voiced: None,
+                                });
+                                return Err(err);
+                            }
+                        }
+                    }
+                }
+            }
+            None => {
+                let (ogg, spoken) = self.speak_live(&preferred, &first, ogg, &mut emit).await?;
+                (ogg, spoken?)
+            }
+        };
 
-        let same_voice_first: Vec<&TtsRoute> = std::iter::once(chosen)
-            .chain(preferred.into_iter().filter(|r| !std::ptr::eq(*r, chosen)))
-            .collect();
+        let same_voice_first = same_voice_first(chosen);
         let order = same_voice_first.as_slice();
         // Futures are lazy: `buffered` starts each one only when a slot frees up.
         let mut next = sentences
@@ -81,14 +123,15 @@ impl Brain {
 
     /// Speaks `text` in the first voice that works, emitting its audio while
     /// it is still being synthesized. A voice that breaks off after some
-    /// audio went out is not replaced: what was said stays said.
+    /// audio went out is not replaced: what was said stays said. The stream
+    /// comes back unless encoding failed, so a failed voice can still end it.
     async fn speak_live<'a>(
         &self,
         routes: &[&'a TtsRoute],
         text: &str,
         ogg: OggOpusStream,
         emit: &mut impl FnMut(Piece),
-    ) -> Result<(OggOpusStream, &'a TtsRoute), ChainError> {
+    ) -> Result<(OggOpusStream, Result<&'a TtsRoute, ChainError>), ChainError> {
         let started = Instant::now();
         let (pcm_tx, mut pcm_rx) = mpsc::unbounded_channel::<Speech>();
         let synthesis = async move {
@@ -138,7 +181,10 @@ impl Brain {
         };
         let (synthesized, played) = tokio::join!(synthesis, playback);
         let (ogg, emit) = played?;
-        let ok = synthesized?;
+        let ok = match synthesized {
+            Ok(ok) => ok,
+            Err(err) => return Ok((ogg, Err(err))),
+        };
         let (route, cut) = ok.value;
         let mut failures = ok.failures;
         failures.extend(cut.map(|error| Attempt {
@@ -153,7 +199,7 @@ impl Brain {
                 failures,
             }),
         });
-        Ok((ogg, route))
+        Ok((ogg, Ok(route)))
     }
 
     async fn speak_sentence<'a>(
@@ -328,6 +374,42 @@ mod tests {
         assert!(result.is_err());
         assert!(pieces.is_empty());
         assert!(speak(&b, &[]).await.1.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_filler_plays_from_its_audio_and_the_answer_follows_in_its_voice() {
+        let server = MockServer::start().await;
+        tts(&server, "", "", speech()).await;
+        let b = two_voices(&server);
+        let filler = Speech {
+            pcm: vec![0; 480],
+            rate: 24_000,
+        };
+        b.fillers.put("main", "Секунду.", filler);
+
+        let (pieces, result) = speak(&b, &["Секунду.", S1, S2]).await;
+        result.unwrap();
+        assert_eq!(routes(&pieces), ["filler main", "tts main", "tts main"]);
+        assert_one_ogg_stream(&pieces);
+        let bodies = bodies(&server).await;
+        assert_eq!(bodies.len(), 2, "no synthesis for the filler");
+        assert!(!bodies.iter().any(|b| b.contains("Секунду")));
+    }
+
+    #[tokio::test]
+    async fn an_answer_failing_after_its_filler_still_ends_the_stream() {
+        let server = MockServer::start().await;
+        tts(&server, "", "", ResponseTemplate::new(400)).await;
+        let b = two_voices(&server);
+        let filler = Speech {
+            pcm: vec![0; 480],
+            rate: 24_000,
+        };
+        b.fillers.put("main", "Секунду.", filler);
+        let (pieces, result) = speak(&b, &["Секунду.", S1]).await;
+        assert!(result.is_err());
+        assert_eq!(routes(&pieces), ["filler main"]);
+        assert_one_ogg_stream(&pieces);
     }
 
     const DELAY: Duration = Duration::from_millis(300);

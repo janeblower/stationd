@@ -352,6 +352,7 @@ fn new_tool(f: &Found) -> Tool {
             imported_description: Some(f.description.clone()),
         }),
         uses: vec![HA.into()],
+        filler: None,
     }
 }
 

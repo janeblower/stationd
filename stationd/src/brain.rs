@@ -8,17 +8,18 @@ use std::time::Duration;
 
 use futures_util::future::join_all;
 use reqwest::Client;
-use tokio::sync::{OnceCell, mpsc};
+use tokio::sync::{Notify, OnceCell, mpsc};
 use tokio::time::Instant;
 
 use crate::audio::encode_ogg_opus;
 use crate::config::{Config, LlmRoute, Provider, Secret, SttRoute, TtsRoute};
 use crate::dialog::{Dialog, speakable, system_prompt, time_note};
 use crate::fallback::{self, ChainError, Cooldowns, Success};
+use crate::fillers::{Category, Store};
 use crate::providers::{
     self, ChatMessage, Completion, Endpoint, FunctionCall, ProviderError, Role, Speech, ToolCall,
 };
-use crate::router::{Answer, Backend, Decision, Router, Rule, Rules, decisions_url};
+use crate::router::{Answer, Backend, Decision, Route, Router, Rule, Rules, decisions_url};
 use crate::schedule::Schedule;
 use crate::sentences::Splitter;
 use crate::session::Reply;
@@ -27,9 +28,12 @@ use crate::skills::{Health, Skills, search};
 use crate::speech;
 use crate::voices::{self, Moment};
 
+mod fill;
 #[cfg(test)]
 mod route_tests;
 mod stream;
+
+use fill::Mouth;
 
 pub use stream::Piece;
 
@@ -110,6 +114,11 @@ pub struct Brain {
     conversation_seed: AtomicU64,
     error_phrase: OnceCell<Reply>,
     no_balance_phrase: OnceCell<Reply>,
+    fillers: Store,
+    /// One filler maker at a time.
+    filler_gate: tokio::sync::Mutex<()>,
+    filler_wake: Notify,
+    making: Mutex<fill::Making>,
 }
 
 impl Brain {
@@ -127,6 +136,10 @@ impl Brain {
         skills.online = online_search(&config, &keys, &skills);
         let rules = Rules::new(config.router.as_ref().map_or(&[][..], |r| &r.rules));
         Self {
+            fillers: Store::new(config.dir.join("fillers")),
+            filler_gate: tokio::sync::Mutex::new(()),
+            filler_wake: Notify::new(),
+            making: Mutex::new(fill::Making::default()),
             skills,
             rules,
             limits: Mutex::new(BTreeMap::new()),
@@ -252,17 +265,38 @@ impl Brain {
         {
             return Ok(done);
         }
+        let mouth = Mouth::new(sentences);
         let route = decision.and_then(|d| self.router()?.routes.get(&d.route));
+        if let Some(category) = route.and_then(|r| r.filler) {
+            mouth.fill(self, category);
+        }
+        let answering = self.answer(user, route, &mouth, &used);
+        let silence = || {
+            mouth.fill(self, Category::Generic);
+        };
+        let (mut answer, steps) = fill::watched(answering, self.watchdog(), silence).await?;
+        if let Some(filler) = mouth.filler() {
+            answer.value.text = format!("{filler} {}", answer.value.text);
+        }
+        self.dialog()
+            .remember(user, &steps, &answer.value.text, Instant::now());
+        Ok(answer)
+    }
+
+    /// The model's answer along `route`, and the turn's steps for the history.
+    async fn answer(
+        &self,
+        user: &str,
+        route: Option<&Route>,
+        mouth: &Mouth<'_>,
+        used: &Mutex<Vec<String>>,
+    ) -> Result<(Success<Thought>, Vec<ChatMessage>), ChainError> {
         // A route whose skills offer nothing now gets every tool.
         let skills = route
             .and_then(|r| r.skills.as_deref())
             .filter(|s| self.skills.offers_any(s));
-        let mut prelude = Vec::new();
-        if let Some(filler) = route.and_then(|r| r.filler.as_deref()) {
-            say(sentences, &mut prelude, filler);
-        }
         let (found, mut steps) = match route.and_then(|r| r.call.as_deref()) {
-            Some(tool) => self.prefetch(tool, user, &used).await,
+            Some(tool) => self.prefetch(tool, user, used).await,
             None => (None, Vec::new()),
         };
         let base = system_prompt(&self.config.assistant.system_prompt, &self.local_now());
@@ -298,12 +332,10 @@ impl Brain {
         let transcript = Mutex::new(messages);
         let label = |r: &LlmRoute| format!("llm {}/{}", r.provider, r.model);
         let answer = fallback::run(&self.config.llm, label, &self.cooldowns, |route| {
-            let (tools, transcript, used) = (&tools, &transcript, &used);
+            let (tools, transcript) = (&tools, &transcript);
             async move {
                 let ep = self.paid_endpoint(&route.provider, &route.model)?;
                 let mut said = Vec::new();
-                // What a filler said, so the model's own first words do not repeat it.
-                let mut echo: Option<String> = None;
                 // A model taking over sees the tools the one before it ran.
                 let mut called = lock(transcript)[turn_start..]
                     .iter()
@@ -327,7 +359,7 @@ impl Brain {
                         } else if guarding && said.is_empty() && claims_action(&sentence) {
                             held = Some(vec![sentence]);
                         } else {
-                            say(sentences, said, &sentence);
+                            mouth.say(said, &sentence);
                         }
                     };
                     let mut splitter = Splitter::default();
@@ -339,7 +371,7 @@ impl Brain {
                         offered,
                         |p| {
                             for sentence in splitter.push(p) {
-                                if let Some(s) = unrepeated(echo.take(), sentence) {
+                                if let Some(s) = mouth.unrepeated(sentence) {
                                     speak(s, &mut said);
                                 }
                             }
@@ -353,7 +385,7 @@ impl Brain {
                     };
                     // Said now, so it plays while the tools run.
                     if let Some(rest) = splitter.finish()
-                        && let Some(s) = unrepeated(echo.take(), rest)
+                        && let Some(s) = mouth.unrepeated(rest)
                     {
                         speak(s, &mut said);
                     }
@@ -363,7 +395,7 @@ impl Brain {
                     if let Some(held) = held {
                         if !done.tool_calls.is_empty() {
                             for sentence in &held {
-                                say(sentences, &mut said, sentence);
+                                mouth.say(&mut said, sentence);
                             }
                         } else if !corrected {
                             corrected = true;
@@ -374,7 +406,7 @@ impl Brain {
                             continue;
                         } else {
                             lock(used).push(format!("claimed again: {}", held.join(" ")));
-                            say(sentences, &mut said, NOT_DONE);
+                            mouth.say(&mut said, NOT_DONE);
                             break;
                         }
                     }
@@ -383,16 +415,12 @@ impl Brain {
                     }
                     round += 1;
                     called = true;
-                    if said.is_empty()
-                        && let Some(filler) =
-                            done.tool_calls.iter().find_map(|c| self.skills.filler(c))
+                    let slow = done.tool_calls.iter().find_map(|c| self.skills.filler(c));
+                    // The model sees it said the filler, and does not say it again.
+                    if let Some(filler) = slow.and_then(|c| mouth.fill(self, c))
+                        && done.text.trim().is_empty()
                     {
-                        say(sentences, &mut said, &filler);
-                        // The model sees it said this, and does not say it again.
-                        if done.text.trim().is_empty() {
-                            done.text.clone_from(&filler);
-                        }
-                        echo = Some(filler);
+                        done.text = filler;
                     }
                     self.use_tools(done, transcript, used).await;
                 }
@@ -403,15 +431,8 @@ impl Brain {
             }
         })
         .await?;
-        let mut answer = answer;
-        if !prelude.is_empty() {
-            prelude.push(answer.value.text);
-            answer.value.text = prelude.join(" ");
-        }
         steps.extend(lock(&transcript).iter().skip(turn_start).cloned());
-        self.dialog()
-            .remember(user, &steps, &answer.value.text, Instant::now());
-        Ok(answer)
+        Ok((answer, steps))
     }
 
     /// Picks the route for `text`; `None` while the router is off.
@@ -1057,6 +1078,7 @@ mod tests {
                 history_ttl_s: 300,
             },
             router: None,
+            fillers: None,
             ui: None,
             dir: Default::default(),
         }

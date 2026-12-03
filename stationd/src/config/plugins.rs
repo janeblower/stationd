@@ -219,6 +219,9 @@ pub struct Tool {
     /// The only connections the tool may reach.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub uses: Vec<String>,
+    /// The filler said while it runs; without it, one by the kind of tool.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filler: Option<crate::fillers::Category>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

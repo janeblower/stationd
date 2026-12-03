@@ -68,6 +68,10 @@ pub struct Config {
     /// request goes to the model with every tool.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub router: Option<crate::router::Router>,
+    /// Phrases said while a slow answer is on its way; without it, the
+    /// standard ones.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fillers: Option<crate::fillers::Settings>,
     /// The web UI for editing this config; without it the UI is off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ui: Option<Ui>,
@@ -398,6 +402,9 @@ impl Config {
             router
                 .validate(&self.providers)
                 .map_err(ConfigError::Invalid)?;
+        }
+        if let Some(fillers) = &self.fillers {
+            fillers.validate().map_err(ConfigError::Invalid)?;
         }
         Ok(())
     }

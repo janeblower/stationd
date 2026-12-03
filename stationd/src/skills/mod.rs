@@ -17,6 +17,7 @@ use serde_json::{Map, Value, json};
 use crate::config::{
     self, Connection, HaScriptTool, HttpTool, Implementation, Offer, Plan, Plugin, RhaiTool,
 };
+use crate::fillers::Category;
 use crate::journal::log;
 use crate::providers::ToolCall;
 use crate::schedule::Schedule;
@@ -74,6 +75,8 @@ pub struct Skills {
     mcp: BTreeMap<String, Arc<mcp::Client>>,
     /// `http`, `ha_script` and `rhai` tools by name.
     user_tools: BTreeMap<String, UserTool>,
+    /// The filler of each user tool that has one.
+    tool_fillers: BTreeMap<String, Category>,
     health: Mutex<BTreeMap<String, Health>>,
     pub(crate) schedule: Option<Arc<Schedule>>,
     /// Where the sleep sounds are served on loopback.
@@ -129,6 +132,7 @@ impl Skills {
         let mut apis = BTreeMap::new();
         let mut mcp = BTreeMap::new();
         let mut user_tools = BTreeMap::new();
+        let mut tool_fillers = BTreeMap::new();
         for p in plugins.values() {
             for (id, c) in &p.connections {
                 let key_file = config::connection_key_file(config_dir, id);
@@ -144,6 +148,9 @@ impl Skills {
                 }
             }
             for (name, t) in &p.tools {
+                if let Some(category) = t.filler.or_else(|| slow_kind(t)) {
+                    tool_fillers.insert(name.clone(), category);
+                }
                 let kind = match (&t.implementation, t.uses.first()) {
                     (Implementation::Http(spec), Some(connection)) => UserKind::Http {
                         spec: spec.clone(),
@@ -172,6 +179,7 @@ impl Skills {
             apis,
             mcp,
             user_tools,
+            tool_fillers,
             health: Mutex::new(BTreeMap::new()),
             schedule: None,
             sound_port: None,
@@ -635,14 +643,22 @@ impl Skills {
 }
 
 impl Skills {
-    /// What to say at once while `call` runs, before the model answers.
-    pub fn filler(&self, call: &ToolCall) -> Option<String> {
+    /// The filler to say while `call` runs, for a tool slow enough to need one.
+    pub fn filler(&self, call: &ToolCall) -> Option<Category> {
         let offer = self.offered().remove(&call.function.name)?;
-        if offer.tool != "play_music" || self.music_down().is_some() {
+        let name = offer.tool.as_str();
+        let category = match self.tool_fillers.get(name) {
+            Some(category) => *category,
+            None if self.mcp_client(name).is_some() => Category::Action,
+            None if name == search::TOOL => Category::Search,
+            None if matches!(name, "play_music" | "resume_music") => Category::Music,
+            None => return None,
+        };
+        // A resolver known to be down fails at once: nothing to wait for.
+        if music::is_tool(name) && self.music_down().is_some() {
             return None;
         }
-        let args = serde_json::from_str(&call.function.arguments).unwrap_or(Value::Null);
-        Some(music::filler(&args))
+        (category != Category::None).then_some(category)
     }
 
     fn music_down(&self) -> Option<String> {
@@ -714,6 +730,19 @@ async fn reachable(http: &Client, url: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Tools that wait on a script's answer or on the network are slow
+/// unless their config says otherwise.
+fn slow_kind(tool: &config::Tool) -> Option<Category> {
+    match &tool.implementation {
+        Implementation::HaScript(spec) if spec.response => Some(Category::Action),
+        Implementation::Rhai(_) if tool.uses.iter().any(|u| u != config::DEVICE) => {
+            Some(Category::Action)
+        }
+        Implementation::Mcp(_) => Some(Category::Action),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -724,6 +753,31 @@ mod tests {
     fn client() -> Client {
         let _ = rustls::crypto::ring::default_provider().install_default();
         Client::new()
+    }
+
+    #[test]
+    fn tools_that_wait_on_the_network_are_slow_unless_told_otherwise() {
+        let tool = |t: Value| serde_json::from_value::<config::Tool>(t).unwrap();
+        let script = |response: bool| {
+            tool(
+                json!({"description": "d", "uses": ["home_assistant"], "implementation":
+                {"kind": "ha_script", "script": "s", "response": response}}),
+            )
+        };
+        assert_eq!(slow_kind(&script(true)), Some(Category::Action));
+        assert_eq!(slow_kind(&script(false)), None);
+        let rhai = |uses: Value| {
+            tool(json!({"description": "d", "uses": uses,
+                "implementation": {"kind": "rhai", "script": "1"}}))
+        };
+        assert_eq!(slow_kind(&rhai(json!(["device"]))), None);
+        assert_eq!(slow_kind(&rhai(json!(["api"]))), Some(Category::Action));
+        let mut quick = script(true);
+        quick.filler = Some(Category::None);
+        assert_eq!(
+            quick.filler.or_else(|| slow_kind(&quick)),
+            Some(Category::None)
+        );
     }
 
     fn call(name: &str, arguments: &str) -> ToolCall {
@@ -1128,7 +1182,7 @@ mod tests {
         let defs = names(&skills).await;
         assert!(defs.contains(&json!("play_music")), "{defs:?}");
         let play = call("play_music", r#"{"query": "Кино"}"#);
-        assert_eq!(skills.filler(&play).as_deref(), Some("Включаю Кино."));
+        assert_eq!(skills.filler(&play), Some(Category::Music));
         assert_eq!(skills.filler(&call("stop_music", "")), None);
 
         let out = skills.run(&play).await;
@@ -1138,7 +1192,7 @@ mod tests {
             Health::Down { .. }
         ));
         assert!(names(&skills).await.contains(&json!("play_music")));
-        assert_eq!(skills.filler(&play), None, "no «Включаю» before an error");
+        assert_eq!(skills.filler(&play), None, "no filler before an error");
         let out = skills.run(&play).await;
         assert!(out.contains(music::UNAVAILABLE), "{out}");
         assert_eq!(server.received_requests().await.unwrap().len(), 1);

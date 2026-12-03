@@ -40,6 +40,8 @@ const SCHEDULE_TICK: Duration = Duration::from_secs(1);
 const SCHEDULE_FILE: &str = "schedule.json";
 /// How soon a «громче» past the night cap is taken back.
 const NIGHT_CHECK_INTERVAL: Duration = Duration::from_secs(3);
+/// Filler audio the voice refused, as when rate-limited, is tried again then.
+const FILLER_CHECK_INTERVAL: Duration = Duration::from_secs(600);
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -97,6 +99,7 @@ async fn main() -> anyhow::Result<()> {
         .with_context(|| format!("bind {listen}"))?;
     log(format_args!("listening on {listen}"));
     tokio::spawn(prepare_phrases(brain.clone()));
+    tokio::spawn(keep_fillers(brain.clone()));
     tokio::spawn(watch_balances(brain.clone()));
     tokio::spawn(watch_connections(brain.clone()));
     tokio::spawn(keep_warm(brain.clone()));
@@ -190,6 +193,20 @@ async fn prepare_phrases(brain: Arc<Brain>) {
     for phrase in [Phrase::Error, Phrase::NoBalance] {
         if let Err(err) = brain.phrase(phrase).await {
             log(format_args!("{phrase:?} phrase not ready yet: {err}"));
+        }
+    }
+}
+
+async fn keep_fillers(brain: Arc<Brain>) {
+    loop {
+        match brain.prepare_fillers().await {
+            Ok(0) => {}
+            Ok(made) => log(format_args!("fillers: {made} phrases made")),
+            Err(err) => log(format_args!("fillers: {err}")),
+        }
+        tokio::select! {
+            () = tokio::time::sleep(FILLER_CHECK_INTERVAL) => {}
+            () = brain.fillers_wanted() => {}
         }
     }
 }

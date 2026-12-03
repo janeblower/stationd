@@ -184,6 +184,11 @@ impl Server {
                 Err(err) => Response::error(502, &format!("{err:#}")),
             },
             ("POST", "/api/ha/scripts/import") => self.import_scripts(req).await,
+            ("GET", "/api/fillers") => Response::json(200, &self.brain.filler_status()),
+            ("POST", "/api/fillers/regenerate") => match self.brain.regenerate_fillers().await {
+                Ok(()) => Response::json(202, &self.brain.filler_status()),
+                Err(err) => Response::error(500, &err),
+            },
             ("POST", "/api/speech/check") => self.check_speech(req).await,
             ("POST", "/api/speech/health") => self.speech_health(req).await,
             ("POST", "/api/speech/ha") => self.ha_speech_entities(req).await,

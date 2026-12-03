@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::config::{OpenAiProvider, Provider};
+use crate::fillers::Category;
 
 /// The route of a request no backend could place; without a `chat` route
 /// it gets every tool.
@@ -58,9 +59,9 @@ pub struct Route {
     /// then answers from its result without tools.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub call: Option<String>,
-    /// Said at once, before anything else.
+    /// The kind of filler said at once, for a route that is slow to answer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub filler: Option<String>,
+    pub filler: Option<Category>,
 }
 
 /// Matched against the words lowercased, with `ё` as `е` and without
@@ -179,7 +180,10 @@ fn default_routes() -> BTreeMap<String, Route> {
     .collect();
     if let Some(search) = routes.get_mut("search") {
         search.call = Some("web_search".into());
-        search.filler = Some("Ищу.".into());
+        search.filler = Some(Category::Search);
+    }
+    if let Some(music) = routes.get_mut("music") {
+        music.filler = Some(Category::Music);
     }
     routes
 }
