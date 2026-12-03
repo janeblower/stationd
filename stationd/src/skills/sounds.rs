@@ -1,5 +1,6 @@
 //! Sleep sounds: noise generated here and served to the speaker's own player
-//! over loopback, or the user's own URLs, with an optional sleep timer.
+//! over loopback. The script in `builtin/device` picks the sound, the user's
+//! own URLs among them, and sets the sleep timer.
 //!
 //! The player decodes WAV (gstreamer `decodebin`), so the noise needs no
 //! encoder and no downloaded audio.
@@ -13,9 +14,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-use crate::device::{audio_play_directive, audio_stop_directive};
 use crate::journal::log;
-use crate::schedule::Schedule;
 
 /// Generated sounds: path name and what the user calls it.
 pub const NOISES: [(&str, &str); 5] = [
@@ -60,80 +59,6 @@ pub fn definitions(own: &BTreeMap<String, String>) -> Vec<Value> {
             "parameters": {"type": "object", "properties": {}, "required": []}
         }}),
     ]
-}
-
-pub fn is_tool(name: &str) -> bool {
-    matches!(name, "play_sound" | "stop_sound")
-}
-
-/// `port` is where [`serve`] listens; without it only `own` sounds play.
-pub fn call(
-    schedule: &Schedule,
-    port: Option<u16>,
-    own: &BTreeMap<String, String>,
-    name: &str,
-    args: &Value,
-) -> anyhow::Result<Value> {
-    if name == "stop_sound" {
-        schedule.send(vec![audio_stop_directive()])?;
-        schedule.clear_stop()?;
-        return Ok(json!({"stopped": true}));
-    }
-    let asked = args
-        .get("sound")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let (title, url) = find(asked, port, own)?;
-    let minutes = args.get("minutes").and_then(Value::as_i64);
-    // A fresh stream id: a repeated one makes the player resume, not restart.
-    let millis = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis());
-    let id = format!("stationd-sound-{millis}");
-    schedule.send(vec![audio_play_directive(&id, &url, &title)])?;
-    match minutes {
-        Some(m) => {
-            schedule.add_stop(jiff::Timestamp::now(), m, &title)?;
-        }
-        None => schedule.clear_stop()?,
-    }
-    Ok(json!({"playing": title, "minutes": minutes}))
-}
-
-fn find(
-    asked: &str,
-    port: Option<u16>,
-    own: &BTreeMap<String, String>,
-) -> anyhow::Result<(String, String)> {
-    let norm = |s: &str| s.trim().to_lowercase().replace('ё', "е");
-    let asked = norm(asked);
-    if let Some((name, url)) = own.iter().find(|(n, _)| norm(n) == asked) {
-        return Ok((name.clone(), url.clone()));
-    }
-    let noise = NOISES
-        .iter()
-        .find(|(key, n)| norm(n) == asked || *key == asked)
-        .or_else(|| match asked.as_str() {
-            "шум" | "" => NOISES.iter().find(|(key, _)| *key == "white"),
-            // «шум дождя», «звуки моря»: the stem of the first word is enough.
-            _ => NOISES.iter().find(|(_, n)| {
-                let stem: String = n.chars().take(3).collect();
-                asked.contains(&stem)
-            }),
-        });
-    let Some((key, title)) = noise else {
-        let known: Vec<&str> = NOISES
-            .iter()
-            .map(|(_, n)| *n)
-            .chain(own.keys().map(String::as_str))
-            .collect();
-        bail!("no sound {asked:?}; known: {known:?}");
-    };
-    let port = port.context("the sound server is not running")?;
-    Ok((
-        (*title).to_owned(),
-        format!("http://127.0.0.1:{port}/{key}.wav"),
-    ))
 }
 
 /// Serves `/<noise>.wav` endlessly to whoever connects.
@@ -369,42 +294,6 @@ mod tests {
         assert_eq!(&h[..4], b"RIFF");
         assert_eq!(u32::from_le_bytes(h[24..28].try_into().unwrap()), RATE);
         assert_eq!(u16::from_le_bytes(h[22..24].try_into().unwrap()), 1);
-    }
-
-    #[test]
-    fn sounds_are_found_by_name_and_own_ones_win() {
-        let own: BTreeMap<String, String> =
-            [("Лес".to_owned(), "https://x/forest.mp3".to_owned())].into();
-        assert_eq!(
-            find("Шум дождя", Some(8), &own).unwrap(),
-            ("дождь".to_owned(), "http://127.0.0.1:8/rain.wav".to_owned())
-        );
-        assert_eq!(find("шум", Some(8), &own).unwrap().0, "белый шум");
-        assert_eq!(find("лес", None, &own).unwrap().1, "https://x/forest.mp3");
-        assert!(find("море", None, &own).is_err());
-        let err = find("камин", Some(8), &own).unwrap_err().to_string();
-        assert!(err.contains("Лес"), "{err}");
-    }
-
-    #[test]
-    fn a_sleep_timer_comes_with_the_sound_and_stop_clears_it() {
-        let schedule = Schedule::load(None, jiff::tz::TimeZone::UTC).unwrap();
-        let mut rx = schedule.subscribe();
-        let own = BTreeMap::new();
-        let out = call(
-            &schedule,
-            Some(8),
-            &own,
-            "play_sound",
-            &json!({"sound": "море", "minutes": 30}),
-        )
-        .unwrap();
-        assert_eq!(out["playing"], "море");
-        assert_eq!(rx.try_recv().unwrap()[0].name, "audio_play");
-        assert_eq!(schedule.list().len(), 1);
-        call(&schedule, Some(8), &own, "stop_sound", &json!({})).unwrap();
-        assert_eq!(rx.try_recv().unwrap()[0].name, "audio_stop");
-        assert!(schedule.list().is_empty());
     }
 
     #[tokio::test]

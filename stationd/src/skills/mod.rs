@@ -658,11 +658,6 @@ impl Skills {
         {
             return self.music(schedule, name, args).await;
         }
-        if let Some(schedule) = &self.schedule
-            && sounds::is_tool(name)
-        {
-            return sounds::call(schedule, self.sound_port, &self.own_sounds(), name, args);
-        }
         if let Some(home) = &self.home {
             if lists::is_tool(name) {
                 return lists::call(home, &self.todo_default(), name, args).await;

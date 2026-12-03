@@ -784,12 +784,12 @@ pub const BUILTIN: [BuiltinPlugin; 7] = [
             BuiltinTool {
                 name: "play_sound",
                 uses: &[DEVICE],
-                script: None,
+                script: script!("device", "play_sound"),
             },
             BuiltinTool {
                 name: "stop_sound",
                 uses: &[DEVICE],
-                script: None,
+                script: script!("device", "stop_sound"),
             },
             BuiltinTool {
                 name: "whisper_mode",

@@ -244,3 +244,93 @@ async fn whisper_mode_sticks_until_switched_off() {
     assert_eq!(once.unwrap(), json!({"whisper": "this reply"}));
     assert!(local.whisper_once.load(Relaxed) && !local.whisper.load(Relaxed));
 }
+
+fn sounds(schedule: &Arc<Schedule>, port: Option<u16>) -> Host {
+    let own = json!({"sounds": {"Лес": "https://x/forest.mp3"}});
+    Host {
+        sound_port: port,
+        settings: [("sounds".to_owned(), own)].into(),
+        ..device(schedule)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sounds_are_found_by_name_and_own_ones_win() {
+    let schedule = schedule();
+    let mut rx = schedule.subscribe();
+    for (asked, port, title, url) in [
+        ("Шум дождя", Some(8), "дождь", "http://127.0.0.1:8/rain.wav"),
+        ("шум", Some(8), "белый шум", "http://127.0.0.1:8/white.wav"),
+        ("", Some(8), "белый шум", "http://127.0.0.1:8/white.wav"),
+        (
+            "pink",
+            Some(8),
+            "розовый шум",
+            "http://127.0.0.1:8/pink.wav",
+        ),
+        ("звуки моря", Some(8), "море", "http://127.0.0.1:8/sea.wav"),
+        ("лес", None, "Лес", "https://x/forest.mp3"),
+    ] {
+        let args = json!({ "sound": asked });
+        let out = call("play_sound", sounds(&schedule, port), args).await;
+        assert_eq!(
+            out.unwrap(),
+            json!({"playing": title, "minutes": null}),
+            "{asked}"
+        );
+        let played = rx.try_recv().unwrap();
+        assert_eq!(names(&played), ["audio_play"]);
+        assert!(format!("{played:?}").contains(url), "{asked}");
+    }
+    let err = call(
+        "play_sound",
+        sounds(&schedule, None),
+        json!({"sound": "море"}),
+    )
+    .await;
+    assert_eq!(err.unwrap_err(), "the sound server is not running");
+    let err = call(
+        "play_sound",
+        sounds(&schedule, Some(8)),
+        json!({"sound": " Камин "}),
+    )
+    .await;
+    assert_eq!(
+        err.unwrap_err(),
+        "no sound \"камин\"; known: [\"дождь\", \"море\", \"белый шум\", \"розовый шум\", \
+         \"коричневый шум\", \"Лес\"]"
+    );
+    assert!(rx.try_recv().is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sleep_timer_comes_with_the_sound_and_stop_clears_it() {
+    let schedule = schedule();
+    let mut rx = schedule.subscribe();
+    let play = json!({"sound": "море", "minutes": 30});
+    let out = call("play_sound", sounds(&schedule, Some(8)), play).await;
+    assert_eq!(out.unwrap(), json!({"playing": "море", "minutes": 30}));
+    assert_eq!(names(&rx.try_recv().unwrap()), ["audio_play"]);
+    assert_eq!(schedule.list().len(), 1);
+    let again = json!({"sound": "море", "minutes": 1.5});
+    let out = call("play_sound", sounds(&schedule, Some(8)), again).await;
+    assert_eq!(out.unwrap(), json!({"playing": "море", "minutes": null}));
+    assert!(
+        schedule.list().is_empty(),
+        "a new sound without minutes clears it"
+    );
+    call(
+        "play_sound",
+        sounds(&schedule, Some(8)),
+        json!({"sound": "море", "minutes": 10}),
+    )
+    .await
+    .unwrap();
+    let out = call("stop_sound", sounds(&schedule, Some(8)), json!({})).await;
+    assert_eq!(out.unwrap(), json!({"stopped": true}));
+    let sent: Vec<String> = std::iter::from_fn(|| rx.try_recv().ok())
+        .flat_map(|d| names(&d))
+        .collect();
+    assert_eq!(sent, ["audio_play", "audio_play", "audio_stop"]);
+    assert!(schedule.list().is_empty());
+}
