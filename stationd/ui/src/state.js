@@ -36,6 +36,18 @@ export function setPath(obj, path, value) {
   );
 }
 
+/** Removes `path` if it is an empty object, then each parent left empty. */
+export function prune(obj, path) {
+  const ks = path.split(".");
+  for (let n = ks.length; n > 0; n--) {
+    const parent = n > 1 ? getPath(obj, ks.slice(0, n - 1).join(".")) : obj;
+    const v = parent?.[ks[n - 1]];
+    const empty = v && typeof v === "object" && !Array.isArray(v) && !Object.keys(v).length;
+    if (v !== undefined && !empty) return;
+    if (parent) delete parent[ks[n - 1]];
+  }
+}
+
 export function put(obj, key, value) {
   if (value === undefined || value === "") delete obj[key];
   else obj[key] = value;

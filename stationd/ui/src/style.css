@@ -162,6 +162,7 @@ button.add {
   color: var(--muted);
 }
 .badge {
+  white-space: nowrap;
   font-size: 12px;
   padding: 1px 8px;
   border-radius: 10px;

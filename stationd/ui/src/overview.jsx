@@ -1,7 +1,7 @@
 import { createSignal, For, Show, onSettled } from "solid-js";
 import { api } from "./api.js";
 import { POLICY_MODES } from "./chains.jsx";
-import { INTEGRATIONS, SKILLS, skillOn } from "./catalog.js";
+import { all, connectionState, skillState } from "./model.js";
 import { cfg, changes } from "./state.js";
 
 const route = (r) => (r ? `${r.provider} · ${r.model}` : "не задано");
@@ -22,10 +22,10 @@ export function Overview(props) {
   const features = () => [
     ["Офлайн-распознавание колонки", !!cfg.local_asr, "#chains"],
     ["Выбор голоса по правилу", !!cfg.voice_policy, "#chains"],
-    ...Object.values(INTEGRATIONS)
-      .filter((it) => it.title !== "Колонка")
-      .map((it) => [it.title, it.on(cfg), "#integrations"]),
-    ["Навыков включено", SKILLS.filter((s) => skillOn(s, cfg)).length, "#skills"],
+    ...all(cfg, "connections")
+      .filter((c) => c.type !== "device")
+      .map((c) => [c.title, connectionState(cfg, c.id) !== "off", "#connections"]),
+    ["Навыков работает", all(cfg, "skills").filter((s) => skillState(cfg, s) === "ok").length, "#skills"],
   ];
   const technical = () => {
     const { log, ...rest } = status() ?? {};
@@ -83,7 +83,7 @@ export function Overview(props) {
         <For each={features()}>
           {([name, on, href]) => (
             <a class={["chip", { off: !on }]} href={href}>
-              {name}: {typeof on === "number" ? `${on} из ${SKILLS.length}` : on ? "включено" : "выключено"}
+              {name}: {typeof on === "number" ? `${on} из ${all(cfg, "skills").length}` : on ? "включено" : "выключено"}
             </a>
           )}
         </For>

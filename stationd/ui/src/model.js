@@ -1,0 +1,132 @@
+import { createSignal } from "solid-js";
+import { api } from "./api.js";
+
+// Built-in plugins as stationd describes them; the config only adds settings.
+export const [builtins, setBuiltins] = createSignal([]);
+// Connection id -> {state, error} in the running stationd.
+export const [health, setHealth] = createSignal({});
+
+export async function loadCatalog() {
+  setBuiltins((await (await api("/api/catalog")).json()).plugins);
+}
+
+export async function loadHealth() {
+  setHealth((await (await api("/api/connections")).json()).connections);
+}
+
+export const isBuiltin = (id) => builtins().some((b) => b.id === id);
+
+function builtinPlugin(b, p) {
+  const own = (s) => p.skills?.[s.id] ?? {};
+  const configured = b.connection.type === "device" || !!p.connections?.[b.connection.id];
+  return {
+    id: b.id,
+    title: b.title,
+    description: b.description,
+    builtin: true,
+    connections: [{ ...b.connection, plugin: b.id, configured }],
+    tools: b.tools.map((t) => ({ ...t, plugin: b.id })),
+    skills: b.skills.map((s) => ({
+      ...s,
+      plugin: b.id,
+      builtin: true,
+      enabled: own(s).enabled ?? true,
+      ha_domains: own(s).ha_domains ?? s.ha_domains,
+    })),
+  };
+}
+
+function userPlugin(id, p) {
+  return {
+    id,
+    title: p.title ?? id,
+    description: p.description ?? "",
+    builtin: false,
+    connections: Object.entries(p.connections ?? {}).map(([cid, c]) => ({
+      id: cid,
+      type: c.type,
+      title: cid,
+      plugin: id,
+      configured: true,
+    })),
+    tools: Object.entries(p.tools ?? {}).map(([name, t]) => ({
+      name,
+      uses: t.uses ?? [],
+      description: t.description,
+      plugin: id,
+    })),
+    skills: Object.entries(p.skills ?? {}).map(([sid, s]) => ({
+      id: sid,
+      plugin: id,
+      title: s.title ?? sid,
+      description: s.description ?? "",
+      examples: s.examples ?? [],
+      tools: s.tools ?? [],
+      ha_domains: s.ha_domains ?? [],
+      enabled: s.enabled ?? true,
+      offline: !!s.offline,
+    })),
+  };
+}
+
+/** Every plugin, built-ins first, as config `c` sets it up. */
+export function plugins(c) {
+  const own = c.plugins ?? {};
+  return [
+    ...builtins().map((b) => builtinPlugin(b, own[b.id] ?? {})),
+    ...Object.entries(own)
+      .filter(([id]) => !isBuiltin(id))
+      .map(([id, p]) => userPlugin(id, p)),
+  ];
+}
+
+export const all = (c, key) => plugins(c).flatMap((p) => p[key]);
+export const connectionTitle = (c, id) => all(c, "connections").find((x) => x.id === id)?.title ?? id;
+
+export const CONNECTION_STATES = {
+  off: "не настроено",
+  unknown: "не проверено",
+  up: "на связи",
+  down: "недоступно",
+};
+
+/** "off" until configured, then what the running stationd last found. */
+export function connectionState(c, id) {
+  const conn = all(c, "connections").find((x) => x.id === id);
+  if (!conn?.configured) return "off";
+  return health()[id]?.state ?? "unknown";
+}
+
+export const toolUsable = (c, tool) => tool.uses.every((u) => !["off", "down"].includes(connectionState(c, u)));
+
+/** Connections that keep tool `name` from being offered. */
+export function blockers(c, name) {
+  const tool = all(c, "tools").find((t) => t.name === name);
+  if (!tool) return [];
+  return tool.uses.filter((u) => ["off", "down"].includes(connectionState(c, u)));
+}
+
+export const SKILL_STATES = {
+  off: "выключен",
+  ok: "работает",
+  degraded: "работает частично",
+  broken: "не работает",
+};
+
+export function skillState(c, s) {
+  if (!s.enabled) return "off";
+  const usable = s.tools.filter((n) => !blockers(c, n).length && all(c, "tools").some((t) => t.name === n));
+  if (usable.length === s.tools.length) return "ok";
+  return usable.length ? "degraded" : "broken";
+}
+
+export const skillsUsing = (c, tool) => all(c, "skills").filter((s) => s.tools.includes(tool));
+export const toolsUsing = (c, conn) => all(c, "tools").filter((t) => t.uses.includes(conn));
+
+// Handled by the speaker's own grammars; stationd never sees these.
+export const LOCAL_ABILITIES = [
+  ["Громче и тише", "«Громче», «Тише на 3»"],
+  ["Пауза и стоп", "«Стоп», «Пауза», «Хватит» — останавливают и радио, и звонок таймера"],
+  ["Bluetooth", "«Включи блютуз»"],
+  ["Слово активации", "«Алиса»"],
+];

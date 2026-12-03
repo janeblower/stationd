@@ -1,40 +1,36 @@
 import { createSignal, For, Match, Show, Switch, onSettled, snapshot } from "solid-js";
 import { AuthError, api, online } from "./api.js";
 import { Chains } from "./chains.jsx";
-import { Integrations } from "./integrations.jsx";
+import { Connections } from "./connections.jsx";
 import { Log } from "./log.jsx";
 import { Overview } from "./overview.jsx";
 import { Providers } from "./providers.jsx";
 import { Settings } from "./settings.jsx";
 import { Skills } from "./skills.jsx";
 import { Tools } from "./tools.jsx";
+import { loadCatalog, loadHealth } from "./model.js";
 import { cfg, changedUnder, changes, loaded, newKeys } from "./state.js";
 
 const PAGES = {
   overview: "Обзор",
-  integrations: "Интеграции",
-  skills: "Навыки",
+  connections: "Подключения",
   tools: "Инструменты",
+  skills: "Навыки",
   chains: "Цепочки",
   providers: "Провайдеры",
   settings: "Настройки",
   log: "Журнал",
 };
+const isConnection = (p) => /^plugins\.[^.]+\.connections(\.|$)/.test(p);
 // Config sections each page edits, for the per-page change count in the menu.
 const OWNS = {
-  integrations: [
-    "skills.home_assistant.base_url",
-    "skills.home_assistant.token_file",
-    "skills.home_assistant.cache_s",
-    "skills.weather",
-    "skills.news",
-    "skills.radio",
-  ],
-  skills: ["skills.disabled", "skills.home_assistant.domains"],
+  connections: (p) => isConnection(p),
+  skills: (p) => (p === "plugins" || p.startsWith("plugins.")) && !isConnection(p),
   chains: ["stt", "llm", "tts", "voice_policy", "local_asr"],
   providers: ["providers"],
-  settings: ["assistant", "skills.timeout_ms", "timezone", "ui"],
+  settings: ["assistant", "tool_timeout_ms", "timezone", "ui"],
 };
+const owned = (o) => (typeof o === "function" ? changes().filter(o) : changedUnder(o));
 const RESTART_POLL_MS = 1000;
 const RESTART_WAIT_MS = 30000;
 
@@ -60,7 +56,7 @@ export function App() {
   };
 
   const load = async () => {
-    const data = await (await api("/api/config")).json();
+    const [data] = await Promise.all([(await api("/api/config")).json(), loadCatalog(), loadHealth()]);
     loaded(data.config, data.keys);
     setPhase("ready");
   };
@@ -80,6 +76,8 @@ export function App() {
         setRestarting(false);
       }
     });
+
+  const refreshHealth = () => guard(loadHealth);
 
   const discard = () => {
     if (confirm("Отменить все несохранённые правки?")) guard(load);
@@ -123,7 +121,7 @@ export function App() {
             <nav aria-label="Разделы">
               <For each={Object.keys(PAGES)}>
                 {(p) => {
-                  const count = () => (OWNS[p] ? changedUnder(OWNS[p]).length : 0);
+                  const count = () => (OWNS[p] ? owned(OWNS[p]).length : 0);
                   return (
                     <a href={`#${p}`} class={{ on: page() === p }} aria-current={page() === p ? "page" : undefined}>
                       {PAGES[p]}
@@ -153,14 +151,14 @@ export function App() {
                 <Match when={page() === "overview"}>
                   <Overview guard={guard} />
                 </Match>
-                <Match when={page() === "integrations"}>
-                  <Integrations />
-                </Match>
-                <Match when={page() === "skills"}>
-                  <Skills />
+                <Match when={page() === "connections"}>
+                  <Connections refresh={refreshHealth} />
                 </Match>
                 <Match when={page() === "tools"}>
-                  <Tools guard={guard} />
+                  <Tools guard={guard} refresh={loadHealth} />
+                </Match>
+                <Match when={page() === "skills"}>
+                  <Skills guard={guard} refresh={refreshHealth} />
                 </Match>
                 <Match when={page() === "chains"}>
                   <Chains />

@@ -1,6 +1,6 @@
 import { createSignal, For, Match, Show, Switch } from "solid-js";
 import { Area, Check, Lines, Num, Pairs, Text } from "./fields.jsx";
-import { cfg, changes, edit, getPath, savedValue, setPath } from "./state.js";
+import { cfg, changes, edit, getPath, prune, savedValue, setPath } from "./state.js";
 
 // Settings that are not part of a fallback chain. `when` hides a row until its
 // section is on; `readOnly` rows could cut this panel off if edited from it.
@@ -25,7 +25,7 @@ const GROUPS = [
     "Система и доступ",
     [
       { path: "timezone", label: "Часовой пояс", placeholder: "Europe/Moscow", help: "Зона IANA для времени, которое называет ассистент; часы колонки идут в UTC." },
-      { path: "skills.timeout_ms", when: "skills", kind: "num", label: "Таймаут навыка, мс", placeholder: "3000", help: "Медленный навык вернёт модели ошибку вместо ответа." },
+      { path: "tool_timeout_ms", kind: "num", label: "Таймаут инструмента, мс", placeholder: "3000", help: "Медленный инструмент вернёт модели ошибку вместо ответа." },
       { path: "ui.listen", when: "ui", readOnly: true, label: "Адрес панели" },
       { path: "ui.password_file", when: "ui", readOnly: true, label: "Файл пароля панели" },
     ],
@@ -57,7 +57,7 @@ export function Settings() {
       </div>
       <p class="hint">
         {query() ? `Найдено настроек: ${total()}` : "Ключи и токены здесь не показываются."} Подключения к Home
-        Assistant, погоде, RSS и радио — на странице <a href="#integrations">Интеграции</a>, включение навыков — на
+        Assistant, погоде, RSS и радио — на странице <a href="#connections">Подключения</a>, включение навыков — на
         странице <a href="#skills">Навыки</a>. Каждое сохранение перезапускает stationd.
       </p>
       <For each={GROUPS}>
@@ -86,6 +86,7 @@ export function Row(props) {
     edit((c) => {
       if (on) return setPath(c, s.path, s.fresh());
       setPath(c, s.path, undefined);
+      prune(c, s.path);
     });
   return (
     <div class={["row", { changed: changed() }]}>

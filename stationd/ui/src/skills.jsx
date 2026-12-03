@@ -1,36 +1,54 @@
-import { For, Show } from "solid-js";
-import { Check } from "./fields.jsx";
-import { DEFAULT_HA_DOMAINS, INTEGRATIONS, LOCAL_ABILITIES, SKILLS, skillOn } from "./catalog.js";
-import { cfg, edit, savedConfig } from "./state.js";
+import { createSignal, For, Show, snapshot } from "solid-js";
+import { api } from "./api.js";
+import { Check, Lines } from "./fields.jsx";
+import {
+  LOCAL_ABILITIES,
+  SKILL_STATES,
+  all,
+  blockers,
+  connectionTitle,
+  plugins,
+  skillState,
+} from "./model.js";
+import { cfg, edit, getPath, prune, savedConfig, setPath } from "./state.js";
 
+const skillPath = (s) => `plugins.${s.plugin}.skills.${s.id}`;
+const findSkill = (c, id) => all(c, "skills").find((s) => s.id === id);
+
+// A built-in skill is written only while it differs from its default, so
+// switching it back leaves no trace in the config.
 function toggle(s, on) {
   edit((c) => {
-    if (s.domains) {
-      const ha = c.skills.home_assistant;
-      const rest = (ha.domains ?? DEFAULT_HA_DOMAINS).filter((d) => !s.domains.includes(d));
-      ha.domains = on ? [...rest, ...s.domains] : rest;
-      return;
-    }
-    c.skills ??= {};
-    const rest = (c.skills.disabled ?? []).filter((n) => n !== s.name);
-    if (on && rest.length) c.skills.disabled = rest;
-    else if (on) delete c.skills.disabled;
-    else c.skills.disabled = [...rest, s.name].sort();
-    // Switching back must not leave an empty block the loaded config did not have.
-    if (!Object.keys(c.skills).length && !savedConfig().skills) delete c.skills;
+    if (!s.builtin) return setPath(c, `${skillPath(s)}.enabled`, on);
+    setPath(c, `${skillPath(s)}.enabled`, on ? undefined : false);
+    prune(c, skillPath(s));
   });
 }
 
-export function Skills() {
+function setDomains(s, domains) {
+  edit((c) => {
+    setPath(c, `${skillPath(s)}.ha_domains`, domains);
+    prune(c, skillPath(s));
+  });
+}
+
+export function Skills(props) {
+  const [preview, setPreview] = createSignal(null);
+  const groups = () => plugins(cfg).map((p) => p.id);
   return (
     <section>
-      <p class="hint">
-        Что колонка умеет делать через stationd. Навык работает, когда включён и подключена его интеграция. Выключенный
-        навык не тратит токены: модель не видит его инструментов.
-      </p>
-      <div class="skills">
-        <For each={SKILLS}>{(s) => <SkillCard s={s} />}</For>
+      <div class="bar">
+        <p class="hint grow">
+          Что колонка умеет делать через stationd. Навык работает, когда он включён и подключения его инструментов на
+          связи. Выключенный навык не тратит токены: модель не видит его инструментов.
+        </p>
+        <button onClick={props.refresh}>Обновить</button>
+        <ImportButton guard={props.guard} onPreview={setPreview} />
       </div>
+      <Show when={preview()}>
+        <ImportPreview p={preview()} onClose={() => setPreview(null)} />
+      </Show>
+      <For each={groups()}>{(id) => <PluginGroup id={id} />}</For>
 
       <h3>Работает на колонке без stationd</h3>
       <div class="card">
@@ -50,40 +68,71 @@ export function Skills() {
   );
 }
 
-function SkillCard(props) {
-  const s = props.s;
-  const integration = INTEGRATIONS[s.integration];
-  const connected = () => integration.on(cfg);
-  const on = () => skillOn(s, cfg);
-  const changed = () => on() !== skillOn(s, savedConfig());
+function PluginGroup(props) {
+  const p = () => plugins(cfg).find((x) => x.id === props.id);
+  const skillIds = () => (p()?.skills ?? []).map((s) => s.id);
+  const remove = () => {
+    if (!confirm(`Удалить плагин «${p().title}»?`)) return;
+    edit((c) => {
+      delete c.plugins[props.id];
+      prune(c, "plugins");
+    });
+  };
   return (
-    <article class={["card", "skill", { changed: changed(), off: !on() }]}>
-      <div class="bar">
-        <b class="grow">{s.title}</b>
-        <Check
-          label={on() ? "Включён" : "Выключен"}
-          value={on()}
-          disabled={!connected()}
-          onValue={(v) => toggle(s, v)}
-        />
+    <Show when={p()}>
+      <div class="bar plugin">
+        <h3 class="grow">
+          {p().title}
+          <Show when={!p().builtin}>
+            {" "}
+            <span class="badge">плагин {props.id}</span>
+          </Show>
+        </h3>
+        <Show when={!p().builtin}>
+          <button onClick={() => exportPlugin(props.id)}>Экспорт</button>
+          <button class="ghost" onClick={remove}>
+            Удалить
+          </button>
+        </Show>
       </div>
-      <p>{s.about}</p>
-      <Show when={!connected()}>
+      <Show when={p().description}>
+        <p class="hint">{p().description}</p>
+      </Show>
+      <div class="skills">
+        <For each={skillIds()}>{(id) => <SkillCard id={id} />}</For>
+      </div>
+    </Show>
+  );
+}
+
+function SkillCard(props) {
+  const s = () => findSkill(cfg, props.id);
+  const state = () => skillState(cfg, s());
+  const changed = () => JSON.stringify(s()) !== JSON.stringify(findSkill(savedConfig(), props.id));
+  const blocked = () => [...new Set(s().tools.flatMap((t) => blockers(cfg, t)))];
+  return (
+    <article class={["card", "skill", { changed: changed(), off: state() !== "ok" }]}>
+      <div class="bar">
+        <b class="grow">{s().title}</b>
+        <Check label={s().enabled ? "Включён" : "Выключен"} value={s().enabled} onValue={(v) => toggle(s(), v)} />
+      </div>
+      <p>{s().description}</p>
+      <Show when={s().enabled && blocked().length}>
         <p class="bad">
-          Интеграция «{integration.title}» не подключена — <a href="#integrations">подключить</a>.
+          {state() === "broken" ? "Не работает" : "Работает частично"}: подключение «{blocked().map((c) => connectionTitle(cfg, c)).join("», «")}» не
+          настроено или недоступно — <a href="#connections">проверить</a>.
         </p>
       </Show>
       <ul class="examples">
-        <For each={s.examples}>{(e) => <li>«{e}»</li>}</For>
+        <For each={s().examples}>{(e) => <li>«{e}»</li>}</For>
       </ul>
       <div class="chips">
-        <a class="badge" href="#integrations">
-          {integration.title}
-          {s.also ? ` + ${INTEGRATIONS[s.also].title}` : ""}
-        </a>
-        <span class="badge">через stationd и облако</span>
-        <Show when={s.domains}>
-          <span class="badge">домены HA: {s.domains.join(", ")}</span>
+        <span class={["badge", { ok: state() === "ok", bad: state() === "broken", warn: state() === "degraded" }]}>
+          {SKILL_STATES[state()]}
+        </span>
+        <span class="badge">{s().offline ? "работает без сети" : "через stationd и облако"}</span>
+        <Show when={s().ha_domains.length && s().id !== "devices"}>
+          <span class="badge">домены HA: {s().ha_domains.join(", ")}</span>
         </Show>
         <Show when={changed()}>
           <span class="badge warn">изменено</span>
@@ -91,17 +140,101 @@ function SkillCard(props) {
       </div>
       <p class="hint">
         Инструменты:{" "}
-        <For each={s.tools}>
+        <For each={s().tools}>
           {(t, i) => (
             <>
               {i() ? ", " : ""}
-              <a href="#tools">
+              <a href="#tools" class={{ bad: s().enabled && blockers(cfg, t).length }}>
                 <code>{t}</code>
               </a>
             </>
           )}
         </For>
       </p>
+      <Show when={s().builtin && s().id === "devices"}>
+        <Lines
+          label="Домены Home Assistant"
+          rows={3}
+          value={getPath(cfg, `${skillPath(s())}.ha_domains`) ?? s().ha_domains}
+          onValue={(v) => setDomains(s(), v)}
+        />
+      </Show>
     </article>
+  );
+}
+
+function exportPlugin(id) {
+  const manifest = { id, ...snapshot(cfg.plugins[id]) };
+  const url = URL.createObjectURL(new Blob([JSON.stringify(manifest, null, 2)], { type: "application/json" }));
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `${id}.plugin.json`;
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
+function ImportButton(props) {
+  let input;
+  const pick = (e) => {
+    const file = e.currentTarget.files[0];
+    e.currentTarget.value = "";
+    if (!file) return;
+    props.guard(async () => {
+      let plugin;
+      try {
+        plugin = JSON.parse(await file.text());
+      } catch {
+        throw new Error(`${file.name}: это не JSON`);
+      }
+      const resp = await api("/api/plugins/check", { config: snapshot(cfg), plugin });
+      props.onPreview(await resp.json());
+    });
+  };
+  return (
+    <>
+      <input ref={input} type="file" accept=".json,application/json" hidden onChange={pick} />
+      <button onClick={() => input.click()}>Импорт плагина…</button>
+    </>
+  );
+}
+
+function ImportPreview(props) {
+  const p = props.p;
+  const list = (obj) => Object.keys(obj ?? {});
+  const skills = Object.entries(p.plugin.skills ?? {}).map(([id, s]) => `${s.title} (${id}: ${(s.tools ?? []).join(", ") || "только инструкция"})`);
+  const add = () => {
+    edit((c) => {
+      c.plugins ??= {};
+      c.plugins[p.id] = p.plugin;
+    });
+    props.onClose();
+  };
+  return (
+    <div class="card">
+      <b>
+        Плагин «{p.plugin.title}» ({p.id}) {p.replaces ? "заменит уже установленный" : "добавит"}:
+      </b>
+      <dl class="facts">
+        <div>
+          <dt>Навыки</dt>
+          <dd>{skills.join("; ") || "—"}</dd>
+        </div>
+        <div>
+          <dt>Инструменты</dt>
+          <dd>{list(p.plugin.tools).join(", ") || "—"}</dd>
+        </div>
+        <div>
+          <dt>Подключения</dt>
+          <dd>{list(p.plugin.connections).join(", ") || "—"}</dd>
+        </div>
+      </dl>
+      <p class="hint">Плагин проверен stationd. Он попадёт в конфиг после «Сохранить».</p>
+      <div class="bar end">
+        <button onClick={props.onClose}>Отмена</button>
+        <button class="primary" onClick={add}>
+          Добавить
+        </button>
+      </div>
+    </div>
   );
 }

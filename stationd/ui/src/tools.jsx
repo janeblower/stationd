@@ -1,38 +1,39 @@
 import { createSignal, For, Show, onSettled } from "solid-js";
 import { api } from "./api.js";
-import { INTEGRATIONS, SKILLS, skillsOfTool } from "./catalog.js";
-
-const KNOWN = [...new Set(SKILLS.flatMap((s) => s.tools))];
+import { StateBadge } from "./connections.jsx";
+import { all, blockers, connectionState, connectionTitle, health, skillsUsing } from "./model.js";
+import { cfg } from "./state.js";
 
 export function Tools(props) {
-  const [tools, setTools] = createSignal(null);
+  const [offered, setOffered] = createSignal(null);
   const refresh = () =>
     props.guard(async () => {
       const data = await (await api("/api/tools")).json();
-      setTools(data.tools.map((t) => t.function));
+      setOffered(data.tools.map((t) => t.function));
+      await props.refresh();
     });
   onSettled(() => {
     refresh();
   });
-  const offered = () => new Set((tools() ?? []).map((t) => t.name));
-  const missing = () => KNOWN.filter((n) => !offered().has(n));
+  const live = (name) => (offered() ?? []).find((t) => t.name === name);
+  const names = () => all(cfg, "tools").map((t) => t.name);
+  const missing = () => names().filter((n) => !live(n));
 
   return (
     <section>
       <div class="bar">
         <p class="hint grow">
-          Функции, которые модель видит сейчас, с описаниями ровно в том виде, в каком она их получает. Список берётся у
+          Функции, которые модель видит сейчас, с описаниями ровно в том виде, в каком она их получает. Инструмент
+          предлагается, пока он есть во включённом навыке и все его подключения на связи. Список берётся у
           запущенного stationd, поэтому несохранённые правки в нём ещё не видны.
         </p>
         <button onClick={refresh}>Обновить</button>
       </div>
-      <Show when={tools()} fallback={<p class="hint">Загрузка…</p>}>
-        <For each={tools()}>{(t) => <Tool name={t.name} description={t.description} />}</For>
+      <Show when={offered()} fallback={<p class="hint">Загрузка…</p>}>
+        <For each={offered()}>{(t) => <Tool name={t.name} description={t.description} />}</For>
         <Show when={missing().length}>
           <h3>Сейчас не предлагаются</h3>
-          <p class="hint">
-            Навык выключен, интеграция не подключена или, для Home Assistant, на колонке нет файла токена.
-          </p>
+          <p class="hint">Ни один включённый навык их не использует, либо подключение не настроено или недоступно.</p>
           <For each={missing()}>{(n) => <Tool name={n} off />}</For>
         </Show>
       </Show>
@@ -41,31 +42,48 @@ export function Tools(props) {
 }
 
 function Tool(props) {
-  const skills = skillsOfTool(props.name);
-  const integrations = [...new Set(skills.flatMap((s) => [s.integration, s.also].filter(Boolean)))];
-  const lines = () => (props.description ?? "").split("\n");
+  const tool = () => all(cfg, "tools").find((t) => t.name === props.name);
+  const skills = () => skillsUsing(cfg, props.name);
+  const why = () => {
+    if (!props.off) return "";
+    const blocked = blockers(cfg, props.name);
+    if (blocked.length) return `подключение: ${blocked.map((c) => connectionTitle(cfg, c)).join(", ")}`;
+    return skills().some((s) => s.enabled) ? "" : "навык выключен";
+  };
+  const description = () => props.description ?? tool()?.description ?? "";
+  const lines = () => description().split("\n");
   return (
     <div class={["row", "tool", { off: props.off }]}>
       <div class="about">
         <code class="name">{props.name}</code>
-        <Show when={props.description}>
+        <Show when={description()}>
           <span>{lines()[0]}</span>
         </Show>
         <Show when={lines().length > 1}>
           <details>
             <summary class="hint">Полное описание</summary>
-            <pre class="raw">{props.description}</pre>
+            <pre class="raw">{description()}</pre>
           </details>
+        </Show>
+        <Show when={why()}>
+          <span class="badge warn">{why()}</span>
         </Show>
       </div>
       <div class="about">
         <span class="hint">
-          Навык:{" "}
-          <a href="#skills">{skills.map((s) => s.title).join(", ") || "—"}</a>
+          Навыки: <a href="#skills">{skills().map((s) => s.title).join(", ") || "—"}</a>
         </span>
         <span class="hint">
-          Интеграция:{" "}
-          <a href="#integrations">{integrations.map((i) => INTEGRATIONS[i].title).join(", ") || "—"}</a>
+          Подключения:{" "}
+          <For each={tool()?.uses ?? []} fallback="—">
+            {(c, i) => (
+              <>
+                {i() ? ", " : ""}
+                <a href="#connections">{connectionTitle(cfg, c)}</a>{" "}
+                <StateBadge state={connectionState(cfg, c)} error={health()[c]?.error} />
+              </>
+            )}
+          </For>
         </span>
       </div>
     </div>
