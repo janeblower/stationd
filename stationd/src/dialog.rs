@@ -218,9 +218,7 @@ mod tests {
 
     #[test]
     fn prompt_carries_local_time() {
-        let now: ZonedDateTime = "2026-12-02T20:15:00+07:00[Asia/Bangkok]"
-            .parse()
-            .unwrap();
+        let now: ZonedDateTime = "2026-12-02T20:15:00+07:00[Asia/Bangkok]".parse().unwrap();
         let p = system_prompt("Ты помощник.", &now);
         assert!(
             p.starts_with("Ты помощник.\n\nНикогда не сообщай о действии"),

@@ -160,10 +160,7 @@ mod tests {
             p["weather"]["connections"]["open_meteo"]["type"],
             "open_meteo"
         );
-        assert_eq!(
-            p["weather"]["connections"]["open_meteo"]["name"],
-            "Москва"
-        );
+        assert_eq!(p["weather"]["connections"]["open_meteo"]["name"], "Москва");
         assert!(
             p["news"]["connections"]["rss"]["feeds"]
                 .as_array()
