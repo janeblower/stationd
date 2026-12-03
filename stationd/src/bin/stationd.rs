@@ -502,6 +502,14 @@ async fn handle(
     progress: mpsc::UnboundedSender<Progress>,
 ) {
     let id = req.message_id;
+    match &req.player {
+        Some(p) => log(format_args!(
+            "{id}: player {} {} at {} ms",
+            p.state, p.stream_id, p.offset_ms
+        )),
+        None => log(format_args!("{id}: player not reported")),
+    }
+    brain.set_player(req.player);
     let report = |p| {
         let _ = progress.send(p);
     };

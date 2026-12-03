@@ -9,8 +9,9 @@ use prost::Message;
 use prost_types::{Struct, Value, value::Kind};
 
 use crate::proto::{
-    ActivationDay, Alarm, AlarmAddDirective, AlarmDate, AlarmTime, Directive, TimerDescription,
-    TimerIdDirective, TimerSetDirective, Timezone, activation_day::Day,
+    ActivationDay, Alarm, AlarmAddDirective, AlarmDate, AlarmTime, AliceRequestBody, DeviceState,
+    Directive, TimerDescription, TimerIdDirective, TimerSetDirective, Timezone,
+    activation_day::Day,
 };
 
 /// The server action whose request is answered by speaking its `text`.
@@ -136,12 +137,52 @@ fn id_directive(name: &str, id: &str) -> Directive {
     client_action(name, raw.encode_to_vec())
 }
 
-/// Plays `url` on the speaker's own player. Unlike the alarm capability, the
-/// audio player reads the JSON payload.
-pub fn audio_play_directive(id: &str, url: &str, title: &str) -> Directive {
+/// The speaker's audio player as a request reported it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Player {
+    pub state: &'static str,
+    pub stream_id: String,
+    pub offset_ms: i64,
+}
+
+const PLAYER_STATES: [&str; 7] = [
+    "unknown",
+    "idle",
+    "playing",
+    "paused",
+    "buffering",
+    "stopped",
+    "finished",
+];
+
+/// The audio player in a request's device state, if aliced sent one.
+pub fn player_of(body: &AliceRequestBody) -> Option<Player> {
+    let state = match (&body.device_state, &body.device_state_raw) {
+        (Some(state), _) => state.clone(),
+        (None, Some(raw)) => DeviceState::decode(raw.as_slice()).ok()?,
+        (None, None) => return None,
+    };
+    let p = state.audio_player?;
+    let state = usize::try_from(p.player_state.unwrap_or_default())
+        .ok()
+        .and_then(|i| PLAYER_STATES.get(i))
+        .unwrap_or(&PLAYER_STATES[0]);
+    Some(Player {
+        state,
+        stream_id: p
+            .currently_playing
+            .and_then(|c| c.stream_id)
+            .unwrap_or_default(),
+        offset_ms: i64::from(p.offset_ms.unwrap_or_default().max(0)),
+    })
+}
+
+/// Plays `url` on the speaker's own player from `offset_ms`. Unlike the alarm
+/// capability, the audio player reads the JSON payload.
+pub fn audio_play_directive(id: &str, url: &str, title: &str, offset_ms: u64) -> Directive {
     let format = if url.contains(".m3u8") { "HLS" } else { "MP3" };
     let payload = serde_json::json!({
-        "stream": {"id": id, "url": url, "offset_ms": 0, "format": format},
+        "stream": {"id": id, "url": url, "offset_ms": offset_ms, "format": format},
         "metadata": {"title": title},
         "background_mode": "Ducking",
         "provider_name": "stationd",
@@ -272,7 +313,7 @@ mod tests {
 
     #[test]
     fn audio_play_carries_the_stream_as_json() {
-        let d = audio_play_directive("r1", "https://x/live/playlist.m3u8", "Рекорд");
+        let d = audio_play_directive("r1", "https://x/live/playlist.m3u8", "Рекорд", 0);
         assert_eq!(
             (d.directive_type.as_str(), d.name.as_str()),
             ("client_action", "audio_play")
@@ -283,10 +324,59 @@ mod tests {
         assert_eq!(text(&p, &["stream", "url"]), "https://x/live/playlist.m3u8");
         assert_eq!(text(&p, &["stream", "format"]), "HLS");
         assert_eq!(text(&p, &["metadata", "title"]), "Рекорд");
-        let mp3 = audio_play_directive("r2", "http://x/live.mp3", "")
+        let mp3 = audio_play_directive("r2", "http://x/live.mp3", "", 4500)
             .payload
             .unwrap();
         assert_eq!(text(&mp3, &["stream", "format"]), "MP3");
+        assert_eq!(
+            field(&mp3, &["stream", "offset_ms"]),
+            Some(&Kind::NumberValue(4500.0))
+        );
+    }
+
+    #[test]
+    fn the_player_is_read_from_either_form_of_the_device_state() {
+        use crate::proto::{AudioPlayer, CurrentlyPlaying};
+        let state = DeviceState {
+            audio_player: Some(AudioPlayer {
+                player_state: Some(3),
+                offset_ms: Some(61_000),
+                currently_playing: Some(CurrentlyPlaying {
+                    stream_id: Some("stationd-music-1".into()),
+                }),
+            }),
+        };
+        let paused = Some(Player {
+            state: "paused",
+            stream_id: "stationd-music-1".into(),
+            offset_ms: 61_000,
+        });
+        let body = AliceRequestBody {
+            device_state: Some(state.clone()),
+            ..AliceRequestBody::default()
+        };
+        assert_eq!(player_of(&body), paused);
+        let raw = AliceRequestBody {
+            device_state_raw: Some(state.encode_to_vec()),
+            ..AliceRequestBody::default()
+        };
+        assert_eq!(player_of(&raw), paused);
+        assert_eq!(player_of(&AliceRequestBody::default()), None);
+        let garbled = AliceRequestBody {
+            device_state_raw: Some(vec![0xff, 0xff]),
+            ..AliceRequestBody::default()
+        };
+        assert_eq!(player_of(&garbled), None);
+        let odd = AliceRequestBody {
+            device_state: Some(DeviceState {
+                audio_player: Some(AudioPlayer {
+                    player_state: Some(42),
+                    ..AudioPlayer::default()
+                }),
+            }),
+            ..AliceRequestBody::default()
+        };
+        assert_eq!(player_of(&odd).map(|p| p.state), Some("unknown"));
     }
 
     #[test]

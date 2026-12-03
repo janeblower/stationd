@@ -72,7 +72,8 @@
 | `schedule_pause(id)`, `schedule_resume(id)` | Запись таймера | `no timer <id>`, `timer <id> is already paused`, `timer <id> is not paused` |
 | `schedule_sleep(минуты, подпись)` | Запись таймера сна: через N минут плеер остановится | — |
 | `schedule_sleep_clear()` | — . Убирает таймер сна | — |
-| `player_play(id, url, название)` | — . Играет поток на плеере колонки; тот же `id` продолжает, новый — начинает заново | `the speaker is not connected` |
+| `player_play(id, url, название)`, `player_play(id, url, название, offset_ms)` | — . Играет поток на плеере колонки с `offset_ms` (по умолчанию 0); тот же `id` продолжает, новый — начинает заново | `the speaker is not connected` |
+| `device_player()` | `#{state, stream_id, offset_ms}` плеера колонки из запроса, на который сейчас отвечают, или `()`, если aliced его не прислал. `state`: `unknown`, `idle`, `playing`, `paused`, `buffering`, `stopped`, `finished` | — |
 | `player_pause()`, `player_stop()` | — | то же |
 | `volume_get()` | `#{level, muted}`, как maind их выставил | файлы maind не читаются |
 | `volume_set(уровень)` | `#{level}`; `set_volume` — то же | `volume goes from 0 to 10, not <n>; ask the user again`, колонка не на связи |

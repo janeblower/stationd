@@ -218,6 +218,12 @@ impl Brain {
         self.skills.health()
     }
 
+    /// The speaker's player for the tools answering the next request; `None`
+    /// when aliced did not report it.
+    pub fn set_player(&self, player: Option<crate::device::Player>) {
+        *crate::skills::lock(&self.skills.local.player) = player;
+    }
+
     /// An MCP connection's client and each MCP connection's listed tools.
     pub fn mcp(&self, id: &str) -> Option<Arc<crate::skills::mcp::Client>> {
         self.skills.mcp(id)

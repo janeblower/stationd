@@ -370,10 +370,22 @@ fn describe(schedule: &Schedule, e: &Entry, now: jiff::Timestamp) -> Value {
 
 fn device(engine: &mut Engine) {
     engine.register_fn("player_play", |id: &str, url: &str, title: &str| {
+        with_ctx(|c| play(c, id, url, title, 0))
+    });
+    engine.register_fn(
+        "player_play",
+        |id: &str, url: &str, title: &str, offset_ms: i64| {
+            with_ctx(|c| play(c, id, url, title, offset_ms))
+        },
+    );
+    engine.register_fn("device_player", || {
         with_ctx(|c| {
-            let args = json!({"id": id, "url": url, "title": title});
-            act(c, "player_play", &args, |s| {
-                s.send(vec![audio_play_directive(id, url, title)])
+            c.schedule()?;
+            let player = lock(&c.host.local.player).clone();
+            player.map_or(Ok(Dynamic::UNIT), |p| {
+                to_dynamic(json!({
+                    "state": p.state, "stream_id": p.stream_id, "offset_ms": p.offset_ms,
+                }))
             })
         })
     });
@@ -454,6 +466,14 @@ fn device(engine: &mut Engine) {
             Ok(Dynamic::from(format!("http://127.0.0.1:{port}/{key}.wav")))
         })
     });
+}
+
+fn play(c: &Ctx, id: &str, url: &str, title: &str, offset_ms: i64) -> Out {
+    let offset = u64::try_from(offset_ms).unwrap_or_default();
+    let args = json!({"id": id, "url": url, "title": title, "offset_ms": offset});
+    act(c, "player_play", &args, |s| {
+        s.send(vec![audio_play_directive(id, url, title, offset)])
+    })
 }
 
 fn set_volume(c: &Ctx, level: i64) -> Out {

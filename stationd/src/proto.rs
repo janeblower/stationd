@@ -111,14 +111,44 @@ pub mod client_event {
 pub struct AliceRequest {
     #[prost(message, optional, tag = "1")]
     pub header: Option<AliceRequestHeader>,
-    #[prost(message, optional, tag = "3")]
-    pub request: Option<AliceRequestBody>,
+    #[prost(message, optional, boxed, tag = "3")]
+    pub request: Option<Box<AliceRequestBody>>,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct AliceRequestBody {
     #[prost(message, optional, tag = "1")]
     pub event: Option<AliceEvent>,
+    /// `DeviceState` and `DeviceStateRaw` share a oneof; the raw form holds
+    /// the same message, encoded.
+    #[prost(message, optional, tag = "4")]
+    pub device_state: Option<DeviceState>,
+    #[prost(bytes = "vec", optional, tag = "18")]
+    pub device_state_raw: Option<Vec<u8>>,
+}
+
+/// `NAlice.NAliceApi.TDeviceState`, reduced to its audio player.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct DeviceState {
+    #[prost(message, optional, tag = "22")]
+    pub audio_player: Option<AudioPlayer>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct AudioPlayer {
+    /// `TPlayerState`: Unknown, Idle, Playing, Paused, Buffering, Stopped, Finished.
+    #[prost(int32, optional, tag = "1")]
+    pub player_state: Option<i32>,
+    #[prost(int32, optional, tag = "2")]
+    pub offset_ms: Option<i32>,
+    #[prost(message, optional, tag = "3")]
+    pub currently_playing: Option<CurrentlyPlaying>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct CurrentlyPlaying {
+    #[prost(string, optional, tag = "1")]
+    pub stream_id: Option<String>,
 }
 
 /// `NAlice.TEvent`: a server action comes back with its directive's name and payload.

@@ -103,6 +103,8 @@ pub struct Local {
     pub(crate) health: Mutex<BTreeMap<String, Health>>,
     /// Each package's values kept between calls, in memory only.
     pub(crate) store: Mutex<BTreeMap<String, BTreeMap<String, Value>>>,
+    /// The speaker's player as the request being answered reported it.
+    pub(crate) player: Mutex<Option<crate::device::Player>>,
 }
 
 struct UserTool {

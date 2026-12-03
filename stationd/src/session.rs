@@ -8,7 +8,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::device::{SAY_ACTION, said_text};
+use crate::device::{Player, SAY_ACTION, player_of, said_text};
 use crate::proto::{
     AliceRequest, AliceResponse, AliceResponseHeader, AsrRecognition, AsrResponseCode, AsrResult,
     AsrWord, Card, ClientMessage, Close, Directive, EventHeader, InputStartAck, OutputSpeech, Push,
@@ -56,6 +56,8 @@ pub struct VoiceRequest {
     pub sequence_number: Option<u32>,
     /// Concatenated Ogg/Opus pages as sent by aliced.
     pub audio: Vec<u8>,
+    /// The speaker's player when the request was made.
+    pub player: Option<Player>,
 }
 
 /// Spoken answer to a [`VoiceRequest`].
@@ -280,6 +282,7 @@ impl<I: IdSource> Session<I> {
             .chain(std::mem::take(&mut self.speaking).into_keys())
             .map(|message_id| Effect::Cancel { message_id })
             .collect();
+        let player = req.request.as_deref().and_then(player_of);
         let header = req.header.unwrap_or_default();
         self.listening = Some(VoiceRequest {
             message_id: message_id.clone(),
@@ -289,6 +292,7 @@ impl<I: IdSource> Session<I> {
             request_id: header.request_id,
             sequence_number: header.sequence_number,
             audio: Vec::new(),
+            player,
         });
         let ack = ServerEv::InputStartAck(InputStartAck {
             request_start_time: now_micros,
@@ -306,6 +310,7 @@ impl<I: IdSource> Session<I> {
             request_id: header.request_id,
             sequence_number: header.sequence_number,
             audio: Vec::new(),
+            player: None,
         };
         let said = (event.name.as_deref() == Some(SAY_ACTION))
             .then(|| said_text(event.payload.as_ref()))
@@ -581,12 +586,13 @@ mod tests {
                     prev_req_id: None,
                     sequence_number: None,
                 }),
-                request: Some(AliceRequestBody {
+                request: Some(Box::new(AliceRequestBody {
                     event: Some(AliceEvent {
                         name: Some(name.into()),
                         payload: Some(payload),
                     }),
-                }),
+                    ..AliceRequestBody::default()
+                })),
             }),
         )
     }
@@ -708,6 +714,34 @@ mod tests {
         assert_eq!(req.request_id.as_deref(), Some("req-v1"));
         assert_eq!(req.sequence_number, Some(7));
         assert_eq!(req.audio, b"Ogg1Ogg2");
+    }
+
+    #[test]
+    fn the_answer_carries_the_player_the_request_reported() {
+        use crate::proto::{AudioPlayer, CurrentlyPlaying, DeviceState};
+        let mut s = session();
+        let state = DeviceState {
+            audio_player: Some(AudioPlayer {
+                player_state: Some(2),
+                offset_ms: Some(5),
+                currently_playing: Some(CurrentlyPlaying {
+                    stream_id: Some("m1".into()),
+                }),
+            }),
+        };
+        let req = AliceRequest {
+            header: None,
+            request: Some(Box::new(AliceRequestBody {
+                device_state: Some(state),
+                ..AliceRequestBody::default()
+            })),
+        };
+        s.on_frame(event("v1", Some(1), ClientEv::VoiceInput(req)), 0);
+        let req = answer_of(s.on_frame(client_close(1), 0));
+        let player = req.player.unwrap();
+        assert_eq!((player.state, player.stream_id.as_str()), ("playing", "m1"));
+        s.on_frame(voice_input("v2", 3), 0);
+        assert_eq!(answer_of(s.on_frame(client_close(3), 0)).player, None);
     }
 
     #[test]
