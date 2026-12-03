@@ -1,7 +1,8 @@
 #!/bin/sh
 # Usage: sh package.sh <aarch64 stationd binary> <out dir>
-# Writes stationd-<ver>-aarch64.yap (yse package), stationd-<ver>-aarch64.tar.gz
-# and SHA256SUMS; <ver> comes from Cargo.toml.
+# Writes the release assets: stationd-<ver>-aarch64.yap (yse package),
+# stationd-<ver>-aarch64.tar.gz, the bare binary with its .sha256,
+# install-stationd.sh and SHA256SUMS; <ver> comes from Cargo.toml.
 set -eu
 d=$(cd "$(dirname "$0")" && pwd)
 bin=$1
@@ -39,5 +40,10 @@ tarc() { tar --sort=name --owner=0 --group=0 --numeric-owner -cf - "$@" | gzip -
 rm "$p/plugin.toml"
 cp "$d/../../README.md" "$p/"
 (cd "$stage" && tarc "$name") >"$out/$name.tar.gz"
-(cd "$out" && sha256sum "$name.yap" "$name.tar.gz" >SHA256SUMS)
+cp "$bin" "$out/$name-linux-musl"
+cp "$d/install-stationd.sh" "$out/"
+cd "$out"
+sha256sum "$name-linux-musl" >"$name-linux-musl.sha256"
+sha256sum "$name.yap" "$name.tar.gz" "$name-linux-musl" install-stationd.sh >SHA256SUMS
+cd - >/dev/null
 echo "$out/$name.yap"
