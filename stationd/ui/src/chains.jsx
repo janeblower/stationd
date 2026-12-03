@@ -2,7 +2,8 @@ import { createSignal, createStore, For, Match, Repeat, Show, Switch, snapshot }
 import { api } from "./api.js";
 import { Modal, ask } from "./dialog.jsx";
 import { Area, Check, Num, Pick, Text } from "./fields.jsx";
-import { cfg, edit, providerNames, put, voiceNames } from "./state.js";
+import { cfg, edit, kindOf, providerNames, put, voiceNames } from "./state.js";
+import { HaEntity } from "./speechkinds.jsx";
 import { ChainsGraph, GraphLegend, loadStatus } from "./chainsgraph.jsx";
 
 const SAMPLE = "Привет! Я ваша колонка. Чем могу помочь?";
@@ -16,8 +17,27 @@ export const POLICY_MODES = {
 };
 
 const ms = (v, dflt) => `таймаут ${v ?? dflt} мс`;
-const routeTitle = (r) => `${r.provider || "?"} · ${r.model || "модель не задана"}`;
-const needRoute = (r) => (!r.provider ? "Выберите провайдера." : !r.model?.trim() ? "Укажите модель." : "");
+const kindAt = (r) => kindOf(cfg.providers?.[r.provider]);
+// Wyoming, WebSocket and HTTP engines run without a model name.
+const needsModel = (r) => ["openai", "home_assistant"].includes(kindAt(r));
+const routeTitle = (r) =>
+  r.model || needsModel(r) ? `${r.provider || "?"} · ${r.model || "модель не задана"}` : r.provider || "?";
+const needRoute = (r) =>
+  !r.provider ? "Выберите провайдера." : needsModel(r) && !r.model?.trim() ? "Укажите модель." : "";
+
+/** The model field: a Home Assistant entity, or a model name where the kind uses one. */
+function Model(props) {
+  return (
+    <Show
+      when={kindAt(props.route) === "home_assistant"}
+      fallback={
+        <Text label="Модель" placeholder={needsModel(props.route) ? "" : "необязательно"} value={props.route.model} onValue={props.onValue} />
+      }
+    >
+      <HaEntity stage={props.stage} provider={props.route.provider} value={props.route.model} onValue={props.onValue} />
+    </Show>
+  );
+}
 
 // One route dialog at a time, opened from a list or from the graph.
 const [editing, setEditing] = createSignal(null);
@@ -47,15 +67,15 @@ export function Chains(props) {
       <Chain
         list="stt"
         noun="маршрут распознавания"
-        fresh={() => ({ provider: providerNames()[0] ?? "", model: "", language: "ru" })}
+        fresh={() => ({ provider: providerNames("stt")[0] ?? "", model: "", language: "ru" })}
         title={routeTitle}
         summary={(r) => [r.language ? `язык ${r.language}` : "язык авто", ms(r.timeout_ms, 4000)]}
         check={needRoute}
       >
         {(r, set) => (
           <>
-            <Pick label="Провайдер" options={providerNames()} value={r.provider} onValue={set("provider")} />
-            <Text label="Модель" value={r.model} onValue={set("model")} />
+            <Pick label="Провайдер" options={providerNames("stt")} value={r.provider} onValue={set("provider")} />
+            <Model stage="stt" route={r} onValue={set("model")} />
             <Text label="Язык" placeholder="авто" value={r.language} onValue={set("language")} />
             <Num label="Таймаут, мс" placeholder="4000" value={r.timeout_ms} onValue={set("timeout_ms")} />
           </>
@@ -66,7 +86,7 @@ export function Chains(props) {
       <Chain
         list="llm"
         noun="модель"
-        fresh={() => ({ provider: providerNames()[0] ?? "", model: "" })}
+        fresh={() => ({ provider: providerNames("llm")[0] ?? "", model: "" })}
         title={routeTitle}
         summary={(r) => [
           ms(r.timeout_ms, 6000),
@@ -78,7 +98,7 @@ export function Chains(props) {
       >
         {(r, set) => (
           <>
-            <Pick label="Провайдер" options={providerNames()} value={r.provider} onValue={set("provider")} />
+            <Pick label="Провайдер" options={providerNames("llm")} value={r.provider} onValue={set("provider")} />
             <Text label="Модель" value={r.model} onValue={set("model")} />
             <Num label="Таймаут, мс" placeholder="6000" value={r.timeout_ms} onValue={set("timeout_ms")} />
             <Num label="max_tokens" value={r.max_tokens} onValue={set("max_tokens")} />
@@ -95,13 +115,13 @@ export function Chains(props) {
         noun="голос"
         fresh={() => ({
           name: freeVoiceName(),
-          provider: providerNames()[0] ?? "",
+          provider: providerNames("tts")[0] ?? "",
           model: "",
           voice: "",
           pcm_rate: 24000,
         })}
         title={(r) => r.name}
-        summary={(r) => [`${r.provider} · ${r.model}`, r.voice && `голос ${r.voice}`, ms(r.timeout_ms, 4000)]}
+        summary={(r) => [[r.provider, r.model].filter(Boolean).join(" · "), r.voice && `голос ${r.voice}`, ms(r.timeout_ms, 4000)]}
         check={checkVoice}
         onApply={(s, before, after) => before && before.name !== after.name && renameVoice(s, before.name, after.name)}
         onRemove={(s, r) => renameVoice(s, r.name, null)}
@@ -110,9 +130,17 @@ export function Chains(props) {
         {(r, set) => (
           <>
             <Text label="Имя" value={r.name} onValue={set("name")} />
-            <Pick label="Провайдер" options={providerNames()} value={r.provider} onValue={set("provider")} />
-            <Text label="Модель" value={r.model} onValue={set("model")} />
-            <Text label="Голос" value={r.voice} onValue={set("voice")} />
+            <Pick label="Провайдер" options={providerNames("tts")} value={r.provider} onValue={set("provider")} />
+            <Model stage="tts" route={r} onValue={set("model")} />
+            <Text
+              label="Голос"
+              placeholder={kindAt(r) === "openai" ? "" : kindAt(r) === "wyoming" ? "по языку; имя#диктор" : "необязательно"}
+              value={r.voice}
+              onValue={set("voice")}
+            />
+            <Show when={kindAt(r) !== "openai"}>
+              <Text label="Язык" placeholder="ru" value={r.language} onValue={set("language")} />
+            </Show>
             <Num label="Частота PCM, Гц" value={r.pcm_rate} onValue={set("pcm_rate")} />
             <Num label="Таймаут, мс" placeholder="4000" value={r.timeout_ms} onValue={set("timeout_ms")} />
             <Num label="Скорость" placeholder="1.0" value={r.speed} onValue={set("speed")} />
@@ -367,7 +395,7 @@ function freeVoiceName() {
 function checkVoice(r, index) {
   if (!r.name?.trim()) return "Укажите имя голоса.";
   if ((cfg.tts ?? []).some((o, i) => i !== index && o.name === r.name)) return `Голос «${r.name}» уже есть.`;
-  if (!r.voice?.trim()) return "Укажите голос модели.";
+  if (kindAt(r) === "openai" && !r.voice?.trim()) return "Укажите голос модели.";
   if (!(r.pcm_rate > 0)) return "Частота PCM должна быть положительной.";
   return needRoute(r);
 }

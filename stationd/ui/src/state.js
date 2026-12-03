@@ -24,7 +24,32 @@ export function loaded(config, keyState, connKeyState) {
 
 export const edit = setCfg;
 
-export const providerNames = () => Object.keys(cfg.providers ?? {});
+/** A provider's kind; providers without one are OpenAI-compatible. */
+export const kindOf = (p) => p?.kind ?? "openai";
+
+/** Whether provider `p` can serve chain `stage` (stt, llm or tts). */
+export function serves(p, stage) {
+  const kind = kindOf(p);
+  if (kind === "openai") return true;
+  if (stage === "llm") return false;
+  if (kind === "websocket") return stage === "stt";
+  if (kind === "http") return !!p[stage];
+  return true;
+}
+
+/** Provider names, or only those that can serve `stage`. */
+export const providerNames = (stage) =>
+  Object.entries(cfg.providers ?? {})
+    .filter(([, p]) => !stage || serves(p, stage))
+    .map(([n]) => n);
+
+/** Connection ids of `type` across all packages. */
+export const connectionIds = (type) =>
+  Object.values(cfg.plugins ?? {}).flatMap((p) =>
+    Object.entries(p.connections ?? {})
+      .filter(([, c]) => c.type === type)
+      .map(([id]) => id),
+  );
 export const voiceNames = () => (cfg.tts ?? []).map((r) => r.name);
 
 export const getPath = (obj, path) => path.split(".").reduce((v, k) => v?.[k], obj);
