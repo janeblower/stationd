@@ -1,14 +1,11 @@
 #!/bin/sh
-# stationd boot hook; starts Quasar Bridge instead when stationd cannot serve.
+# stationd boot hook: runs stationd under a restarting supervisor.
 dir=/data/opt/stationd
 bin=$dir/bin/stationd
 conf=$dir/config.json
 log=$dir/stationd.log
-mode=$dir/mode
 pidfile=/tmp/stationd-supervisor.pid
 maxlog=1048576
-
-bridge() { QUASAR_DATA_DIR=/data/opt/quasar-bridge sh /data/opt/quasar-bridge/app/control.sh "$1"; }
 
 listening() { grep -q ':20FB 00000000:0000 0A' /proc/net/tcp; }
 
@@ -50,17 +47,9 @@ stop() {
 	rm -f "$pidfile"
 }
 
-fallback() {
-	echo "stationd: $1; starting Quasar Bridge" >&2
-	stop
-	bridge start
-}
-
 start() {
-	if [ "$(cat "$mode" 2>/dev/null)" = bridge ]; then stop; bridge start; return; fi
 	running && return 0
-	if [ ! -x "$bin" ] || [ ! -f "$conf" ]; then fallback "missing $bin or $conf"; return; fi
-	bridge stop >/dev/null 2>&1
+	if [ ! -x "$bin" ] || [ ! -f "$conf" ]; then echo "stationd: missing $bin or $conf" >&2; return 1; fi
 	setsid sh "$0" supervise </dev/null >/dev/null 2>&1 &
 	echo $! >"$pidfile"
 	i=0
@@ -69,18 +58,18 @@ start() {
 		if listening && running; then echo "stationd started"; return 0; fi
 		i=$((i + 1))
 	done
-	fallback "stationd did not listen on 8443"
+	echo "stationd: not listening on 8443 yet; the supervisor keeps retrying" >&2
 }
 
 case "$1" in
 start) start ;;
-stop) stop; bridge stop ;;
+stop) stop ;;
 restart) stop; start ;;
 status)
-	if running && listening; then echo "stationd running (supervisor $pid)"; else bridge status; fi
+	if running && listening; then echo "stationd running (supervisor $pid)"
+	elif running; then echo "stationd starting (supervisor $pid)"; exit 1
+	else echo "stationd stopped"; exit 3; fi
 	;;
 supervise) supervise ;;
-bridge) echo bridge >"$mode"; stop; bridge start ;;
-stationd) rm -f "$mode"; bridge stop; start ;;
-*) echo "usage: $0 start|stop|restart|status|bridge|stationd" >&2; exit 1 ;;
+*) echo "usage: $0 start|stop|restart|status" >&2; exit 1 ;;
 esac
