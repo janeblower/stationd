@@ -11,7 +11,7 @@ use anyhow::Context;
 
 use reqwest::Client;
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::config::{
     self, Connection, HaScriptTool, HttpTool, Implementation, Offer, Plan, Plugin, RhaiTool,
@@ -377,13 +377,16 @@ impl Skills {
         let Some(offer) = self.offered().remove(name) else {
             anyhow::bail!("no such tool: {name}");
         };
-        let mut args: Value = match call.function.arguments.trim() {
-            "" => json!({}),
-            text => serde_json::from_str(text)?,
+        let mut args = match call.function.arguments.trim() {
+            "" => Map::new(),
+            text => match serde_json::from_str(text)? {
+                Value::Object(args) => args,
+                Value::Null => Map::new(),
+                _ => anyhow::bail!("the arguments must be an object"),
+            },
         };
-        if let Some(own) = args.as_object_mut() {
-            own.extend(offer.pinned);
-        }
+        args.extend(offer.pinned);
+        let args = Value::Object(args);
         let limit = match self.user_tools.get(&offer.tool).map(|t| &t.kind) {
             Some(UserKind::Http { spec, .. }) => spec.timeout_ms.map(Duration::from_millis),
             Some(UserKind::Rhai { spec, .. }) => spec.timeout_ms.map(Duration::from_millis),
@@ -701,6 +704,8 @@ mod tests {
         assert_eq!(out, r#"{"USD":1.1}"#);
         let out = skills.run(&call("convert", r#"{"base": "EUR"}"#)).await;
         assert!(out.contains("no such tool"), "{out}");
+        let out = skills.run(&call("convert__usd", r#"["EUR"]"#)).await;
+        assert!(out.contains("must be an object"), "{out}");
     }
 
     fn ha_with_scripts(base: &str, token: &Path, scene: bool, script: &str) -> Value {
