@@ -1,6 +1,7 @@
 import { createSignal, For, Show, onSettled } from "solid-js";
 import { api } from "./api.js";
 import { POLICY_MODES } from "./chains.jsx";
+import { INTEGRATIONS, SKILLS, skillOn } from "./catalog.js";
 import { cfg, changes } from "./state.js";
 
 const route = (r) => (r ? `${r.provider} · ${r.model}` : "не задано");
@@ -21,8 +22,10 @@ export function Overview(props) {
   const features = () => [
     ["Офлайн-распознавание колонки", !!cfg.local_asr, "#chains"],
     ["Выбор голоса по правилу", !!cfg.voice_policy, "#chains"],
-    ["Навык погоды", !!cfg.skills?.weather, "#settings"],
-    ["Home Assistant", !!cfg.skills?.home_assistant, "#settings"],
+    ...Object.values(INTEGRATIONS)
+      .filter((it) => it.title !== "Колонка")
+      .map((it) => [it.title, it.on(cfg), "#integrations"]),
+    ["Навыков включено", SKILLS.filter((s) => skillOn(s, cfg)).length, "#skills"],
   ];
   const technical = () => {
     const { log, ...rest } = status() ?? {};
@@ -80,7 +83,7 @@ export function Overview(props) {
         <For each={features()}>
           {([name, on, href]) => (
             <a class={["chip", { off: !on }]} href={href}>
-              {name}: {on ? "включено" : "выключено"}
+              {name}: {typeof on === "number" ? `${on} из ${SKILLS.length}` : on ? "включено" : "выключено"}
             </a>
           )}
         </For>

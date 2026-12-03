@@ -24,6 +24,7 @@ export const voiceNames = () => (cfg.tts ?? []).map((r) => r.name);
 
 export const getPath = (obj, path) => path.split(".").reduce((v, k) => v?.[k], obj);
 export const savedValue = (path) => getPath(saved(), path);
+export const savedConfig = saved;
 
 export function setPath(obj, path, value) {
   const ks = path.split(".");

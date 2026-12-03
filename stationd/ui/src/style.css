@@ -515,6 +515,57 @@ input[readonly] {
 .log {
   font-family: ui-monospace, Consolas, monospace;
 }
+.skills {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+  gap: 10px;
+}
+.skill {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0;
+}
+.skill p {
+  margin: 0;
+}
+.skill .bar {
+  margin: 0;
+}
+.skill.off {
+  opacity: 0.75;
+}
+.skill.changed {
+  box-shadow: inset 3px 0 var(--warn);
+}
+.examples {
+  margin: 0;
+  padding-left: 18px;
+  color: var(--muted);
+  font-style: italic;
+}
+.pad {
+  margin: 0;
+  padding: 0 12px 10px;
+}
+.tool {
+  background: var(--card);
+}
+.tool:first-of-type {
+  border-top: 0;
+}
+.tool code.name {
+  font-size: 13px;
+  color: var(--fg);
+  font-weight: 600;
+}
+.tool.off code.name {
+  color: var(--muted);
+}
+.tool .raw {
+  white-space: pre-wrap;
+  word-break: break-word;
+}
 @media (max-width: 760px) {
   .shell {
     display: block;

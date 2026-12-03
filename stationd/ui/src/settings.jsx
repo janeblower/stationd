@@ -22,80 +22,10 @@ const GROUPS = [
     ],
   ],
   [
-    "Навыки",
-    [
-      {
-        path: "skills.weather",
-        kind: "section",
-        label: "Погода (Open-Meteo)",
-        help: "Модель сможет узнавать текущую погоду и прогноз.",
-        fresh: () => ({ name: "Москва", latitude: 55.7558, longitude: 37.6173 }),
-      },
-      { path: "skills.weather.name", when: "skills.weather", label: "Место по умолчанию", help: "Для вопросов, в которых не назван город." },
-      { path: "skills.weather.latitude", when: "skills.weather", kind: "num", label: "Широта", help: "От −90 до 90." },
-      { path: "skills.weather.longitude", when: "skills.weather", kind: "num", label: "Долгота", help: "От −180 до 180." },
-      {
-        path: "skills.home_assistant",
-        kind: "section",
-        label: "Home Assistant",
-        help: "Модель сможет узнавать состояние устройств и управлять ими.",
-        fresh: () => ({ base_url: "http://homeassistant.local:8123", token_file: "keys/home_assistant" }),
-      },
-      { path: "skills.home_assistant.base_url", when: "skills.home_assistant", label: "Адрес Home Assistant", placeholder: "http://homeassistant.local:8123" },
-      {
-        path: "skills.home_assistant.token_file",
-        when: "skills.home_assistant",
-        label: "Файл токена",
-        help: "Файл на колонке с долгоживущим токеном доступа. Токен сюда не передаётся; файл читается при каждом обращении.",
-      },
-      {
-        path: "skills.home_assistant.domains",
-        when: "skills.home_assistant",
-        kind: "lines",
-        label: "Разрешённые домены",
-        placeholder: "light\nswitch\ncover\nclimate\nmedia_player\nfan\nscene\nscript",
-        help: "По одному на строку; пусто — набор по умолчанию. Системные домены (homeassistant, shell_command и подобные) запрещены всегда.",
-      },
-      { path: "skills.home_assistant.cache_s", when: "skills.home_assistant", kind: "num", label: "Список устройств обновлять раз в, с", placeholder: "30" },
-      {
-        path: "skills.news",
-        kind: "section",
-        label: "Новости (RSS)",
-        help: "Модель сможет пересказывать свежие заголовки.",
-        fresh: () => ({}),
-      },
-      {
-        path: "skills.news.feeds",
-        when: "skills.news",
-        kind: "lines",
-        label: "Ленты",
-        placeholder: "https://rssexport.rbc.ru/rbcnews/news/30/full.rss\nhttps://tass.ru/rss/v2.xml\nhttps://ria.ru/export/rss2/archive/index.xml",
-        help: "Адреса RSS по одному на строку; пусто — РБК, ТАСС и РИА.",
-      },
-      {
-        path: "skills.radio",
-        kind: "section",
-        label: "Радио",
-        help: "Модель сможет включать интернет-радио по названию станции.",
-        fresh: () => ({}),
-      },
-      {
-        path: "skills.radio.stations",
-        when: "skills.radio",
-        kind: "pairs",
-        label: "Станции",
-        placeholder: "Радио Рекорд = https://hls-01-radiorecord.hostingradio.ru/record/112/playlist.m3u8",
-        help: "«Название = адрес» по одному на строку; пусто — набор по умолчанию. Плеер колонки играет HLS (.m3u8), Icecast-потоки не играют.",
-      },
-      { path: "skills.radio.default", when: "skills.radio", label: "Станция по умолчанию", placeholder: "Радио Рекорд", help: "Для «включи радио» без названия; должна быть в списке." },
-      { path: "skills.timeout_ms", when: "skills", kind: "num", label: "Таймаут навыка, мс", placeholder: "3000", help: "Медленный навык вернёт модели ошибку вместо ответа." },
-    ],
-  ],
-  [
     "Система и доступ",
     [
       { path: "timezone", label: "Часовой пояс", placeholder: "Europe/Moscow", help: "Зона IANA для времени, которое называет ассистент; часы колонки идут в UTC." },
-      { path: "listen", readOnly: true, label: "Адрес для aliced", help: "Сюда подключается голосовой клиент колонки." },
+      { path: "skills.timeout_ms", when: "skills", kind: "num", label: "Таймаут навыка, мс", placeholder: "3000", help: "Медленный навык вернёт модели ошибку вместо ответа." },
       { path: "ui.listen", when: "ui", readOnly: true, label: "Адрес панели" },
       { path: "ui.password_file", when: "ui", readOnly: true, label: "Файл пароля панели" },
     ],
@@ -126,8 +56,9 @@ export function Settings() {
         />
       </div>
       <p class="hint">
-        {query() ? `Найдено настроек: ${total()}` : "Ключи и токены здесь не показываются."} Каждое сохранение
-        перезапускает stationd.
+        {query() ? `Найдено настроек: ${total()}` : "Ключи и токены здесь не показываются."} Подключения к Home
+        Assistant, погоде, RSS и радио — на странице <a href="#integrations">Интеграции</a>, включение навыков — на
+        странице <a href="#skills">Навыки</a>. Каждое сохранение перезапускает stationd.
       </p>
       <For each={GROUPS}>
         {([title, rows], i) => (
@@ -146,7 +77,7 @@ export function Settings() {
   );
 }
 
-function Row(props) {
+export function Row(props) {
   const s = props.s;
   const value = () => getPath(cfg, s.path);
   const set = (v) => edit((c) => setPath(c, s.path, v));

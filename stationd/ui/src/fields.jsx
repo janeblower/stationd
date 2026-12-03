@@ -111,6 +111,7 @@ export function Check(props) {
       <input
         type="checkbox"
         checked={!!props.value}
+        disabled={props.disabled}
         onChange={(e) => props.onValue(e.currentTarget.checked)}
       />
       <span>{props.label}</span>

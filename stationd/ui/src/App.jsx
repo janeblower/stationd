@@ -1,14 +1,20 @@
 import { createSignal, For, Match, Show, Switch, onSettled, snapshot } from "solid-js";
 import { AuthError, api, online } from "./api.js";
 import { Chains } from "./chains.jsx";
+import { Integrations } from "./integrations.jsx";
 import { Log } from "./log.jsx";
 import { Overview } from "./overview.jsx";
 import { Providers } from "./providers.jsx";
 import { Settings } from "./settings.jsx";
+import { Skills } from "./skills.jsx";
+import { Tools } from "./tools.jsx";
 import { cfg, changedUnder, changes, loaded, newKeys } from "./state.js";
 
 const PAGES = {
   overview: "Обзор",
+  integrations: "Интеграции",
+  skills: "Навыки",
+  tools: "Инструменты",
   chains: "Цепочки",
   providers: "Провайдеры",
   settings: "Настройки",
@@ -16,9 +22,18 @@ const PAGES = {
 };
 // Config sections each page edits, for the per-page change count in the menu.
 const OWNS = {
+  integrations: [
+    "skills.home_assistant.base_url",
+    "skills.home_assistant.token_file",
+    "skills.home_assistant.cache_s",
+    "skills.weather",
+    "skills.news",
+    "skills.radio",
+  ],
+  skills: ["skills.disabled", "skills.home_assistant.domains"],
   chains: ["stt", "llm", "tts", "voice_policy", "local_asr"],
   providers: ["providers"],
-  settings: ["assistant", "skills", "timezone", "listen", "ui"],
+  settings: ["assistant", "skills.timeout_ms", "timezone", "ui"],
 };
 const RESTART_POLL_MS = 1000;
 const RESTART_WAIT_MS = 30000;
@@ -137,6 +152,15 @@ export function App() {
               <Switch>
                 <Match when={page() === "overview"}>
                   <Overview guard={guard} />
+                </Match>
+                <Match when={page() === "integrations"}>
+                  <Integrations />
+                </Match>
+                <Match when={page() === "skills"}>
+                  <Skills />
+                </Match>
+                <Match when={page() === "tools"}>
+                  <Tools guard={guard} />
                 </Match>
                 <Match when={page() === "chains"}>
                   <Chains />
