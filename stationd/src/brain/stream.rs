@@ -2,6 +2,7 @@
 //! whole answer is synthesized.
 
 use std::borrow::Cow;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use futures_util::{Stream, StreamExt};
@@ -18,6 +19,18 @@ use crate::voices;
 
 /// Synthesis requests in flight at once; free models are rate-limited.
 const LOOKAHEAD: usize = 2;
+/// aliced plays a reply by the wall clock from its first audio and skips
+/// what arrives late, so the stream is kept this far ahead with silence.
+const LOW_WATER: Duration = Duration::from_millis(300);
+const PAD: Duration = Duration::from_millis(200);
+
+/// How a reply sounds, and when its first audio went out.
+#[derive(Clone, Copy)]
+struct Voicing<'c> {
+    gain: f32,
+    speed: Option<f32>,
+    first_audio: &'c OnceLock<Instant>,
+}
 
 /// A piece of a streamed reply's Ogg/Opus stream.
 #[derive(Debug)]
@@ -41,15 +54,27 @@ impl Brain {
         &'a self,
         mut sentences: impl Stream<Item = String> + Unpin,
         style: &Style,
-        mut emit: impl FnMut(Piece),
+        mut to_caller: impl FnMut(Piece),
     ) -> Result<(), ChainError> {
         let Some(first) = sentences.next().await else {
             return Err(ChainError(Vec::new()));
+        };
+        let first_audio = OnceLock::new();
+        let mut emit = |piece: Piece| {
+            if !piece.audio.is_empty() {
+                let _ = first_audio.set(Instant::now());
+            }
+            to_caller(piece);
         };
         // Decided after the first sentence, so «говори шёпотом» is answered in a whisper.
         let whisper = self.whispering(style);
         let gain = self.reply_gain(whisper);
         let speed = style.speed;
+        let voicing = Voicing {
+            gain,
+            speed,
+            first_audio: &first_audio,
+        };
         let policy = self.config.voice_policy.as_ref();
         let preferred = match whisper {
             true => voices::whispered(&self.config.tts, policy, self.moment()),
@@ -69,7 +94,7 @@ impl Brain {
         let filler = self.filler_speech(&first).filter(|_| !whisper);
         let (mut ogg, chosen) = match filler {
             Some((voice, filler)) => {
-                let (ogg, audio) = encode(ogg, (*filler).clone(), gain).await?;
+                let (mut ogg, audio) = encode(ogg, (*filler).clone(), gain).await?;
                 emit(Piece {
                     audio,
                     voiced: Some(Success {
@@ -78,12 +103,13 @@ impl Brain {
                         failures: Vec::new(),
                     }),
                 });
-                match sentences.next().await {
+                let waited = padded(sentences.next(), &mut ogg, voicing, &mut emit).await?;
+                match waited {
                     None => (ogg, voice),
                     Some(text) => {
                         let order = same_voice_first(voice);
                         let (ogg, spoken) = self
-                            .speak_live(&order, &text, ogg, (gain, speed), &mut emit)
+                            .speak_live(&order, &text, ogg, voicing, &mut emit)
                             .await?;
                         match spoken {
                             Ok(chosen) => (ogg, chosen),
@@ -100,7 +126,7 @@ impl Brain {
             }
             None => {
                 let (ogg, spoken) = self
-                    .speak_live(&preferred, &first, ogg, (gain, speed), &mut emit)
+                    .speak_live(&preferred, &first, ogg, voicing, &mut emit)
                     .await?;
                 (ogg, spoken?)
             }
@@ -113,7 +139,7 @@ impl Brain {
             .map(|text| async move { self.speak_sentence(order, &text, speed).await })
             .buffered(LOOKAHEAD);
         let mut failure = None;
-        while let Some(result) = next.next().await {
+        while let Some(result) = padded(next.next(), &mut ogg, voicing, &mut emit).await? {
             match result {
                 Ok((speech, _, voiced)) => {
                     let (more, audio) = encode(ogg, speech, gain).await?;
@@ -145,10 +171,11 @@ impl Brain {
         routes: &[&'a TtsRoute],
         text: &str,
         ogg: OggOpusStream,
-        (gain, speed): (f32, Option<f32>),
+        voicing: Voicing<'_>,
         emit: &mut impl FnMut(Piece),
     ) -> Result<(OggOpusStream, Result<&'a TtsRoute, ChainError>), ChainError> {
         let started = Instant::now();
+        let Voicing { gain, speed, .. } = voicing;
         let (pcm_tx, mut pcm_rx) = mpsc::unbounded_channel::<Speech>();
         let synthesis = async move {
             let label = |r: &&TtsRoute| format!("tts {}", r.name);
@@ -185,7 +212,7 @@ impl Brain {
         };
         let playback = async move {
             let mut ogg = ogg;
-            while let Some(mut speech) = pcm_rx.recv().await {
+            while let Some(mut speech) = padded(pcm_rx.recv(), &mut ogg, voicing, emit).await? {
                 // One response has one rate, and only one response is sent.
                 while let Ok(more) = pcm_rx.try_recv() {
                     speech.pcm.extend(more.pcm);
@@ -247,6 +274,32 @@ impl Brain {
             failures: ok.failures,
         };
         Ok((speech, route, voiced))
+    }
+}
+
+/// Waits for `work`, adding silence to `ogg` whenever less than
+/// [`LOW_WATER`] of audio is left to play.
+async fn padded<T>(
+    work: impl Future<Output = T>,
+    ogg: &mut OggOpusStream,
+    voicing: Voicing<'_>,
+    emit: &mut impl FnMut(Piece),
+) -> Result<T, ChainError> {
+    tokio::pin!(work);
+    loop {
+        let Some(first) = voicing.first_audio.get() else {
+            return Ok(work.await);
+        };
+        let due = (*first + ogg.duration())
+            .checked_sub(LOW_WATER)
+            .unwrap_or(*first);
+        tokio::select! {
+            out = &mut work => return Ok(out),
+            () = tokio::time::sleep_until(due) => {
+                let audio = ogg.silence(PAD).map_err(encode_failed)?;
+                emit(Piece { audio, voiced: None });
+            }
+        }
     }
 }
 
@@ -523,6 +576,35 @@ mod tests {
             "{bodies:?}"
         );
         assert_eq!(b.reply_gain(true), 0.7);
+    }
+
+    #[tokio::test]
+    async fn a_gap_is_filled_with_silence_and_granules_keep_rising() {
+        let server = MockServer::start().await;
+        tts(&server, "", "", speech()).await;
+        let b = two_voices(&server);
+        let gap = Duration::from_millis(1_200);
+        let late = async move {
+            tokio::time::sleep(gap).await;
+            S2.to_string()
+        };
+        let sentences = futures_util::stream::iter([S1.to_string()])
+            .chain(futures_util::stream::once(late))
+            .boxed();
+        let mut pieces = Vec::new();
+        b.voice_stream(sentences, &Style::default(), |p| pieces.push(p))
+            .await
+            .unwrap();
+
+        assert_one_ogg_stream(&pieces);
+        let ogg: Vec<u8> = pieces.iter().flat_map(|p| p.audio.clone()).collect();
+        let mut reader = ogg::PacketReader::new(Cursor::new(ogg));
+        let granules: Vec<u64> = std::iter::from_fn(|| reader.read_packet().unwrap())
+            .map(|p| p.absgp_page())
+            .collect();
+        assert!(granules.windows(2).all(|w| w[0] <= w[1]), "{granules:?}");
+        let heard = *granules.last().unwrap() as f64 / 48_000.0;
+        assert!(heard >= 1.0, "only {heard} s for a {gap:?} gap");
     }
 
     const DELAY: Duration = Duration::from_millis(300);

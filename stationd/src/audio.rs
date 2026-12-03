@@ -363,6 +363,19 @@ impl OggOpusStream {
         self.encode(samples)
     }
 
+    /// How much audio the stream holds so far.
+    pub fn duration(&self) -> std::time::Duration {
+        std::time::Duration::from_micros(self.total * 1_000_000 / u64::from(OPUS_RATE))
+    }
+
+    /// Adds `length` of silence at the current rate, so the resampler's
+    /// state carries on, and returns the pages completed so far.
+    pub fn silence(&mut self, length: std::time::Duration) -> Result<Vec<u8>, AudioError> {
+        let rate = self.resampler.as_ref().map_or(OPUS_RATE, |(r, _)| *r);
+        let samples = u128::from(rate) * length.as_millis() / 1_000;
+        self.push(&vec![0; usize::try_from(samples).unwrap_or(0)], rate)
+    }
+
     fn flush_resampler(&mut self) -> Vec<i16> {
         self.resampler
             .take()
