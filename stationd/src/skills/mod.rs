@@ -27,6 +27,9 @@ use weather::Weather;
 
 /// A dead host must not hold the other checks up for long.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+/// A single failure is often a DNS hiccup; withdrawing tools for a whole
+/// check interval over it costs more than a second look.
+const PROBE_RETRY: Duration = Duration::from_secs(2);
 
 /// A connection's state as last checked; `Unknown` counts as up, so tools
 /// are offered from the start.
@@ -136,7 +139,12 @@ impl Skills {
     /// results, logging each change.
     pub async fn check_connections(&self) {
         let probes = self.plan.connections.iter().map(|id| async move {
-            let health = match tokio::time::timeout(PROBE_TIMEOUT, self.probe(id)).await {
+            let mut result = tokio::time::timeout(PROBE_TIMEOUT, self.probe(id)).await;
+            if !matches!(result, Ok(None | Some(Ok(())))) {
+                tokio::time::sleep(PROBE_RETRY).await;
+                result = tokio::time::timeout(PROBE_TIMEOUT, self.probe(id)).await;
+            }
+            let health = match result {
                 Ok(None) => return None,
                 Ok(Some(Ok(()))) => Health::Up,
                 Ok(Some(Err(err))) => Health::Down {
