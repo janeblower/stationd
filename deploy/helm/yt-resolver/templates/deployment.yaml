@@ -1,0 +1,135 @@
+{{- $fullname := include "yt-resolver.fullname" . }}
+{{- $restricted := dict "allowPrivilegeEscalation" false "readOnlyRootFilesystem" true "capabilities" (dict "drop" (list "ALL")) }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $fullname }}
+  labels:
+    {{- include "yt-resolver.labels" . | nindent 4 }}
+spec:
+  replicas: 1
+  strategy:
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  selector:
+    matchLabels:
+      {{- include "yt-resolver.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "yt-resolver.selectorLabels" . | nindent 8 }}
+      annotations:
+        checksum/server: {{ .Files.Get "files/server.py" | sha256sum }}
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        - name: deno
+          image: "{{ .Values.deno.repository }}:{{ .Values.deno.tag }}"
+          command: ["cp", "/usr/bin/deno", "/opt/deno/deno"]
+          securityContext:
+            {{- toYaml $restricted | nindent 12 }}
+          volumeMounts:
+            - name: deno
+              mountPath: /opt/deno
+      containers:
+        - name: resolver
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command:
+            - sh
+            - -c
+            - >-
+              pip install --quiet --no-cache-dir --user --disable-pip-version-check -U
+              "yt-dlp[default]" ytmusicapi
+              "bgutil-ytdlp-pot-provider=={{ .Values.potProvider.version }}"
+              {{- range .Values.extraPipPackages }} {{ . | quote }}{{ end }}
+              && exec python /app/server.py
+          env:
+            - name: RESOLVER_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "yt-resolver.secretName" . }}
+                  key: token
+            - name: PORT
+              value: "8080"
+            - name: RESOLVE_TIMEOUT
+              value: {{ .Values.resolver.timeout | quote }}
+            - name: CACHE_SIZE
+              value: {{ .Values.resolver.cacheSize | quote }}
+            - name: EXPIRY_MARGIN
+              value: {{ .Values.resolver.expiryMargin | quote }}
+            - name: HOME
+              value: /home/app
+            - name: PATH
+              value: /opt/deno:/home/app/.local/bin:/usr/local/bin:/usr/bin:/bin
+            - name: PYTHONUNBUFFERED
+              value: "1"
+          ports:
+            - name: http
+              containerPort: 8080
+          startupProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 5
+            failureThreshold: 60
+          readinessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 30
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          securityContext:
+            {{- toYaml $restricted | nindent 12 }}
+          volumeMounts:
+            - name: app
+              mountPath: /app
+              readOnly: true
+            - name: deno
+              mountPath: /opt/deno
+              readOnly: true
+            - name: home
+              mountPath: /home/app
+            - name: tmp
+              mountPath: /tmp
+        - name: pot-provider
+          image: "{{ .Values.potProvider.repository }}:{{ .Values.potProvider.version }}"
+          ports:
+            - name: pot
+              containerPort: 4416
+          resources:
+            {{- toYaml .Values.potProvider.resources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+      volumes:
+        - name: app
+          configMap:
+            name: {{ $fullname }}
+        - name: deno
+          emptyDir: {}
+        - name: home
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

@@ -1,0 +1,6 @@
+apiVersion: v2
+name: yt-resolver
+description: Resolve a song query to a direct YouTube Music audio stream URL with yt-dlp
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
