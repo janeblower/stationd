@@ -204,8 +204,10 @@ export function App() {
     });
 
   const showPage = () => {
-    setPage(pageFromHash());
-    document.title = `${PAGES[page()]} · stationd`;
+    // A set signal reads back its old value until the next flush, so the title uses the new page directly.
+    const next = pageFromHash();
+    setPage(next);
+    document.title = `${PAGES[next]} · stationd`;
     window.scrollTo(0, 0);
   };
 
