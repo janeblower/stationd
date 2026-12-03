@@ -55,7 +55,15 @@ pub struct Moment {
     pub conversation_seed: u64,
 }
 
-/// Routes in the order to try them: the policy's choice first.
+/// Voices named so speak only whispered replies.
+pub const WHISPER: &str = "whisper";
+
+pub fn is_whisper(route: &TtsRoute) -> bool {
+    route.name.starts_with(WHISPER)
+}
+
+/// Routes in the order to try them: the policy's choice first. Whisper
+/// voices are left out unless the policy picks one.
 pub fn ordered<'a>(
     routes: &'a [TtsRoute],
     policy: Option<&VoicePolicy>,
@@ -63,8 +71,21 @@ pub fn ordered<'a>(
 ) -> Vec<&'a TtsRoute> {
     let preferred = policy.and_then(|p| pick(p, at));
     let first = routes.iter().filter(|r| Some(r.name.as_str()) == preferred);
-    let rest = routes.iter().filter(|r| Some(r.name.as_str()) != preferred);
+    let rest = routes
+        .iter()
+        .filter(|r| Some(r.name.as_str()) != preferred && !is_whisper(r));
     first.chain(rest).collect()
+}
+
+/// For a whispered reply: the whisper voices in config order, then the
+/// usual ones, which [`crate::brain`] plays quieter.
+pub fn whispered<'a>(
+    routes: &'a [TtsRoute],
+    policy: Option<&VoicePolicy>,
+    at: Moment,
+) -> Vec<&'a TtsRoute> {
+    let whisper = routes.iter().filter(|r| is_whisper(r));
+    whisper.chain(ordered(routes, policy, at)).collect()
 }
 
 fn nth(list: &[String], n: u64) -> Option<&str> {
@@ -97,6 +118,7 @@ mod tests {
             timeout_ms: 1_000,
             speed: None,
             instructions: None,
+            prefix: None,
         }
     }
 
@@ -113,6 +135,21 @@ mod tests {
         weekday: 2,
         conversation_seed: 7,
     };
+
+    #[test]
+    fn whisper_voices_speak_only_whispers() {
+        let routes = [
+            route("a"),
+            route("whisper"),
+            route("b"),
+            route("whisper_alt"),
+        ];
+        assert_eq!(names(&ordered(&routes, None, AT)), ["a", "b"]);
+        assert_eq!(
+            names(&whispered(&routes, None, AT)),
+            ["whisper", "whisper_alt", "a", "b"]
+        );
+    }
 
     #[test]
     fn without_policy_config_order_is_kept() {

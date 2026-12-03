@@ -373,6 +373,7 @@ mod tests {
             timeout_ms: 1_000,
             speed: None,
             instructions: None,
+            prefix: None,
         };
         let mut m = Manifest::for_route(&route);
         m.phrases.insert(

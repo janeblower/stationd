@@ -26,9 +26,11 @@ use crate::session::Reply;
 use crate::skills::night::{Night, quieter};
 use crate::skills::{Health, Skills, search};
 use crate::speech;
+use crate::voice_features::{Style, Tracker};
 use crate::voices::{self, Moment};
 
 mod fill;
+mod listen;
 #[cfg(test)]
 mod route_tests;
 mod stream;
@@ -119,6 +121,8 @@ pub struct Brain {
     filler_gate: tokio::sync::Mutex<()>,
     filler_wake: Notify,
     making: Mutex<fill::Making>,
+    /// The user's voice: medians of normal speech and the last utterances.
+    heard: Tracker,
 }
 
 impl Brain {
@@ -140,6 +144,7 @@ impl Brain {
             filler_gate: tokio::sync::Mutex::new(()),
             filler_wake: Notify::new(),
             making: Mutex::new(fill::Making::default()),
+            heard: Tracker::load(config.dir.join("voice_baseline.json")),
             skills,
             rules,
             limits: Mutex::new(BTreeMap::new()),
@@ -247,7 +252,8 @@ impl Brain {
         user: &str,
         sentences: &mpsc::UnboundedSender<String>,
     ) -> Result<Success<Thought>, ChainError> {
-        self.think_as(user, None, sentences).await
+        self.think_as(user, None, &Style::default(), sentences)
+            .await
     }
 
     /// Like [`Self::think`], along the route the router picked: a rule may
@@ -257,6 +263,7 @@ impl Brain {
         &self,
         user: &str,
         decision: Option<&Decision>,
+        style: &Style,
         sentences: &mpsc::UnboundedSender<String>,
     ) -> Result<Success<Thought>, ChainError> {
         let used = Mutex::new(Vec::new());
@@ -265,12 +272,13 @@ impl Brain {
         {
             return Ok(done);
         }
-        let mouth = Mouth::new(sentences);
+        // A whisper is not interrupted by a filler in the normal voice.
+        let mouth = Mouth::new(sentences, self.whispering(style));
         let route = decision.and_then(|d| self.router()?.routes.get(&d.route));
         if let Some(category) = route.and_then(|r| r.filler) {
             mouth.fill(self, category);
         }
-        let answering = self.answer(user, route, &mouth, &used);
+        let answering = self.answer(user, route, &style.hints, &mouth, &used);
         let silence = || {
             mouth.fill(self, Category::Generic);
         };
@@ -288,6 +296,7 @@ impl Brain {
         &self,
         user: &str,
         route: Option<&Route>,
+        hints: &[&str],
         mouth: &Mouth<'_>,
         used: &Mutex<Vec<String>>,
     ) -> Result<(Success<Thought>, Vec<ChatMessage>), ChainError> {
@@ -320,6 +329,9 @@ impl Brain {
         };
         if let Some(last) = messages.last_mut() {
             last.content.push_str(&time_note(&self.local_now()));
+            for hint in hints {
+                last.content.push_str(&format!(" ({hint})"));
+            }
         }
         let turn_start = messages.len();
         // With the result in hand the model only has to answer.
@@ -707,6 +719,14 @@ impl Brain {
         paid: bool,
         on_pcm: impl FnMut(&[i16], u32),
     ) -> Result<u32, ProviderError> {
+        let prefixed;
+        let text = match &route.prefix {
+            Some(prefix) => {
+                prefixed = format!("{prefix} {text}");
+                prefixed.as_str()
+            }
+            None => text,
+        };
         match config.providers.get(&route.provider) {
             Some(Provider::Openai(_)) | None => {
                 let ep = if paid {
@@ -1064,6 +1084,7 @@ mod tests {
                 timeout_ms: 2_000,
                 speed: None,
                 instructions: None,
+                prefix: None,
             }],
             voice_policy: None,
             local_asr: None,
@@ -1079,6 +1100,7 @@ mod tests {
             },
             router: None,
             fillers: None,
+            user_voice: None,
             ui: None,
             dir: Default::default(),
         }
@@ -1358,6 +1380,27 @@ mod tests {
 
     pub(super) fn speech() -> ResponseTemplate {
         ResponseTemplate::new(200).set_body_bytes(vec![0u8; 480])
+    }
+
+    #[tokio::test]
+    async fn a_voice_hint_reaches_the_model_but_not_the_history() {
+        let server = MockServer::start().await;
+        Mock::given(path("/free/chat/completions"))
+            .respond_with(completion("Ладно."))
+            .mount(&server)
+            .await;
+        let b = brain(&server);
+        let style = Style {
+            hints: vec![crate::voice_features::NOISY_HINT],
+            ..Style::default()
+        };
+        let (tx, _rx) = mpsc::unbounded_channel();
+        b.think_as("Привет", None, &style, &tx).await.unwrap();
+        b.think("Ещё", &tx).await.unwrap();
+        let requests = server.received_requests().await.unwrap();
+        let body = |i: usize| String::from_utf8_lossy(&requests[i].body).into_owned();
+        assert!(body(0).contains("Вокруг шумно"));
+        assert!(!body(1).contains("Вокруг шумно"), "{}", body(1));
     }
 
     #[tokio::test]

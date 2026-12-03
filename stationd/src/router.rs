@@ -162,8 +162,15 @@ fn default_routes() -> BTreeMap<String, Route> {
         (
             "device",
             route(
-                "таймеры, будильники, напоминания, громкость",
-                Some(&["timers", "reminders", "alarms", "volume", "sounds"]),
+                "таймеры, будильники, напоминания, громкость, шёпот",
+                Some(&[
+                    "timers",
+                    "reminders",
+                    "alarms",
+                    "volume",
+                    "sounds",
+                    "whisper",
+                ]),
             ),
         ),
         ("weather", route("прогноз погоды", Some(&["weather"]))),
@@ -201,6 +208,12 @@ fn default_rules() -> Vec<Rule> {
         say: Some(say.into()),
         ..rule(pattern, "music")
     };
+    let whisper = |pattern: &str, on: bool, say: &str| Rule {
+        tool: Some("whisper_mode".into()),
+        args: [("on".to_owned(), Value::Bool(on))].into_iter().collect(),
+        say: Some(say.into()),
+        ..rule(pattern, "device")
+    };
     vec![
         rule(
             r"^(поставь |заведи |установи )?(таймер|будильник)|^(разбуди|напомни)",
@@ -222,6 +235,16 @@ fn default_rules() -> Vec<Rule> {
             r"^(продолжи|включи снова) музыку$",
             "resume_music",
             "Продолжаю.",
+        ),
+        whisper(
+            r"^(говори|отвечай|разговаривай) шепотом$|^включи (режим )?шепот",
+            true,
+            "Хорошо, буду говорить шёпотом.",
+        ),
+        whisper(
+            r"^(выключи|отключи) (режим )?шепот|^(говори|отвечай) (нормально|обычно|вслух)$",
+            false,
+            "Хорошо, говорю обычным голосом.",
         ),
     ]
 }
@@ -419,6 +442,8 @@ mod tests {
         );
         assert_eq!(route("Напомни через час").as_deref(), Some("device"));
         assert_eq!(route("Сделай громче").as_deref(), Some("device"));
+        assert_eq!(route("Говори шёпотом.").as_deref(), Some("device"));
+        assert_eq!(route("Выключи шёпот").as_deref(), Some("device"));
         assert_eq!(route("Включи свет на кухне").as_deref(), Some("home"));
         assert_eq!(route("Какая погода завтра?").as_deref(), Some("weather"));
         assert_eq!(route("Включи Битлз"), None);

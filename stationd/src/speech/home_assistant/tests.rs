@@ -45,6 +45,7 @@ fn tts(model: &str) -> TtsRoute {
         timeout_ms: 2_000,
         speed: None,
         instructions: None,
+        prefix: None,
     }
 }
 

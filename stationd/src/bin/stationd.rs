@@ -1,6 +1,8 @@
 //! `stationd CONFIG.json`
 //! `stationd --mcp-tools URL KEY_FILE`: lists an MCP server's tools, with
 //! the key file's token as a bearer token (`-` for none), and exits.
+//! `stationd --voice-features FILE.ogg...`: prints each utterance's
+//! measurements and how long they took.
 //!
 //! Local Uniproxy replacement: answers aliced's voice requests with the
 //! STT → LLM → TTS cascade described in the config.
@@ -23,6 +25,7 @@ use stationd::providers::http_client;
 use stationd::schedule::Schedule;
 use stationd::session::{Effect, Outbound, Reply, Session, UuidIds, VoiceRequest};
 use stationd::ui;
+use stationd::voice_features::{self, Style};
 use stationd::wire::{audio_frame, decode_client, encode_server};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, broadcast, mpsc};
@@ -31,6 +34,7 @@ use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 
 /// Shown as the recognized text when speech recognition itself failed.
 const UNHEARD: &str = "…";
+const LOCAL_ROUTE: &str = "local asr";
 const BALANCE_CHECK_INTERVAL: Duration = Duration::from_secs(600);
 const CONNECTION_CHECK_INTERVAL: Duration = Duration::from_secs(60);
 /// Shorter than reqwest's 90 s idle limit, so the pooled connection to the
@@ -53,6 +57,11 @@ async fn main() -> anyhow::Result<()> {
         && flag == "--mcp-tools"
     {
         return list_mcp_tools(url, key_file).await;
+    }
+    if let [_, flag, files @ ..] = args.as_slice()
+        && flag == "--voice-features"
+    {
+        return measure(files);
     }
     if let [_, flag, config_path, phrases @ ..] = args.as_slice()
         && flag == "--ask"
@@ -330,7 +339,9 @@ async fn ask(config_path: &Path, phrases: &[String]) -> anyhow::Result<()> {
             );
         }
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let thought = brain.think_as(phrase, decision.as_ref(), &tx).await;
+        let thought = brain
+            .think_as(phrase, decision.as_ref(), &Style::default(), &tx)
+            .await;
         drop(tx);
         while let Some(sentence) = rx.recv().await {
             println!("  > {sentence}");
@@ -372,6 +383,23 @@ enum Progress {
 struct Unanswered {
     error: ChainError,
     speaking: bool,
+}
+
+fn measure(files: &[String]) -> anyhow::Result<()> {
+    for file in files {
+        let ogg = std::fs::read(file).with_context(|| format!("read {file}"))?;
+        let started = Instant::now();
+        let pcm = stationd::speech::convert::ogg_to_pcm(&ogg, voice_features::RATE)?;
+        let decoded = started.elapsed();
+        let features = voice_features::analyze(&pcm);
+        println!(
+            "{file}: {} (decode {} ms, analysis {} ms)",
+            serde_json::to_string(&features)?,
+            decoded.as_millis(),
+            (started.elapsed() - decoded).as_millis()
+        );
+    }
+    Ok(())
 }
 
 /// The speaker's offline recognizer, tried before cloud recognition.
@@ -478,27 +506,47 @@ async fn handle(
         let _ = progress.send(p);
     };
     let started = Instant::now();
-    let heard = hear(&brain, local.as_ref(), &id, &req.audio).await;
-    let text = match &heard {
+    let request_id = req.request_id.as_deref();
+    let (verdict, heard) = tokio::join!(
+        brain.assess(&id, request_id, &req.audio),
+        hear(&brain, local.as_ref(), &id, &req.audio)
+    );
+    let verdict = verdict.unwrap_or_default();
+    let (text, trusted) = match &heard {
         Ok(ok) => {
             log_stage(&id, "stt", started.elapsed(), ok, &ok.value);
-            ok.value.clone()
+            (ok.value.clone(), ok.route.starts_with(LOCAL_ROUTE))
         }
         Err(err) => {
             log(format_args!("{id}: stt failed: {err}"));
-            UNHEARD.to_owned()
+            (UNHEARD.to_owned(), false)
         }
     };
+    // The speaker's own recognizer was confident: a command, not a false trigger.
+    let dropped = verdict.drop.filter(|_| !trusted);
+    if let Some(why) = dropped {
+        log(format_args!("{id}: dropped silently ({why}): {text}"));
+    }
     report(Progress::Heard {
         id: id.clone(),
-        text: text.clone(),
+        text: if dropped.is_some() {
+            String::new()
+        } else {
+            text.clone()
+        },
     });
-    if text.is_empty() {
+    if text.is_empty() || dropped.is_some() {
         report(Progress::Done { id });
         return;
     }
+    if heard.is_ok() && !trusted && verdict.noisy && voice_features::unsure(&text) {
+        reask(&brain, &id, &text, &report).await;
+        report(Progress::Done { id });
+        return;
+    }
+    let style = verdict.style();
     let failure = match heard {
-        Ok(_) => answer(&brain, &id, &text, started, &report).await,
+        Ok(_) => answer(&brain, &id, &text, &style, started, &report).await,
         Err(error) => Some(Unanswered {
             error,
             speaking: false,
@@ -512,6 +560,23 @@ async fn handle(
         started.elapsed().as_millis()
     ));
     report(Progress::Done { id });
+}
+
+/// Asks the user to repeat a phrase that noise may have garbled.
+async fn reask(brain: &Brain, id: &str, text: &str, report: &impl Fn(Progress)) {
+    log(format_args!(
+        "{id}: noisy and unsure of [{text}], asking again"
+    ));
+    match brain.voice(voice_features::REASK).await {
+        Ok(voiced) => report(Progress::Answered {
+            id: id.to_owned(),
+            reply: Reply {
+                text: voice_features::REASK.to_owned(),
+                audio: voiced.value,
+            },
+        }),
+        Err(err) => log(format_args!("{id}: tts failed: {err}")),
+    }
 }
 
 /// Speaks `text` as the answer to a pushed say action's request.
@@ -558,7 +623,7 @@ async fn hear(
                 let score = h.score.map_or("?".into(), |s| format!("{s:.3}"));
                 return Ok(Success {
                     value: h.text,
-                    route: format!("local asr, score {score}"),
+                    route: format!("{LOCAL_ROUTE}, score {score}"),
                     failures: Vec::new(),
                 });
             }
@@ -577,6 +642,7 @@ async fn answer(
     brain: &Brain,
     id: &str,
     text: &str,
+    style: &Style,
     request_started: Instant,
     report: &impl Fn(Progress),
 ) -> Option<Unanswered> {
@@ -592,7 +658,9 @@ async fn answer(
                 d.route, d.by
             ));
         }
-        let thought = brain.think_as(text, decision.as_ref(), &said_tx).await;
+        let thought = brain
+            .think_as(text, decision.as_ref(), style, &said_tx)
+            .await;
         drop(said_tx);
         (thought, started.elapsed())
     };
@@ -611,7 +679,7 @@ async fn answer(
     });
     let ((thought, thinking_took), unspoken) = tokio::join!(
         thinking,
-        speak(brain, id, sentences, request_started, report)
+        speak(brain, id, sentences, style, request_started, report)
     );
     match thought {
         Ok(thought) => {
@@ -641,6 +709,7 @@ async fn speak(
     brain: &Brain,
     id: &str,
     sentences: impl futures_util::Stream<Item = String> + Unpin,
+    style: &Style,
     request_started: Instant,
     report: &impl Fn(Progress),
 ) -> Option<ChainError> {
@@ -648,7 +717,7 @@ async fn speak(
     let mut sentence_bytes = 0;
     let mut audio_sent = false;
     let result = brain
-        .voice_stream(sentences, |piece| {
+        .voice_stream(sentences, style, |piece| {
             sentence_bytes += piece.audio.len();
             if let Some(voiced) = &piece.voiced {
                 spoken += 1;

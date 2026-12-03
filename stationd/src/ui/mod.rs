@@ -185,6 +185,7 @@ impl Server {
             },
             ("POST", "/api/ha/scripts/import") => self.import_scripts(req).await,
             ("GET", "/api/fillers") => Response::json(200, &self.brain.filler_status()),
+            ("GET", "/api/voice") => Response::json(200, &self.brain.voice_status()),
             ("POST", "/api/fillers/regenerate") => match self.brain.regenerate_fillers().await {
                 Ok(()) => Response::json(202, &self.brain.filler_status()),
                 Err(err) => Response::error(500, &err),

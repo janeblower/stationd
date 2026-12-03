@@ -59,7 +59,9 @@ async fn rss(server: &MockServer, status: u16) {
 async fn think_routed(b: &Brain, user: &str) -> (Option<Decision>, Vec<String>, Thought) {
     let decision = b.route(user).await;
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let result = b.think_as(user, decision.as_ref(), &tx).await;
+    let result = b
+        .think_as(user, decision.as_ref(), &Default::default(), &tx)
+        .await;
     drop(tx);
     let mut said = Vec::new();
     while let Some(sentence) = rx.recv().await {

@@ -22,6 +22,8 @@ const FILLER_GAP: Duration = Duration::from_secs(5);
 pub(super) struct Mouth<'a> {
     to: &'a mpsc::UnboundedSender<String>,
     state: Mutex<Spoken>,
+    /// Says no fillers.
+    quiet: bool,
 }
 
 #[derive(Default)]
@@ -33,10 +35,11 @@ struct Spoken {
 }
 
 impl<'a> Mouth<'a> {
-    pub(super) fn new(to: &'a mpsc::UnboundedSender<String>) -> Self {
+    pub(super) fn new(to: &'a mpsc::UnboundedSender<String>, quiet: bool) -> Self {
         Self {
             to,
             state: Mutex::new(Spoken::default()),
+            quiet,
         }
     }
 
@@ -49,7 +52,7 @@ impl<'a> Mouth<'a> {
     /// Says a filler of `category`, unless something was said already.
     pub(super) fn fill(&self, brain: &Brain, category: Category) -> Option<String> {
         let mut state = lock(&self.state);
-        if state.started {
+        if state.started || self.quiet {
             return None;
         }
         let text = brain.filler(category)?;

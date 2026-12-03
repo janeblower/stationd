@@ -17,6 +17,7 @@ pub mod skills;
 pub mod speech;
 pub mod tap;
 pub mod ui;
+pub mod voice_features;
 pub mod voices;
 pub mod wire;
 

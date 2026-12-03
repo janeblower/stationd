@@ -72,6 +72,10 @@ pub struct Config {
     /// standard ones.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fillers: Option<crate::fillers::Settings>,
+    /// Whisper, false triggers, noise and tempo read from the user's voice;
+    /// without it, the defaults.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_voice: Option<crate::voice_features::Settings>,
     /// The web UI for editing this config; without it the UI is off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ui: Option<Ui>,
@@ -211,6 +215,10 @@ pub struct TtsRoute {
     pub speed: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instructions: Option<String>,
+    /// Put before each sentence, for voices that take a manner tag in the
+    /// text, such as `[whispers]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -405,6 +413,9 @@ impl Config {
         }
         if let Some(fillers) = &self.fillers {
             fillers.validate().map_err(ConfigError::Invalid)?;
+        }
+        if let Some(voice) = &self.user_voice {
+            voice.validate().map_err(ConfigError::Invalid)?;
         }
         Ok(())
     }

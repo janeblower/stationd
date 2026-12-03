@@ -746,6 +746,10 @@ pub const BUILTIN: [BuiltinPlugin; 7] = [
                 name: "stop_sound",
                 uses: &[DEVICE],
             },
+            BuiltinTool {
+                name: "whisper_mode",
+                uses: &[DEVICE],
+            },
         ],
         skills: &[
             BuiltinSkill {
@@ -837,6 +841,17 @@ pub const BUILTIN: [BuiltinPlugin; 7] = [
                 ha_domains: &[],
                 off_by_default: true,
                 settings: &["start", "end", "max_level", "tts_percent"],
+                prompt: None,
+            },
+            BuiltinSkill {
+                id: "whisper",
+                title: "Шёпот",
+                description: "Отвечает шёпотом, пока режим не выключат. Шёпот пользователя                               распознаётся и сам, см. настройку «Голос пользователя».",
+                examples: &["Говори шёпотом", "Выключи шёпот"],
+                tools: &["whisper_mode"],
+                ha_domains: &[],
+                off_by_default: false,
+                settings: &[],
                 prompt: None,
             },
         ],
@@ -1566,7 +1581,8 @@ mod tests {
                 "set_reminder",
                 "set_timer",
                 "set_volume",
-                "stop_sound"
+                "stop_sound",
+                "whisper_mode"
             ]
         );
         assert!(plan.offered(|c| c != DEVICE).is_empty());
@@ -1598,7 +1614,8 @@ mod tests {
                 "set_reminder",
                 "todo_add",
                 "todo_list",
-                "todo_remove"
+                "todo_remove",
+                "whisper_mode"
             ]
         );
         let ha_down = plan.offered(|c| c != "home_assistant");

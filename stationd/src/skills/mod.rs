@@ -38,6 +38,7 @@ mod timers;
 pub mod volume;
 mod weather;
 pub mod web;
+pub mod whisper;
 
 use home::Home;
 use news::News;
@@ -86,6 +87,8 @@ pub struct Skills {
     music: music::Player,
     /// The web search model behind `web_search` when Tavily fails.
     pub(crate) online: Option<search::Online>,
+    /// Whisper mode as last switched by voice.
+    pub(crate) whisper: std::sync::atomic::AtomicBool,
 }
 
 struct UserTool {
@@ -186,6 +189,7 @@ impl Skills {
             phones: Mutex::new(None),
             music: music::Player::default(),
             online: None,
+            whisper: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -464,6 +468,7 @@ impl Skills {
             tools.extend(self.radio.iter().flat_map(radio::definitions));
             tools.extend(sounds::definitions(&self.own_sounds()));
             tools.extend(music::definitions());
+            tools.push(whisper::definition());
         }
         if let Some(home) = &self.home {
             if on_offer("todo_") {
@@ -589,6 +594,9 @@ impl Skills {
                 .any(|d| d["function"]["name"] == name)
         {
             return timers::call(schedule, name, args);
+        }
+        if name == whisper::TOOL {
+            return whisper::call(&self.whisper, args);
         }
         if name == search::TOOL {
             // A Tavily that fails its check would only delay the fallback.
@@ -889,7 +897,8 @@ mod tests {
                 "mute_sound",
                 "get_volume",
                 "play_sound",
-                "stop_sound"
+                "stop_sound",
+                "whisper_mode"
             ]
         );
         let set: Value =
@@ -920,7 +929,12 @@ mod tests {
         let _rx = skills.schedule.as_ref().unwrap().subscribe();
         assert_eq!(
             names(&skills).await,
-            ["set_reminder", "list_timers", "cancel_timer"]
+            [
+                "set_reminder",
+                "list_timers",
+                "cancel_timer",
+                "whisper_mode"
+            ]
         );
         for name in ["set_timer", "set_volume"] {
             let out = skills
@@ -940,7 +954,10 @@ mod tests {
         assert!(skills(plugins.clone(), 300).definitions().await.is_empty());
         let skills = with_schedule(skills(plugins, 300));
         let mut rx = skills.schedule.as_ref().unwrap().subscribe();
-        assert_eq!(names(&skills).await, ["play_radio", "stop_radio"]);
+        assert_eq!(
+            names(&skills).await,
+            ["play_radio", "stop_radio", "whisper_mode"]
+        );
         let out = skills
             .run(&call("play_radio", r#"{"station": "рекорд"}"#))
             .await;

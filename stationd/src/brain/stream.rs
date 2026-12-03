@@ -1,6 +1,7 @@
 //! Speaking an answer sentence by sentence, so playback starts before the
 //! whole answer is synthesized.
 
+use std::borrow::Cow;
 use std::time::Duration;
 
 use futures_util::{Stream, StreamExt};
@@ -12,6 +13,7 @@ use crate::audio::{AudioError, OggOpusStream};
 use crate::config::TtsRoute;
 use crate::fallback::{self, Attempt, ChainError, Success};
 use crate::providers::{ProviderError, Speech};
+use crate::voice_features::Style;
 use crate::voices;
 
 /// Synthesis requests in flight at once; free models are rate-limited.
@@ -38,13 +40,21 @@ impl Brain {
     pub async fn voice_stream<'a>(
         &'a self,
         mut sentences: impl Stream<Item = String> + Unpin,
+        style: &Style,
         mut emit: impl FnMut(Piece),
     ) -> Result<(), ChainError> {
         let Some(first) = sentences.next().await else {
             return Err(ChainError(Vec::new()));
         };
+        // Decided after the first sentence, so «говори шёпотом» is answered in a whisper.
+        let whisper = self.whispering(style);
+        let gain = self.reply_gain(whisper);
+        let speed = style.speed;
         let policy = self.config.voice_policy.as_ref();
-        let preferred = voices::ordered(&self.config.tts, policy, self.moment());
+        let preferred = match whisper {
+            true => voices::whispered(&self.config.tts, policy, self.moment()),
+            false => voices::ordered(&self.config.tts, policy, self.moment()),
+        };
         let ogg = OggOpusStream::new(rand_serial()).map_err(encode_failed)?;
         let same_voice_first = |chosen: &'a TtsRoute| -> Vec<&'a TtsRoute> {
             std::iter::once(chosen)
@@ -56,9 +66,10 @@ impl Brain {
                 )
                 .collect()
         };
-        let (mut ogg, chosen) = match self.filler_speech(&first) {
+        let filler = self.filler_speech(&first).filter(|_| !whisper);
+        let (mut ogg, chosen) = match filler {
             Some((voice, filler)) => {
-                let (ogg, audio) = encode(ogg, (*filler).clone(), self.tts_gain()).await?;
+                let (ogg, audio) = encode(ogg, (*filler).clone(), gain).await?;
                 emit(Piece {
                     audio,
                     voiced: Some(Success {
@@ -71,7 +82,9 @@ impl Brain {
                     None => (ogg, voice),
                     Some(text) => {
                         let order = same_voice_first(voice);
-                        let (ogg, spoken) = self.speak_live(&order, &text, ogg, &mut emit).await?;
+                        let (ogg, spoken) = self
+                            .speak_live(&order, &text, ogg, (gain, speed), &mut emit)
+                            .await?;
                         match spoken {
                             Ok(chosen) => (ogg, chosen),
                             Err(err) => {
@@ -86,7 +99,9 @@ impl Brain {
                 }
             }
             None => {
-                let (ogg, spoken) = self.speak_live(&preferred, &first, ogg, &mut emit).await?;
+                let (ogg, spoken) = self
+                    .speak_live(&preferred, &first, ogg, (gain, speed), &mut emit)
+                    .await?;
                 (ogg, spoken?)
             }
         };
@@ -95,13 +110,13 @@ impl Brain {
         let order = same_voice_first.as_slice();
         // Futures are lazy: `buffered` starts each one only when a slot frees up.
         let mut next = sentences
-            .map(|text| async move { self.speak_sentence(order, &text).await })
+            .map(|text| async move { self.speak_sentence(order, &text, speed).await })
             .buffered(LOOKAHEAD);
         let mut failure = None;
         while let Some(result) = next.next().await {
             match result {
                 Ok((speech, _, voiced)) => {
-                    let (more, audio) = encode(ogg, speech, self.tts_gain()).await?;
+                    let (more, audio) = encode(ogg, speech, gain).await?;
                     ogg = more;
                     emit(Piece {
                         audio,
@@ -130,6 +145,7 @@ impl Brain {
         routes: &[&'a TtsRoute],
         text: &str,
         ogg: OggOpusStream,
+        (gain, speed): (f32, Option<f32>),
         emit: &mut impl FnMut(Piece),
     ) -> Result<(OggOpusStream, Result<&'a TtsRoute, ChainError>), ChainError> {
         let started = Instant::now();
@@ -141,14 +157,20 @@ impl Brain {
                 async move {
                     let mut sent = false;
                     let streamed = self
-                        .speak_stream(&self.config, route, text, true, |pcm, rate| {
-                            sent = true;
-                            let speech = Speech {
-                                pcm: pcm.to_vec(),
-                                rate,
-                            };
-                            let _ = pcm_tx.send(speech);
-                        })
+                        .speak_stream(
+                            &self.config,
+                            &at_speed(route, speed),
+                            text,
+                            true,
+                            |pcm, rate| {
+                                sent = true;
+                                let speech = Speech {
+                                    pcm: pcm.to_vec(),
+                                    rate,
+                                };
+                                let _ = pcm_tx.send(speech);
+                            },
+                        )
                         .await;
                     match streamed {
                         Ok(_) => Ok((*route, None)),
@@ -168,7 +190,7 @@ impl Brain {
                 while let Ok(more) = pcm_rx.try_recv() {
                     speech.pcm.extend(more.pcm);
                 }
-                let (more, audio) = encode(ogg, speech, self.tts_gain()).await?;
+                let (more, audio) = encode(ogg, speech, gain).await?;
                 ogg = more;
                 if !audio.is_empty() {
                     emit(Piece {
@@ -206,11 +228,15 @@ impl Brain {
         &self,
         routes: &[&'a TtsRoute],
         text: &str,
+        speed: Option<f32>,
     ) -> Result<Spoken<'a>, ChainError> {
         let started = Instant::now();
         let label = |r: &&TtsRoute| format!("tts {}", r.name);
         let ok = fallback::run(routes, label, &self.cooldowns, |route| async move {
-            let speech = self.speak(&self.config, route, text, true).await?;
+            let route_at_speed = at_speed(route, speed);
+            let speech = self
+                .speak(&self.config, &route_at_speed, text, true)
+                .await?;
             Ok((speech, *route))
         })
         .await?;
@@ -221,6 +247,17 @@ impl Brain {
             failures: ok.failures,
         };
         Ok((speech, route, voiced))
+    }
+}
+
+/// `route` with its speed scaled by `speed`.
+fn at_speed(route: &TtsRoute, speed: Option<f32>) -> Cow<'_, TtsRoute> {
+    match speed {
+        None => Cow::Borrowed(route),
+        Some(factor) => Cow::Owned(TtsRoute {
+            speed: Some(route.speed.unwrap_or(1.0) * factor),
+            ..route.clone()
+        }),
     }
 }
 
@@ -283,7 +320,9 @@ mod tests {
     async fn speak(b: &Brain, sentences: &[&str]) -> (Vec<Piece>, Result<(), ChainError>) {
         let sentences = futures_util::stream::iter(sentences.iter().map(|s| s.to_string()));
         let mut pieces = Vec::new();
-        let result = b.voice_stream(sentences, |p| pieces.push(p)).await;
+        let result = b
+            .voice_stream(sentences, &Style::default(), |p| pieces.push(p))
+            .await;
         (pieces, result)
     }
 
@@ -410,6 +449,80 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(routes(&pieces), ["filler main"]);
         assert_one_ogg_stream(&pieces);
+    }
+
+    fn with_whisper(server: &MockServer) -> Brain {
+        let mut cfg = config(server);
+        let main = cfg.tts[0].clone();
+        cfg.tts.push(TtsRoute {
+            name: "whisper".into(),
+            voice: "hush".into(),
+            prefix: Some("[whispers]".into()),
+            ..main
+        });
+        brain_with(cfg)
+    }
+
+    async fn speak_as(b: &Brain, style: &Style, sentences: &[&str]) -> Vec<Piece> {
+        let sentences = futures_util::stream::iter(sentences.iter().map(|s| s.to_string()));
+        let mut pieces = Vec::new();
+        b.voice_stream(sentences, style, |p| pieces.push(p))
+            .await
+            .unwrap();
+        pieces
+    }
+
+    #[tokio::test]
+    async fn a_whispered_reply_uses_the_whisper_voice_and_no_filler() {
+        let server = MockServer::start().await;
+        tts(&server, "", "", speech()).await;
+        let b = with_whisper(&server);
+        b.fillers.put(
+            "main",
+            "Секунду.",
+            Speech {
+                pcm: vec![0; 480],
+                rate: 24_000,
+            },
+        );
+        let whisper = Style {
+            whisper: true,
+            ..Style::default()
+        };
+
+        let pieces = speak_as(&b, &whisper, &["Секунду.", S1]).await;
+        assert_eq!(routes(&pieces), ["tts whisper", "tts whisper"]);
+        let bodies = bodies(&server).await;
+        assert!(
+            bodies
+                .iter()
+                .all(|b| b.contains("[whispers] ") && b.contains("hush"))
+        );
+
+        let pieces = speak_as(&b, &Style::default(), &[S1]).await;
+        assert_eq!(routes(&pieces), ["tts main"]);
+    }
+
+    #[tokio::test]
+    async fn voice_mode_whispers_and_the_tempo_sets_the_speed() {
+        let server = MockServer::start().await;
+        tts(&server, "", "", speech()).await;
+        let b = with_whisper(&server);
+        b.skills
+            .whisper
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let faster = Style {
+            speed: Some(1.1),
+            ..Style::default()
+        };
+        let pieces = speak_as(&b, &faster, &[S1, S2]).await;
+        assert_eq!(routes(&pieces), ["tts whisper", "tts whisper"]);
+        let bodies = bodies(&server).await;
+        assert!(
+            bodies.iter().all(|b| b.contains("\"speed\":1.1")),
+            "{bodies:?}"
+        );
+        assert_eq!(b.reply_gain(true), 0.7);
     }
 
     const DELAY: Duration = Duration::from_millis(300);
