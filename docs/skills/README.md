@@ -23,6 +23,7 @@
 | [Громкость](volume.md) | Колонка | `set_volume`, `mute_sound`, `get_volume` |
 | [Звуки для сна](sounds.md) | Колонка | `play_sound`, `stop_sound`, `list_timers`, `cancel_timer` |
 | [Ночной режим](night.md) | Колонка | нет; выключен по умолчанию |
+| [Шёпот](../user-voice.md#шёпот) | Колонка | `whisper_mode` |
 
 Фразы в описаниях — примеры. Их разбирает LLM, поэтому формулировка может
 быть любой.
