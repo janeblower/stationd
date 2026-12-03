@@ -12,10 +12,11 @@
 
 **Пакет** — набор подключений, инструментов и навыков. Встроенные
 возможности оформлены как встроенные пакеты: Home Assistant, Погода,
-Новости, Радио, Музыка, Колонка. Их инструменты и навыки описаны в коде, в конфиге
-лежат только настройки подключений и выключатели навыков. Свои пакеты
-собираются в панели или импортируются из JSON — см.
-[plugins.md](plugins.md).
+Новости, Радио, Музыка, Поиск в интернете, Колонка. Их инструменты и
+навыки описаны в коде, в конфиге лежат только настройки подключений,
+выключатели и настройки навыков. Свои пакеты собираются в панели или
+импортируются из JSON — см. [plugins.md](plugins.md). В панели раздел
+называется «Пакеты», в конфиге — `plugins`.
 
 ## Подключения
 
@@ -26,8 +27,10 @@
 | RSS (`rss`) | Новости | Ленты новостей | [connections.md](connections.md#rss) |
 | Радиостанции (`radio`) | Радио | Список HLS-потоков | [connections.md](connections.md#радиостанции) |
 | yt-resolver (`yt_resolver`) | Музыка | Ваш сервис поиска треков YouTube Music, вид `http` | [connections.md](connections.md#yt-resolver) |
+| Tavily (`tavily`) | Поиск в интернете | Поисковый REST API, вид `http` | [connections.md](connections.md#tavily) |
 | Колонка (`device`) | Колонка | Сама колонка: директивы `aliced` | [connections.md](connections.md#колонка) |
 | HTTP (`http`) | свой пакет | Любой веб-API для своих инструментов | [connections.md](connections.md#http) |
+| MCP (`mcp`) | свой пакет | Сервер Model Context Protocol со своими инструментами | [connections.md](connections.md#mcp) |
 
 Подключение настроено, когда в конфиге есть его раздел. Колонка есть
 всегда и в конфиге не описывается.
@@ -44,6 +47,8 @@
 | RSS | Хотя бы одна лента отвечает 2xx; тело не читается |
 | Радиостанции | Станция по умолчанию отвечает 2xx |
 | yt-resolver | `/healthz` отвечает 2xx, а `/resolve` без запроса с токеном — не 401/403 |
+| Tavily | `GET /usage` с ключом отвечает 2xx |
+| MCP | Сервер отдаёт список инструментов |
 | Колонка | Всегда на связи |
 | HTTP | С `health_path` — он отвечает 2xx; без него `HEAD` базового адреса отвечает без ошибки 5xx. Если нужен секрет, а его нет, — недоступно сразу |
 
@@ -79,11 +84,14 @@ JSON-схема параметров. Модель решает сама, ког
 | `get_news` | RSS |
 | `play_radio`, `stop_radio` | Радиостанции, Колонка |
 | `play_music`, `pause_music`, `resume_music`, `stop_music`, `now_playing` | yt-resolver, Колонка |
-| `set_timer`, `set_reminder`, `list_timers`, `cancel_timer` | Колонка |
-| `set_volume`, `mute_sound`, `get_volume` | Колонка |
+| `web_search` | Tavily |
 | `todo_list`, `todo_add`, `todo_remove`, `find_phone` | Home Assistant |
-| `pause_timer`, `resume_timer`, `set_alarm`, `play_sound`, `stop_sound` | Колонка |
-| Свои инструменты `http` | Подключение из их `uses` |
+| `set_timer`, `pause_timer`, `resume_timer`, `set_reminder`, `set_alarm`, `list_timers`, `cancel_timer` | Колонка |
+| `set_volume`, `mute_sound`, `get_volume` | Колонка |
+| `play_sound`, `stop_sound`, `whisper_mode` | Колонка |
+| Свои инструменты `http`, `rhai` | Подключения из их `uses` |
+| `ha_script` | Home Assistant |
+| Инструменты MCP | Своё подключение `mcp` |
 
 Полный справочник — [tools.md](tools.md). Список, который модель видит
 сейчас, отдаёт `GET /api/tools` и показывает страница панели
@@ -97,12 +105,13 @@ JSON-схема параметров. Модель решает сама, ког
 низкоуровневые функции хоста: запросы через подключения, Home Assistant с
 его проверками, расписание, плеер и громкость колонки, ленты RSS, память
 пакета — см. [rhai-host.md](rhai-host.md). Те же функции получают и свои
-инструменты `rhai`, поэтому встроенный скрипт можно скопировать в свой
-пакет и изменить.
+инструменты `rhai`. На странице «Инструменты» скрипт встроенного
+инструмента виден только для чтения; кнопка «Скопировать в свой пакет»
+делает из него свой инструмент `rhai`, который можно менять.
 
-В Rust остались `web_search` (запасной вариант — модель с поиском через
-провайдера LLM), разбор RSS (ленты больше лимита строк скрипта) и фоновые
-циклы: ночной режим и проверка подключений.
+В Rust остались `web_search` (Tavily, а при отказе — модель с поиском
+через провайдера LLM), разбор RSS (ленты больше лимита строк скрипта) и
+фоновые циклы: ночной режим и проверка подключений.
 
 ## Навыки
 
@@ -111,19 +120,21 @@ JSON-схема параметров. Модель решает сама, ког
 | [Свет](skills/light.md) | Home Assistant | `light` | `ha_find`, `ha_state`, `ha_call` |
 | [Розетки и выключатели](skills/switches.md) | Home Assistant | `switch` | `ha_find`, `ha_state`, `ha_call` |
 | [Сцены и скрипты](skills/scenes.md) | Home Assistant | `scene` | `ha_find`, `ha_state`, `ha_call` |
-| Другие устройства | Home Assistant | `devices` | `ha_find`, `ha_state`, `ha_call` |
+| [Другие устройства](skills/devices.md) | Home Assistant | `devices` | `ha_find`, `ha_state`, `ha_call` |
 | [Списки](skills/lists.md) | Home Assistant | `lists` | `todo_list`, `todo_add`, `todo_remove` |
 | [Найди телефон](skills/phone.md) | Home Assistant | `phone` | `find_phone` |
 | [Погода](skills/weather.md) | Погода | `weather` | `get_weather` |
 | [Новости](skills/news.md) | Новости | `news` | `get_news` |
 | [Радио](skills/radio.md) | Радио | `radio` | `play_radio`, `stop_radio` |
 | [Музыка](skills/music.md) | Музыка | `music` | `play_music`, `pause_music`, `resume_music`, `stop_music`, `now_playing` |
+| [Поиск в интернете](skills/search.md) | Поиск в интернете | `search` | `web_search` |
 | [Таймеры](skills/timers.md) | Колонка | `timers` | `set_timer`, `list_timers`, `cancel_timer`, `pause_timer`, `resume_timer` |
 | [Будильники](skills/alarms.md) | Колонка | `alarms` | `set_alarm`, `list_timers`, `cancel_timer` |
 | [Напоминания](skills/reminders.md) | Колонка | `reminders` | `set_reminder`, `list_timers`, `cancel_timer` |
 | [Громкость](skills/volume.md) | Колонка | `volume` | `set_volume`, `mute_sound`, `get_volume` |
 | [Звуки для сна](skills/sounds.md) | Колонка | `sounds` | `play_sound`, `stop_sound`, `list_timers`, `cancel_timer` |
 | [Ночной режим](skills/night.md) | Колонка | `night` | нет |
+| [Шёпот](skills/whisper.md) | Колонка | `whisper` | `whisper_mode` |
 
 Все навыки, кроме ночного режима, включены по умолчанию. Выключается
 навык так:
@@ -146,7 +157,8 @@ JSON-схема параметров. Модель решает сама, ког
   навыков: таймеры, напоминания, будильники, звуки для сна.
 - У некоторых встроенных навыков есть настройки (`settings`): список по
   умолчанию у «Списков», свои ссылки у «Звуков для сна», окно и потолки у
-  «Ночного режима». Они правятся на карточке навыка в панели.
+  «Ночного режима», запасная модель у «Поиска». Они правятся на карточке
+  навыка в панели, поля — в [setup.md](setup.md#plugins).
 - `find_phone` предлагается, только если в HA есть служба
   `notify.mobile_app_*`; иначе панель показывает навык «не работает» с
   причиной.

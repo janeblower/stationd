@@ -131,7 +131,7 @@
 
 ```json
 "plugins": {"weather": {"connections": {"open_meteo":
-  {"type": "open_meteo", "name": "Москва", "latitude": 55.75, "longitude": 37.62}}}}
+  {"type": "open_meteo", "name": "Дом", "latitude": 55.0, "longitude": 37.0}}}}
 ```
 
 | Поле | Что это |
@@ -246,8 +246,11 @@ meduza.io (не отвечала из сети колонки), Коммерса
 
 ## Колонка
 
-Навыки: [Таймеры](skills/timers.md), [Напоминания](skills/reminders.md),
-[Громкость](skills/volume.md), [Радио](skills/radio.md), [Музыка](skills/music.md).
+Навыки: [Таймеры](skills/timers.md), [Будильники](skills/alarms.md),
+[Напоминания](skills/reminders.md), [Громкость](skills/volume.md),
+[Звуки для сна](skills/sounds.md), [Ночной режим](skills/night.md),
+[Шёпот](skills/whisper.md), [Радио](skills/radio.md),
+[Музыка](skills/music.md).
 
 Подключение есть всегда и в конфиге не описывается: это соединение `aliced` → `stationd` на
 адресе `listen` (`127.0.0.1:8443`). По нему `stationd` отправляет колонке

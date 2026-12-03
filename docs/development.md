@@ -15,21 +15,30 @@ stationd/
     audio.rs              PCM → Ogg/Opus, ресэмплинг
     brain.rs              каскад STT → LLM → TTS, раунды инструментов, маршруты, прогрев
     router.rs             маршрутизатор: правила, модели выбора, маршруты
-    brain/stream.rs       потоковый синтез по предложениям
+    brain/stream.rs       потоковый синтез по предложениям, тишина в паузах
+    brain/fill.rs         фразы-заполнители в ответе
+    brain/listen.rs       распознавание: локальная фраза, облачный STT
+    fillers.rs            фразы-заполнители: настройки, озвучка, хранение
+    voice_features.rs     признаки голоса пользователя: шёпот, отсев, шум, темп
+    speech/               свои движки речи: Wyoming, Home Assistant, WebSocket, HTTP
     sentences.rs          разбиение ответа на предложения
     providers.rs          клиенты OpenAI-совместимого API, SSE, tool calls, баланс
     fallback.rs           цепочки маршрутов и паузы после ошибок
     voices.rs             выбор голоса (voice_policy)
     dialog.rs             память разговора и сборка промпта
     local_asr.rs          чтение фраз офлайн-распознавателя из maind.log
-    device.rs             директивы колонке: таймеры, громкость, плеер, напоминания
-    schedule.rs           таймеры и напоминания, schedule.json, канал пушей
+    device.rs             директивы колонке: таймеры, будильники, громкость, плеер
+    schedule.rs           таймеры, напоминания, будильники, schedule.json, канал пушей
     config.rs             конфиг, умолчания и проверка
     journal.rs            журнал: stderr и последние строки для панели
     tap.rs                прозрачный ретранслятор для uniproxy-tap
     fixtures.rs           тестовые данные протокола
-    config/               пакеты (plugins.rs) и перевод старого формата (legacy.rs)
-    skills/               инструменты модели: home, weather, news, timers, radio, volume
+    config/               пакеты (plugins.rs), провайдеры речи (speech.rs), старый формат (legacy.rs)
+    skills/               определения инструментов, их вызов, проверка подключений
+    skills/builtin/       скрипты Rhai встроенных инструментов, по пакетам
+    skills/rhai_tool/     песочница Rhai и функции хоста (host.rs)
+    skills/mcp.rs         клиент MCP
+    skills/search.rs      web_search: Tavily и запасная модель
     ui/                   HTTP-сервер панели, вход, API, тесты
   ui/                     исходники панели (Solid + Vite)
     src/                  страницы; model.js связывает каталог пакетов с конфигом
@@ -110,16 +119,22 @@ npm run dev      # dev-сервер; /api проксируется на STATIOND
 
 ## Добавление встроенного навыка
 
-1. Модуль в `src/skills/` с `definitions()` и обработчиком вызова.
-2. Подключение в `Skills::new`, `Skills::definitions` и `Skills::dispatch`
-   (`src/skills/mod.rs`); проверка связи — в `Skills::probe`, если у
-   навыка новое подключение.
-3. Инструменты и навык в `BUILTIN`; новый тип подключения — вариант
-   `Connection` с проверкой в `validate_connection`.
-4. Если новое подключение настраивается — строки в
+1. Что делает инструмент — скрипт `src/skills/builtin/<пакет>/<инструмент>.rhai`.
+   Если скрипту не хватает функций хоста, новая функция — в
+   `src/skills/rhai_tool/host.rs` и в [rhai-host.md](rhai-host.md).
+2. Имя, описание и схема параметров — `definition()` или `definitions()` в модуле
+   `src/skills/`, подключённый в `Skills::definitions_in`
+   (`src/skills/mod.rs`).
+3. Инструмент (`script!`) и навык — в `BUILTIN`
+   (`src/config/plugins.rs`); новый тип подключения — вариант
+   `Connection` с проверкой в `validate_connection` и проверкой связи в
+   `Skills::probe`.
+4. Тест скрипта — в `src/skills/builtin/<пакет>.rs`.
+5. Если новое подключение настраивается — строки в
    `ui/src/connections.jsx`, сборка панели.
-5. Документация: `docs/skills/<навык>.md`, `docs/tools.md`,
-   `docs/concepts.md`, при необходимости `docs/connections.md`.
+6. Документация: `docs/skills/<навык>.md` и строка в
+   `docs/skills/README.md`, `docs/tools.md`, `docs/concepts.md`, при
+   необходимости `docs/connections.md`.
 
 ## Стиль
 

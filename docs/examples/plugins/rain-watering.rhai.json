@@ -37,7 +37,7 @@
       "tools": ["watering_advice"],
       "prompt": "Отвечай про полив одной-двумя фразами: совет и сколько миллиметров дождя было и ожидается.",
       "pinned": {
-        "watering_advice": {"latitude": 55.75, "longitude": 37.62}
+        "watering_advice": {"latitude": 55.0, "longitude": 37.0}
       }
     }
   }
