@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: stationd
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: aarch64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: stationd
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - run: pip install cargo-zigbuild ziglang==0.17.1
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
+      - run: cargo zigbuild --release --target aarch64-unknown-linux-musl --bin stationd
+      - run: sh deploy/package.sh target/aarch64-unknown-linux-musl/release/stationd ../dist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: stationd-aarch64
+          path: |
+            stationd/target/aarch64-unknown-linux-musl/release/stationd
+            dist/
+
+  ui:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: stationd/ui
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: stationd/ui/package-lock.json
+      - run: npm ci
+      - run: npm run build
+      - name: Check committed dist
+        run: |
+          if ! git diff --exit-code --stat -- dist; then
+            echo "::error::stationd/ui/dist is stale: run npm run build and commit it"
+            exit 1
+          fi

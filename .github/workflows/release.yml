@@ -1,0 +1,57 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check tag matches Cargo.toml
+        run: |
+          ver=$(sed -n 's/^version = "\(.*\)"$/\1/p' stationd/Cargo.toml | head -n 1)
+          if [ "v$ver" != "$TAG" ]; then
+            echo "::error::tag $TAG does not match Cargo.toml version $ver"
+            exit 1
+          fi
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: stationd
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - run: pip install cargo-zigbuild ziglang==0.17.1
+      - run: cargo zigbuild --release --target aarch64-unknown-linux-musl --bin stationd
+        working-directory: stationd
+      - run: sh stationd/deploy/package.sh stationd/target/aarch64-unknown-linux-musl/release/stationd dist
+      - name: Build index.json from all releases
+        run: |
+          base="https://github.com/$GITHUB_REPOSITORY/releases/download"
+          entries() {
+            awk -v u="$base/$1" '{ f = $2; sub(/^\*/, "", f) } f ~ /\.yap$/ {
+              v = f; sub(/^stationd-/, "", v); sub(/-aarch64\.yap$/, "", v)
+              print v, $1, u "/" f }'
+          }
+          {
+            entries "$TAG" <dist/SHA256SUMS
+            for t in $(gh release list --limit 200 --exclude-drafts --json tagName --jq '.[].tagName'); do
+              [ "$t" = "$TAG" ] && continue
+              gh release download "$t" -p SHA256SUMS -O - 2>/dev/null | entries "$t" || true
+            done
+          } | sh stationd/deploy/yap-index.sh >dist/index.json
+          cat dist/index.json
+      - name: Publish release
+        run: |
+          gh release create "$TAG" --verify-tag --title "stationd $TAG" --generate-notes \
+            dist/*.yap dist/*.tar.gz dist/SHA256SUMS dist/index.json
