@@ -767,7 +767,7 @@ struct Known<'a> {
 
 fn validate_builtin(b: &BuiltinPlugin, p: &Plugin) -> Result<(), String> {
     if p.title.is_some() || p.description.is_some() || !p.tools.is_empty() {
-        return Err("a built-in plugin sets only connections and skills".into());
+        return Err("a built-in package sets only connections and skills".into());
     }
     for (id, c) in &p.connections {
         if *id != b.connection.id || c.kind() != b.connection.kind {
@@ -819,7 +819,7 @@ fn validate_user<'a>(
                 Err("an mcp connection id may not contain __".into())
             }
             Connection::Http(_) | Connection::Mcp(_) => validate_connection(c),
-            _ => Err(format!("type {} belongs to a built-in plugin", c.kind())),
+            _ => Err(format!("type {} belongs to a built-in package", c.kind())),
         }
         .map_err(|e| format!("connection {cid}: {e}"))?;
     }
@@ -829,7 +829,7 @@ fn validate_user<'a>(
         }
         match &t.implementation {
             Implementation::Builtin => {
-                Err("builtin implementations belong to built-in plugins".into())
+                Err("builtin implementations belong to built-in packages".into())
             }
             _ if !is_id(name) || name.contains("__") => {
                 Err("name must be lowercase latin letters, digits and single _".into())
@@ -1158,7 +1158,7 @@ pub fn parse_manifest(mut manifest: Value) -> Result<(String, Plugin), String> {
         _ => return Err("manifest: id is required".into()),
     };
     if builtin(&id).is_some() {
-        return Err(format!("manifest: {id} is a built-in plugin"));
+        return Err(format!("manifest: {id} is a built-in package"));
     }
     let plugin = serde_json::from_value(manifest).map_err(|e| format!("manifest: {e}"))?;
     Ok((id, plugin))
@@ -1299,7 +1299,7 @@ mod tests {
         let cases = [
             (
                 json!({"weather": {"title": "x"}}),
-                "built-in plugin sets only",
+                "built-in package sets only",
             ),
             (
                 json!({"weather": {"connections": {"open_meteo": ha()}}}),
@@ -1350,7 +1350,7 @@ mod tests {
             ),
             (
                 json!({"x": {"title": "x", "connections": {"ha2": ha()}}}),
-                "belongs to a built-in plugin",
+                "belongs to a built-in package",
             ),
             (
                 json!({"x": {"title": "x", "connections": {"api": {"type": "ftp"}}}}),
@@ -1384,7 +1384,7 @@ mod tests {
             (
                 json!({"x": {"title": "x", "tools": {"fetch": {"description": "d",
                     "implementation": {"kind": "builtin"}}}}}),
-                "belong to built-in plugins",
+                "belong to built-in packages",
             ),
             (
                 json!({"x": {"title": "x", "tools": {"fetch": {"description": "d",
