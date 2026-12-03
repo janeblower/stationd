@@ -417,6 +417,22 @@ pub async fn probe(api: &Api) -> anyhow::Result<()> {
         timeout_ms: None,
         max_bytes: Some(1),
     };
+    // Without a health path only reachability is checked, and a keyed
+    // request every minute gets keys like Tavily's blocked.
+    let anonymous;
+    let api = match path {
+        Some(_) => api,
+        None => {
+            anonymous = Api {
+                conn: HttpConnection {
+                    auth: None,
+                    ..api.conn.clone()
+                },
+                ..api.clone()
+            };
+            &anonymous
+        }
+    };
     let prepared = prepare(api, &tool, &Map::new())?;
     let (status, _, _) = send(api, prepared, 1).await?;
     let fine = if path.is_some() {

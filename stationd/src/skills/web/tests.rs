@@ -265,6 +265,21 @@ async fn probes_check_the_health_path_or_any_answer() {
 }
 
 #[tokio::test]
+async fn a_reachability_probe_spends_no_key() {
+    let server = MockServer::start().await;
+    Mock::given(wiremock::matchers::header_exists("authorization"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&server)
+        .await;
+    let mut keyed = api(
+        &server.uri(),
+        json!({"allow_private": true, "auth": {"scheme": "Bearer"}}),
+    );
+    keyed.key = Some("s3cret".into());
+    probe(&keyed).await.unwrap();
+}
+
+#[tokio::test]
 async fn an_echoed_secret_is_hidden_from_the_result_and_errors() {
     let server = MockServer::start().await;
     Mock::given(path("/echo"))
