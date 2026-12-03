@@ -7,6 +7,8 @@ export const [builtins, setBuiltins] = createSignal([]);
 export const [health, setHealth] = createSignal({});
 // MCP connection id -> its tools as last listed, or null before the first listing.
 export const [mcpLists, setMcpLists] = createSignal({});
+// Built-in tool -> why the running stationd keeps it back, e.g. no phone in HA.
+export const [unavailable, setUnavailable] = createSignal({});
 
 export async function loadCatalog() {
   setBuiltins((await (await api("/api/catalog")).json()).plugins);
@@ -16,6 +18,7 @@ export async function loadHealth() {
   const data = await (await api("/api/connections")).json();
   setHealth(data.connections);
   setMcpLists((lists) => ({ ...lists, ...data.mcp }));
+  setUnavailable(data.unavailable ?? {});
 }
 
 /** A list fetched just now from the UI wins until the next load. */
@@ -61,8 +64,10 @@ function builtinPlugin(b, p) {
       ...s,
       plugin: b.id,
       builtin: true,
-      enabled: own(s).enabled ?? true,
+      enabled: own(s).enabled ?? !s.off_by_default,
       ha_domains: own(s).ha_domains ?? s.ha_domains,
+      settings: own(s).settings ?? {},
+      builtin_settings: s.settings ?? [],
     })),
   };
 }
@@ -151,8 +156,9 @@ export const MISSING = {
   unlisted: "список инструментов ещё не получен",
 };
 
-/** Why an MCP tool cannot be offered, as text, or "". */
-export const missing = (c, name) => MISSING[all(c, "tools").find((t) => t.name === name)?.missing] ?? "";
+/** Why a tool cannot be offered, as text, or "". */
+export const missing = (c, name) =>
+  MISSING[all(c, "tools").find((t) => t.name === name)?.missing] ?? unavailable()[name] ?? "";
 
 export const SKILL_STATES = {
   off: "выключен",
@@ -163,7 +169,7 @@ export const SKILL_STATES = {
 
 export function skillState(c, s) {
   if (!s.enabled) return "off";
-  const usable = s.tools.filter((n) => !blockers(c, n).length && all(c, "tools").some((t) => t.name === n && !t.missing));
+  const usable = s.tools.filter((n) => !blockers(c, n).length && !missing(c, n) && all(c, "tools").some((t) => t.name === n));
   if (usable.length === s.tools.length) return "ok";
   return usable.length ? "degraded" : "broken";
 }

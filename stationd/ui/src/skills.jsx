@@ -3,7 +3,7 @@ import { api } from "./api.js";
 import { ConnectionDialog } from "./connections.jsx";
 import { PluginDialog, SkillDialog, loadScripts } from "./create.jsx";
 import { ask, say } from "./dialog.jsx";
-import { Check, Lines } from "./fields.jsx";
+import { Check, Lines, Num, Pairs, Text } from "./fields.jsx";
 import { CodeArea, SkillEditor } from "./plugedit.jsx";
 import { ToolDialog } from "./tools.jsx";
 import {
@@ -22,11 +22,27 @@ const skillPath = (s) => `plugins.${s.plugin}.skills.${s.id}`;
 const findSkill = (c, id) => all(c, "skills").find((s) => s.id === id);
 
 // A built-in skill is written only while it differs from its default, so
-// switching it back leaves no trace in the config.
+// switching it back leaves no trace in the config. A skill that is off by
+// default keeps `enabled` written while it has settings: without it the
+// settings alone would read as "on".
 function toggle(s, on) {
   edit((c) => {
     if (!s.builtin) return setPath(c, `${skillPath(s)}.enabled`, on);
-    setPath(c, `${skillPath(s)}.enabled`, on ? undefined : false);
+    const byDefault = !s.off_by_default;
+    const hasSettings = Object.keys(getPath(c, `${skillPath(s)}.settings`) ?? {}).length > 0;
+    setPath(c, `${skillPath(s)}.enabled`, on === byDefault && !hasSettings ? undefined : on);
+    prune(c, skillPath(s));
+  });
+}
+
+function setSetting(s, name, value) {
+  edit((c) => {
+    setPath(c, `${skillPath(s)}.settings.${name}`, value);
+    prune(c, `${skillPath(s)}.settings`);
+    if (s.off_by_default) {
+      const has = Object.keys(getPath(c, `${skillPath(s)}.settings`) ?? {}).length > 0;
+      setPath(c, `${skillPath(s)}.enabled`, has || s.enabled !== !s.off_by_default ? s.enabled : undefined);
+    }
     prune(c, skillPath(s));
   });
 }
@@ -201,6 +217,9 @@ function SkillCard(props) {
           <SkillEditor plugin={s().plugin} id={props.id} />
         </details>
       </Show>
+      <Show when={s().builtin && s().builtin_settings?.length}>
+        <SkillSettings s={s()} />
+      </Show>
       <Show when={s().builtin && s().id === "devices"}>
         <Lines
           label="Домены Home Assistant"
@@ -210,6 +229,37 @@ function SkillCard(props) {
         />
       </Show>
     </article>
+  );
+}
+
+// Settings of the built-in skills; empty fields keep stationd's defaults.
+function SkillSettings(props) {
+  const s = () => props.s;
+  const v = (name) => s().settings?.[name];
+  const set = (name) => (value) => setSetting(s(), name, value);
+  const has = (name) => s().builtin_settings.includes(name);
+  return (
+    <div class="settings">
+      <Show when={has("todo_entity")}>
+        <Text label="Список по умолчанию" placeholder="todo.shopping_list" value={v("todo_entity")} onValue={set("todo_entity")} />
+      </Show>
+      <Show when={has("sounds")}>
+        <Pairs
+          label="Свои звуки: название = ссылка (http/https; HLS или MP3 без ICY)"
+          rows={3}
+          value={v("sounds")}
+          onValue={set("sounds")}
+        />
+      </Show>
+      <Show when={has("start")}>
+        <div class="grid">
+          <Text type="time" label="С" placeholder="23:00" value={v("start") ?? "23:00"} onValue={set("start")} />
+          <Text type="time" label="До" placeholder="07:00" value={v("end") ?? "07:00"} onValue={set("end")} />
+          <Num label="Громкость не выше (0–10)" placeholder="3" value={v("max_level")} onValue={set("max_level")} />
+          <Num label="Голос, % от обычного" placeholder="60" value={v("tts_percent")} onValue={set("tts_percent")} />
+        </div>
+      </Show>
+    </div>
   );
 }
 
