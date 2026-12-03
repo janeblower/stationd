@@ -1,0 +1,71 @@
+# Python runtime. yt-dlp, its plugins and ytmusicapi are pip-installed at
+# every container start, so a restart always brings the latest yt-dlp.
+image:
+  repository: python
+  tag: "3.13-slim"
+  pullPolicy: IfNotPresent
+
+# Extra pip requirement specifiers installed alongside yt-dlp[default],
+# ytmusicapi and the bgutil plugin.
+extraPipPackages: []
+
+# Deno is the JS runtime yt-dlp uses for YouTube challenges; an initContainer
+# copies the binary out of the official image.
+deno:
+  repository: denoland/deno
+  tag: "debian-2.9.8"
+
+# bgutil PO token provider server, run as a sidecar on localhost:4416.
+# The same version pins the yt-dlp plugin, which must match the server.
+potProvider:
+  repository: brainicism/bgutil-ytdlp-pot-provider
+  version: "2.0.2"
+  resources:
+    requests: {cpu: 20m, memory: 96Mi}
+    limits: {memory: 384Mi}
+
+# Bearer token for /resolve. Empty: generate one at first install and keep it
+# across upgrades. Or point existingSecret at a Secret with key "token".
+auth:
+  token: ""
+  existingSecret: ""
+
+resolver:
+  # Seconds to wait for one resolve before answering 504.
+  timeout: 45
+  # Max cached queries. googlevideo URLs live ~6 h; entries are dropped
+  # expiryMargin seconds before the URL itself expires.
+  cacheSize: 256
+  expiryMargin: 1800
+
+resources:
+  requests: {cpu: 50m, memory: 128Mi}
+  limits: {memory: 512Mi}
+
+service:
+  port: 80
+
+# Gateway API HTTPRoute.
+route:
+  enabled: true
+  hostnames:
+    - yt.example.com
+  parentRefs:
+    - name: gateway
+      namespace: default
+      sectionName: https
+
+# Weekly `kubectl rollout restart` so the pod reinstalls the latest yt-dlp
+# even if nothing else restarts it.
+restartCronJob:
+  enabled: true
+  schedule: "17 4 * * 1"
+  image: registry.k8s.io/kubectl:v1.37.3
+
+# Allow ingress only to the HTTP port; the PO token sidecar stays unreachable.
+networkPolicy:
+  enabled: true
+
+nodeSelector: {}
+tolerations: []
+affinity: {}

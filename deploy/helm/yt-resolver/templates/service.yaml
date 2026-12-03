@@ -1,0 +1,13 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "yt-resolver.fullname" . }}
+  labels:
+    {{- include "yt-resolver.labels" . | nindent 4 }}
+spec:
+  selector:
+    {{- include "yt-resolver.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: http
+      port: {{ .Values.service.port }}
+      targetPort: http
