@@ -2,7 +2,10 @@
 
 | Файл | Куда ставится | Что делает |
 |---|---|---|
-| `install.sh` | Запускается на компьютере | Ставит оба скрипта, список сетей, переключает chrony, убирает Bridge из автозапуска |
+| `install.sh` | Запускается на компьютере или на колонке | Ставит оба скрипта, список сетей, переключает chrony, убирает Bridge из автозапуска |
+| `stationd-setup` | `/data/opt/yap/stationd/bin/` (пакет yse) | Ставит бинарник из пакета и запускает `install.sh` |
+| `package.sh` | Запускается на компьютере или в CI | Собирает `.yap` и `.tar.gz` |
+| `yap-index.sh` | Запускается в CI | Пишет `index.json` реестра yse |
 | `S96stationd` | `/etc/init.d/S96stationd` | Автозапуск `stationd` вместо Quasar Bridge |
 | `S71netblock` | `/etc/init.d/S71netblock` | Сетевая блокировка Яндекса |
 | `yandex-nets` | `/data/opt/netblock/yandex-nets` | Сети AS13238 для блокировки |
@@ -17,7 +20,9 @@
 sh stationd/deploy/install.sh -p 2222 -i station_ed25519 root@192.168.x.x
 ```
 
-Аргументы передаются `ssh` как есть. Скрипт:
+Аргументы передаются `ssh` как есть: скрипт копирует себя и соседние
+файлы во временный каталог колонки и запускается там. Без аргументов
+он работает на самой колонке (так его зовёт `stationd-setup`). Скрипт:
 
 - кладёт `yandex-nets` в `/data/opt/netblock/`;
 - ставит `S71netblock` и `S96stationd` в `/etc/init.d/` (временно
@@ -28,6 +33,24 @@ sh stationd/deploy/install.sh -p 2222 -i station_ed25519 root@192.168.x.x
   `S96stationd` может запустить его как запасной.
 
 Повторный запуск безопасен.
+
+## Пакет yse
+
+```sh
+sh stationd/deploy/package.sh stationd/target/aarch64-unknown-linux-musl/release/stationd dist
+```
+
+Версия берётся из `Cargo.toml`. В `dist/` появятся:
+
+- `stationd-<версия>-aarch64.yap` — пакет yse: `plugin.toml`,
+  `bin/stationd`, `bin/stationd-setup`, `deploy/` с этими скриптами;
+- `stationd-<версия>-aarch64.tar.gz` — то же в каталоге
+  `stationd-<версия>-aarch64/` плюс `README.md`, без `plugin.toml`;
+- `SHA256SUMS`.
+
+Релиз делает CI на тег `v<версия из Cargo.toml>` и прикладывает к нему
+ещё `index.json` со всеми опубликованными версиями. Установка —
+[docs/setup.md](../../docs/setup.md#установка-через-yse).
 
 ## S96stationd
 

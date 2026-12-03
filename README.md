@@ -1,5 +1,7 @@
 # stationd
 
+[![CI](https://github.com/janeblower/stationd/actions/workflows/ci.yml/badge.svg)](https://github.com/janeblower/stationd/actions/workflows/ci.yml)
+
 Голосовой ассистент для Яндекс Станции Миди с root-доступом, который
 работает без сервисов Яндекса.
 

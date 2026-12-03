@@ -97,6 +97,9 @@ $SSH 'tail -n 5 /data/opt/stationd/stationd.log'
 запуститься. Загрузочные скрипты обновляются повторным запуском
 `install.sh`.
 
+При установке через yse обновление — `yse upgrade && stationd-setup`
+([setup.md](setup.md#установка-через-yse)).
+
 Откат — таблица в [setup.md](setup.md#откат).
 
 ## После перезагрузки

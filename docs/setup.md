@@ -91,6 +91,46 @@ cd stationd/ui && npm ci && npm run build
    переподключается сам, это может занять до минуты:
    `netstat -tn | grep 8443` покажет соединение `ESTABLISHED`.
 
+### Установка через yse
+
+Вместо шагов 1 и 4 можно поставить готовый пакет из релиза пакетным
+менеджером колонки [yse](https://hackalice.me/start/packages/). Пакет
+собирает CI на каждый тег `v*`: бинарник, загрузочные скрипты и команду
+`stationd-setup`.
+
+1. Добавьте реестр stationd в `/data/opt/etc/yse/sources` (строка
+   «имя адрес»):
+
+   ```sh
+   $SSH 'mkdir -p /data/opt/etc/yse && echo "stationd https://github.com/janeblower/stationd/releases/latest/download/index.json" >>/data/opt/etc/yse/sources'
+   ```
+
+   Если файла `sources` раньше не было, yse пользовался реестром по
+   умолчанию (`yapkg`); чтобы он остался, допишите и его строку
+   `yapkg https://raw.githubusercontent.com/nyakokitsu/yapkg/registry/index.json`.
+2. Установите пакет и разверните его:
+
+   ```sh
+   $SSH 'PATH=/data/opt/bin:$PATH; yse update && yse install stationd && stationd-setup'
+   ```
+
+   Пакет распаковывается в `/data/opt/yap/stationd/`. `stationd-setup`
+   копирует бинарник в `/data/opt/stationd/bin/stationd` (старый
+   остаётся как `stationd.prev`), запускает `install.sh` прямо на
+   колонке и, если `config.json` уже есть, перезапускает `S96stationd`.
+   `config.json` и `keys/` он не трогает.
+3. Ключи и конфиг — как в шагах 2 и 3 выше, затем
+   `/etc/init.d/S96stationd start`.
+
+Обновление: `yse upgrade`, затем снова `stationd-setup` — сам `yse`
+только заменяет `/data/opt/yap/stationd/`.
+
+Колонка скачивает индекс и пакет без авторизации, поэтому репозиторий
+с релизами должен быть публичным. Для приватного репозитория выложите
+`index.json` и `.yap` из релиза на любой публичный HTTPS-адрес (адреса
+архивов в `index.json` абсолютные — поправьте их) и укажите его в
+`sources`.
+
 ### Как работает автозапуск
 
 `S96stationd` запускает `stationd` в цикле с перезапуском: после падения
