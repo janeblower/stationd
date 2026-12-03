@@ -34,6 +34,7 @@ chain() {
 # The dhcpcd hook builds unbound.conf from $head plus the DHCP servers; maind
 # writes Yandex DNS (77.88.8.0/24) into $head, which the block makes dead.
 write_head() {
+	chattr -i "$head" 2>/dev/null
 	[ -f "$head.yandex" ] || [ ! -f "$head" ] || cp "$head" "$head.yandex"
 	{
 		printf 'server:\n\tmsg-cache-size: 2m\n\trrset-cache-size: 2m\n\tusername: "nobody"\n'
@@ -41,6 +42,8 @@ write_head() {
 		printf '\tlocal-zone: "scbh.yandex.net." static\n\tlocal-data: "scbh.yandex.net. A 127.0.0.1"\n'
 		printf 'forward-zone:\n\tname: "."\n'
 	} >"$head"
+	# maind rewrites the head with Yandex DNS after boot, undoing the block.
+	chattr +i "$head"
 }
 
 responder() {
@@ -72,6 +75,7 @@ start)
 	;;
 stop)
 	unchain
+	chattr -i "$head" 2>/dev/null
 	[ -f "$head.yandex" ] && mv "$head.yandex" "$head"
 	rebuild_unbound
 	kill $(pidof inetd) 2>/dev/null
