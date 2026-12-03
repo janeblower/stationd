@@ -1,6 +1,6 @@
 //! Tools the model may call while answering: weather, news, Home Assistant
-//! with its lists and phones, timers, alarms and reminders, radio, sleep
-//! sounds, volume, the `http` and `ha_script` tools of plugins, and the
+//! with its lists and phones, timers, alarms and reminders, radio, music,
+//! sleep sounds, volume, the `http` and `ha_script` tools of plugins, and the
 //! tools of MCP servers.
 
 use std::collections::BTreeMap;
@@ -24,6 +24,7 @@ use crate::schedule::Schedule;
 mod home;
 mod lists;
 pub mod mcp;
+pub mod music;
 mod news;
 pub mod night;
 mod phone;
@@ -45,6 +46,8 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 /// A single failure is often a DNS hiccup; withdrawing tools for a whole
 /// check interval over it costs more than a second look.
 const PROBE_RETRY: Duration = Duration::from_secs(2);
+/// A cold resolve takes ~5 s, well past the usual tool time.
+const MUSIC_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// A connection's state as last checked; `Unknown` counts as up, so tools
 /// are offered from the start.
@@ -76,6 +79,7 @@ pub struct Skills {
     pub(crate) sound_port: Option<u16>,
     /// Home Assistant's `notify.mobile_app_*` services as last listed.
     phones: Mutex<Option<Vec<String>>>,
+    music: music::Player,
 }
 
 struct UserTool {
@@ -169,6 +173,7 @@ impl Skills {
             schedule: None,
             sound_port: None,
             phones: Mutex::new(None),
+            music: music::Player::default(),
         }
     }
 
@@ -248,9 +253,11 @@ impl Skills {
     /// skills whose connections are up.
     /// An MCP tool is offered only while its server lists it.
     fn offered(&self) -> BTreeMap<String, Offer> {
-        let mut offered = self
-            .plan
-            .offered(|id| !matches!(self.state(id), Health::Down { .. }));
+        // Music stays on offer while its resolver is down, so the model gets
+        // the error to say instead of improvising without the tools.
+        let mut offered = self.plan.offered(|id| {
+            id == music::CONNECTION || !matches!(self.state(id), Health::Down { .. })
+        });
         let unavailable = self.unavailable();
         offered.retain(|_, o| match self.mcp_client(&o.tool) {
             Some(client) => client.tool(&o.tool).is_some(),
@@ -351,6 +358,7 @@ impl Skills {
                 let station = radio.default_station()?;
                 reachable(&self.http, radio.stations.get(station)?).await
             }
+            music::CONNECTION => music::probe(self.apis.get(id)?).await,
             _ => match self.mcp.get(id) {
                 Some(client) => client.refresh().await.map(drop),
                 None => web::probe(self.apis.get(id)?).await,
@@ -404,6 +412,7 @@ impl Skills {
             tools.extend(volume::definitions());
             tools.extend(self.radio.iter().flat_map(radio::definitions));
             tools.extend(sounds::definitions(&self.own_sounds()));
+            tools.extend(music::definitions());
         }
         if let Some(home) = &self.home {
             if on_offer("todo_") {
@@ -484,6 +493,7 @@ impl Skills {
         let limit = match self.user_tools.get(&offer.tool).map(|t| &t.kind) {
             Some(UserKind::Http { spec, .. }) => spec.timeout_ms.map(Duration::from_millis),
             Some(UserKind::Rhai { spec, .. }) => spec.timeout_ms.map(Duration::from_millis),
+            None if music::is_tool(&offer.tool) => Some(MUSIC_TIMEOUT),
             _ => None,
         };
         let limit = limit.unwrap_or(self.timeout);
@@ -528,6 +538,11 @@ impl Skills {
             return timers::call(schedule, name, args);
         }
         if let Some(schedule) = &self.schedule
+            && music::is_tool(name)
+        {
+            return self.music(schedule, name, args).await;
+        }
+        if let Some(schedule) = &self.schedule
             && sounds::is_tool(name)
         {
             return sounds::call(schedule, self.sound_port, &self.own_sounds(), name, args);
@@ -563,6 +578,58 @@ impl Skills {
             (_, _, Some(home)) if name.starts_with("ha_") => home.call(name, args).await,
             _ => anyhow::bail!("no such tool: {name}"),
         }
+    }
+}
+
+impl Skills {
+    /// What to say at once while `call` runs, before the model answers.
+    pub fn filler(&self, call: &ToolCall) -> Option<String> {
+        let offer = self.offered().remove(&call.function.name)?;
+        if offer.tool != "play_music" || self.music_down().is_some() {
+            return None;
+        }
+        let args = serde_json::from_str(&call.function.arguments).unwrap_or(Value::Null);
+        Some(music::filler(&args))
+    }
+
+    fn music_down(&self) -> Option<String> {
+        match self.state(music::CONNECTION) {
+            Health::Down { error } => Some(error),
+            _ => None,
+        }
+    }
+
+    /// A resolver that failed or refused the token is down until checked again.
+    async fn music(&self, schedule: &Schedule, name: &str, args: &Value) -> anyhow::Result<Value> {
+        let api = self
+            .apis
+            .get(music::CONNECTION)
+            .context("yt-resolver is not set up")?;
+        if let Some(error) = self.music_down()
+            && matches!(name, "play_music" | "resume_music")
+        {
+            anyhow::bail!("{}: {error}", music::UNAVAILABLE);
+        }
+        let now = jiff::Timestamp::now().as_second();
+        let out = self.music.call(api, schedule, name, args, now).await;
+        if let Some(down) = out
+            .as_ref()
+            .err()
+            .and_then(|e| e.downcast_ref::<music::Down>())
+        {
+            log(format_args!(
+                "connection {}: down: {}",
+                music::CONNECTION,
+                down.reason
+            ));
+            lock(&self.health).insert(
+                music::CONNECTION.to_owned(),
+                Health::Down {
+                    error: down.reason.clone(),
+                },
+            );
+        }
+        out
     }
 }
 
@@ -966,10 +1033,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn music_speaks_first_and_stays_on_offer_when_the_resolver_fails() {
+        let server = MockServer::start().await;
+        Mock::given(path("/resolve"))
+            .respond_with(ResponseTemplate::new(401).set_body_json(json!({"error": "no"})))
+            .mount(&server)
+            .await;
+        let key = std::env::temp_dir().join(format!("stationd-yt-{}", uuid::Uuid::new_v4()));
+        std::fs::write(&key, "secret-token").unwrap();
+        let mut skills = with_schedule(skills(
+            json!({"music": {"connections": {"yt_resolver": {"type": "http",
+                "base_url": server.uri(), "allow_private": true,
+                "auth": {"scheme": "Bearer"}, "health_path": "/healthz"}}}}),
+            300,
+        ));
+        let api = skills.apis.get_mut(music::CONNECTION).unwrap();
+        api.key_file = key.clone();
+        let _rx = skills.schedule.as_ref().unwrap().subscribe();
+        let defs = names(&skills).await;
+        assert!(defs.contains(&json!("play_music")), "{defs:?}");
+        let play = call("play_music", r#"{"query": "Кино"}"#);
+        assert_eq!(skills.filler(&play).as_deref(), Some("Включаю Кино."));
+        assert_eq!(skills.filler(&call("stop_music", "")), None);
+
+        let out = skills.run(&play).await;
+        assert!(out.contains("не принял ключ"), "{out}");
+        assert!(matches!(
+            skills.health()["yt_resolver"],
+            Health::Down { .. }
+        ));
+        assert!(names(&skills).await.contains(&json!("play_music")));
+        assert_eq!(skills.filler(&play), None, "no «Включаю» before an error");
+        let out = skills.run(&play).await;
+        assert!(out.contains(music::UNAVAILABLE), "{out}");
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+        std::fs::remove_file(key).unwrap();
+    }
+
+    #[tokio::test]
     async fn prompt_hints_come_from_skills_on_offer() {
         let skills = with_schedule(skills(
             json!({"radio": {"connections": {"radio": {"type": "radio"}}},
-                   "music": {"title": "Музыка", "skills": {"music": {"title": "Музыка",
+                   "tunes": {"title": "Музыка", "skills": {"tunes": {"title": "Музыка",
                        "tools": ["play_radio"], "prompt": "Предлагай радио."}}}}),
             300,
         ));

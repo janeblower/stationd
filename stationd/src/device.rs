@@ -155,6 +155,15 @@ pub fn audio_stop_directive() -> Directive {
     json_directive("audio_stop", serde_json::json!({}))
 }
 
+/// Pauses the player as the speaker's own «пауза» does: a lone
+/// `player_pause` is ignored without the `clear_queue` after it.
+pub fn player_pause_directives() -> Vec<Directive> {
+    vec![
+        json_directive("player_pause", serde_json::json!({})),
+        json_directive("clear_queue", serde_json::json!({})),
+    ]
+}
+
 /// Sets the volume to `level` on the Yandex scale 0–10.
 pub fn sound_set_level_directive(level: u8) -> Directive {
     json_directive("sound_set_level", serde_json::json!({"new_level": level}))

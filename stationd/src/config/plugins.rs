@@ -370,6 +370,8 @@ pub struct BuiltinSkill {
     pub off_by_default: bool,
     /// The [`Settings`] it takes.
     pub settings: &'static [&'static str],
+    /// Added to the system prompt while the skill is on.
+    pub prompt: Option<&'static str>,
 }
 
 /// The speaker itself: always there, never in the config.
@@ -377,7 +379,7 @@ pub const DEVICE: &str = "device";
 pub const HA: &str = "home_assistant";
 const HA_TOOLS: &[&str] = &["ha_find", "ha_state", "ha_call"];
 
-pub const BUILTIN: [BuiltinPlugin; 5] = [
+pub const BUILTIN: [BuiltinPlugin; 6] = [
     BuiltinPlugin {
         id: "home_assistant",
         title: "Home Assistant",
@@ -432,6 +434,7 @@ pub const BUILTIN: [BuiltinPlugin; 5] = [
                 ha_domains: &["light"],
                 off_by_default: false,
                 settings: &[],
+                prompt: None,
             },
             BuiltinSkill {
                 id: "switch",
@@ -442,6 +445,7 @@ pub const BUILTIN: [BuiltinPlugin; 5] = [
                 ha_domains: &["switch"],
                 off_by_default: false,
                 settings: &[],
+                prompt: None,
             },
             BuiltinSkill {
                 id: "scene",
@@ -452,6 +456,7 @@ pub const BUILTIN: [BuiltinPlugin; 5] = [
                 ha_domains: &["scene", "script"],
                 off_by_default: false,
                 settings: &[],
+                prompt: None,
             },
             BuiltinSkill {
                 id: "devices",
@@ -465,6 +470,7 @@ pub const BUILTIN: [BuiltinPlugin; 5] = [
                 ha_domains: &["cover", "climate", "media_player", "fan"],
                 off_by_default: false,
                 settings: &[],
+                prompt: None,
             },
             BuiltinSkill {
                 id: "lists",
@@ -479,6 +485,7 @@ pub const BUILTIN: [BuiltinPlugin; 5] = [
                 ha_domains: &[],
                 off_by_default: false,
                 settings: &["todo_entity"],
+                prompt: None,
             },
             BuiltinSkill {
                 id: "phone",
@@ -489,6 +496,7 @@ pub const BUILTIN: [BuiltinPlugin; 5] = [
                 ha_domains: &[],
                 off_by_default: false,
                 settings: &[],
+                prompt: None,
             },
         ],
     },
@@ -515,6 +523,7 @@ pub const BUILTIN: [BuiltinPlugin; 5] = [
             ha_domains: &[],
             off_by_default: false,
             settings: &[],
+            prompt: None,
         }],
     },
     BuiltinPlugin {
@@ -540,6 +549,7 @@ pub const BUILTIN: [BuiltinPlugin; 5] = [
             ha_domains: &[],
             off_by_default: false,
             settings: &[],
+            prompt: None,
         }],
     },
     BuiltinPlugin {
@@ -571,6 +581,66 @@ pub const BUILTIN: [BuiltinPlugin; 5] = [
             ha_domains: &[],
             off_by_default: false,
             settings: &[],
+            prompt: None,
+        }],
+    },
+    BuiltinPlugin {
+        id: "music",
+        title: "Музыка",
+        description: "Песни и исполнители с YouTube Music через ваш сервис yt-resolver.",
+        connection: BuiltinConnection {
+            id: "yt_resolver",
+            kind: "http",
+            title: "yt-resolver",
+            description: "Ваш сервис yt-resolver: находит трек и отдаёт ссылку на поток для                           плеера колонки. Ключ — токен сервиса.",
+        },
+        tools: &[
+            BuiltinTool {
+                name: "play_music",
+                uses: &["yt_resolver", DEVICE],
+            },
+            BuiltinTool {
+                name: "pause_music",
+                uses: &["yt_resolver", DEVICE],
+            },
+            BuiltinTool {
+                name: "resume_music",
+                uses: &["yt_resolver", DEVICE],
+            },
+            BuiltinTool {
+                name: "stop_music",
+                uses: &["yt_resolver", DEVICE],
+            },
+            BuiltinTool {
+                name: "now_playing",
+                uses: &["yt_resolver", DEVICE],
+            },
+        ],
+        skills: &[BuiltinSkill {
+            id: "music",
+            title: "Музыка",
+            description: "Включает песню, исполнителя или музыку под настроение, ставит на паузу,                           продолжает и называет, что играет.",
+            examples: &[
+                "Включи Битлз Yesterday",
+                "Включи что-нибудь спокойное",
+                "Поставь музыку на паузу",
+                "Продолжи музыку",
+                "Что сейчас играет?",
+                "Выключи музыку",
+            ],
+            tools: &[
+                "play_music",
+                "pause_music",
+                "resume_music",
+                "stop_music",
+                "now_playing",
+            ],
+            ha_domains: &[],
+            off_by_default: false,
+            settings: &[],
+            prompt: Some(
+                "Музыка: пока ищется трек, колонка уже говорит «Включаю …», поэтому после                  play_music назови только трек и исполнителя. Если play_music вернул ошибку,                  скажи её коротко, например «Не нашла» или «Сервис музыки недоступен». Для настроения («что-нибудь спокойное»)                  подбери конкретный запрос.",
+            ),
         }],
     },
     BuiltinPlugin {
@@ -656,6 +726,7 @@ pub const BUILTIN: [BuiltinPlugin; 5] = [
                 ha_domains: &[],
                 off_by_default: false,
                 settings: &[],
+                prompt: None,
             },
             BuiltinSkill {
                 id: "reminders",
@@ -669,6 +740,7 @@ pub const BUILTIN: [BuiltinPlugin; 5] = [
                 ha_domains: &[],
                 off_by_default: false,
                 settings: &[],
+                prompt: None,
             },
             BuiltinSkill {
                 id: "volume",
@@ -680,6 +752,7 @@ pub const BUILTIN: [BuiltinPlugin; 5] = [
                 ha_domains: &[],
                 off_by_default: false,
                 settings: &[],
+                prompt: None,
             },
             BuiltinSkill {
                 id: "alarms",
@@ -695,6 +768,7 @@ pub const BUILTIN: [BuiltinPlugin; 5] = [
                 ha_domains: &[],
                 off_by_default: false,
                 settings: &[],
+                prompt: None,
             },
             BuiltinSkill {
                 id: "sounds",
@@ -709,6 +783,7 @@ pub const BUILTIN: [BuiltinPlugin; 5] = [
                 ha_domains: &[],
                 off_by_default: false,
                 settings: &["sounds"],
+                prompt: None,
             },
             BuiltinSkill {
                 id: "night",
@@ -719,6 +794,7 @@ pub const BUILTIN: [BuiltinPlugin; 5] = [
                 ha_domains: &[],
                 off_by_default: true,
                 settings: &["start", "end", "max_level", "tts_percent"],
+                prompt: None,
             },
         ],
     },
@@ -790,7 +866,7 @@ impl Plan {
                     tools: s.tools.iter().map(|t| (*t).to_owned()).collect(),
                     ha_domains: domains
                         .unwrap_or_else(|| s.ha_domains.iter().map(|d| (*d).to_owned()).collect()),
-                    prompt: None,
+                    prompt: s.prompt.map(str::to_owned),
                     pinned: BTreeMap::new(),
                     settings: own.map(|o| o.settings.clone()).unwrap_or_default(),
                 });

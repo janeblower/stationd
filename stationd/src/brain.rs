@@ -282,6 +282,12 @@ impl Brain {
                     if done.tool_calls.is_empty() || round == MAX_TOOL_ROUNDS {
                         break;
                     }
+                    if said.is_empty()
+                        && let Some(filler) =
+                            done.tool_calls.iter().find_map(|c| self.skills.filler(c))
+                    {
+                        say(sentences, &mut said, &filler);
+                    }
                     self.use_tools(done, transcript, used).await;
                 }
                 if said.is_empty() {

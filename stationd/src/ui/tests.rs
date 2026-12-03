@@ -322,7 +322,14 @@ async fn catalog_lists_built_in_plugins() {
         .collect();
     assert_eq!(
         ids,
-        ["home_assistant", "weather", "news", "radio", "device"]
+        [
+            "home_assistant",
+            "weather",
+            "news",
+            "radio",
+            "music",
+            "device"
+        ]
     );
     assert_eq!(body["plugins"][0]["skills"][0]["ha_domains"][0], "light");
     assert_eq!(
@@ -357,16 +364,16 @@ async fn imported_plugins_are_checked_without_saving() {
             Some(&cookie),
         )
     };
-    let good = json!({"id": "music", "title": "Музыка", "skills": {"music": {
+    let good = json!({"id": "tunes", "title": "Музыка", "skills": {"tunes": {
         "title": "Музыка", "tools": ["play_radio"], "examples": ["Включи музыку"]}}});
     let resp = f.server.handle(&check(good)).await;
     assert_eq!(resp.status, 200);
     let body = body_json(&resp);
     assert_eq!(
         (body["id"].as_str(), body["replaces"].as_bool()),
-        (Some("music"), Some(false))
+        (Some("tunes"), Some(false))
     );
-    assert_eq!(body["plugin"]["skills"]["music"]["enabled"], true);
+    assert_eq!(body["plugin"]["skills"]["tunes"]["enabled"], true);
     let bad = json!({"id": "x", "title": "x", "tools": {"t": {"description": "d",
         "implementation": {"kind": "rhai"}}}});
     let resp = f.server.handle(&check(bad)).await;
