@@ -59,3 +59,36 @@ fn every_builtin_script_compiles() {
         }
     }
 }
+
+/// Per-call cost of a built-in tool as a script: `cargo test --release
+/// overhead -- --ignored --nocapture`, also on the speaker.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn overhead() {
+    let schedule = schedule();
+    let _rx = schedule.subscribe();
+    let time = |n: u32, name: &'static str, args: Value| {
+        let schedule = schedule.clone();
+        async move {
+            let mut took = Vec::new();
+            for _ in 0..n {
+                let started = std::time::Instant::now();
+                call(name, device(&schedule), args.clone()).await.unwrap();
+                took.push(started.elapsed());
+            }
+            took.sort();
+            took[took.len() / 2]
+        }
+    };
+    let first = time(1, "list_timers", json!({})).await;
+    let list = time(200, "list_timers", json!({})).await;
+    let started = std::time::Instant::now();
+    for _ in 0..200 {
+        std::hint::black_box(schedule.list());
+    }
+    let direct = started.elapsed() / 200;
+    let set = time(200, "set_volume", json!({"percent": 45})).await;
+    println!(
+        "first call {first:?}; list_timers median {list:?} (Rust {direct:?}); set_volume {set:?}"
+    );
+}
