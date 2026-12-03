@@ -1,14 +1,15 @@
 # Навыки
 
 Навык — умение колонки с выключателем, фразами и поведением без сети.
-Общая схема «интеграция → навык → инструменты» — в
+Общая схема «навык → инструменты → подключения» — в
 [../concepts.md](../concepts.md).
 
-| Навык | Интеграция | Инструменты |
+| Навык | Подключение | Инструменты |
 |---|---|---|
 | [Свет](light.md) | Home Assistant | `ha_find`, `ha_state`, `ha_call` |
 | [Розетки и выключатели](switches.md) | Home Assistant | `ha_find`, `ha_state`, `ha_call` |
 | [Сцены и скрипты](scenes.md) | Home Assistant | `ha_find`, `ha_state`, `ha_call` |
+| Другие устройства (`cover`, `climate`, `media_player`, `fan`) | Home Assistant | `ha_find`, `ha_state`, `ha_call` |
 | [Погода](weather.md) | Open-Meteo | `get_weather` |
 | [Таймеры](timers.md) | Колонка | `set_timer`, `list_timers`, `cancel_timer` |
 | [Напоминания](reminders.md) | Колонка | `set_reminder`, `list_timers`, `cancel_timer` |

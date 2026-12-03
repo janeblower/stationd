@@ -76,7 +76,8 @@
 
 - Токен лучше выпускать для отдельного пользователя HA без прав
   администратора.
-- Службы вызываются только в доменах из `skills.home_assistant.domains`.
+- Службы вызываются только в доменах (`ha_domains`) включённых навыков
+  Home Assistant.
 - Домены `homeassistant`, `hassio`, `backup`, `recorder`, `logger`,
   `system_log`, `shell_command`, `python_script`, `pyscript`,
   `rest_command` запрещены всегда; конфиг с ними не загрузится.
@@ -98,7 +99,7 @@
 - Чтение (`ha_find`, `ha_state`) доменами не ограничено: модель видит
   состояния всех сущностей, кроме служебных, и они уходят провайдеру LLM.
 
-Подробно — [integrations.md](integrations.md#home-assistant),
+Подробно — [connections.md](connections.md#home-assistant),
 [tools.md](tools.md#ha_call).
 
 ## Прочие ограничения инструментов

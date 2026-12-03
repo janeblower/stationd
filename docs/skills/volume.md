@@ -14,7 +14,7 @@
 
 ## Как работает
 
-- Интеграция: [Колонка](../integrations.md#колонка).
+- Подключение: [Колонка](../connections.md#колонка).
 - Инструменты: [`set_volume`](../tools.md#set_volume),
   [`mute_sound`](../tools.md#mute_sound),
   [`get_volume`](../tools.md#get_volume).

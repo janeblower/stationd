@@ -32,7 +32,7 @@ root и SSH, с установленным ранее Quasar Bridge. Други�
   - погода (Open-Meteo), новости (RSS), интернет-радио;
   - таймеры (звенит штатный таймер колонки), напоминания голосом;
   - громкость: уровень, выключение звука, текущая громкость.
-- Веб-панель в локальной сети: интеграции, навыки, инструменты, цепочки,
+- Веб-панель в локальной сети: подключения, инструменты, навыки, цепочки,
   провайдеры, настройки, журнал.
 - Сетевая блокировка Яндекса: IP, DNS, порт локального управления.
 
@@ -67,10 +67,10 @@ $SSH '/etc/init.d/S96stationd start; tail -n 20 /data/opt/stationd/stationd.log'
 | Документ | О чём |
 |---|---|
 | [docs/architecture.md](docs/architecture.md) | Как устроено: aliced, stationd, провайдеры, каскад, директивы |
-| [docs/concepts.md](docs/concepts.md) | Интеграции, навыки и инструменты |
+| [docs/concepts.md](docs/concepts.md) | Подключения, инструменты, навыки и плагины |
 | [docs/skills/](docs/skills/README.md) | Каждый навык: фразы, настройки, ограничения |
 | [docs/tools.md](docs/tools.md) | Справочник инструментов модели |
-| [docs/integrations.md](docs/integrations.md) | Подключение Home Assistant, Open-Meteo, RSS, радио, колонки |
+| [docs/connections.md](docs/connections.md) | Подключение Home Assistant, Open-Meteo, RSS, радио, колонки |
 | [docs/vs-yandex.md](docs/vs-yandex.md) | Сравнение с нативной Алисой |
 | [docs/device.md](docs/device.md) | Что колонка распознаёт сама, блокировка Яндекса, резервные копии |
 | [docs/setup.md](docs/setup.md) | Сборка, установка, справочник конфига, ключи, панель |

@@ -11,7 +11,7 @@
 
 ## Как работает
 
-- Интеграция: [Home Assistant](../integrations.md#home-assistant).
+- Подключение: [Home Assistant](../connections.md#home-assistant).
 - Инструмент: [`ha_call`](../tools.md#ha_call) с `scene.turn_on` или
   `script.turn_on`. Описание `ha_call` прямо говорит модели, что сцены и
   скрипты — пресеты пользователя.
@@ -20,8 +20,9 @@
 
 ## Настройка
 
-Навык включён, пока в `skills.home_assistant.domains` есть и `scene`, и
-`script` (по умолчанию есть). В панели — переключатель «Сцены и скрипты».
+Навык разрешает `ha_call` домены `scene` и `script`. Он включён по
+умолчанию; выключается переключателем «Сцены и скрипты» на странице
+«Навыки» или `"enabled": false` у навыка `scene` плагина `home_assistant`.
 Сами сцены и скрипты создаются в Home Assistant.
 
 ## Без сети

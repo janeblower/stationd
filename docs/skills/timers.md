@@ -13,7 +13,7 @@
 
 ## Как работает
 
-- Интеграция: [Колонка](../integrations.md#колонка).
+- Подключение: [Колонка](../connections.md#колонка).
 - Инструменты: [`set_timer`](../tools.md#set_timer),
   [`list_timers`](../tools.md#list_timers),
   [`cancel_timer`](../tools.md#cancel_timer).

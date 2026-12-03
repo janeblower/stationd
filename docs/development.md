@@ -27,10 +27,11 @@ stationd/
     journal.rs            журнал: stderr и последние строки для панели
     tap.rs                прозрачный ретранслятор для uniproxy-tap
     fixtures.rs           тестовые данные протокола
+    config/               плагины (plugins.rs) и перевод старого формата (legacy.rs)
     skills/               инструменты модели: home, weather, news, timers, radio, volume
     ui/                   HTTP-сервер панели, вход, API, тесты
   ui/                     исходники панели (Solid + Vite)
-    src/                  страницы и каталог навыков (catalog.js)
+    src/                  страницы; model.js связывает каталог плагинов с конфигом
     dist/index.html       собранная панель, лежит в git, встраивается в бинарник
   deploy/                 загрузочные скрипты и установщик
 ```
@@ -102,21 +103,22 @@ npm run dev      # dev-сервер; /api проксируется на STATIOND
 После правки `src` пересоберите `dist` и закоммитьте его вместе с
 исходниками.
 
-Каталог навыков и интеграций для панели (`ui/src/catalog.js`) повторяет
-связи из `src/skills/mod.rs` и `src/config.rs`. При добавлении навыка
-обновите оба места.
+Встроенные плагины — их подключения, инструменты и навыки с названиями и
+примерами фраз — описаны в `BUILTIN` (`src/config/plugins.rs`). Панель
+получает их через `GET /api/catalog`, своего каталога у неё нет.
 
-## Добавление навыка
+## Добавление встроенного навыка
 
 1. Модуль в `src/skills/` с `definitions()` и обработчиком вызова.
-2. Подключение в `Skills::definitions`, `Skills::enabled` и
-   `Skills::dispatch` (`src/skills/mod.rs`).
-3. Имя в `SKILL_NAMES` (`src/config.rs`), если навык выключается через
-   `skills.disabled`; раздел конфига с умолчаниями и проверкой, если у
-   него есть интеграция.
-4. Запись в `ui/src/catalog.js`, сборка панели.
+2. Подключение в `Skills::new`, `Skills::definitions` и `Skills::dispatch`
+   (`src/skills/mod.rs`); проверка связи — в `Skills::probe`, если у
+   навыка новое подключение.
+3. Инструменты и навык в `BUILTIN`; новый тип подключения — вариант
+   `Connection` с проверкой в `validate_connection`.
+4. Если новое подключение настраивается — строки в
+   `ui/src/connections.jsx`, сборка панели.
 5. Документация: `docs/skills/<навык>.md`, `docs/tools.md`,
-   `docs/concepts.md`, при необходимости `docs/integrations.md`.
+   `docs/concepts.md`, при необходимости `docs/connections.md`.
 
 ## Стиль
 
