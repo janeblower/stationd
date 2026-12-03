@@ -642,10 +642,14 @@ fn as_offered(definition: &Value, name: &str, offer: &Offer) -> Value {
     let mut d = definition.clone();
     let f = &mut d["function"];
     f["name"] = json!(name);
-    if let Some(props) = f["parameters"]["properties"].as_object_mut() {
+    // IndexMut would insert null for absent keys, and providers reject a null schema field.
+    let Some(params) = f.get_mut("parameters") else {
+        return d;
+    };
+    if let Some(props) = params.get_mut("properties").and_then(Value::as_object_mut) {
         props.retain(|p, _| !offer.pinned.contains_key(p));
     }
-    if let Some(required) = f["parameters"]["required"].as_array_mut() {
+    if let Some(required) = params.get_mut("required").and_then(Value::as_array_mut) {
         required.retain(|p| p.as_str().is_none_or(|p| !offer.pinned.contains_key(p)));
     }
     d
@@ -703,6 +707,24 @@ mod tests {
             .iter()
             .map(|d| d["function"]["name"].clone())
             .collect()
+    }
+
+    #[test]
+    fn offering_adds_no_null_keys_to_the_schema() {
+        let bare = json!({"type": "function", "function": {"name": "get_weather",
+            "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}});
+        let offer = Offer {
+            tool: "get_weather".into(),
+            pinned: Map::new(),
+        };
+        let d = as_offered(&bare, "get_weather", &offer);
+        assert!(d["function"]["parameters"].get("required").is_none());
+        let none = json!({"type": "function", "function": {"name": "t"}});
+        assert!(
+            as_offered(&none, "t", &offer)["function"]
+                .get("parameters")
+                .is_none()
+        );
     }
 
     #[tokio::test]
