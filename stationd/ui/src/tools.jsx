@@ -157,7 +157,7 @@ function Tool(props) {
       <Show when={tool()?.builtin && tool().script && props.editor}>
         <details class="wide">
           <summary>Скрипт</summary>
-          <BuiltinScript tool={tool()} description={description()} parameters={props.parameters} guard={props.guard} />
+          <BuiltinScript tool={tool()} guard={props.guard} />
         </details>
       </Show>
       <Show when={tool()?.kind === "ha_script" && props.editor}>
@@ -205,12 +205,7 @@ function CopyDialog(props) {
   const nameError = () => idProblem(name(), all(cfg, "tools").map((t) => t.name));
   const apply = (c) => {
     choice.apply(c);
-    setPath(c, `plugins.${choice.id()}.tools.${name()}`, {
-      description: props.description || `Копия встроенного ${props.tool.name}.`,
-      parameters: structuredClone(props.parameters ?? { type: "object", properties: {} }),
-      uses: [...props.tool.uses],
-      implementation: { kind: "rhai", script: props.tool.script },
-    });
+    setPath(c, `plugins.${choice.id()}.tools.${name()}`, structuredClone(props.tool.manifest));
   };
   const add = (e) => {
     e.preventDefault();
@@ -226,7 +221,9 @@ function CopyDialog(props) {
   return (
     <Modal title={`Копия ${props.tool.name}`} onClose={props.onClose}>
       <form class="mform" ref={box} onSubmit={add}>
-        <p class="hint">Описание, параметры, подключения и скрипт копируются как есть.</p>
+        <p class="hint">
+          Инструмент копируется как есть: описание, параметры, подключения, скрипт с его definition() и таймаут.
+        </p>
         <div class="grid">
           <Text label="Имя для модели (латиница)" value={name()} error={tried() && nameError()} onValue={(v) => setName(v.trim())} />
           <PluginChoice choice={choice} showErrors={tried()} />

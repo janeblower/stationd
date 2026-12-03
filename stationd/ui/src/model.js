@@ -54,24 +54,38 @@ function mcpTools(p, plugin, cid) {
 
 export const isBuiltin = (id) => builtins().some((b) => b.id === id);
 
+/** A built-in package: its manifest, shaped like a user package's, with the switches `p` sets. */
 function builtinPlugin(b, p) {
-  const own = (s) => p.skills?.[s.id] ?? {};
-  const configured = b.connection.type === "device" || !!p.connections?.[b.connection.id];
+  const own = (id) => p.skills?.[id] ?? {};
+  const conn = b.builtin.connection;
+  const configured = conn.type === "device" || !!p.connections?.[conn.id];
   return {
     id: b.id,
     title: b.title,
     description: b.description,
     builtin: true,
-    connections: [{ ...b.connection, plugin: b.id, configured }],
-    tools: b.tools.map((t) => ({ ...t, plugin: b.id, builtin: true })),
-    skills: b.skills.map((s) => ({
-      ...s,
+    connections: [{ ...conn, plugin: b.id, configured }],
+    tools: Object.entries(b.tools ?? {}).map(([name, t]) => ({
+      name,
+      uses: t.uses ?? [],
+      description: t.description,
+      script: t.implementation?.script,
+      params: Object.keys(t.parameters?.properties ?? {}),
+      manifest: t,
       plugin: b.id,
       builtin: true,
-      enabled: own(s).enabled ?? !s.off_by_default,
-      ha_domains: own(s).ha_domains ?? s.ha_domains,
-      settings: own(s).settings ?? {},
-      builtin_settings: s.settings ?? [],
+    })),
+    skills: Object.entries(b.skills ?? {}).map(([sid, s]) => ({
+      ...s,
+      id: sid,
+      plugin: b.id,
+      builtin: true,
+      off_by_default: s.enabled === false,
+      enabled: own(sid).enabled ?? s.enabled ?? true,
+      examples: s.examples ?? [],
+      ha_domains: own(sid).ha_domains ?? s.ha_domains ?? [],
+      settings: own(sid).settings ?? {},
+      builtin_settings: b.builtin.settings?.[sid] ?? [],
     })),
   };
 }
