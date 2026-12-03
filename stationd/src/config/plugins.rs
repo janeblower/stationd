@@ -168,6 +168,9 @@ pub struct Skill {
     /// Works without the internet.
     #[serde(default, skip_serializing_if = "is_false")]
     pub offline: bool,
+    /// Tool arguments the skill fixes, by tool and parameter.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pinned: BTreeMap<String, Map<String, Value>>,
 }
 
 impl Skill {
@@ -181,6 +184,7 @@ impl Skill {
             ha_domains: None,
             prompt: None,
             offline: false,
+            pinned: BTreeMap::new(),
         }
     }
 }
@@ -572,11 +576,13 @@ impl Plan {
         domains.into_iter().cloned().collect()
     }
 
-    /// Prompt hints of the enabled skills that have a tool in `offered`.
+    /// Prompt hints of the enabled skills that have a tool in `offered` or
+    /// need none.
     pub fn prompts(&self, offered: &BTreeSet<String>) -> Vec<&str> {
         self.skills
             .iter()
-            .filter(|s| s.enabled && s.tools.iter().any(|t| offered.contains(t)))
+            .filter(|s| s.enabled)
+            .filter(|s| s.tools.is_empty() || s.tools.iter().any(|t| offered.contains(t)))
             .filter_map(|s| s.prompt.as_deref())
             .collect()
     }
@@ -673,8 +679,8 @@ fn validate_user<'a>(
         if s.title.as_deref().is_none_or(|t| t.trim().is_empty()) {
             return Err(format!("skill {sid}: title is required"));
         }
-        if s.tools.is_empty() {
-            return Err(format!("skill {sid}: lists no tools"));
+        if let Some(t) = s.pinned.keys().find(|t| !s.tools.contains(t)) {
+            return Err(format!("skill {sid}: pins tool {t} it does not list"));
         }
         if let Some(t) = s.tools.iter().find(|t| builtin_tool(t).is_none()) {
             return Err(format!("skill {sid}: unknown tool {t}"));
@@ -938,6 +944,11 @@ mod tests {
                 json!({"x": {"title": "x", "skills": {"s": {"tools": ["get_news"]}}}}),
                 "title is required",
             ),
+            (
+                json!({"x": {"title": "x", "skills": {"s": {"title": "t", "tools": ["get_news"],
+                    "pinned": {"get_weather": {"city": "Москва"}}}}}}),
+                "pins tool get_weather it does not list",
+            ),
         ];
         for (value, expected) in cases {
             let err = invalid(value.clone());
@@ -986,6 +997,24 @@ mod tests {
             matches!(&radio, Connection::Radio(r) if r.stations.values().all(|u| u.contains(".m3u8")))
         );
         assert!(serde_json::from_value::<Connection>(json!({"type": "rss", "x": 1})).is_err());
+    }
+
+    #[test]
+    fn instruction_only_skills_and_pins_are_kept() {
+        let p = plugins(json!({"x": {"title": "x", "skills": {
+            "polite": {"title": "Вежливость", "prompt": "Говори «пожалуйста»."},
+            "home": {"title": "Дом", "tools": ["get_weather"],
+                     "pinned": {"get_weather": {"city": "Москва"}}}}}}));
+        validate(&p).unwrap();
+        let back: BTreeMap<String, Plugin> =
+            serde_json::from_value(serde_json::to_value(&p).unwrap()).unwrap();
+        assert_eq!(back, p);
+        assert_eq!(
+            p["x"].skills["home"].pinned["get_weather"]["city"],
+            "Москва"
+        );
+        let plan = Plan::new(&p);
+        assert_eq!(plan.prompts(&BTreeSet::new()), ["Говори «пожалуйста»."]);
     }
 
     #[test]
