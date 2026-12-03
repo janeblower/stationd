@@ -9,7 +9,7 @@
 | [Свет](light.md) | Home Assistant | `ha_find`, `ha_state`, `ha_call` |
 | [Розетки и выключатели](switches.md) | Home Assistant | `ha_find`, `ha_state`, `ha_call` |
 | [Сцены и скрипты](scenes.md) | Home Assistant | `ha_find`, `ha_state`, `ha_call` |
-| Другие устройства (`cover`, `climate`, `media_player`, `fan`) | Home Assistant | `ha_find`, `ha_state`, `ha_call` |
+| [Другие устройства](devices.md) | Home Assistant | `ha_find`, `ha_state`, `ha_call` |
 | [Погода](weather.md) | Open-Meteo | `get_weather` |
 | [Списки](lists.md) | Home Assistant | `todo_list`, `todo_add`, `todo_remove` |
 | [Найди телефон](phone.md) | Home Assistant | `find_phone` |
@@ -23,7 +23,7 @@
 | [Громкость](volume.md) | Колонка | `set_volume`, `mute_sound`, `get_volume` |
 | [Звуки для сна](sounds.md) | Колонка | `play_sound`, `stop_sound`, `list_timers`, `cancel_timer` |
 | [Ночной режим](night.md) | Колонка | нет; выключен по умолчанию |
-| [Шёпот](../user-voice.md#шёпот) | Колонка | `whisper_mode` |
+| [Шёпот](whisper.md) | Колонка | `whisper_mode` |
 
 Фразы в описаниях — примеры. Их разбирает LLM, поэтому формулировка может
 быть любой.

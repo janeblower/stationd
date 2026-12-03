@@ -29,7 +29,7 @@
 
 - Список по умолчанию — `todo.shopping_list` (интеграция «Список покупок»
   HA). Другой задаётся в панели на карточке навыка или в конфиге:
-  `"plugins": {"home_assistant": {"skills": {"lists": {"settings": {"todo_entity": "todo.pokupki"}}}}}`.
+  `"plugins": {"home_assistant": {"skills": {"lists": {"settings": {"todo_entity": "todo.chores"}}}}}`.
 - Выключить: переключатель «Списки» или `"enabled": false`.
 
 ## Без сети
