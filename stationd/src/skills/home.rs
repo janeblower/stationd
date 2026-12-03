@@ -13,7 +13,7 @@ use tokio::sync::Mutex;
 use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::Message;
 
-use crate::config::{FORBIDDEN_HA_DOMAINS, HomeAssistantSkill};
+use crate::config::{FORBIDDEN_HA_DOMAINS, HomeAssistantConnection};
 use crate::journal::log;
 
 const MAX_FOUND: usize = 40;
@@ -58,7 +58,9 @@ struct Entity {
 
 pub struct Home {
     http: Client,
-    config: HomeAssistantSkill,
+    config: HomeAssistantConnection,
+    /// Domains whose services may be called by voice.
+    domains: Vec<String>,
     registry_url: String,
     cache: Mutex<Option<(Instant, Arc<Vec<Entity>>)>>,
     /// Kept apart from `cache`, which every call clears: categories do not
@@ -67,9 +69,10 @@ pub struct Home {
 }
 
 impl Home {
-    pub fn new(http: Client, config: HomeAssistantSkill) -> Self {
+    pub fn new(http: Client, config: HomeAssistantConnection, domains: Vec<String>) -> Self {
         Self {
             http,
+            domains,
             registry_url: registry_url(&config.base_url),
             config,
             cache: Mutex::new(None),
@@ -126,7 +129,7 @@ impl Home {
                      single call's entity_id list, e.g. all lights at once. Scenes and \
                      scripts are the user's presets: run them with scene turn_on or \
                      script turn_on. Allowed domains: {}.{catalog}",
-                    self.config.domains.join(", ")
+                    self.domains.join(", ")
                 ),
                 json!({"type": "object", "properties": {
                     "domain": {"type": "string"},
@@ -270,8 +273,8 @@ impl Home {
     }
 
     fn check_callable(&self, domain: &str) -> anyhow::Result<()> {
-        let allowed = self.config.domains.iter().any(|d| d == domain)
-            && !FORBIDDEN_HA_DOMAINS.contains(&domain);
+        let allowed =
+            self.domains.iter().any(|d| d == domain) && !FORBIDDEN_HA_DOMAINS.contains(&domain);
         if !allowed {
             bail!("domain {domain:?} may not be controlled by voice");
         }
@@ -411,6 +414,12 @@ impl Home {
         Ok(resp.json().await?)
     }
 
+    /// Whether Home Assistant answers its API root with this token.
+    pub async fn probe(&self) -> anyhow::Result<()> {
+        self.request::<Value>(self.http.get(self.url(""))).await?;
+        Ok(())
+    }
+
     fn url(&self, path: &str) -> String {
         format!("{}/api/{path}", self.config.base_url.trim_end_matches('/'))
     }
@@ -489,12 +498,12 @@ mod tests {
             registry_url: registry().await,
             ..Home::new(
                 Client::new(),
-                HomeAssistantSkill {
+                HomeAssistantConnection {
                     base_url: server.uri(),
                     token_file: token_file(token),
-                    domains: vec!["light".into(), "switch".into(), "script".into()],
                     cache_s: 30,
                 },
+                vec!["light".into(), "switch".into(), "script".into()],
             )
         }
     }

@@ -1,0 +1,1026 @@
+//! Plugins: bundles of connections, tools and skills.
+//!
+//! A skill lists tools and a tool lists the connections it reaches. A tool is
+//! offered to the model only while an enabled skill lists it and every one of
+//! its connections is up. Built-in plugins keep their tools and skills in
+//! code; the config holds only their connection settings and skill switches.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+use super::{FORBIDDEN_HA_DOMAINS, default_radio_stations, default_rss_feeds};
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Plugin {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub connections: BTreeMap<String, Connection>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tools: BTreeMap<String, Tool>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub skills: BTreeMap<String, Skill>,
+}
+
+/// Free-form settings of a kind that later stages will define.
+pub type Spec = Map<String, Value>;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Connection {
+    HomeAssistant(HomeAssistantConnection),
+    OpenMeteo(OpenMeteoConnection),
+    Rss(RssConnection),
+    Radio(RadioConnection),
+    Http(Spec),
+    Mcp(Spec),
+}
+
+impl Connection {
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::HomeAssistant(_) => "home_assistant",
+            Self::OpenMeteo(_) => "open_meteo",
+            Self::Rss(_) => "rss",
+            Self::Radio(_) => "radio",
+            Self::Http(_) => "http",
+            Self::Mcp(_) => "mcp",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HomeAssistantConnection {
+    pub base_url: String,
+    /// Holds a long-lived access token; read on every use, so the connection
+    /// comes up as soon as the file appears.
+    pub token_file: String,
+    /// How long the entity list is reused before it is fetched again.
+    #[serde(default = "default_ha_cache")]
+    pub cache_s: u64,
+}
+
+/// Open-Meteo forecasts; the home place answers questions that name no city.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenMeteoConnection {
+    pub name: String,
+    pub latitude: f64,
+    pub longitude: f64,
+}
+
+/// Headlines from RSS feeds, for retelling the news.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RssConnection {
+    #[serde(default = "default_rss_feeds")]
+    pub feeds: Vec<String>,
+}
+
+/// Internet radio on the speaker's player, by station name. The player has no
+/// ICY demuxer, so Icecast/Shoutcast streams fail; HLS playlists play.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RadioConnection {
+    #[serde(default = "default_radio_stations")]
+    pub stations: BTreeMap<String, String>,
+    /// Played when no station is named.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<String>,
+}
+
+impl RadioConnection {
+    /// `default`, else the first built-in station still listed, else the
+    /// first by name: `stations` is sorted, so its own order means nothing.
+    pub fn default_station(&self) -> Option<&str> {
+        let builtin = super::DEFAULT_RADIO.iter().map(|(name, _)| *name);
+        self.default
+            .as_deref()
+            .into_iter()
+            .chain(builtin)
+            .find(|name| self.stations.contains_key(*name))
+            .or_else(|| self.stations.keys().next().map(String::as_str))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Tool {
+    pub description: String,
+    /// JSON schema of the arguments.
+    #[serde(default = "empty_schema")]
+    pub parameters: Value,
+    pub implementation: Implementation,
+    /// The only connections the tool may reach.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub uses: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Implementation {
+    Builtin,
+    Http(Spec),
+    HaScript(Spec),
+    Mcp(Spec),
+    Rhai(Spec),
+}
+
+impl Implementation {
+    fn kind(&self) -> &'static str {
+        match self {
+            Self::Builtin => "builtin",
+            Self::Http(_) => "http",
+            Self::HaScript(_) => "ha_script",
+            Self::Mcp(_) => "mcp",
+            Self::Rhai(_) => "rhai",
+        }
+    }
+}
+
+/// A skill of a built-in plugin sets only `enabled` and, for Home Assistant
+/// skills, `ha_domains`; the rest comes from the code.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Skill {
+    #[serde(default = "enabled_by_default")]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub examples: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<String>,
+    /// Home Assistant domains `ha_call` may reach while the skill is on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ha_domains: Option<Vec<String>>,
+    /// Added to the system prompt while the skill is on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+    /// Works without the internet.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub offline: bool,
+}
+
+impl Skill {
+    pub fn switched(enabled: bool) -> Self {
+        Self {
+            enabled,
+            title: None,
+            description: None,
+            examples: Vec::new(),
+            tools: Vec::new(),
+            ha_domains: None,
+            prompt: None,
+            offline: false,
+        }
+    }
+}
+
+fn enabled_by_default() -> bool {
+    true
+}
+
+fn is_false(v: &bool) -> bool {
+    !v
+}
+
+fn empty_schema() -> Value {
+    serde_json::json!({"type": "object", "properties": {}})
+}
+
+fn default_ha_cache() -> u64 {
+    30
+}
+
+#[derive(Debug, Serialize)]
+pub struct BuiltinPlugin {
+    pub id: &'static str,
+    pub title: &'static str,
+    pub description: &'static str,
+    pub connection: BuiltinConnection,
+    pub tools: &'static [BuiltinTool],
+    pub skills: &'static [BuiltinSkill],
+}
+
+#[derive(Debug, Serialize)]
+pub struct BuiltinConnection {
+    pub id: &'static str,
+    #[serde(rename = "type")]
+    pub kind: &'static str,
+    pub title: &'static str,
+    pub description: &'static str,
+}
+
+#[derive(Debug, Serialize)]
+pub struct BuiltinTool {
+    pub name: &'static str,
+    pub uses: &'static [&'static str],
+}
+
+#[derive(Debug, Serialize)]
+pub struct BuiltinSkill {
+    pub id: &'static str,
+    pub title: &'static str,
+    pub description: &'static str,
+    pub examples: &'static [&'static str],
+    pub tools: &'static [&'static str],
+    pub ha_domains: &'static [&'static str],
+}
+
+/// The speaker itself: always there, never in the config.
+pub const DEVICE: &str = "device";
+const HA: &str = "home_assistant";
+const HA_TOOLS: &[&str] = &["ha_find", "ha_state", "ha_call"];
+
+pub const BUILTIN: [BuiltinPlugin; 5] = [
+    BuiltinPlugin {
+        id: "home_assistant",
+        title: "Home Assistant",
+        description: "Умный дом: свет, розетки, сцены и другие устройства из Home Assistant.",
+        connection: BuiltinConnection {
+            id: HA,
+            kind: "home_assistant",
+            title: "Home Assistant",
+            description: "Ваш Home Assistant: адрес и долгоживущий токен доступа.",
+        },
+        tools: &[
+            BuiltinTool {
+                name: "ha_find",
+                uses: &[HA],
+            },
+            BuiltinTool {
+                name: "ha_state",
+                uses: &[HA],
+            },
+            BuiltinTool {
+                name: "ha_call",
+                uses: &[HA],
+            },
+        ],
+        skills: &[
+            BuiltinSkill {
+                id: "light",
+                title: "Свет",
+                description: "Включает и выключает свет, меняет яркость и цвет.",
+                examples: &[
+                    "Включи свет в коридоре",
+                    "Поставь всем светильникам красный",
+                    "Сделай свет на кухне на 30 процентов",
+                ],
+                tools: HA_TOOLS,
+                ha_domains: &["light"],
+            },
+            BuiltinSkill {
+                id: "switch",
+                title: "Розетки и выключатели",
+                description: "Включает и выключает умные розетки и реле.",
+                examples: &["Включи чайник", "Выключи розетку в спальне"],
+                tools: HA_TOOLS,
+                ha_domains: &["switch"],
+            },
+            BuiltinSkill {
+                id: "scene",
+                title: "Сцены и скрипты",
+                description: "Запускает сцены и скрипты Home Assistant как готовые пресеты.",
+                examples: &["Включи сцену кино", "Запусти скрипт «ухожу»"],
+                tools: HA_TOOLS,
+                ha_domains: &["scene", "script"],
+            },
+            BuiltinSkill {
+                id: "devices",
+                title: "Другие устройства",
+                description: "Шторы, климат, медиаплееры и вентиляторы; список доменов настраивается.",
+                examples: &[
+                    "Закрой шторы в спальне",
+                    "Поставь кондиционер на 22 градуса",
+                ],
+                tools: HA_TOOLS,
+                ha_domains: &["cover", "climate", "media_player", "fan"],
+            },
+        ],
+    },
+    BuiltinPlugin {
+        id: "weather",
+        title: "Погода",
+        description: "Прогноз Open-Meteo без ключа.",
+        connection: BuiltinConnection {
+            id: "open_meteo",
+            kind: "open_meteo",
+            title: "Open-Meteo",
+            description: "Прогноз погоды без ключа. Здесь задаётся домашнее место.",
+        },
+        tools: &[BuiltinTool {
+            name: "get_weather",
+            uses: &["open_meteo"],
+        }],
+        skills: &[BuiltinSkill {
+            id: "weather",
+            title: "Погода",
+            description: "Текущая погода и прогноз до 7 дней, дома или в названном городе.",
+            examples: &["Какая погода?", "Погода в Москве на выходные"],
+            tools: &["get_weather"],
+            ha_domains: &[],
+        }],
+    },
+    BuiltinPlugin {
+        id: "news",
+        title: "Новости",
+        description: "Свежие заголовки из лент RSS.",
+        connection: BuiltinConnection {
+            id: "rss",
+            kind: "rss",
+            title: "RSS",
+            description: "Ленты новостей, из которых модель пересказывает заголовки.",
+        },
+        tools: &[BuiltinTool {
+            name: "get_news",
+            uses: &["rss"],
+        }],
+        skills: &[BuiltinSkill {
+            id: "news",
+            title: "Новости",
+            description: "Пересказывает свежие заголовки из лент RSS.",
+            examples: &["Что нового?", "Расскажи новости"],
+            tools: &["get_news"],
+            ha_domains: &[],
+        }],
+    },
+    BuiltinPlugin {
+        id: "radio",
+        title: "Радио",
+        description: "Интернет-радио на плеере колонки.",
+        connection: BuiltinConnection {
+            id: "radio",
+            kind: "radio",
+            title: "Радиостанции",
+            description: "Список интернет-радиостанций для плеера колонки.",
+        },
+        tools: &[
+            BuiltinTool {
+                name: "play_radio",
+                uses: &["radio", DEVICE],
+            },
+            BuiltinTool {
+                name: "stop_radio",
+                uses: &["radio", DEVICE],
+            },
+        ],
+        skills: &[BuiltinSkill {
+            id: "radio",
+            title: "Радио",
+            description: "Включает интернет-радио на плеере колонки по названию станции.",
+            examples: &["Включи радио Максимум", "Включи радио", "Выключи радио"],
+            tools: &["play_radio", "stop_radio"],
+            ha_domains: &[],
+        }],
+    },
+    BuiltinPlugin {
+        id: "device",
+        title: "Колонка",
+        description: "Таймеры, напоминания и громкость самой колонки.",
+        connection: BuiltinConnection {
+            id: DEVICE,
+            kind: "device",
+            title: "Колонка",
+            description: "Сама колонка: stationd отправляет директивы в aliced — ставит таймеры, \
+                          меняет громкость, включает плеер.",
+        },
+        tools: &[
+            BuiltinTool {
+                name: "set_timer",
+                uses: &[DEVICE],
+            },
+            BuiltinTool {
+                name: "set_reminder",
+                uses: &[DEVICE],
+            },
+            BuiltinTool {
+                name: "list_timers",
+                uses: &[DEVICE],
+            },
+            BuiltinTool {
+                name: "cancel_timer",
+                uses: &[DEVICE],
+            },
+            BuiltinTool {
+                name: "set_volume",
+                uses: &[DEVICE],
+            },
+            BuiltinTool {
+                name: "mute_sound",
+                uses: &[DEVICE],
+            },
+            BuiltinTool {
+                name: "get_volume",
+                uses: &[DEVICE],
+            },
+        ],
+        skills: &[
+            BuiltinSkill {
+                id: "timers",
+                title: "Таймеры",
+                description: "Ставит штатный таймер колонки до 24 часов; звенит сам, даже после \
+                              перезапуска stationd.",
+                examples: &[
+                    "Поставь таймер на 5 минут",
+                    "Какие у меня таймеры?",
+                    "Отмени таймер",
+                ],
+                tools: &["set_timer", "list_timers", "cancel_timer"],
+                ha_domains: &[],
+            },
+            BuiltinSkill {
+                id: "reminders",
+                title: "Напоминания",
+                description: "В назначенное время колонка говорит «Напоминаю: …».",
+                examples: &[
+                    "Напомни через 2 минуты проверить чайник",
+                    "Напомни завтра в 9 позвонить маме",
+                ],
+                tools: &["set_reminder", "list_timers", "cancel_timer"],
+                ha_domains: &[],
+            },
+            BuiltinSkill {
+                id: "volume",
+                title: "Громкость",
+                description: "Ставит уровень громкости, выключает и включает звук, называет \
+                              текущую громкость.",
+                examples: &["Громкость 5", "Выключи звук", "Какая громкость?"],
+                tools: &["set_volume", "mute_sound", "get_volume"],
+                ha_domains: &[],
+            },
+        ],
+    },
+];
+
+fn builtin(id: &str) -> Option<&'static BuiltinPlugin> {
+    BUILTIN.iter().find(|p| p.id == id)
+}
+
+fn builtin_tool(name: &str) -> Option<&'static BuiltinTool> {
+    BUILTIN
+        .iter()
+        .flat_map(|p| p.tools)
+        .find(|t| t.name == name)
+}
+
+/// What the runtime needs from the plugins: every skill with its effective
+/// settings, every tool with its connections, and the configured connections.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Plan {
+    pub skills: Vec<PlannedSkill>,
+    /// Tool name to the connections it uses.
+    pub tools: BTreeMap<String, Vec<String>>,
+    /// Configured connections; the device is always among them.
+    pub connections: BTreeSet<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlannedSkill {
+    pub id: String,
+    pub enabled: bool,
+    pub tools: Vec<String>,
+    pub ha_domains: Vec<String>,
+    pub prompt: Option<String>,
+}
+
+impl Plan {
+    pub fn new(plugins: &BTreeMap<String, Plugin>) -> Self {
+        let none = Plugin::default();
+        let mut plan = Plan {
+            skills: Vec::new(),
+            tools: BTreeMap::new(),
+            connections: [DEVICE.to_owned()].into(),
+        };
+        for b in &BUILTIN {
+            let config = plugins.get(b.id).unwrap_or(&none);
+            plan.connections.extend(config.connections.keys().cloned());
+            for t in b.tools {
+                let uses = t.uses.iter().map(|c| (*c).to_owned()).collect();
+                plan.tools.insert(t.name.to_owned(), uses);
+            }
+            for s in b.skills {
+                let own = config.skills.get(s.id);
+                let domains = own.and_then(|o| o.ha_domains.clone());
+                plan.skills.push(PlannedSkill {
+                    id: s.id.to_owned(),
+                    enabled: own.is_none_or(|o| o.enabled),
+                    tools: s.tools.iter().map(|t| (*t).to_owned()).collect(),
+                    ha_domains: domains
+                        .unwrap_or_else(|| s.ha_domains.iter().map(|d| (*d).to_owned()).collect()),
+                    prompt: None,
+                });
+            }
+        }
+        for p in plugins
+            .iter()
+            .filter(|(id, _)| builtin(id).is_none())
+            .map(|(_, p)| p)
+        {
+            plan.connections.extend(p.connections.keys().cloned());
+            for (name, t) in &p.tools {
+                plan.tools.insert(name.clone(), t.uses.clone());
+            }
+            for (id, s) in &p.skills {
+                plan.skills.push(PlannedSkill {
+                    id: id.clone(),
+                    enabled: s.enabled,
+                    tools: s.tools.clone(),
+                    ha_domains: s.ha_domains.clone().unwrap_or_default(),
+                    prompt: s.prompt.clone(),
+                });
+            }
+        }
+        plan
+    }
+
+    /// Tools to offer: listed by an enabled skill, with every connection
+    /// configured and `up`.
+    pub fn offered(&self, up: impl Fn(&str) -> bool) -> BTreeSet<String> {
+        let usable = |tool: &str| {
+            self.tools.get(tool).is_some_and(|uses| {
+                uses.iter()
+                    .all(|c| self.connections.contains(c) && up(c.as_str()))
+            })
+        };
+        self.skills
+            .iter()
+            .filter(|s| s.enabled)
+            .flat_map(|s| &s.tools)
+            .filter(|t| usable(t))
+            .cloned()
+            .collect()
+    }
+
+    /// Domains `ha_call` may reach: those of the enabled skills that list it.
+    pub fn ha_domains(&self) -> Vec<String> {
+        let domains: BTreeSet<&String> = self
+            .skills
+            .iter()
+            .filter(|s| s.enabled && s.tools.iter().any(|t| t == "ha_call"))
+            .flat_map(|s| &s.ha_domains)
+            .collect();
+        domains.into_iter().cloned().collect()
+    }
+
+    /// Prompt hints of the enabled skills that have a tool in `offered`.
+    pub fn prompts(&self, offered: &BTreeSet<String>) -> Vec<&str> {
+        self.skills
+            .iter()
+            .filter(|s| s.enabled && s.tools.iter().any(|t| offered.contains(t)))
+            .filter_map(|s| s.prompt.as_deref())
+            .collect()
+    }
+}
+
+pub(super) fn validate(plugins: &BTreeMap<String, Plugin>) -> Result<(), String> {
+    let mut skills: BTreeSet<&str> = BUILTIN
+        .iter()
+        .flat_map(|b| b.skills)
+        .map(|s| s.id)
+        .collect();
+    for (id, p) in plugins {
+        match builtin(id) {
+            Some(b) => validate_builtin(b, p),
+            None => validate_user(id, p, &mut skills),
+        }
+        .map_err(|e| format!("plugins.{id}: {e}"))?;
+    }
+    Ok(())
+}
+
+fn validate_builtin(b: &BuiltinPlugin, p: &Plugin) -> Result<(), String> {
+    if p.title.is_some() || p.description.is_some() || !p.tools.is_empty() {
+        return Err("a built-in plugin sets only connections and skills".into());
+    }
+    for (id, c) in &p.connections {
+        if *id != b.connection.id || c.kind() != b.connection.kind {
+            return Err(format!(
+                "connection {id} ({}) does not belong here",
+                c.kind()
+            ));
+        }
+        validate_connection(c).map_err(|e| format!("connection {id}: {e}"))?;
+    }
+    for (id, s) in &p.skills {
+        let Some(known) = b.skills.iter().find(|k| k.id == id) else {
+            return Err(format!("unknown skill {id}"));
+        };
+        let own = Skill {
+            enabled: s.enabled,
+            ha_domains: s.ha_domains.clone(),
+            ..Skill::switched(true)
+        };
+        if *s != own {
+            return Err(format!("skill {id}: a built-in skill sets only enabled"));
+        }
+        if s.ha_domains.is_some() && known.ha_domains.is_empty() {
+            return Err(format!("skill {id}: takes no ha_domains"));
+        }
+        check_ha_domains(s).map_err(|e| format!("skill {id}: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Until later stages implement them, user connections and tools are refused,
+/// so a user plugin can only group the existing tools into skills.
+fn validate_user<'a>(
+    id: &str,
+    p: &'a Plugin,
+    skills: &mut BTreeSet<&'a str>,
+) -> Result<(), String> {
+    if !is_id(id) {
+        return Err("id must be lowercase latin letters, digits and _".into());
+    }
+    if p.title.as_deref().is_none_or(|t| t.trim().is_empty()) {
+        return Err("title is required".into());
+    }
+    if let Some((cid, c)) = p.connections.iter().next() {
+        return Err(match c {
+            Connection::Http(_) | Connection::Mcp(_) => {
+                format!("connection {cid}: type {} is not supported yet", c.kind())
+            }
+            _ => format!(
+                "connection {cid}: type {} belongs to a built-in plugin",
+                c.kind()
+            ),
+        });
+    }
+    if let Some((name, t)) = p.tools.iter().next() {
+        return Err(match &t.implementation {
+            _ if builtin_tool(name).is_some() => {
+                format!("tool {name} would shadow a built-in tool")
+            }
+            Implementation::Builtin => {
+                format!("tool {name}: builtin implementations belong to built-in plugins")
+            }
+            other => format!("tool {name}: kind {} is not supported yet", other.kind()),
+        });
+    }
+    for (sid, s) in &p.skills {
+        if !is_id(sid) || !skills.insert(sid) {
+            return Err(format!("skill id {sid} is taken or malformed"));
+        }
+        if s.title.as_deref().is_none_or(|t| t.trim().is_empty()) {
+            return Err(format!("skill {sid}: title is required"));
+        }
+        if s.tools.is_empty() {
+            return Err(format!("skill {sid}: lists no tools"));
+        }
+        if let Some(t) = s.tools.iter().find(|t| builtin_tool(t).is_none()) {
+            return Err(format!("skill {sid}: unknown tool {t}"));
+        }
+        if s.tools.iter().any(|t| t == "ha_call") && s.ha_domains.as_ref().is_none_or(Vec::is_empty)
+        {
+            return Err(format!("skill {sid}: ha_call needs ha_domains"));
+        }
+        check_ha_domains(s).map_err(|e| format!("skill {sid}: {e}"))?;
+    }
+    Ok(())
+}
+
+fn check_ha_domains(s: &Skill) -> Result<(), String> {
+    match s
+        .ha_domains
+        .iter()
+        .flatten()
+        .find(|d| FORBIDDEN_HA_DOMAINS.contains(&d.as_str()))
+    {
+        Some(d) => Err(format!("domain {d} must not be callable")),
+        None => Ok(()),
+    }
+}
+
+fn validate_connection(c: &Connection) -> Result<(), String> {
+    let web = |u: &str| u.starts_with("https://") || u.starts_with("http://");
+    match c {
+        Connection::HomeAssistant(ha) if !web(&ha.base_url) => {
+            Err("base_url must be http(s)".into())
+        }
+        Connection::OpenMeteo(w)
+            if !((-90.0..=90.0).contains(&w.latitude)
+                && (-180.0..=180.0).contains(&w.longitude)) =>
+        {
+            Err(format!("bad coordinates for {}", w.name))
+        }
+        Connection::Rss(rss) => match rss.feeds.iter().find(|f| !web(f)) {
+            _ if rss.feeds.is_empty() => Err("at least one feed is required".into()),
+            Some(f) => Err(format!("feed {f} must be http(s)")),
+            None => Ok(()),
+        },
+        Connection::Radio(radio) => {
+            if radio.stations.is_empty() {
+                return Err("at least one station is required".into());
+            }
+            if let Some((name, _)) = radio.stations.iter().find(|(_, u)| !web(u)) {
+                return Err(format!("station {name} must be http(s)"));
+            }
+            match &radio.default {
+                Some(d) if !radio.stations.contains_key(d) => {
+                    Err(format!("default {d} is not a station"))
+                }
+                _ => Ok(()),
+            }
+        }
+        _ => Ok(()),
+    }
+}
+
+fn is_id(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+}
+
+/// A plugin manifest as exported: the plugin's fields plus its `id`.
+pub fn parse_manifest(mut manifest: Value) -> Result<(String, Plugin), String> {
+    let id = match manifest.as_object_mut().and_then(|m| m.remove("id")) {
+        Some(Value::String(id)) => id,
+        _ => return Err("manifest: id is required".into()),
+    };
+    if builtin(&id).is_some() {
+        return Err(format!("manifest: {id} is a built-in plugin"));
+    }
+    let plugin = serde_json::from_value(manifest).map_err(|e| format!("manifest: {e}"))?;
+    Ok((id, plugin))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn plugins(value: Value) -> BTreeMap<String, Plugin> {
+        serde_json::from_value(value).unwrap()
+    }
+
+    fn ha() -> Value {
+        json!({"type": "home_assistant", "base_url": "http://ha", "token_file": "t"})
+    }
+
+    fn names(set: &BTreeSet<String>) -> Vec<&str> {
+        set.iter().map(String::as_str).collect()
+    }
+
+    #[test]
+    fn without_plugins_only_device_tools_are_offered() {
+        let plan = Plan::new(&BTreeMap::new());
+        assert_eq!(
+            names(&plan.offered(|_| true)),
+            [
+                "cancel_timer",
+                "get_volume",
+                "list_timers",
+                "mute_sound",
+                "set_reminder",
+                "set_timer",
+                "set_volume"
+            ]
+        );
+        assert!(plan.offered(|c| c != DEVICE).is_empty());
+    }
+
+    #[test]
+    fn offered_tools_follow_skills_and_connection_health() {
+        let p = plugins(json!({
+            "home_assistant": {"connections": {"home_assistant": ha()},
+                               "skills": {"scene": {"enabled": false}}},
+            "weather": {"connections": {"open_meteo":
+                {"type": "open_meteo", "name": "x", "latitude": 1.0, "longitude": 2.0}}},
+            "device": {"skills": {"timers": {"enabled": false}, "volume": {"enabled": false}}}
+        }));
+        validate(&p).unwrap();
+        let plan = Plan::new(&p);
+        let all = plan.offered(|_| true);
+        assert_eq!(
+            names(&all),
+            [
+                "cancel_timer",
+                "get_weather",
+                "ha_call",
+                "ha_find",
+                "ha_state",
+                "list_timers",
+                "set_reminder"
+            ]
+        );
+        let ha_down = plan.offered(|c| c != "home_assistant");
+        assert!(!ha_down.contains("ha_call") && ha_down.contains("get_weather"));
+        assert_eq!(
+            plan.ha_domains(),
+            ["climate", "cover", "fan", "light", "media_player", "switch"]
+        );
+    }
+
+    #[test]
+    fn a_tool_shared_by_skills_stays_while_one_is_on() {
+        let p = plugins(json!({"device": {"skills": {"timers": {"enabled": false}}}}));
+        let offered = Plan::new(&p).offered(|_| true);
+        assert!(offered.contains("list_timers") && !offered.contains("set_timer"));
+    }
+
+    #[test]
+    fn unconfigured_connections_offer_nothing() {
+        let p = plugins(json!({"home_assistant": {"skills": {"light": {"enabled": true}}}}));
+        validate(&p).unwrap();
+        assert!(!Plan::new(&p).offered(|_| true).contains("ha_call"));
+    }
+
+    #[test]
+    fn user_skills_group_existing_tools() {
+        let p = plugins(json!({
+            "home_assistant": {"connections": {"home_assistant": ha()},
+                "skills": {"light": {"enabled": false}, "switch": {"enabled": false},
+                           "scene": {"enabled": false}, "devices": {"enabled": false}}},
+            "climate": {"title": "Климат", "skills": {"climate": {
+                "title": "Климат", "tools": ["ha_find", "ha_call"],
+                "ha_domains": ["climate"], "prompt": "Комфорт — 22 градуса."}}}
+        }));
+        validate(&p).unwrap();
+        let plan = Plan::new(&p);
+        let offered = plan.offered(|_| true);
+        assert!(offered.contains("ha_call") && !offered.contains("ha_state"));
+        assert_eq!(plan.ha_domains(), ["climate"]);
+        assert_eq!(plan.prompts(&offered), ["Комфорт — 22 градуса."]);
+    }
+
+    fn invalid(value: Value) -> String {
+        match serde_json::from_value::<BTreeMap<String, Plugin>>(value) {
+            Ok(p) => validate(&p).unwrap_err(),
+            Err(e) => e.to_string(),
+        }
+    }
+
+    #[test]
+    fn rejects_bad_plugins_with_clear_errors() {
+        let cases = [
+            (
+                json!({"weather": {"title": "x"}}),
+                "built-in plugin sets only",
+            ),
+            (
+                json!({"weather": {"connections": {"open_meteo": ha()}}}),
+                "does not belong",
+            ),
+            (
+                json!({"home_assistant": {"skills": {"lamp": {}}}}),
+                "unknown skill lamp",
+            ),
+            (
+                json!({"home_assistant": {"skills": {"light": {"title": "Лампы"}}}}),
+                "sets only enabled",
+            ),
+            (
+                json!({"weather": {"skills": {"weather": {"ha_domains": ["light"]}}}}),
+                "takes no ha_domains",
+            ),
+            (
+                json!({"home_assistant": {"skills": {"devices": {"ha_domains": ["hassio"]}}}}),
+                "hassio",
+            ),
+            (json!({"x": {"skills": {}}}), "title is required"),
+            (json!({"Bad Id": {"title": "x"}}), "lowercase"),
+            (
+                json!({"x": {"title": "x", "connections": {"api": {"type": "http", "url": "u"}}}}),
+                "type http is not supported yet",
+            ),
+            (
+                json!({"x": {"title": "x", "connections": {"ha2": ha()}}}),
+                "belongs to a built-in plugin",
+            ),
+            (
+                json!({"x": {"title": "x", "connections": {"api": {"type": "ftp"}}}}),
+                "unknown variant `ftp`",
+            ),
+            (
+                json!({"x": {"title": "x", "tools": {"get_news": {"description": "d",
+                    "implementation": {"kind": "http"}}}}}),
+                "shadow a built-in tool",
+            ),
+            (
+                json!({"x": {"title": "x", "tools": {"fetch": {"description": "d",
+                    "implementation": {"kind": "rhai", "script": "1"}}}}}),
+                "kind rhai is not supported yet",
+            ),
+            (
+                json!({"x": {"title": "x", "tools": {"fetch": {"description": "d",
+                    "implementation": {"kind": "builtin"}}}}}),
+                "belong to built-in plugins",
+            ),
+            (
+                json!({"x": {"title": "x", "tools": {"fetch": {"description": "d",
+                    "implementation": {"kind": "shell"}}}}}),
+                "unknown variant `shell`",
+            ),
+            (
+                json!({"x": {"title": "x", "skills": {"light": {"title": "t", "tools": ["get_news"]}}}}),
+                "skill id light is taken",
+            ),
+            (
+                json!({"x": {"title": "x", "skills": {"s": {"title": "t", "tools": ["nope"]}}}}),
+                "unknown tool nope",
+            ),
+            (
+                json!({"x": {"title": "x", "skills": {"s": {"title": "t", "tools": ["ha_call"]}}}}),
+                "ha_call needs ha_domains",
+            ),
+            (
+                json!({"x": {"title": "x", "skills": {"s": {"tools": ["get_news"]}}}}),
+                "title is required",
+            ),
+        ];
+        for (value, expected) in cases {
+            let err = invalid(value.clone());
+            assert!(err.contains(expected), "{value}: {err}");
+        }
+    }
+
+    #[test]
+    fn connections_are_checked() {
+        let cases = [
+            (
+                json!({"type": "home_assistant", "base_url": "ftp://x", "token_file": "t"}),
+                "http(s)",
+            ),
+            (
+                json!({"type": "open_meteo", "name": "x", "latitude": 91.0, "longitude": 0.0}),
+                "coordinates",
+            ),
+            (json!({"type": "rss", "feeds": []}), "at least one feed"),
+            (
+                json!({"type": "rss", "feeds": ["file:///etc/passwd"]}),
+                "must be http(s)",
+            ),
+            (
+                json!({"type": "radio", "stations": {}}),
+                "at least one station",
+            ),
+            (
+                json!({"type": "radio", "stations": {"a": "rtsp://cam"}}),
+                "must be http(s)",
+            ),
+            (
+                json!({"type": "radio", "default": "Европа Плюс"}),
+                "not a station",
+            ),
+        ];
+        for (value, expected) in cases {
+            let c: Connection = serde_json::from_value(value.clone()).unwrap();
+            let err = validate_connection(&c).unwrap_err();
+            assert!(err.contains(expected), "{value}: {err}");
+        }
+        let rss: Connection = serde_json::from_value(json!({"type": "rss"})).unwrap();
+        assert!(matches!(&rss, Connection::Rss(r) if r.feeds.len() >= 2));
+        let radio: Connection = serde_json::from_value(json!({"type": "radio"})).unwrap();
+        assert!(
+            matches!(&radio, Connection::Radio(r) if r.stations.values().all(|u| u.contains(".m3u8")))
+        );
+        assert!(serde_json::from_value::<Connection>(json!({"type": "rss", "x": 1})).is_err());
+    }
+
+    #[test]
+    fn manifests_need_an_id_that_is_not_built_in() {
+        let (id, plugin) = parse_manifest(json!({"id": "climate", "title": "Климат"})).unwrap();
+        assert_eq!(
+            (id.as_str(), plugin.title.as_deref()),
+            ("climate", Some("Климат"))
+        );
+        assert!(
+            parse_manifest(json!({"title": "x"}))
+                .unwrap_err()
+                .contains("id is required")
+        );
+        assert!(
+            parse_manifest(json!({"id": "weather"}))
+                .unwrap_err()
+                .contains("built-in")
+        );
+        assert!(
+            parse_manifest(json!({"id": "x", "bogus": 1}))
+                .unwrap_err()
+                .contains("bogus")
+        );
+    }
+
+    #[test]
+    fn tool_implementations_roundtrip() {
+        let tool: Tool = serde_json::from_value(json!({"description": "d",
+            "implementation": {"kind": "http", "url": "https://x/{q}"}, "uses": ["api"]}))
+        .unwrap();
+        assert!(
+            matches!(&tool.implementation, Implementation::Http(s) if s["url"] == "https://x/{q}")
+        );
+        let back: Tool = serde_json::from_value(serde_json::to_value(&tool).unwrap()).unwrap();
+        assert_eq!(back, tool);
+    }
+}

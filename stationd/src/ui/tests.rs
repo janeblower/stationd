@@ -124,6 +124,9 @@ async fn api_requires_a_session() {
         request("GET", "/api/status", Some("stationd_session=1.abc")),
         request("GET", "/api/log", None),
         request("GET", "/api/tools", None),
+        request("GET", "/api/catalog", None),
+        request("GET", "/api/connections", None),
+        post("/api/plugins/check", json!({}), None),
         post("/api/config", json!({}), None),
         post("/api/preview", json!({}), None),
     ] {
@@ -257,38 +260,116 @@ async fn save_keeps_the_previous_config_as_bak() {
 }
 
 #[tokio::test]
-async fn skills_without_weather_or_home_assistant_are_kept() {
+async fn old_skills_section_is_served_and_saved_as_plugins() {
     let f = Fixture::new();
-    let mut config = current_config(&f);
-    config["skills"] = json!({
+    let mut old = current_config(&f);
+    old["skills"] = json!({
+        "disabled": ["volume"],
         "news": {"feeds": ["https://example.org/news.rss"]},
-        "radio": {"stations": {"Тест": "https://example.org/live.m3u8"}}
+        "home_assistant": {"base_url": "https://ha", "token_file": "t", "domains": ["light"]}
     });
-    assert_eq!(f.saved(json!({ "config": config })).await.status, 200);
-    let skills = Config::load(&f.dir.join("config.json"))
-        .unwrap()
-        .skills
-        .unwrap();
-    assert_eq!(skills.news.unwrap().feeds, ["https://example.org/news.rss"]);
+    let old_text = old.to_string();
+    std::fs::write(f.dir.join("config.json"), &old_text).unwrap();
+    let cookie = f.session().await;
+    let resp = f
+        .server
+        .handle(&request("GET", "/api/config", Some(&cookie)))
+        .await;
+    let config = body_json(&resp)["config"].clone();
+    assert!(config.get("skills").is_none());
+    let plugins = &config["plugins"];
+    assert_eq!(plugins["device"]["skills"]["volume"]["enabled"], false);
     assert_eq!(
-        skills.radio.unwrap().stations["Тест"],
-        "https://example.org/live.m3u8"
+        plugins["home_assistant"]["skills"]["switch"]["enabled"],
+        false
     );
-    assert!(skills.weather.is_none() && skills.home_assistant.is_none());
+    assert_eq!(
+        plugins["news"]["connections"]["rss"]["feeds"][0],
+        "https://example.org/news.rss"
+    );
+    assert_eq!(f.saved(json!({ "config": config })).await.status, 200);
+    assert!(!f.config_text().contains(
+        "\"skills\": {
+    \"disabled"
+    ));
+    assert_eq!(current_config(&f)["plugins"], *plugins);
+    let bak = std::fs::read_to_string(f.dir.join("config.json.bak")).unwrap();
+    assert_eq!(bak, old_text);
 }
 
 #[tokio::test]
-async fn empty_skills_block_is_accepted() {
+async fn catalog_lists_built_in_plugins() {
     let f = Fixture::new();
-    let mut config = current_config(&f);
-    config["skills"] = json!({});
-    assert_eq!(f.saved(json!({ "config": config })).await.status, 200);
-    assert!(
-        Config::load(&f.dir.join("config.json"))
-            .unwrap()
-            .skills
-            .is_some()
+    let cookie = f.session().await;
+    let resp = f
+        .server
+        .handle(&request("GET", "/api/catalog", Some(&cookie)))
+        .await;
+    let body = body_json(&resp);
+    let ids: Vec<&str> = body["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|p| p["id"].as_str())
+        .collect();
+    assert_eq!(
+        ids,
+        ["home_assistant", "weather", "news", "radio", "device"]
     );
+    assert_eq!(body["plugins"][0]["skills"][0]["ha_domains"][0], "light");
+    assert_eq!(
+        body["plugins"][3]["tools"][0]["uses"],
+        json!(["radio", "device"])
+    );
+}
+
+#[tokio::test]
+async fn connections_report_their_health() {
+    let f = Fixture::new();
+    let cookie = f.session().await;
+    let resp = f
+        .server
+        .handle(&request("GET", "/api/connections", Some(&cookie)))
+        .await;
+    assert_eq!(
+        body_json(&resp)["connections"],
+        json!({"device": {"state": "up"}})
+    );
+}
+
+#[tokio::test]
+async fn imported_plugins_are_checked_without_saving() {
+    let f = Fixture::new();
+    let cookie = f.session().await;
+    let before = f.config_text();
+    let check = |plugin: serde_json::Value| {
+        post(
+            "/api/plugins/check",
+            json!({ "config": current_config(&f), "plugin": plugin }),
+            Some(&cookie),
+        )
+    };
+    let good = json!({"id": "music", "title": "Музыка", "skills": {"music": {
+        "title": "Музыка", "tools": ["play_radio"], "examples": ["Включи музыку"]}}});
+    let resp = f.server.handle(&check(good)).await;
+    assert_eq!(resp.status, 200);
+    let body = body_json(&resp);
+    assert_eq!(
+        (body["id"].as_str(), body["replaces"].as_bool()),
+        (Some("music"), Some(false))
+    );
+    assert_eq!(body["plugin"]["skills"]["music"]["enabled"], true);
+    let bad = json!({"id": "x", "title": "x", "tools": {"t": {"description": "d",
+        "implementation": {"kind": "mcp"}}}});
+    let resp = f.server.handle(&check(bad)).await;
+    assert_eq!(resp.status, 400);
+    assert!(
+        body_json(&resp)["error"]
+            .as_str()
+            .unwrap()
+            .contains("not supported yet")
+    );
+    assert_eq!(f.config_text(), before);
 }
 
 #[tokio::test]

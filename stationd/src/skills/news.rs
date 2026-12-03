@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use tokio::sync::Mutex;
 use tokio::time::Instant;
 
-use crate::config::NewsSkill;
+use crate::config::RssConnection;
 
 /// Headlines change every few minutes, but a follow-up question should not
 /// cost another round of downloads.
@@ -19,7 +19,7 @@ const MAX_DESCRIPTION_CHARS: usize = 200;
 
 pub struct News {
     http: Client,
-    config: NewsSkill,
+    config: RssConnection,
     feed_timeout: Duration,
     cache: Mutex<Option<(Instant, Value)>>,
 }
@@ -27,7 +27,7 @@ pub struct News {
 impl News {
     /// `timeout` bounds the whole tool call; each feed gets less, so the
     /// feeds that did answer still make it into the result.
-    pub fn new(http: Client, config: NewsSkill, timeout: Duration) -> Self {
+    pub fn new(http: Client, config: RssConnection, timeout: Duration) -> Self {
         Self {
             http,
             config,
@@ -46,6 +46,18 @@ impl News {
                 "parameters": {"type": "object", "properties": {}}
             }
         })
+    }
+
+    /// Whether any feed answers; only the status line is read.
+    pub async fn probe(&self) -> anyhow::Result<()> {
+        let mut failures = Vec::new();
+        for url in &self.config.feeds {
+            match super::reachable(&self.http, url).await {
+                Ok(()) => return Ok(()),
+                Err(err) => failures.push(format!("{err:#}")),
+            }
+        }
+        bail!("no feed answered: {}", failures.join("; "))
     }
 
     pub async fn get(&self) -> anyhow::Result<Value> {
@@ -224,7 +236,7 @@ mod tests {
             .collect();
         News::new(
             Client::new(),
-            NewsSkill { feeds },
+            RssConnection { feeds },
             Duration::from_millis(600),
         )
     }

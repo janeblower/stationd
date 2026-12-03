@@ -4,11 +4,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
-use crate::config::RadioSkill;
+use crate::config::RadioConnection;
 use crate::device::{audio_play_directive, audio_stop_directive};
 use crate::schedule::Schedule;
 
-pub fn definitions(radio: &RadioSkill) -> Vec<Value> {
+pub fn definitions(radio: &RadioConnection) -> Vec<Value> {
     let names: Vec<&String> = radio.stations.keys().collect();
     let description = format!(
         "Play an internet radio station on the speaker. Without a station, plays {}.",
@@ -44,7 +44,7 @@ pub fn is_tool(name: &str) -> bool {
 
 pub fn call(
     schedule: &Schedule,
-    radio: &RadioSkill,
+    radio: &RadioConnection,
     name: &str,
     args: &Value,
 ) -> anyhow::Result<Value> {
@@ -70,7 +70,7 @@ pub fn call(
 }
 
 /// The station named `asked`, exactly or in part; the default if unnamed.
-fn find<'a>(radio: &'a RadioSkill, asked: &str) -> Option<(&'a str, &'a str)> {
+fn find<'a>(radio: &'a RadioConnection, asked: &str) -> Option<(&'a str, &'a str)> {
     let stations = &radio.stations;
     let norm = |s: &str| s.trim().to_lowercase().replace('ё', "е");
     let asked = norm(asked);
@@ -95,8 +95,8 @@ fn find<'a>(radio: &'a RadioSkill, asked: &str) -> Option<(&'a str, &'a str)> {
 mod tests {
     use super::*;
 
-    fn stations() -> RadioSkill {
-        RadioSkill {
+    fn stations() -> RadioConnection {
+        RadioConnection {
             stations: [
                 ("DFM", "d"),
                 ("Радио Рекорд", "r"),
@@ -124,7 +124,7 @@ mod tests {
         assert_eq!(find(&s, ""), Some(("Радио Рекорд", "r")));
         s.default = Some("Шансон".into());
         assert_eq!(find(&s, " "), Some(("Шансон", "s")));
-        let custom = RadioSkill {
+        let custom = RadioConnection {
             stations: [("Б", "b"), ("А", "a")]
                 .map(|(n, u)| (n.to_owned(), u.to_owned()))
                 .into(),

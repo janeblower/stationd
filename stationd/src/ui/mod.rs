@@ -19,7 +19,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
 
 use crate::brain::Brain;
-use crate::config::{Config, TtsRoute};
+use crate::config::{BUILTIN, Config, TtsRoute};
 use crate::journal::{self, log};
 use auth::{Auth, SESSION_TTL_S};
 use http::{HttpError, Request, Response, read_request, write_response};
@@ -52,6 +52,14 @@ struct Save {
     /// New API keys by provider; providers left out keep their key file.
     #[serde(default)]
     keys: BTreeMap<String, String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Import {
+    /// The config being edited, saved or not.
+    config: Config,
+    plugin: serde_json::Value,
 }
 
 #[derive(Deserialize)]
@@ -102,6 +110,11 @@ impl Server {
             ("GET", "/api/tools") => {
                 Response::json(200, &json!({ "tools": self.brain.tools().await }))
             }
+            ("GET", "/api/catalog") => Response::json(200, &json!({ "plugins": BUILTIN })),
+            ("GET", "/api/connections") => {
+                Response::json(200, &json!({ "connections": self.brain.connections() }))
+            }
+            ("POST", "/api/plugins/check") => check_plugin(req),
             _ => Response::error(404, "not found"),
         }
     }
@@ -283,6 +296,23 @@ async fn connection(mut stream: TcpStream, server: &Server) -> Result<bool, Http
         .await
         .map_err(|_| timed_out())??;
     Ok(resp.restart)
+}
+
+/// Validates an imported plugin against the config being edited and returns
+/// it as it will be stored; nothing is written.
+fn check_plugin(req: &Request) -> Response {
+    let import: Import = match serde_json::from_slice(&req.body) {
+        Ok(import) => import,
+        Err(err) => return Response::error(400, &err.to_string()),
+    };
+    let replaces = |id: &str| import.config.plugins.contains_key(id);
+    match import.config.with_plugin(import.plugin.clone()) {
+        Ok((id, config)) => Response::json(
+            200,
+            &json!({ "id": id, "replaces": replaces(&id), "plugin": config.plugins.get(&id) }),
+        ),
+        Err(err) => Response::error(400, &err.to_string()),
+    }
 }
 
 fn logged_out() -> Response {

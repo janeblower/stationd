@@ -30,6 +30,7 @@ use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 /// Shown as the recognized text when speech recognition itself failed.
 const UNHEARD: &str = "…";
 const BALANCE_CHECK_INTERVAL: Duration = Duration::from_secs(600);
+const CONNECTION_CHECK_INTERVAL: Duration = Duration::from_secs(60);
 /// Shorter than reqwest's 90 s idle limit, so the pooled connection to the
 /// model provider is never dropped for being idle.
 const WARM_UP_INTERVAL: Duration = Duration::from_secs(45);
@@ -73,6 +74,7 @@ async fn main() -> anyhow::Result<()> {
     log(format_args!("listening on {listen}"));
     tokio::spawn(prepare_phrases(brain.clone()));
     tokio::spawn(watch_balances(brain.clone()));
+    tokio::spawn(watch_connections(brain.clone()));
     tokio::spawn(keep_warm(brain.clone()));
     tokio::spawn(fire_schedule(schedule.clone()));
     let restart = Arc::new(Notify::new());
@@ -196,6 +198,14 @@ async fn watch_balances(brain: Arc<Brain>) {
                 Err(err) => log(format_args!("balance {provider}: check failed: {err}")),
             }
         }
+    }
+}
+
+async fn watch_connections(brain: Arc<Brain>) {
+    let mut every = tokio::time::interval(CONNECTION_CHECK_INTERVAL);
+    loop {
+        every.tick().await;
+        brain.check_connections().await;
     }
 }
 

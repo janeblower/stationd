@@ -4,7 +4,7 @@ use anyhow::{Context, bail};
 use reqwest::{Client, Url};
 use serde_json::{Value, json};
 
-use crate::config::WeatherSkill;
+use crate::config::OpenMeteoConnection;
 
 const FORECAST_URL: &str = "https://api.open-meteo.com/v1/forecast";
 const GEOCODING_URL: &str = "https://geocoding-api.open-meteo.com/v1/search";
@@ -13,7 +13,7 @@ const MAX_DAYS: u64 = 7;
 
 pub struct Weather {
     http: Client,
-    home: WeatherSkill,
+    home: OpenMeteoConnection,
     forecast_url: String,
     geocoding_url: String,
 }
@@ -25,7 +25,7 @@ struct Place {
 }
 
 impl Weather {
-    pub fn new(http: Client, home: WeatherSkill) -> Self {
+    pub fn new(http: Client, home: OpenMeteoConnection) -> Self {
         Self {
             http,
             home,
@@ -104,6 +104,20 @@ impl Weather {
             .json()
             .await?;
         Ok(compact(&place.name, &body))
+    }
+
+    /// The smallest forecast request, to see that Open-Meteo answers.
+    pub async fn probe(&self) -> anyhow::Result<()> {
+        let url = Url::parse_with_params(
+            &self.forecast_url,
+            [
+                ("latitude", self.home.latitude.to_string()),
+                ("longitude", self.home.longitude.to_string()),
+                ("current", "temperature_2m".into()),
+            ],
+        )?;
+        self.http.get(url).send().await?.error_for_status()?;
+        Ok(())
     }
 
     async fn find(&self, city: &str) -> anyhow::Result<Place> {
@@ -232,7 +246,7 @@ mod tests {
             geocoding_url: format!("{}/v1/search", server.uri()),
             ..Weather::new(
                 Client::new(),
-                WeatherSkill {
+                OpenMeteoConnection {
                     name: "Москва".into(),
                     latitude: 55.75,
                     longitude: 37.62,

@@ -3,13 +3,21 @@
 //! API keys never appear in the config itself; each provider names a file that
 //! holds its key, so the config can be shown and edited without exposing them.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
 use crate::voices::VoicePolicy;
+
+mod legacy;
+mod plugins;
+
+pub use plugins::{
+    BUILTIN, Connection, DEVICE, HomeAssistantConnection, Implementation, OpenMeteoConnection,
+    Plan, Plugin, RadioConnection, RssConnection, Skill, Tool, parse_manifest,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
@@ -41,10 +49,13 @@ pub struct Config {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_asr: Option<LocalAsr>,
     pub assistant: Assistant,
-    /// Tools the model may call: weather, Home Assistant, news, radio,
-    /// timers, reminders, volume.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub skills: Option<Skills>,
+    /// Bounds each tool call; a slow tool returns an error to the model.
+    #[serde(default = "default_tool_timeout")]
+    pub tool_timeout_ms: u64,
+    /// Connections, tools and skills, by plugin id; built-in plugins that
+    /// are left out keep their defaults.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub plugins: BTreeMap<String, Plugin>,
     /// The web UI for editing this config; without it the UI is off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ui: Option<Ui>,
@@ -64,87 +75,6 @@ pub const FORBIDDEN_HA_DOMAINS: [&str; 10] = [
     "pyscript",
     "rest_command",
 ];
-
-/// Skills that `skills.disabled` can switch off.
-pub const SKILL_NAMES: [&str; 6] = ["weather", "news", "radio", "timers", "reminders", "volume"];
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Skills {
-    /// Bounds each tool call; a slow tool returns an error to the model.
-    #[serde(default = "default_skill_timeout")]
-    pub timeout_ms: u64,
-    /// Skills from `SKILL_NAMES` switched off; their settings stay in place.
-    /// Home Assistant skills are switched by `home_assistant.domains`.
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub disabled: BTreeSet<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub weather: Option<WeatherSkill>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub home_assistant: Option<HomeAssistantSkill>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub news: Option<NewsSkill>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub radio: Option<RadioSkill>,
-}
-
-/// Internet radio on the speaker's player, by station name. The player has no
-/// ICY demuxer, so Icecast/Shoutcast streams fail; HLS playlists play.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RadioSkill {
-    #[serde(default = "default_radio_stations")]
-    pub stations: BTreeMap<String, String>,
-    /// Played when no station is named.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub default: Option<String>,
-}
-
-impl RadioSkill {
-    /// `default`, else the first built-in station still listed, else the
-    /// first by name: `stations` is sorted, so its own order means nothing.
-    pub fn default_station(&self) -> Option<&str> {
-        let builtin = DEFAULT_RADIO.iter().map(|(name, _)| *name);
-        self.default
-            .as_deref()
-            .into_iter()
-            .chain(builtin)
-            .find(|name| self.stations.contains_key(*name))
-            .or_else(|| self.stations.keys().next().map(String::as_str))
-    }
-}
-
-/// Headlines from RSS feeds, for retelling the news.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct NewsSkill {
-    #[serde(default = "default_news_feeds")]
-    pub feeds: Vec<String>,
-}
-
-/// Open-Meteo forecasts; the home place answers questions that name no city.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct WeatherSkill {
-    pub name: String,
-    pub latitude: f64,
-    pub longitude: f64,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct HomeAssistantSkill {
-    pub base_url: String,
-    /// Holds a long-lived access token; read on every use, so the skill
-    /// starts working as soon as the file appears.
-    pub token_file: String,
-    /// Domains whose services may be called by voice.
-    #[serde(default = "default_ha_domains")]
-    pub domains: Vec<String>,
-    /// How long the entity list is reused before it is fetched again.
-    #[serde(default = "default_ha_cache")]
-    pub cache_s: u64,
-}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -292,28 +222,13 @@ fn default_history_ttl() -> u64 {
     300
 }
 
-pub(crate) fn default_skill_timeout() -> u64 {
+fn default_tool_timeout() -> u64 {
     3_000
-}
-
-fn default_ha_domains() -> Vec<String> {
-    [
-        "light",
-        "switch",
-        "cover",
-        "climate",
-        "media_player",
-        "fan",
-        "scene",
-        "script",
-    ]
-    .map(String::from)
-    .into()
 }
 
 /// Russian-language feeds that answer from the speaker's network; RBC and
 /// TASS carry short descriptions, RIA only headlines.
-fn default_news_feeds() -> Vec<String> {
+fn default_rss_feeds() -> Vec<String> {
     [
         "https://rssexport.rbc.ru/rbcnews/news/30/full.rss",
         "https://tass.ru/rss/v2.xml",
@@ -342,19 +257,32 @@ fn default_radio_stations() -> BTreeMap<String, String> {
         .into()
 }
 
-fn default_ha_cache() -> u64 {
-    30
-}
-
 impl Config {
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
         let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
             path: path.display().to_string(),
             source,
         })?;
-        let config: Config = serde_json::from_str(&text)?;
+        let config = Self::from_json(&text)?;
         config.validate()?;
         Ok(config)
+    }
+
+    /// Parses a config, moving an old `skills` section into plugins.
+    pub fn from_json(text: &str) -> Result<Self, ConfigError> {
+        let mut value: serde_json::Value = serde_json::from_str(text)?;
+        legacy::migrate(&mut value).map_err(ConfigError::Invalid)?;
+        Ok(serde_json::from_value(value)?)
+    }
+
+    /// The config with plugin `manifest` added, or replacing the user
+    /// plugin with the same id, once the result is valid.
+    pub fn with_plugin(&self, manifest: serde_json::Value) -> Result<(String, Self), ConfigError> {
+        let (id, plugin) = parse_manifest(manifest).map_err(ConfigError::Invalid)?;
+        let mut config = self.clone();
+        config.plugins.insert(id.clone(), plugin);
+        config.validate()?;
+        Ok((id, config))
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
@@ -399,9 +327,7 @@ impl Config {
                 return invalid(format!("voice_policy: unknown voice {v}"));
             }
         }
-        if let Some(skills) = &self.skills {
-            skills.validate().map_err(ConfigError::Invalid)?;
-        }
+        plugins::validate(&self.plugins).map_err(ConfigError::Invalid)?;
         Ok(())
     }
 
@@ -418,70 +344,6 @@ impl Config {
                 Ok((name.clone(), Secret(key.trim().to_owned())))
             })
             .collect()
-    }
-}
-
-impl Skills {
-    fn validate(&self) -> Result<(), String> {
-        if let Some(name) = self
-            .disabled
-            .iter()
-            .find(|n| !SKILL_NAMES.contains(&n.as_str()))
-        {
-            return Err(format!("skills.disabled: unknown skill {name}"));
-        }
-        if let Some(w) = &self.weather
-            && !((-90.0..=90.0).contains(&w.latitude) && (-180.0..=180.0).contains(&w.longitude))
-        {
-            return Err(format!("skills.weather: bad coordinates for {}", w.name));
-        }
-        if let Some(news) = &self.news {
-            if news.feeds.is_empty() {
-                return Err("skills.news: at least one feed is required".into());
-            }
-            if let Some(f) = news
-                .feeds
-                .iter()
-                .find(|f| !(f.starts_with("https://") || f.starts_with("http://")))
-            {
-                return Err(format!("skills.news: feed {f} must be http(s)"));
-            }
-        }
-        if let Some(radio) = &self.radio {
-            if radio.stations.is_empty() {
-                return Err("skills.radio: at least one station is required".into());
-            }
-            if let Some(name) = radio
-                .stations
-                .iter()
-                .find(|(_, u)| !(u.starts_with("https://") || u.starts_with("http://")))
-                .map(|(name, _)| name)
-            {
-                return Err(format!("skills.radio: station {name} must be http(s)"));
-            }
-            if let Some(name) = radio
-                .default
-                .as_ref()
-                .filter(|name| !radio.stations.contains_key(*name))
-            {
-                return Err(format!("skills.radio: default {name} is not a station"));
-            }
-        }
-        if let Some(ha) = &self.home_assistant {
-            if !(ha.base_url.starts_with("https://") || ha.base_url.starts_with("http://")) {
-                return Err("skills.home_assistant: base_url must be http(s)".into());
-            }
-            if let Some(d) = ha
-                .domains
-                .iter()
-                .find(|d| FORBIDDEN_HA_DOMAINS.contains(&d.as_str()))
-            {
-                return Err(format!(
-                    "skills.home_assistant: domain {d} must not be callable"
-                ));
-            }
-        }
-        Ok(())
     }
 }
 
@@ -533,7 +395,7 @@ mod tests {
     }"#;
 
     fn sample() -> Config {
-        serde_json::from_str(SAMPLE).unwrap()
+        Config::from_json(SAMPLE).unwrap()
     }
 
     #[test]
@@ -563,7 +425,7 @@ mod tests {
     #[test]
     fn rejects_unknown_fields() {
         let text = SAMPLE.replace("\"listen\"", "\"lisen\"");
-        assert!(serde_json::from_str::<Config>(&text).is_err());
+        assert!(Config::from_json(&text).is_err());
     }
 
     #[test]
@@ -610,86 +472,67 @@ mod tests {
     }
 
     #[test]
-    fn skills_get_defaults_and_refuse_admin_domains() {
-        let mut c = sample();
-        let skills = c.skills.as_mut().unwrap();
-        assert_eq!(skills.timeout_ms, 3_000);
-        let ha = skills.home_assistant.as_mut().unwrap();
-        assert_eq!(ha.cache_s, 30);
-        assert!(ha.domains.iter().any(|d| d == "light"));
-        ha.domains.push("homeassistant".into());
-        let err = c.validate().unwrap_err().to_string();
-        assert!(err.contains("homeassistant"), "{err}");
-
-        let mut c = sample();
-        c.skills
-            .as_mut()
-            .unwrap()
-            .weather
-            .as_mut()
-            .unwrap()
-            .latitude = 91.0;
-        assert!(c.validate().is_err());
+    fn old_skills_section_loads_as_plugins_and_saves_as_them() {
+        let c = sample();
+        c.validate().unwrap();
+        assert_eq!(c.tool_timeout_ms, 3_000);
+        assert_eq!(
+            c.plugins.keys().collect::<Vec<_>>(),
+            ["home_assistant", "news", "radio", "weather"]
+        );
+        let text = serde_json::to_string(&c).unwrap();
+        assert!(!text.contains("\"skills\":{\"weather"), "{text}");
+        assert_eq!(Config::from_json(&text).unwrap(), c);
     }
 
     #[test]
-    fn skills_can_be_switched_off_by_name() {
-        let c = sample();
-        assert!(c.skills.as_ref().unwrap().disabled.is_empty());
-        assert!(!serde_json::to_string(&c).unwrap().contains("disabled"));
+    fn old_disabled_skills_and_domains_are_kept() {
         let text = SAMPLE.replace(
             "\"skills\": {",
-            "\"skills\": {\"disabled\": [\"timers\", \"volume\"],",
+            "\"skills\": {\"timeout_ms\": 900, \"disabled\": [\"timers\", \"volume\"],",
         );
-        let mut c: Config = serde_json::from_str(&text).unwrap();
+        let text = text.replace(
+            "\"token_file\": \"keys/ha\"",
+            "\"token_file\": \"keys/ha\", \"domains\": [\"light\", \"switch\"]",
+        );
+        let c = Config::from_json(&text).unwrap();
         c.validate().unwrap();
-        let skills = c.skills.as_mut().unwrap();
-        assert!(skills.disabled.contains("volume"));
-        skills.disabled.insert("alarm".into());
-        assert!(c.validate().unwrap_err().to_string().contains("alarm"));
+        assert_eq!(c.tool_timeout_ms, 900);
+        let offered = Plan::new(&c.plugins).offered(|_| true);
+        assert!(!offered.contains("set_timer") && offered.contains("set_reminder"));
+        assert_eq!(Plan::new(&c.plugins).ha_domains(), ["light", "switch"]);
+        let bad = SAMPLE.replace("\"skills\": {", "\"skills\": {\"disabled\": [\"alarm\"],");
+        assert!(
+            Config::from_json(&bad)
+                .unwrap_err()
+                .to_string()
+                .contains("alarm")
+        );
     }
 
     #[test]
-    fn news_gets_default_feeds_and_refuses_bad_ones() {
+    fn plugins_are_validated_with_the_config() {
         let mut c = sample();
-        let news = c.skills.as_mut().unwrap().news.as_mut().unwrap();
-        assert!(news.feeds.len() >= 2);
-        news.feeds.push("file:///etc/passwd".into());
-        assert!(c.validate().unwrap_err().to_string().contains("news"));
-        c.skills
-            .as_mut()
-            .unwrap()
-            .news
-            .as_mut()
-            .unwrap()
-            .feeds
-            .clear();
-        assert!(c.validate().is_err());
+        c.plugins.insert("x".into(), Plugin::default());
+        assert!(c.validate().unwrap_err().to_string().contains("plugins.x"));
     }
 
     #[test]
-    fn radio_gets_default_hls_stations_and_refuses_bad_ones() {
-        let mut c = sample();
-        let radio = c.skills.as_mut().unwrap().radio.as_mut().unwrap();
-        assert!(radio.stations.len() >= 3);
-        assert!(radio.stations.values().all(|u| u.contains(".m3u8")));
-        radio.default = Some("Европа Плюс".into());
-        assert!(c.validate().unwrap_err().to_string().contains("Европа"));
-        let radio = c.skills.as_mut().unwrap().radio.as_mut().unwrap();
-        radio.default = Some("DFM".into());
-        assert!(c.validate().is_ok());
-        let radio = c.skills.as_mut().unwrap().radio.as_mut().unwrap();
-        radio.stations.insert("x".into(), "rtsp://cam".into());
-        assert!(c.validate().unwrap_err().to_string().contains("radio"));
-        c.skills
-            .as_mut()
-            .unwrap()
-            .radio
-            .as_mut()
-            .unwrap()
-            .stations
-            .clear();
-        assert!(c.validate().is_err());
+    fn imported_plugins_are_validated_before_they_are_added() {
+        let c = sample();
+        let manifest = serde_json::json!({"id": "climate", "title": "Климат",
+            "skills": {"climate": {"title": "Климат", "tools": ["ha_call"],
+                                   "ha_domains": ["climate"]}}});
+        let (id, with) = c.with_plugin(manifest.clone()).unwrap();
+        assert_eq!(id, "climate");
+        assert_eq!(with.plugins.len(), c.plugins.len() + 1);
+        assert!(
+            with.with_plugin(manifest.clone()).is_ok(),
+            "re-import replaces"
+        );
+        let mut bad = manifest;
+        bad["skills"]["climate"]["ha_domains"] = serde_json::json!(["shell_command"]);
+        assert!(c.with_plugin(bad).is_err());
     }
 
     #[test]

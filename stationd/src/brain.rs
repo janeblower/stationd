@@ -19,7 +19,7 @@ use crate::providers::{self, ChatMessage, Completion, Endpoint, ProviderError, S
 use crate::schedule::Schedule;
 use crate::sentences::Splitter;
 use crate::session::Reply;
-use crate::skills::Skills;
+use crate::skills::{Health, Skills};
 use crate::voices::{self, Moment};
 
 mod stream;
@@ -99,7 +99,11 @@ impl Brain {
             Duration::from_secs(config.assistant.history_ttl_s),
         );
         Self {
-            skills: Skills::new(config.skills.as_ref(), &http),
+            skills: Skills::new(
+                &config.plugins,
+                Duration::from_millis(config.tool_timeout_ms),
+                &http,
+            ),
             config,
             keys,
             http,
@@ -132,6 +136,15 @@ impl Brain {
         self
     }
 
+    /// Checks the connections tools depend on; see [`Skills::check_connections`].
+    pub async fn check_connections(&self) {
+        self.skills.check_connections().await;
+    }
+
+    pub fn connections(&self) -> BTreeMap<String, Health> {
+        self.skills.health()
+    }
+
     /// The tool definitions the model would be offered now.
     pub async fn tools(&self) -> Vec<serde_json::Value> {
         self.skills.definitions().await
@@ -148,7 +161,16 @@ impl Brain {
         user: &str,
         sentences: &mpsc::UnboundedSender<String>,
     ) -> Result<Success<Thought>, ChainError> {
-        let system = system_prompt(&self.config.assistant.system_prompt, &self.local_now());
+        let base = system_prompt(&self.config.assistant.system_prompt, &self.local_now());
+        let system = [base]
+            .into_iter()
+            .chain(self.skills.prompts())
+            .collect::<Vec<_>>()
+            .join(
+                "
+
+",
+            );
         let messages = {
             let mut dialog = self.dialog();
             if dialog.is_fresh(Instant::now()) {
@@ -503,7 +525,8 @@ mod tests {
             }],
             voice_policy: None,
             local_asr: None,
-            skills: None,
+            tool_timeout_ms: 3_000,
+            plugins: BTreeMap::new(),
             assistant: Assistant {
                 system_prompt: "Будь краток.".into(),
                 error_phrase: "Не получилось.".into(),
@@ -620,16 +643,10 @@ mod tests {
     /// A brain whose news feed is `server`'s `/rss`.
     fn brain_with_news(server: &MockServer, timeout_ms: u64) -> Brain {
         let mut cfg = config(server);
-        cfg.skills = Some(crate::config::Skills {
-            timeout_ms,
-            disabled: Default::default(),
-            weather: None,
-            home_assistant: None,
-            news: Some(crate::config::NewsSkill {
-                feeds: vec![format!("{}/rss", server.uri())],
-            }),
-            radio: None,
-        });
+        cfg.tool_timeout_ms = timeout_ms;
+        cfg.plugins = serde_json::from_value(json!({"news": {"connections": {"rss":
+            {"type": "rss", "feeds": [format!("{}/rss", server.uri())]}}}}))
+        .unwrap();
         brain_with(cfg)
     }
 
