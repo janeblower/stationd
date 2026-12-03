@@ -273,6 +273,9 @@ impl Brain {
         sentences: &mpsc::UnboundedSender<String>,
     ) -> Result<Success<Thought>, ChainError> {
         let used = Mutex::new(Vec::new());
+        self.skills
+            .whisper_once
+            .store(false, std::sync::atomic::Ordering::Relaxed);
         if let Some(rule) = decision.and_then(|d| d.rule.as_ref())
             && let Some(done) = self.direct(user, rule, sentences, &used).await
         {

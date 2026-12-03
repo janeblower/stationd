@@ -89,6 +89,8 @@ pub struct Skills {
     pub(crate) online: Option<search::Online>,
     /// Whisper mode as last switched by voice.
     pub(crate) whisper: std::sync::atomic::AtomicBool,
+    /// Whisper only the reply being made, reset by each request.
+    pub(crate) whisper_once: std::sync::atomic::AtomicBool,
 }
 
 struct UserTool {
@@ -190,6 +192,7 @@ impl Skills {
             music: music::Player::default(),
             online: None,
             whisper: std::sync::atomic::AtomicBool::new(false),
+            whisper_once: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -596,7 +599,7 @@ impl Skills {
             return timers::call(schedule, name, args);
         }
         if name == whisper::TOOL {
-            return whisper::call(&self.whisper, args);
+            return whisper::call(&self.whisper, &self.whisper_once, args);
         }
         if name == search::TOOL {
             // A Tavily that fails its check would only delay the fallback.

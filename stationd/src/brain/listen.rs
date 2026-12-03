@@ -78,7 +78,10 @@ impl Brain {
                     .night()
                     .is_some_and(|n| n.active(self.local_now().time()))
         };
-        style.whisper || self.skills.whisper.load(Ordering::Relaxed) || night()
+        style.whisper
+            || self.skills.whisper.load(Ordering::Relaxed)
+            || self.skills.whisper_once.load(Ordering::Relaxed)
+            || night()
     }
 
     /// How loud the reply is, never louder than speech normally is.
