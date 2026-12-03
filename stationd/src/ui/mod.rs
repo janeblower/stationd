@@ -748,7 +748,8 @@ fn rhai_refused(name: &str) -> Response {
     Response::error(
         403,
         &format!(
-            "rhai tool {name}: scripts can be added, changed or tried only over HTTPS              (ui.tls) or from the speaker itself, such as through ssh -L"
+            "rhai tool {name}: scripts can be added, changed or tried only over HTTPS \
+             (ui.tls) or from the speaker itself, such as through ssh -L"
         ),
     )
 }

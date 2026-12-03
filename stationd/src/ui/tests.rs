@@ -873,7 +873,7 @@ async fn rhai_tools_are_edited_only_over_tls_or_from_the_speaker() {
         body_json(&resp)["error"]
             .as_str()
             .unwrap()
-            .contains("HTTPS")
+            .contains("over HTTPS (ui.tls) or")
     );
     assert!(!f.config_text().contains("add_one"));
     for (tls, peer) in [
