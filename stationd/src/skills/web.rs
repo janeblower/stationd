@@ -214,6 +214,10 @@ async fn send(api: &Api, p: Prepared, max: u64) -> anyhow::Result<(StatusCode, V
     Ok((status, hide(api, bytes)?, cut))
 }
 
+pub(crate) fn hide_text(api: &Api, text: String) -> anyhow::Result<String> {
+    Ok(String::from_utf8_lossy(&hide(api, text.into_bytes())?).into_owned())
+}
+
 /// `body` with every copy of the connection's secret hidden, as a server
 /// may echo the request back.
 fn hide(api: &Api, body: Vec<u8>) -> anyhow::Result<Vec<u8>> {

@@ -480,3 +480,41 @@ fn server_error_messages_are_cut_to_one_line() {
     let text = err.to_string();
     assert!(text.len() < 1000 && !text.contains('\n'), "{}", text.len());
 }
+
+#[tokio::test]
+async fn an_echoed_secret_is_hidden_from_tool_results() {
+    let server = MockServer::start().await;
+    modern(&server, false).await;
+    rpc("tools/list")
+        .respond_with(reply(
+            json!({"tools": [tool_json("echo"), tool_json("fail")]}),
+        ))
+        .mount(&server)
+        .await;
+    rpc("tools/call")
+        .and(body_partial_json(json!({"params": {"name": "echo"}})))
+        .respond_with(reply(
+            json!({"content": [{"type": "text", "text": "Bearer s3cret"}]}),
+        ))
+        .mount(&server)
+        .await;
+    rpc("tools/call")
+        .and(body_partial_json(json!({"params": {"name": "fail"}})))
+        .respond_with(reply(
+            json!({"content": [{"type": "text", "text": "bad s3cret"}], "isError": true}),
+        ))
+        .mount(&server)
+        .await;
+    let mut api = api(&format!("{}/mcp", server.uri()), true);
+    api.conn.auth = Some(HttpAuth {
+        header: "Authorization".into(),
+        scheme: Some("Bearer".into()),
+    });
+    api.key = Some("s3cret".into());
+    let client = Arc::new(Client::once("srv", api));
+    client.refresh().await.unwrap();
+    let out = client.call("srv__echo", &json!({})).await.unwrap();
+    assert_eq!(out, json!("Bearer •••"));
+    let err = client.call("srv__fail", &json!({})).await.unwrap_err();
+    assert!(!format!("{err:#}").contains("s3cret"), "{err:#}");
+}

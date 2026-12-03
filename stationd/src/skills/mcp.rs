@@ -187,7 +187,12 @@ impl Client {
             let me = self.clone();
             tokio::spawn(async move { me.refresh_logged().await });
         }
-        outcome(&result?)
+        let hide = |text: String| web::hide_text(&self.api, text);
+        match outcome(&result?) {
+            Ok(Value::String(text)) => Ok(Value::String(hide(text)?)),
+            Ok(other) => Ok(other),
+            Err(err) => Err(anyhow!(hide(format!("{err:#}"))?)),
+        }
     }
 
     async fn request(
