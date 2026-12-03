@@ -1,7 +1,7 @@
 import { createSignal, For, Show, onSettled } from "solid-js";
 import { api } from "./api.js";
 import { StateBadge } from "./connections.jsx";
-import { HttpToolEditor, McpToolInfo, McpTryOut, ScriptToolEditor } from "./plugedit.jsx";
+import { HttpToolEditor, McpToolInfo, McpTryOut, RhaiToolEditor, ScriptToolEditor } from "./plugedit.jsx";
 import { all, blockers, connectionState, connectionTitle, health, missing, skillsUsing } from "./model.js";
 import { cfg } from "./state.js";
 
@@ -101,6 +101,12 @@ function Tool(props) {
           <summary>Схема и проверка</summary>
           <McpToolInfo tool={tool()} />
           <McpTryOut tool={tool()} guard={props.guard} />
+        </details>
+      </Show>
+      <Show when={tool()?.kind === "rhai" && props.editor}>
+        <details class="wide">
+          <summary>Скрипт и проверка</summary>
+          <RhaiToolEditor plugin={tool().plugin} name={tool().name} guard={props.guard} />
         </details>
       </Show>
       <Show when={tool()?.kind === "ha_script" && props.editor}>

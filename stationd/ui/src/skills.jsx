@@ -1,7 +1,7 @@
 import { createSignal, For, Show, snapshot } from "solid-js";
 import { api } from "./api.js";
 import { Check, Lines } from "./fields.jsx";
-import { SkillEditor, addConnection, addSkill, addTool, newPlugin } from "./plugedit.jsx";
+import { CodeArea, SkillEditor, addConnection, addSkill, addTool, newPlugin } from "./plugedit.jsx";
 import {
   LOCAL_ABILITIES,
   SKILL_STATES,
@@ -112,6 +112,9 @@ function PluginGroup(props) {
           </button>
           <button class="small" onClick={() => addTool(props.id)}>
             + Инструмент
+          </button>
+          <button class="small" onClick={() => addTool(props.id, "rhai")}>
+            + Скрипт Rhai
           </button>
           <button class="small" onClick={() => addSkill(props.id)}>
             + Навык
@@ -310,6 +313,7 @@ function ImportPreview(props) {
     ([id, c]) => `${id} (${c.type === "mcp" ? "MCP-сервер " : ""}${c.base_url}${c.allow_private ? ", домашняя сеть" : ""}${c.auth ? ", нужен секрет" : ""})`,
   );
   const skills = Object.entries(p.plugin.skills ?? {}).map(([id, s]) => `${s.title} (${id}: ${(s.tools ?? []).join(", ") || "только инструкция"})`);
+  const scripts = Object.entries(p.plugin.tools ?? {}).filter(([, t]) => t.implementation?.kind === "rhai");
   const add = () => {
     edit((c) => {
       c.plugins ??= {};
@@ -336,6 +340,16 @@ function ImportPreview(props) {
           <dd>{list(p.plugin.tools).join(", ") || "—"}</dd>
         </div>
       </dl>
+      <For each={scripts}>
+        {([name, t]) => (
+          <div class="tryout">
+            <b>
+              Скрипт инструмента {name} — обращается к: {(t.uses ?? []).join(", ") || "ничему"}
+            </b>
+            <CodeArea label="Код Rhai, прочитайте его перед добавлением" value={t.implementation.script} readOnly rows={10} />
+          </div>
+        )}
+      </For>
       <p class="hint">
         Плагин проверен stationd. Он попадёт в конфиг после «Сохранить». Секреты подключений в плагин не входят:
         задайте их на странице <a href="#connections">Подключения</a>.

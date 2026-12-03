@@ -273,3 +273,12 @@ dialog form > .bar:first-child { margin: 0 -16px; padding: 11px 16px; border-bot
 .tryout { display: flex; flex-direction: column; gap: 8px; padding-top: 12px; border-top: 1px solid var(--rule); }
 .tryout .facts { grid-template-columns: minmax(0, 1fr); }
 .tryout .facts dd { font-weight: 400; }
+.code { display: flex; border: 1px solid var(--rule); border-radius: 6px; background: var(--surface); overflow: hidden; }
+.code:focus-within { outline: 2px solid var(--flow); outline-offset: -1px; }
+.code .gutter { margin: 0; padding: 5px 8px; min-width: 2.6em; text-align: right; font: 12.5px/1.6 var(--mono); color: var(--faint); background: var(--sunk); user-select: none; overflow: hidden; }
+.code .gutter span { display: block; }
+.code .gutter .bad { background: var(--bad-bg); color: var(--bad); font-weight: 600; }
+.code textarea { flex: 1; min-width: 0; border: 0; border-radius: 0; white-space: pre; overflow: auto; }
+.code textarea:focus { outline: none; }
+.code textarea[readonly] { background: var(--sunk); }
+code.fingerprint { display: block; margin: 4px 0; }

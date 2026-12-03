@@ -51,6 +51,19 @@ export function Overview(props) {
             )}
           </For>
           <div>
+            <dt>Панель</dt>
+            <dd>
+              <Show
+                when={status()?.tls}
+                fallback={<span class="warn">без шифрования (HTTP): пароль и сессия видны в сети</span>}
+              >
+                HTTPS, отпечаток сертификата SHA-256:
+                <code class="fingerprint">{status().tls.fingerprint}</code>
+                <span class="hint">Сверьте его с тем, что показывает браузер в предупреждении о сертификате.</span>
+              </Show>
+            </dd>
+          </div>
+          <div>
             <dt>Настройки</dt>
             <dd>{changes().length ? `несохранённых правок: ${changes().length}` : "сохранённые действуют"}</dd>
           </div>

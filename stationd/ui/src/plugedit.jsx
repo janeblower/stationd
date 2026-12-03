@@ -39,7 +39,13 @@ export function addConnection(plugin, type = "http") {
   location.hash = "#connections";
 }
 
-export function addTool(plugin) {
+const RHAI_TEMPLATE = `// args — аргументы от модели. Что скрипт вернёт (строку или карту), получит модель.
+let t = now();
+\`Сейчас \${t.time}\`
+`;
+
+export function addTool(plugin, kind = "http") {
+  if (kind === "rhai") return addRhaiTool(plugin);
   const conns = httpConnections();
   if (!conns.length) return alert("Сначала добавьте подключение HTTP: инструмент обращается только к нему.");
   const name = askId("Имя инструмента");
@@ -56,6 +62,24 @@ export function addTool(plugin) {
   );
   location.hash = "#tools";
 }
+
+function addRhaiTool(plugin) {
+  const name = askId("Имя инструмента");
+  if (!name) return;
+  if (all(cfg, "tools").some((t) => t.name === name)) return alert(`Инструмент ${name} уже есть`);
+  edit((c) =>
+    setPath(c, at(plugin, "tools", name), {
+      description: "",
+      parameters: { type: "object", properties: {} },
+      implementation: { kind: "rhai", script: RHAI_TEMPLATE },
+    }),
+  );
+  location.hash = "#tools";
+}
+
+/** Whether stationd lets this page change scripts: over HTTPS or from the speaker itself. */
+export const scriptsEditable = () =>
+  location.protocol === "https:" || ["localhost", "127.0.0.1", "[::1]"].includes(location.hostname);
 
 export function addSkill(plugin) {
   const id = askId("Id навыка");
@@ -205,6 +229,119 @@ export function ScriptToolEditor(props) {
         вернул через stop с response_variable. Повторный импорт обновит параметры, а описание — только если вы его не
         меняли.
       </p>
+      <div class="bar end">
+        <button class="ghost danger" onClick={() => removeTool(props.plugin, props.name)}>
+          Удалить инструмент…
+        </button>
+      </div>
+    </div>
+  );
+}
+
+/** A monospace editor with line numbers; `errorLine` is marked in the gutter. */
+export function CodeArea(props) {
+  let gutter;
+  const numbers = () => Array.from({ length: Math.max(1, (props.value ?? "").split("\n").length) }, (_, i) => i + 1);
+  return (
+    <div class={["f", "wide", props.class]}>
+      <span>{props.label}</span>
+      <div class="code">
+        <pre class="gutter" ref={gutter} aria-hidden="true">
+          <For each={numbers()}>{(n) => <span class={{ bad: n === props.errorLine }}>{n}</span>}</For>
+        </pre>
+        <textarea
+          aria-label={props.label}
+          spellcheck={false}
+          wrap="off"
+          rows={props.rows ?? 14}
+          value={props.value ?? ""}
+          readOnly={props.readOnly}
+          onInput={(e) => props.onValue?.(e.currentTarget.value)}
+          onScroll={(e) => (gutter.scrollTop = e.currentTarget.scrollTop)}
+        />
+      </div>
+      <Show when={props.error}>
+        <em class="bad">{props.error}</em>
+      </Show>
+    </div>
+  );
+}
+
+const HOST_API =
+  "args — аргументы; http(подключение, метод, путь, #{запрос}, тело или ()) → #{status, body}; " +
+  "ha_state(entity) → #{state, attributes}; ha_call(домен, сервис, entity или [entity], #{данные} или ()); " +
+  "set_volume(0..10); set_timer(секунды, подпись); log(текст); now() → #{unix, date, time, hour, minute, weekday}.";
+
+/** A `rhai` tool: a script that reaches only the connections it uses. */
+export function RhaiToolEditor(props) {
+  const path = (...k) => at(props.plugin, "tools", props.name, ...k);
+  const v = (...k) => getPath(cfg, path(...k));
+  const set = (...k) => (value) => edit((c) => setPath(c, path(...k), value));
+  const [problem, setProblem] = createSignal(null);
+  let timer;
+  const compile = (script) => {
+    clearTimeout(timer);
+    timer = setTimeout(async () => {
+      try {
+        setProblem(await (await api("/api/rhai/check", { script })).json());
+      } catch {
+        setProblem(null);
+      }
+    }, 400);
+  };
+  const setScript = (script) => {
+    set("implementation", "script")(script);
+    compile(script);
+  };
+  compile(v("implementation", "script") ?? "");
+  const reachable = () => [
+    ...httpConnections().map((c) => c.id),
+    ...(all(cfg, "connections").some((c) => c.id === "home_assistant") ? ["home_assistant"] : []),
+    "device",
+  ];
+  const uses = () => v("uses") ?? [];
+  const toggleUse = (id, on) => {
+    const rest = uses().filter((u) => u !== id);
+    set("uses")(on ? [...rest, id] : rest.length ? rest : undefined);
+  };
+  return (
+    <div class="pad">
+      <Show when={!scriptsEditable()}>
+        <p class="badge warn">
+          Панель открыта без HTTPS: stationd не сохранит новый или изменённый скрипт и не запустит проверку. Откройте
+          панель по https:// или через ssh -L с колонки.
+        </p>
+      </Show>
+      <div class="grid">
+        <Area label="Описание для модели" rows={3} value={v("description")} onValue={set("description")} />
+        <Json class="wide" label="Параметры (JSON Schema)" rows={5} value={v("parameters")} onValue={set("parameters")} />
+        <Num
+          label="Таймаут, мс"
+          placeholder="как у всех инструментов"
+          value={v("implementation", "timeout_ms")}
+          onValue={set("implementation", "timeout_ms")}
+        />
+      </div>
+      <p class="hint">Подключения, к которым скрипт может обращаться (остальные ему недоступны):</p>
+      <div class="chips">
+        <For each={reachable()}>
+          {(id) => <Check label={id} value={uses().includes(id)} onValue={(on) => toggleUse(id, on)} />}
+        </For>
+      </div>
+      <CodeArea
+        label="Скрипт Rhai"
+        value={v("implementation", "script")}
+        onValue={setScript}
+        error={problem()?.error}
+        errorLine={problem()?.line}
+      />
+      <p class="hint">{HOST_API}</p>
+      <p class="hint">
+        Скрипт работает в песочнице: не больше миллиона операций и таймаута инструмента, строки до 64 КБ, массивы до
+        4096, карты до 1024 элементов, 32 вызова внешних функций; eval, модули и файлы недоступны. Секреты
+        подключений скрипт не видит: stationd добавляет их сам.
+      </p>
+      <TryOut plugin={props.plugin} name={props.name} guard={props.guard} rhai />
       <div class="bar end">
         <button class="ghost danger" onClick={() => removeTool(props.plugin, props.name)}>
           Удалить инструмент…
@@ -390,9 +527,11 @@ function TryOut(props) {
       />
       <div class="bar">
         <span class="hint grow">
-          {props.params
-            ? "Инструмент вызывается на сервере по-настоящему, один раз, с правками из формы; секрет в выводе скрыт."
-            : "Запрос уходит один раз с правками из формы, ещё не сохранёнными; секрет в выводе скрыт."}
+          {props.rhai
+            ? "Скрипт выполняется один раз с правками из формы: запросы и вызовы Home Assistant — по-настоящему, громкость и таймеры только пишутся в журнал."
+            : props.params
+              ? "Инструмент вызывается на сервере по-настоящему, один раз, с правками из формы; секрет в выводе скрыт."
+              : "Запрос уходит один раз с правками из формы, ещё не сохранёнными; секрет в выводе скрыт."}
         </span>
         <button class="primary" disabled={busy()} onClick={run}>
           {busy() ? "Проверяю…" : "Проверить"}
@@ -410,7 +549,6 @@ function TryOut(props) {
                     ...Object.entries(out().request.headers ?? {}).map(([k, v]) => `${k}: ${v}`),
                     ...(out().request.body === undefined ? [] : ["", shown(out().request.body)]),
                     ...(out().request.arguments === undefined ? [] : ["", shown(out().request.arguments)]),
-                    ...(out().request.arguments === undefined ? [] : ["", shown(out().request.arguments)]),
                   ].join("\n")}
                 </pre>
               </dd>
@@ -420,6 +558,20 @@ function TryOut(props) {
             <div>
               <dt>Статус</dt>
               <dd>{out().status}</dd>
+            </div>
+          </Show>
+          <Show when={out().elapsed_ms !== undefined}>
+            <div>
+              <dt>Время</dt>
+              <dd>{out().elapsed_ms} мс</dd>
+            </div>
+          </Show>
+          <Show when={out().logs?.length}>
+            <div>
+              <dt>Журнал скрипта</dt>
+              <dd>
+                <pre class="raw">{out().logs.join("\n")}</pre>
+              </dd>
             </div>
           </Show>
           <div>
