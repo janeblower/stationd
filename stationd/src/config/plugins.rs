@@ -636,27 +636,27 @@ pub const BUILTIN: [BuiltinPlugin; 7] = [
             BuiltinTool {
                 name: "play_music",
                 uses: &["yt_resolver", DEVICE],
-                script: None,
+                script: script!("music", "play_music"),
             },
             BuiltinTool {
                 name: "pause_music",
                 uses: &["yt_resolver", DEVICE],
-                script: None,
+                script: script!("music", "pause_music"),
             },
             BuiltinTool {
                 name: "resume_music",
                 uses: &["yt_resolver", DEVICE],
-                script: None,
+                script: script!("music", "resume_music"),
             },
             BuiltinTool {
                 name: "stop_music",
                 uses: &["yt_resolver", DEVICE],
-                script: None,
+                script: script!("music", "stop_music"),
             },
             BuiltinTool {
                 name: "now_playing",
                 uses: &["yt_resolver", DEVICE],
-                script: None,
+                script: script!("music", "now_playing"),
             },
         ],
         skills: &[BuiltinSkill {

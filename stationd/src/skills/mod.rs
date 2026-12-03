@@ -87,7 +87,6 @@ pub struct Skills {
     pub(crate) schedule: Option<Arc<Schedule>>,
     /// Where the sleep sounds are served on loopback.
     pub(crate) sound_port: Option<u16>,
-    music: music::Player,
     /// The web search model behind `web_search` when Tavily fails.
     pub(crate) online: Option<search::Online>,
 }
@@ -217,7 +216,6 @@ impl Skills {
             local: Arc::default(),
             schedule: None,
             sound_port: None,
-            music: music::Player::default(),
             online: None,
         }
     }
@@ -652,11 +650,6 @@ impl Skills {
                 .filter(|_| !matches!(self.state(search::CONNECTION), Health::Down { .. }));
             return search::call(tavily, self.online.as_ref(), &self.http, args).await;
         }
-        if let Some(schedule) = &self.schedule
-            && music::is_tool(name)
-        {
-            return self.music(schedule, name, args).await;
-        }
         if let Some(home) = &self.home {
             if lists::is_tool(name) {
                 return lists::call(home, &self.todo_default(), name, args).await;
@@ -700,39 +693,6 @@ impl Skills {
             Health::Down { error } => Some(error),
             _ => None,
         }
-    }
-
-    /// A resolver that failed or refused the token is down until checked again.
-    async fn music(&self, schedule: &Schedule, name: &str, args: &Value) -> anyhow::Result<Value> {
-        let api = self
-            .apis
-            .get(music::CONNECTION)
-            .context("yt-resolver is not set up")?;
-        if let Some(error) = self.music_down()
-            && matches!(name, "play_music" | "resume_music")
-        {
-            anyhow::bail!("{}: {error}", music::UNAVAILABLE);
-        }
-        let now = jiff::Timestamp::now().as_second();
-        let out = self.music.call(api, schedule, name, args, now).await;
-        if let Some(down) = out
-            .as_ref()
-            .err()
-            .and_then(|e| e.downcast_ref::<music::Down>())
-        {
-            log(format_args!(
-                "connection {}: down: {}",
-                music::CONNECTION,
-                down.reason
-            ));
-            lock(&self.local.health).insert(
-                music::CONNECTION.to_owned(),
-                Health::Down {
-                    error: down.reason.clone(),
-                },
-            );
-        }
-        out
     }
 }
 

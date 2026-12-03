@@ -11,6 +11,7 @@ use crate::config::{self, BUILTIN};
 use crate::schedule::Schedule;
 
 mod device;
+mod music;
 mod radio;
 
 /// Runs built-in tool `name` on `host`; the error is what the model reads.
