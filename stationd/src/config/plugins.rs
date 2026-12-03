@@ -37,7 +37,7 @@ pub enum Connection {
     OpenMeteo(OpenMeteoConnection),
     Rss(RssConnection),
     Radio(RadioConnection),
-    Http(Spec),
+    Http(HttpConnection),
     Mcp(Spec),
 }
 
@@ -109,6 +109,76 @@ impl RadioConnection {
     }
 }
 
+/// A web API that `http` tools call.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HttpConnection {
+    pub base_url: String,
+    /// The secret itself lives in the connection's key file, written from the UI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<HttpAuth>,
+    /// Hosts the tools may reach; empty means the host of `base_url`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_hosts: Vec<String>,
+    /// Checked for a 2xx answer; without it any answer to `HEAD base_url`
+    /// below 500 counts as up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health_path: Option<String>,
+    /// Lets tools reach loopback, private and link-local addresses, such as a
+    /// home server; off, a public API cannot be pointed at the home network.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub allow_private: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HttpAuth {
+    #[serde(default = "default_auth_header")]
+    pub header: String,
+    /// Put before the secret, as in `Bearer <secret>`; without it the header
+    /// is the secret alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheme: Option<String>,
+}
+
+/// A request template: `{param}` in `url`, `query` and `headers` is replaced
+/// URL-encoded or as text; a `body` string that is exactly `{param}` becomes
+/// the argument's JSON value.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HttpTool {
+    #[serde(default = "default_method")]
+    pub method: String,
+    /// A path under the connection's `base_url`, or a full URL on an allowed host.
+    pub url: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub query: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<Value>,
+    /// JSON pointer to the part of the answer the model gets; without it,
+    /// the whole body, truncated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<u64>,
+}
+
+pub const HTTP_METHODS: [&str; 5] = ["GET", "POST", "PUT", "PATCH", "DELETE"];
+pub const HTTP_MAX_TIMEOUT_MS: u64 = 30_000;
+pub const HTTP_MAX_BYTES: u64 = 4 << 20;
+
+fn default_method() -> String {
+    "GET".into()
+}
+
+fn default_auth_header() -> String {
+    "Authorization".into()
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Tool {
@@ -126,7 +196,7 @@ pub struct Tool {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Implementation {
     Builtin,
-    Http(Spec),
+    Http(HttpTool),
     HaScript(Spec),
     Mcp(Spec),
     Rhai(Spec),
@@ -495,6 +565,16 @@ pub struct PlannedSkill {
     pub tools: Vec<String>,
     pub ha_domains: Vec<String>,
     pub prompt: Option<String>,
+    pub pinned: BTreeMap<String, Map<String, Value>>,
+}
+
+type Pins = Map<String, Value>;
+
+/// A tool as offered under some name, with the arguments a skill fixes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Offer {
+    pub tool: String,
+    pub pinned: Map<String, Value>,
 }
 
 impl Plan {
@@ -522,6 +602,7 @@ impl Plan {
                     ha_domains: domains
                         .unwrap_or_else(|| s.ha_domains.iter().map(|d| (*d).to_owned()).collect()),
                     prompt: None,
+                    pinned: BTreeMap::new(),
                 });
             }
         }
@@ -541,28 +622,47 @@ impl Plan {
                     tools: s.tools.clone(),
                     ha_domains: s.ha_domains.clone().unwrap_or_default(),
                     prompt: s.prompt.clone(),
+                    pinned: s.pinned.clone(),
                 });
             }
         }
         plan
     }
 
-    /// Tools to offer: listed by an enabled skill, with every connection
-    /// configured and `up`.
-    pub fn offered(&self, up: impl Fn(&str) -> bool) -> BTreeSet<String> {
+    /// Tools to offer, by the name the model sees: listed by an enabled
+    /// skill, with every connection configured and `up`. A tool that enabled
+    /// skills pin differently is offered once per skill as `<tool>__<skill>`.
+    pub fn offered(&self, up: impl Fn(&str) -> bool) -> BTreeMap<String, Offer> {
         let usable = |tool: &str| {
             self.tools.get(tool).is_some_and(|uses| {
                 uses.iter()
                     .all(|c| self.connections.contains(c) && up(c.as_str()))
             })
         };
-        self.skills
-            .iter()
-            .filter(|s| s.enabled)
-            .flat_map(|s| &s.tools)
-            .filter(|t| usable(t))
-            .cloned()
-            .collect()
+        let mut by_tool: BTreeMap<&str, Vec<(&str, Pins)>> = BTreeMap::new();
+        for s in self.skills.iter().filter(|s| s.enabled) {
+            for t in s.tools.iter().filter(|t| usable(t)) {
+                let pinned = s.pinned.get(t).cloned().unwrap_or_default();
+                by_tool.entry(t).or_default().push((&s.id, pinned));
+            }
+        }
+        let mut offered = BTreeMap::new();
+        for (tool, uses) in by_tool {
+            let alike = uses.windows(2).all(|w| w[0].1 == w[1].1);
+            for (skill, pinned) in uses {
+                let name = if alike {
+                    tool.to_owned()
+                } else {
+                    format!("{tool}__{skill}")
+                };
+                let offer = Offer {
+                    tool: tool.to_owned(),
+                    pinned,
+                };
+                offered.insert(name, offer);
+            }
+        }
+        offered
     }
 
     /// Domains `ha_call` may reach: those of the enabled skills that list it.
@@ -576,13 +676,14 @@ impl Plan {
         domains.into_iter().cloned().collect()
     }
 
-    /// Prompt hints of the enabled skills that have a tool in `offered` or
-    /// need none.
-    pub fn prompts(&self, offered: &BTreeSet<String>) -> Vec<&str> {
+    /// Prompt hints of the enabled skills that have a tool on offer or need
+    /// none.
+    pub fn prompts(&self, offered: &BTreeMap<String, Offer>) -> Vec<&str> {
+        let on_offer = |t: &String| offered.values().any(|o| o.tool == *t);
         self.skills
             .iter()
             .filter(|s| s.enabled)
-            .filter(|s| s.tools.is_empty() || s.tools.iter().any(|t| offered.contains(t)))
+            .filter(|s| s.tools.is_empty() || s.tools.iter().any(on_offer))
             .filter_map(|s| s.prompt.as_deref())
             .collect()
     }
@@ -594,14 +695,36 @@ pub(super) fn validate(plugins: &BTreeMap<String, Plugin>) -> Result<(), String>
         .flat_map(|b| b.skills)
         .map(|s| s.id)
         .collect();
+    let mut known = Known::default();
+    for (id, p) in plugins {
+        let user = builtin(id).is_none();
+        for (cid, c) in &p.connections {
+            let builtin_id = cid == DEVICE || BUILTIN.iter().any(|b| b.connection.id == cid);
+            if known.connections.insert(cid, c).is_some() || (user && builtin_id) {
+                return Err(format!("plugins.{id}: connection id {cid} is taken"));
+            }
+        }
+        for (name, t) in p.tools.iter().filter(|_| user) {
+            if builtin_tool(name).is_none() && known.tools.insert(name, t).is_some() {
+                return Err(format!("plugins.{id}: tool {name} is defined twice"));
+            }
+        }
+    }
     for (id, p) in plugins {
         match builtin(id) {
             Some(b) => validate_builtin(b, p),
-            None => validate_user(id, p, &mut skills),
+            None => validate_user(id, p, &mut skills, &known),
         }
         .map_err(|e| format!("plugins.{id}: {e}"))?;
     }
     Ok(())
+}
+
+/// Connections and user tools of every plugin, by id.
+#[derive(Default)]
+struct Known<'a> {
+    connections: BTreeMap<&'a str, &'a Connection>,
+    tools: BTreeMap<&'a str, &'a Tool>,
 }
 
 fn validate_builtin(b: &BuiltinPlugin, p: &Plugin) -> Result<(), String> {
@@ -637,12 +760,11 @@ fn validate_builtin(b: &BuiltinPlugin, p: &Plugin) -> Result<(), String> {
     Ok(())
 }
 
-/// Until later stages implement them, user connections and tools are refused,
-/// so a user plugin can only group the existing tools into skills.
 fn validate_user<'a>(
     id: &str,
     p: &'a Plugin,
     skills: &mut BTreeSet<&'a str>,
+    known: &Known,
 ) -> Result<(), String> {
     if !is_id(id) {
         return Err("id must be lowercase latin letters, digits and _".into());
@@ -650,48 +772,180 @@ fn validate_user<'a>(
     if p.title.as_deref().is_none_or(|t| t.trim().is_empty()) {
         return Err("title is required".into());
     }
-    if let Some((cid, c)) = p.connections.iter().next() {
-        return Err(match c {
-            Connection::Http(_) | Connection::Mcp(_) => {
-                format!("connection {cid}: type {} is not supported yet", c.kind())
-            }
-            _ => format!(
-                "connection {cid}: type {} belongs to a built-in plugin",
-                c.kind()
-            ),
-        });
+    for (cid, c) in &p.connections {
+        match c {
+            Connection::Http(_) if is_id(cid) => validate_connection(c),
+            Connection::Http(_) => Err("id must be lowercase latin letters, digits and _".into()),
+            Connection::Mcp(_) => Err(format!("type {} is not supported yet", c.kind())),
+            _ => Err(format!("type {} belongs to a built-in plugin", c.kind())),
+        }
+        .map_err(|e| format!("connection {cid}: {e}"))?;
     }
-    if let Some((name, t)) = p.tools.iter().next() {
-        return Err(match &t.implementation {
-            _ if builtin_tool(name).is_some() => {
-                format!("tool {name} would shadow a built-in tool")
-            }
+    for (name, t) in &p.tools {
+        if builtin_tool(name).is_some() {
+            return Err(format!("tool {name} would shadow a built-in tool"));
+        }
+        match &t.implementation {
             Implementation::Builtin => {
-                format!("tool {name}: builtin implementations belong to built-in plugins")
+                Err("builtin implementations belong to built-in plugins".into())
             }
-            other => format!("tool {name}: kind {} is not supported yet", other.kind()),
-        });
+            _ if !is_id(name) || name.contains("__") => {
+                Err("name must be lowercase latin letters, digits and single _".into())
+            }
+            Implementation::Http(h) => validate_http_tool(t, h, known),
+            other => Err(format!("kind {} is not supported yet", other.kind())),
+        }
+        .map_err(|e| format!("tool {name}: {e}"))?;
     }
     for (sid, s) in &p.skills {
         if !is_id(sid) || !skills.insert(sid) {
             return Err(format!("skill id {sid} is taken or malformed"));
         }
-        if s.title.as_deref().is_none_or(|t| t.trim().is_empty()) {
-            return Err(format!("skill {sid}: title is required"));
-        }
-        if let Some(t) = s.pinned.keys().find(|t| !s.tools.contains(t)) {
-            return Err(format!("skill {sid}: pins tool {t} it does not list"));
-        }
-        if let Some(t) = s.tools.iter().find(|t| builtin_tool(t).is_none()) {
-            return Err(format!("skill {sid}: unknown tool {t}"));
-        }
-        if s.tools.iter().any(|t| t == "ha_call") && s.ha_domains.as_ref().is_none_or(Vec::is_empty)
-        {
-            return Err(format!("skill {sid}: ha_call needs ha_domains"));
-        }
-        check_ha_domains(s).map_err(|e| format!("skill {sid}: {e}"))?;
+        validate_user_skill(s, known).map_err(|e| format!("skill {sid}: {e}"))?;
     }
     Ok(())
+}
+
+fn validate_user_skill(s: &Skill, known: &Known) -> Result<(), String> {
+    if s.title.as_deref().is_none_or(|t| t.trim().is_empty()) {
+        return Err("title is required".into());
+    }
+    if let Some(t) = s.pinned.keys().find(|t| !s.tools.contains(t)) {
+        return Err(format!("pins tool {t} it does not list"));
+    }
+    if let Some(t) = s
+        .tools
+        .iter()
+        .find(|t| builtin_tool(t).is_none() && !known.tools.contains_key(t.as_str()))
+    {
+        return Err(format!("unknown tool {t}"));
+    }
+    for (tool, params) in &s.pinned {
+        let Some(t) = known.tools.get(tool.as_str()) else {
+            continue;
+        };
+        let props = &t.parameters["properties"];
+        if let Some(param) = params.keys().find(|p| props.get(p.as_str()).is_none()) {
+            return Err(format!("pins {tool}.{param}, which the tool does not take"));
+        }
+    }
+    if s.tools.iter().any(|t| t == "ha_call") && s.ha_domains.as_ref().is_none_or(Vec::is_empty) {
+        return Err("ha_call needs ha_domains".into());
+    }
+    check_ha_domains(s)
+}
+
+fn validate_http_tool(t: &Tool, h: &HttpTool, known: &Known) -> Result<(), String> {
+    if t.description.trim().is_empty() {
+        return Err("description is required".into());
+    }
+    match t.uses.as_slice() {
+        [c] if matches!(known.connections.get(c.as_str()), Some(Connection::Http(_))) => {}
+        _ => return Err("uses must name exactly one http connection".into()),
+    }
+    if !HTTP_METHODS.contains(&h.method.as_str()) {
+        return Err(format!("method must be one of {}", HTTP_METHODS.join(", ")));
+    }
+    if h.body.is_some() && h.method == "GET" {
+        return Err("a GET request has no body".into());
+    }
+    let Some(props) = t.parameters["properties"].as_object() else {
+        return Err("parameters must be an object schema with properties".into());
+    };
+    if !(h.url.starts_with('/') || is_web(&h.url)) {
+        return Err("url must start with / or http(s)://".into());
+    }
+    if let Some(name) = h
+        .headers
+        .keys()
+        .find(|n| reqwest::header::HeaderName::from_bytes(n.as_bytes()).is_err())
+    {
+        return Err(format!("bad header name {name}"));
+    }
+    if h.result
+        .as_deref()
+        .is_some_and(|p| !p.is_empty() && !p.starts_with('/'))
+    {
+        return Err("result must be a JSON pointer such as /rates/USD".into());
+    }
+    if h.timeout_ms
+        .is_some_and(|ms| ms == 0 || ms > HTTP_MAX_TIMEOUT_MS)
+    {
+        return Err(format!("timeout_ms must be 1..={HTTP_MAX_TIMEOUT_MS}"));
+    }
+    if h.max_bytes.is_some_and(|n| n == 0 || n > HTTP_MAX_BYTES) {
+        return Err(format!("max_bytes must be 1..={HTTP_MAX_BYTES}"));
+    }
+    let mut names = Vec::new();
+    let texts = [&h.url]
+        .into_iter()
+        .chain(h.query.values())
+        .chain(h.headers.values())
+        .chain(h.result.as_ref());
+    for text in texts {
+        collect_placeholders(text, &mut names);
+    }
+    if let Some(body) = &h.body {
+        body_placeholders(body, &mut names);
+    }
+    match names.iter().find(|n| !props.contains_key(n.as_str())) {
+        Some(n) => Err(format!("placeholder {{{n}}} is not a parameter")),
+        None => Ok(()),
+    }
+}
+
+fn collect_placeholders(text: &str, names: &mut Vec<String>) {
+    let _ = fill(text, |name| {
+        names.push(name.to_owned());
+        Ok::<_, ()>(String::new())
+    });
+}
+
+fn body_placeholders(value: &Value, names: &mut Vec<String>) {
+    match value {
+        Value::String(text) => collect_placeholders(text, names),
+        Value::Array(items) => items.iter().for_each(|v| body_placeholders(v, names)),
+        Value::Object(map) => map.values().for_each(|v| body_placeholders(v, names)),
+        _ => {}
+    }
+}
+
+/// `text` with every `{name}` replaced by what `each` returns for it; a
+/// name is latin letters, digits and `_`, and other braces stay as they are.
+pub fn fill<E>(text: &str, mut each: impl FnMut(&str) -> Result<String, E>) -> Result<String, E> {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 1..];
+        match after.find('}') {
+            Some(close) if is_param(&after[..close]) => {
+                out.push_str(&each(&after[..close])?);
+                rest = &after[close + 1..];
+            }
+            _ => {
+                out.push('{');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+/// The parameter a template string consists of entirely, as in `"{amount}"`.
+pub fn whole_placeholder(text: &str) -> Option<&str> {
+    text.strip_prefix('{')
+        .and_then(|t| t.strip_suffix('}'))
+        .filter(|name| is_param(name))
+}
+
+fn is_param(name: &str) -> bool {
+    !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn is_web(url: &str) -> bool {
+    url.starts_with("https://") || url.starts_with("http://")
 }
 
 fn check_ha_domains(s: &Skill) -> Result<(), String> {
@@ -707,8 +961,9 @@ fn check_ha_domains(s: &Skill) -> Result<(), String> {
 }
 
 fn validate_connection(c: &Connection) -> Result<(), String> {
-    let web = |u: &str| u.starts_with("https://") || u.starts_with("http://");
+    let web = is_web;
     match c {
+        Connection::Http(h) => validate_http_connection(h),
         Connection::HomeAssistant(ha) if !web(&ha.base_url) => {
             Err("base_url must be http(s)".into())
         }
@@ -739,6 +994,44 @@ fn validate_connection(c: &Connection) -> Result<(), String> {
         }
         _ => Ok(()),
     }
+}
+
+fn validate_http_connection(h: &HttpConnection) -> Result<(), String> {
+    let base = reqwest::Url::parse(&h.base_url).map_err(|e| format!("base_url: {e}"))?;
+    if !is_web(&h.base_url) || base.host_str().is_none() {
+        return Err("base_url must be an http(s) URL with a host".into());
+    }
+    let host = |s: &&String| {
+        !s.is_empty()
+            && s.chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '.' || c == '-')
+    };
+    if let Some(bad) = h.allowed_hosts.iter().find(|s| !host(s)) {
+        return Err(format!(
+            "allowed host {bad:?} must be a lowercase host name"
+        ));
+    }
+    if h.health_path
+        .as_deref()
+        .is_some_and(|p| !p.starts_with('/'))
+    {
+        return Err("health_path must start with /".into());
+    }
+    if let Some(auth) = &h.auth {
+        if reqwest::header::HeaderName::from_bytes(auth.header.as_bytes()).is_err() {
+            return Err(format!("bad auth header name {}", auth.header));
+        }
+        let word = |s: &String| !s.is_empty() && s.chars().all(|c| c.is_ascii_graphic());
+        if auth.scheme.as_ref().is_some_and(|s| !word(s)) {
+            return Err("auth scheme must be one word".into());
+        }
+    }
+    Ok(())
+}
+
+/// Where the secret of connection `id` is kept, under the config's directory.
+pub fn connection_key_file(config_dir: &std::path::Path, id: &str) -> std::path::PathBuf {
+    config_dir.join("keys").join(format!("connection-{id}"))
 }
 
 fn is_id(id: &str) -> bool {
@@ -774,8 +1067,8 @@ mod tests {
         json!({"type": "home_assistant", "base_url": "http://ha", "token_file": "t"})
     }
 
-    fn names(set: &BTreeSet<String>) -> Vec<&str> {
-        set.iter().map(String::as_str).collect()
+    fn names(set: &BTreeMap<String, Offer>) -> Vec<&str> {
+        set.keys().map(String::as_str).collect()
     }
 
     #[test]
@@ -821,7 +1114,7 @@ mod tests {
             ]
         );
         let ha_down = plan.offered(|c| c != "home_assistant");
-        assert!(!ha_down.contains("ha_call") && ha_down.contains("get_weather"));
+        assert!(!ha_down.contains_key("ha_call") && ha_down.contains_key("get_weather"));
         assert_eq!(
             plan.ha_domains(),
             ["climate", "cover", "fan", "light", "media_player", "switch"]
@@ -832,14 +1125,14 @@ mod tests {
     fn a_tool_shared_by_skills_stays_while_one_is_on() {
         let p = plugins(json!({"device": {"skills": {"timers": {"enabled": false}}}}));
         let offered = Plan::new(&p).offered(|_| true);
-        assert!(offered.contains("list_timers") && !offered.contains("set_timer"));
+        assert!(offered.contains_key("list_timers") && !offered.contains_key("set_timer"));
     }
 
     #[test]
     fn unconfigured_connections_offer_nothing() {
         let p = plugins(json!({"home_assistant": {"skills": {"light": {"enabled": true}}}}));
         validate(&p).unwrap();
-        assert!(!Plan::new(&p).offered(|_| true).contains("ha_call"));
+        assert!(!Plan::new(&p).offered(|_| true).contains_key("ha_call"));
     }
 
     #[test]
@@ -855,7 +1148,7 @@ mod tests {
         validate(&p).unwrap();
         let plan = Plan::new(&p);
         let offered = plan.offered(|_| true);
-        assert!(offered.contains("ha_call") && !offered.contains("ha_state"));
+        assert!(offered.contains_key("ha_call") && !offered.contains_key("ha_state"));
         assert_eq!(plan.ha_domains(), ["climate"]);
         assert_eq!(plan.prompts(&offered), ["Комфорт — 22 градуса."]);
     }
@@ -897,8 +1190,8 @@ mod tests {
             (json!({"x": {"skills": {}}}), "title is required"),
             (json!({"Bad Id": {"title": "x"}}), "lowercase"),
             (
-                json!({"x": {"title": "x", "connections": {"api": {"type": "http", "url": "u"}}}}),
-                "type http is not supported yet",
+                json!({"x": {"title": "x", "connections": {"api": {"type": "mcp", "url": "u"}}}}),
+                "type mcp is not supported yet",
             ),
             (
                 json!({"x": {"title": "x", "connections": {"ha2": ha()}}}),
@@ -910,7 +1203,7 @@ mod tests {
             ),
             (
                 json!({"x": {"title": "x", "tools": {"get_news": {"description": "d",
-                    "implementation": {"kind": "http"}}}}}),
+                    "implementation": {"kind": "http", "url": "/x"}}}}}),
                 "shadow a built-in tool",
             ),
             (
@@ -954,6 +1247,183 @@ mod tests {
             let err = invalid(value.clone());
             assert!(err.contains(expected), "{value}: {err}");
         }
+    }
+
+    fn rates() -> Value {
+        json!({"type": "http", "base_url": "https://api.example/v1"})
+    }
+
+    fn convert(implementation: Value) -> Value {
+        json!({"description": "Курс валют", "uses": ["rates"],
+            "parameters": {"type": "object", "properties": {
+                "base": {"type": "string"}, "to": {"type": "string"}},
+                "required": ["base", "to"]},
+            "implementation": implementation})
+    }
+
+    fn with_tool(tool: Value) -> Value {
+        json!({"fx": {"title": "Валюты", "connections": {"rates": rates()},
+            "tools": {"convert": tool}}})
+    }
+
+    #[test]
+    fn http_tools_are_validated() {
+        let good = with_tool(convert(json!({"kind": "http", "url": "/latest/{base}",
+            "query": {"symbols": "{to}"}, "result": "/rates"})));
+        validate(&plugins(good)).unwrap();
+        let cases = [
+            (
+                convert(json!({"kind": "http", "url": "/x/{amount}"})),
+                "placeholder {amount} is not a parameter",
+            ),
+            (
+                convert(
+                    json!({"kind": "http", "url": "/x", "body": {"a": "{nope}"}, "method": "POST"}),
+                ),
+                "placeholder {nope}",
+            ),
+            (
+                convert(json!({"kind": "http", "url": "/x", "body": {"a": 1}})),
+                "GET request has no body",
+            ),
+            (
+                convert(json!({"kind": "http", "url": "/x", "method": "TRACE"})),
+                "method must be one of",
+            ),
+            (
+                convert(json!({"kind": "http", "url": "x"})),
+                "url must start with",
+            ),
+            (
+                convert(json!({"kind": "http", "url": "/x", "result": "rates"})),
+                "JSON pointer",
+            ),
+            (
+                convert(json!({"kind": "http", "url": "/x", "timeout_ms": 999_999})),
+                "timeout_ms",
+            ),
+            (
+                convert(json!({"kind": "http", "url": "/x", "max_bytes": 0})),
+                "max_bytes",
+            ),
+            (
+                convert(json!({"kind": "http", "url": "/x", "headers": {"bad name": "1"}})),
+                "bad header name",
+            ),
+            (
+                json!({"description": "d", "uses": ["open_meteo"],
+                    "implementation": {"kind": "http", "url": "/x"}}),
+                "exactly one http connection",
+            ),
+        ];
+        for (tool, expected) in cases {
+            let err = invalid(with_tool(tool.clone()));
+            assert!(err.contains(expected), "{tool}: {err}");
+        }
+    }
+
+    #[test]
+    fn http_names_are_unique_and_connections_checked() {
+        let tool = convert(json!({"kind": "http", "url": "/x"}));
+        let cases = [
+            (
+                json!({"a": {"title": "a", "connections": {"rates": rates()}},
+                       "b": {"title": "b", "connections": {"rates": rates()}}}),
+                "connection id rates is taken",
+            ),
+            (
+                json!({"a": {"title": "a", "connections": {"rss": rates()}}}),
+                "connection id rss is taken",
+            ),
+            (
+                json!({"a": {"title": "a", "connections": {"rates": rates()},
+                             "tools": {"convert": tool.clone()}},
+                       "b": {"title": "b", "tools": {"convert": tool.clone()}}}),
+                "tool convert is defined twice",
+            ),
+            (
+                json!({"a": {"title": "a", "connections": {"rates": rates()},
+                             "tools": {"get__rates": tool.clone()}}}),
+                "single _",
+            ),
+            (
+                json!({"a": {"title": "a", "connections": {"rates":
+                    {"type": "http", "base_url": "ftp://x"}}}}),
+                "http(s) URL",
+            ),
+            (
+                json!({"a": {"title": "a", "connections": {"rates":
+                    {"type": "http", "base_url": "https://x", "allowed_hosts": ["X.com/a"]}}}}),
+                "lowercase host name",
+            ),
+            (
+                json!({"a": {"title": "a", "connections": {"rates":
+                    {"type": "http", "base_url": "https://x", "auth": {"scheme": "Bear er"}}}}}),
+                "one word",
+            ),
+            (
+                json!({"a": {"title": "a", "connections": {"rates":
+                    {"type": "http", "base_url": "https://x", "health_path": "ping"}}}}),
+                "health_path",
+            ),
+            (
+                json!({"a": {"title": "a", "connections": {"rates": rates()},
+                    "tools": {"convert": tool.clone()},
+                    "skills": {"s": {"title": "s", "tools": ["convert"],
+                                     "pinned": {"convert": {"amount": 1}}}}}}),
+                "pins convert.amount",
+            ),
+        ];
+        for (value, expected) in cases {
+            let err = invalid(value.clone());
+            assert!(err.contains(expected), "{value}: {err}");
+        }
+    }
+
+    #[test]
+    fn differently_pinned_tools_are_offered_once_per_skill() {
+        let tool = convert(json!({"kind": "http", "url": "/x"}));
+        let skill = |pinned: Value| json!({"title": "t", "tools": ["convert"], "pinned": pinned});
+        let p = plugins(
+            json!({"fx": {"title": "fx", "connections": {"rates": rates()},
+            "tools": {"convert": tool},
+            "skills": {"usd": skill(json!({"convert": {"to": "USD"}})),
+                       "eur": skill(json!({"convert": {"to": "EUR"}})),
+                       "off": {"enabled": false, "title": "t", "tools": ["convert"]}}}}),
+        );
+        validate(&p).unwrap();
+        let plan = Plan::new(&p);
+        let offered = plan.offered(|_| true);
+        let fx: Vec<_> = offered
+            .keys()
+            .filter(|k| k.starts_with("convert"))
+            .collect();
+        assert_eq!(fx, ["convert__eur", "convert__usd"]);
+        assert_eq!(offered["convert__usd"].tool, "convert");
+        assert_eq!(offered["convert__usd"].pinned["to"], "USD");
+        assert!(
+            plan.offered(|c| c != "rates")
+                .keys()
+                .all(|k| !k.starts_with("convert"))
+        );
+
+        let same = plugins(
+            json!({"fx": {"title": "fx", "connections": {"rates": rates()},
+            "tools": {"convert": convert(json!({"kind": "http", "url": "/x"}))},
+            "skills": {"a": skill(json!({"convert": {"to": "USD"}})),
+                       "b": skill(json!({"convert": {"to": "USD"}}))}}}),
+        );
+        let offered = Plan::new(&same).offered(|_| true);
+        assert!(offered.contains_key("convert") && !offered.contains_key("convert__a"));
+    }
+
+    #[test]
+    fn instruction_only_skills_hint_only_while_enabled() {
+        let p = plugins(json!({"x": {"title": "x", "skills": {
+            "on": {"title": "a", "prompt": "Включён."},
+            "off": {"title": "b", "prompt": "Выключен.", "enabled": false}}}}));
+        validate(&p).unwrap();
+        assert_eq!(Plan::new(&p).prompts(&BTreeMap::new()), ["Включён."]);
     }
 
     #[test]
@@ -1014,7 +1484,7 @@ mod tests {
             "Москва"
         );
         let plan = Plan::new(&p);
-        assert_eq!(plan.prompts(&BTreeSet::new()), ["Говори «пожалуйста»."]);
+        assert_eq!(plan.prompts(&BTreeMap::new()), ["Говори «пожалуйста»."]);
     }
 
     #[test]
@@ -1047,7 +1517,7 @@ mod tests {
             "implementation": {"kind": "http", "url": "https://x/{q}"}, "uses": ["api"]}))
         .unwrap();
         assert!(
-            matches!(&tool.implementation, Implementation::Http(s) if s["url"] == "https://x/{q}")
+            matches!(&tool.implementation, Implementation::Http(s) if s.url == "https://x/{q}")
         );
         let back: Tool = serde_json::from_value(serde_json::to_value(&tool).unwrap()).unwrap();
         assert_eq!(back, tool);

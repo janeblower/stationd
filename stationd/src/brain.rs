@@ -103,6 +103,7 @@ impl Brain {
                 &config.plugins,
                 Duration::from_millis(config.tool_timeout_ms),
                 &http,
+                &config.dir,
             ),
             config,
             keys,
@@ -541,6 +542,7 @@ mod tests {
                 history_ttl_s: 300,
             },
             ui: None,
+            dir: Default::default(),
         }
     }
 

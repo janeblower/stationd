@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -15,8 +15,9 @@ mod legacy;
 mod plugins;
 
 pub use plugins::{
-    BUILTIN, Connection, DEVICE, HomeAssistantConnection, Implementation, OpenMeteoConnection,
-    Plan, Plugin, RadioConnection, RssConnection, Skill, Tool, parse_manifest,
+    BUILTIN, Connection, DEVICE, HTTP_MAX_BYTES, HomeAssistantConnection, HttpAuth, HttpConnection,
+    HttpTool, Implementation, Offer, OpenMeteoConnection, Plan, Plugin, RadioConnection,
+    RssConnection, Skill, Tool, connection_key_file, fill, parse_manifest, whole_placeholder,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -59,6 +60,10 @@ pub struct Config {
     /// The web UI for editing this config; without it the UI is off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ui: Option<Ui>,
+    /// The directory of the config file; connection secrets live in its
+    /// `keys/`, so a plugin cannot point them at another file.
+    #[serde(skip)]
+    pub dir: PathBuf,
 }
 
 /// Home Assistant domains that must never be callable by voice, whatever
@@ -263,8 +268,9 @@ impl Config {
             path: path.display().to_string(),
             source,
         })?;
-        let config = Self::from_json(&text)?;
+        let mut config = Self::from_json(&text)?;
         config.validate()?;
+        config.dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
         Ok(config)
     }
 
@@ -329,6 +335,11 @@ impl Config {
         }
         plugins::validate(&self.plugins).map_err(ConfigError::Invalid)?;
         Ok(())
+    }
+
+    /// Where the secret of connection `id` is kept.
+    pub fn connection_key_file(&self, id: &str) -> PathBuf {
+        plugins::connection_key_file(&self.dir, id)
     }
 
     /// Reads every provider's key file.
@@ -499,7 +510,7 @@ mod tests {
         c.validate().unwrap();
         assert_eq!(c.tool_timeout_ms, 900);
         let offered = Plan::new(&c.plugins).offered(|_| true);
-        assert!(!offered.contains("set_timer") && offered.contains("set_reminder"));
+        assert!(!offered.contains_key("set_timer") && offered.contains_key("set_reminder"));
         assert_eq!(Plan::new(&c.plugins).ha_domains(), ["light", "switch"]);
         let bad = SAMPLE.replace("\"skills\": {", "\"skills\": {\"disabled\": [\"alarm\"],");
         assert!(

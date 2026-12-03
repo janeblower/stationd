@@ -489,3 +489,107 @@ fn wav_header_describes_the_pcm() {
     assert_eq!(u32::from_le_bytes(out[24..28].try_into().unwrap()), 24_000);
     assert_eq!(u32::from_le_bytes(out[40..44].try_into().unwrap()), 6);
 }
+
+const CURRENCY: &str = include_str!("../../../docs/examples/plugins/currency.json");
+
+fn with_api(f: &Fixture, base: &str) -> serde_json::Value {
+    let mut config = current_config(f);
+    config["plugins"] = json!({"api": {"title": "API",
+        "connections": {"echo": {"type": "http", "base_url": base, "allow_private": true,
+                                 "auth": {"scheme": "Bearer"}}},
+        "tools": {"echo": {"description": "d", "uses": ["echo"],
+            "parameters": {"type": "object", "properties": {"q": {"type": "string"}}},
+            "implementation": {"kind": "http", "url": "/echo/{q}"}}}}});
+    config
+}
+
+#[tokio::test]
+async fn the_example_plugin_imports_and_exports_unchanged() {
+    let f = Fixture::new();
+    let cookie = f.session().await;
+    let manifest: serde_json::Value = serde_json::from_str(CURRENCY).unwrap();
+    let resp = f
+        .server
+        .handle(&post(
+            "/api/plugins/check",
+            json!({ "config": current_config(&f), "plugin": manifest }),
+            Some(&cookie),
+        ))
+        .await;
+    assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
+    let body = body_json(&resp);
+    let mut exported = body["plugin"].clone();
+    exported["id"] = body["id"].clone();
+    let mut expected = manifest.clone();
+    expected["skills"]["currency"]["enabled"] = json!(true);
+    expected["skills"]["dollar"]["enabled"] = json!(true);
+    assert_eq!(exported, expected);
+}
+
+#[tokio::test]
+async fn connection_secrets_are_write_only() {
+    let f = Fixture::new();
+    let mut config = with_api(&f, "https://api.example");
+    let resp = f.saved(json!({ "config": config.clone() })).await;
+    assert_eq!(resp.status, 200);
+    let cookie = f.session().await;
+    let view = || request("GET", "/api/config", Some(&cookie));
+    let shown = body_json(&f.server.handle(&view()).await);
+    assert_eq!(shown["connection_keys"]["echo"], false);
+    let resp = f
+        .saved(json!({ "config": config.clone(), "connection_keys": {"echo": "s3cret"} }))
+        .await;
+    assert_eq!(resp.status, 200);
+    let stored = std::fs::read_to_string(f.dir.join("keys").join("connection-echo")).unwrap();
+    assert_eq!(stored, "s3cret\n");
+    let shown = body_json(&f.server.handle(&view()).await);
+    assert_eq!(shown["connection_keys"]["echo"], true);
+    assert!(!shown.to_string().contains("s3cret"));
+    config["plugins"]["api"]["connections"]["echo"]
+        .as_object_mut()
+        .unwrap()
+        .remove("auth");
+    let resp = f
+        .saved(json!({ "config": config, "connection_keys": {"echo": "x"} }))
+        .await;
+    assert_eq!(resp.status, 400);
+}
+
+#[tokio::test]
+async fn http_tools_can_be_tried_with_the_secret_hidden() {
+    use wiremock::matchers::{header, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let api = MockServer::start().await;
+    Mock::given(path("/echo/a%20b"))
+        .and(header("authorization", "Bearer typed"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"ok": true})))
+        .mount(&api)
+        .await;
+    let f = Fixture::new();
+    let cookie = f.session().await;
+    let config = with_api(&f, &api.uri());
+    let try_it = |tool: &str, key: serde_json::Value| {
+        post(
+            "/api/tools/test",
+            json!({"config": config, "tool": tool, "arguments": {"q": "a b"}, "key": key}),
+            Some(&cookie),
+        )
+    };
+    let resp = f.server.handle(&try_it("echo", json!("typed"))).await;
+    assert_eq!(resp.status, 200);
+    let body = body_json(&resp);
+    assert_eq!(body["result"], json!({"ok": true}));
+    assert_eq!(body["status"], 200);
+    assert_eq!(body["request"]["headers"]["Authorization"], "Bearer •••");
+    assert!(!body.to_string().contains("typed"));
+    let body = body_json(&f.server.handle(&try_it("echo", json!(null))).await);
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("secret is not set"),
+        "{body}"
+    );
+    let resp = f.server.handle(&try_it("set_timer", json!(null))).await;
+    assert_eq!(resp.status, 400);
+}

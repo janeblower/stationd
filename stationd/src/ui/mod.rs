@@ -19,8 +19,9 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
 
 use crate::brain::Brain;
-use crate::config::{BUILTIN, Config, TtsRoute};
+use crate::config::{BUILTIN, Config, Connection, Implementation, TtsRoute};
 use crate::journal::{self, log};
+use crate::skills::web;
 use auth::{Auth, SESSION_TTL_S};
 use http::{HttpError, Request, Response, read_request, write_response};
 
@@ -52,6 +53,22 @@ struct Save {
     /// New API keys by provider; providers left out keep their key file.
     #[serde(default)]
     keys: BTreeMap<String, String>,
+    /// New secrets by `http` connection; the others keep theirs.
+    #[serde(default)]
+    connection_keys: BTreeMap<String, String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ToolTest {
+    /// The config being edited, saved or not.
+    config: Config,
+    tool: String,
+    #[serde(default)]
+    arguments: serde_json::Value,
+    /// A secret typed in but not saved yet.
+    #[serde(default)]
+    key: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -115,6 +132,7 @@ impl Server {
                 Response::json(200, &json!({ "connections": self.brain.connections() }))
             }
             ("POST", "/api/plugins/check") => check_plugin(req),
+            ("POST", "/api/tools/test") => self.test_tool(req).await,
             _ => Response::error(404, "not found"),
         }
     }
@@ -144,7 +162,14 @@ impl Server {
                     .iter()
                     .map(|(name, p)| (name.as_str(), key_present(&p.key_file)))
                     .collect();
-                Response::json(200, &json!({ "config": config, "keys": keys }))
+                let connection_keys: BTreeMap<&str, bool> = http_connections(&config)
+                    .filter(|(_, h)| h.auth.is_some())
+                    .map(|(id, _)| (id, key_present_at(&config.connection_key_file(id))))
+                    .collect();
+                Response::json(
+                    200,
+                    &json!({ "config": config, "keys": keys, "connection_keys": connection_keys }),
+                )
             }
             Err(err) => Response::error(500, &err.to_string()),
         }
@@ -169,7 +194,12 @@ impl Server {
     /// Writes the keys and then the config, keeping the previous config as
     /// `.bak`, and refuses anything the restarted daemon could not start with.
     fn store(&self, save: Save) -> Result<(), Response> {
-        let Save { config, keys } = save;
+        let Save {
+            mut config,
+            keys,
+            connection_keys,
+        } = save;
+        config.dir = self.config_dir();
         config
             .validate()
             .map_err(|e| Response::error(400, &e.to_string()))?;
@@ -196,8 +226,33 @@ impl Server {
         {
             return Err(Response::error(400, &format!("{name}: API key is not set")));
         }
+        let connection_keys: BTreeMap<String, String> = connection_keys
+            .into_iter()
+            .map(|(id, key)| (id, key.trim().to_owned()))
+            .filter(|(_, key)| !key.is_empty())
+            .collect();
+        for (id, key) in &connection_keys {
+            let takes_secret = http_connections(&config).any(|(c, h)| c == id && h.auth.is_some());
+            if !takes_secret {
+                return Err(Response::error(
+                    400,
+                    &format!("connection {id} takes no secret"),
+                ));
+            }
+            if key.chars().any(char::is_control) {
+                return Err(Response::error(
+                    400,
+                    &format!("{id}: the secret must be one line"),
+                ));
+            }
+        }
         let failed =
             |what: &str, err: std::io::Error| Response::error(500, &format!("{what}: {err}"));
+        for (id, key) in &connection_keys {
+            let path = config.connection_key_file(id);
+            write_atomic(&path, format!("{key}\n").as_bytes(), true)
+                .map_err(|e| failed(&format!("connection {id} secret"), e))?;
+        }
         for (name, key) in &keys {
             let path = &config.providers[name].key_file;
             write_atomic(Path::new(path), format!("{key}\n").as_bytes(), true)
@@ -217,6 +272,63 @@ impl Server {
         }
         write_atomic(&self.config_path, &text, false)
             .map_err(|e| failed(&self.config_path.display().to_string(), e))
+    }
+
+    fn config_dir(&self) -> PathBuf {
+        self.config_path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_default()
+    }
+
+    /// Runs an `http` tool of the edited config once, so a person can see
+    /// the request, with its secret hidden, and what the model would get.
+    async fn test_tool(&self, req: &Request) -> Response {
+        let test: ToolTest = match serde_json::from_slice(&req.body) {
+            Ok(test) => test,
+            Err(err) => return Response::error(400, &err.to_string()),
+        };
+        let mut config = test.config;
+        config.dir = self.config_dir();
+        if let Err(err) = config.validate() {
+            return Response::error(400, &err.to_string());
+        }
+        let found = config
+            .plugins
+            .values()
+            .find_map(|p| match p.tools.get(&test.tool) {
+                Some(t) => match &t.implementation {
+                    Implementation::Http(spec) => Some((t, spec)),
+                    _ => None,
+                },
+                None => None,
+            });
+        let Some((tool, spec)) = found else {
+            return Response::error(400, "only http tools can be tried here");
+        };
+        let Some((id, conn)) = tool
+            .uses
+            .first()
+            .and_then(|c| http_connections(&config).find(|(id, _)| id == c))
+        else {
+            return Response::error(400, "the tool has no http connection");
+        };
+        let mut api = web::Api::new(conn.clone(), config.connection_key_file(id));
+        api.key = test.key.filter(|k| !k.trim().is_empty());
+        let limit = Duration::from_millis(spec.timeout_ms.unwrap_or(config.tool_timeout_ms));
+        let exchange =
+            match tokio::time::timeout(limit, web::call(&api, spec, &test.arguments)).await {
+                Ok(exchange) => exchange,
+                Err(_) => {
+                    return Response::json(200, &json!({ "error": "timed out" }));
+                }
+            };
+        let mut out = json!({ "request": exchange.request, "status": exchange.status });
+        match exchange.result {
+            Ok(result) => out["result"] = result,
+            Err(err) => out["error"] = json!(format!("{err:#}")),
+        }
+        Response::json(200, &out)
     }
 
     async fn preview(&self, req: &Request) -> Response {
@@ -331,7 +443,22 @@ fn logged_out() -> Response {
 }
 
 fn key_present(path: &str) -> bool {
+    key_present_at(Path::new(path))
+}
+
+fn key_present_at(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|m| m.len() > 0)
+}
+
+fn http_connections(
+    config: &Config,
+) -> impl Iterator<Item = (&str, &crate::config::HttpConnection)> {
+    config.plugins.values().flat_map(|p| {
+        p.connections.iter().filter_map(|(id, c)| match c {
+            Connection::Http(h) => Some((id.as_str(), h)),
+            _ => None,
+        })
+    })
 }
 
 /// Replaces `path` so that a crash leaves either the old or the new file.

@@ -1,0 +1,57 @@
+{
+  "id": "currency",
+  "title": "Курсы валют",
+  "description": "Курсы валют по открытому API open.er-api.com, без ключа. Обновляются раз в сутки.",
+  "connections": {
+    "exchange_rates": {
+      "type": "http",
+      "base_url": "https://open.er-api.com"
+    }
+  },
+  "tools": {
+    "exchange_rate": {
+      "description": "Курс валюты: сколько единиц валюты to стоит одна единица валюты base. Курсы обновляются раз в сутки. Чтобы пересчитать сумму, умножь её на курс.",
+      "uses": ["exchange_rates"],
+      "parameters": {
+        "type": "object",
+        "required": ["base", "to"],
+        "properties": {
+          "base": {
+            "type": "string",
+            "description": "Код валюты по ISO 4217 заглавными буквами, например USD для доллара, EUR для евро, CNY для юаня."
+          },
+          "to": {
+            "type": "string",
+            "description": "Код валюты, в которой нужен курс, например RUB для рубля."
+          }
+        }
+      },
+      "implementation": {
+        "kind": "http",
+        "method": "GET",
+        "url": "/v6/latest/{base}",
+        "result": "/rates/{to}",
+        "timeout_ms": 5000,
+        "max_bytes": 65536
+      }
+    }
+  },
+  "skills": {
+    "currency": {
+      "title": "Курсы валют",
+      "description": "Называет курс любой валюты к любой другой и пересчитывает суммы.",
+      "examples": ["Какой курс евро?", "Сколько рублей в ста юанях?"],
+      "tools": ["exchange_rate"],
+      "prompt": "Курс называй с двумя знаками после запятой. Если валюта, в которой нужен курс, не названа, считай в рублях."
+    },
+    "dollar": {
+      "title": "Курс доллара",
+      "description": "Только курс доллара к рублю: модель не выбирает валюты, их задаёт навык.",
+      "examples": ["Почём доллар?"],
+      "tools": ["exchange_rate"],
+      "pinned": {
+        "exchange_rate": {"base": "USD", "to": "RUB"}
+      }
+    }
+  }
+}

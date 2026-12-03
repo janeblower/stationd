@@ -1,15 +1,18 @@
 //! Tools the model may call while answering: weather, news, Home Assistant,
-//! timers and reminders, radio, volume.
+//! timers and reminders, radio, volume, and the `http` tools of plugins.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
+
+use anyhow::Context;
 
 use reqwest::Client;
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::config::{self, Connection, Plan, Plugin};
+use crate::config::{self, Connection, HttpTool, Implementation, Offer, Plan, Plugin};
 use crate::journal::log;
 use crate::providers::ToolCall;
 use crate::schedule::Schedule;
@@ -20,6 +23,7 @@ mod radio;
 mod timers;
 mod volume;
 mod weather;
+pub mod web;
 
 use home::Home;
 use news::News;
@@ -49,12 +53,28 @@ pub struct Skills {
     home: Option<Home>,
     news: Option<News>,
     radio: Option<config::RadioConnection>,
+    /// `http` connections by id.
+    apis: BTreeMap<String, web::Api>,
+    /// `http` tools by name.
+    http_tools: BTreeMap<String, UserTool>,
     health: Mutex<BTreeMap<String, Health>>,
     pub(crate) schedule: Option<Arc<Schedule>>,
 }
 
+struct UserTool {
+    definition: Value,
+    spec: HttpTool,
+    connection: String,
+}
+
 impl Skills {
-    pub fn new(plugins: &BTreeMap<String, Plugin>, timeout: Duration, http: &Client) -> Self {
+    /// `config_dir` holds the `keys/` with connection secrets.
+    pub fn new(
+        plugins: &BTreeMap<String, Plugin>,
+        timeout: Duration,
+        http: &Client,
+        config_dir: &Path,
+    ) -> Self {
         let plan = Plan::new(plugins);
         let connection = |plugin: &str, id: &str| plugins.get(plugin)?.connections.get(id);
         let weather = match connection("weather", "open_meteo") {
@@ -75,6 +95,30 @@ impl Skills {
             Some(Connection::Radio(r)) => Some(r.clone()),
             _ => None,
         };
+        let mut apis = BTreeMap::new();
+        let mut http_tools = BTreeMap::new();
+        for p in plugins.values() {
+            for (id, c) in &p.connections {
+                if let Connection::Http(h) = c {
+                    let key_file = config::connection_key_file(config_dir, id);
+                    apis.insert(id.clone(), web::Api::new(h.clone(), key_file));
+                }
+            }
+            for (name, t) in &p.tools {
+                if let (Implementation::Http(spec), Some(connection)) =
+                    (&t.implementation, t.uses.first())
+                {
+                    let definition = json!({"type": "function", "function": {
+                        "name": name, "description": t.description, "parameters": t.parameters}});
+                    let tool = UserTool {
+                        definition,
+                        spec: spec.clone(),
+                        connection: connection.clone(),
+                    };
+                    http_tools.insert(name.clone(), tool);
+                }
+            }
+        }
         Self {
             timeout,
             plan,
@@ -83,6 +127,8 @@ impl Skills {
             home,
             news,
             radio,
+            apis,
+            http_tools,
             health: Mutex::new(BTreeMap::new()),
             schedule: None,
         }
@@ -109,6 +155,7 @@ impl Skills {
             "home_assistant" if !self.home.as_ref().is_some_and(Home::available) => {
                 down("token file is missing or empty")
             }
+            _ if self.apis.get(id).is_some_and(|a| !a.ready()) => down("the secret is not set"),
             _ => self
                 .health
                 .lock()
@@ -119,8 +166,9 @@ impl Skills {
         }
     }
 
-    /// Tools to offer now: those of enabled skills whose connections are up.
-    fn offered(&self) -> BTreeSet<String> {
+    /// Tools to offer now, by the name the model sees: those of enabled
+    /// skills whose connections are up.
+    fn offered(&self) -> BTreeMap<String, Offer> {
         self.plan
             .offered(|id| !matches!(self.state(id), Health::Down { .. }))
     }
@@ -179,13 +227,14 @@ impl Skills {
                 let station = radio.default_station()?;
                 reachable(&self.http, radio.stations.get(station)?).await
             }
-            _ => return None,
+            _ => web::probe(self.apis.get(id)?).await,
         })
     }
 
     /// The tools to offer the model now.
     pub async fn definitions(&self) -> Vec<Value> {
         let offered = self.offered();
+        let on_offer = |prefix: &str| offered.values().any(|o| o.tool.starts_with(prefix));
         let mut tools: Vec<Value> = self.weather.iter().map(Weather::definition).collect();
         if self.news.is_some() {
             tools.push(News::definition());
@@ -196,7 +245,7 @@ impl Skills {
             tools.extend(self.radio.iter().flat_map(radio::definitions));
         }
         if let Some(home) = &self.home
-            && offered.iter().any(|t| t.starts_with("ha_"))
+            && on_offer("ha_")
         {
             // Without the list the model still has ha_find.
             let catalog = tokio::time::timeout(self.timeout, home.catalog())
@@ -205,41 +254,64 @@ impl Skills {
                 .and_then(Result::ok);
             tools.extend(home.definitions(catalog.as_deref()));
         }
-        tools.retain(|t| {
-            t["function"]["name"]
-                .as_str()
-                .is_some_and(|n| offered.contains(n))
-        });
+        tools.extend(self.http_tools.values().map(|t| t.definition.clone()));
         tools
+            .iter()
+            .flat_map(|d| {
+                offered
+                    .iter()
+                    .filter(|(_, o)| d["function"]["name"] == o.tool.as_str())
+                    .map(|(name, o)| as_offered(d, name, o))
+            })
+            .collect()
     }
 
     /// Runs `call` and returns its result for the model. Failures come back
     /// as `{"error": ...}`, so the model can still answer.
     pub async fn run(&self, call: &ToolCall) -> String {
-        let work = self.dispatch(call);
-        let result = match tokio::time::timeout(self.timeout, work).await {
-            Ok(Ok(value)) => return value.to_string(),
-            Ok(Err(err)) => format!("{err:#}"),
-            Err(_) => "timed out".to_owned(),
-        };
-        json!({ "error": result }).to_string()
+        match self.dispatch(call).await {
+            Ok(value) => value.to_string(),
+            Err(err) => json!({ "error": format!("{err:#}") }).to_string(),
+        }
     }
 
+    /// Fills in the arguments the skill pins and runs the tool within its time.
     async fn dispatch(&self, call: &ToolCall) -> anyhow::Result<Value> {
         let name = call.function.name.as_str();
-        if !self.offered().contains(name) {
+        let Some(offer) = self.offered().remove(name) else {
             anyhow::bail!("no such tool: {name}");
-        }
-        let args: Value = match call.function.arguments.trim() {
+        };
+        let mut args: Value = match call.function.arguments.trim() {
             "" => json!({}),
             text => serde_json::from_str(text)?,
         };
+        if let Some(own) = args.as_object_mut() {
+            own.extend(offer.pinned);
+        }
+        let limit = self
+            .http_tools
+            .get(&offer.tool)
+            .and_then(|t| t.spec.timeout_ms)
+            .map_or(self.timeout, Duration::from_millis);
+        tokio::time::timeout(limit, self.invoke(&offer.tool, &args))
+            .await
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("timed out")))
+    }
+
+    async fn invoke(&self, name: &str, args: &Value) -> anyhow::Result<Value> {
+        if let Some(t) = self.http_tools.get(name) {
+            let api = self
+                .apis
+                .get(&t.connection)
+                .context("the tool has no connection")?;
+            return web::call(api, &t.spec, args).await.result;
+        }
         if let Some(schedule) = &self.schedule
             && timers::definitions()
                 .iter()
                 .any(|d| d["function"]["name"] == name)
         {
-            return timers::call(schedule, name, &args);
+            return timers::call(schedule, name, args);
         }
         if let Some(schedule) = &self.schedule
             && volume::is_tool(name)
@@ -248,23 +320,37 @@ impl Skills {
                 schedule,
                 std::path::Path::new(volume::QUASAR_DATA),
                 name,
-                &args,
+                args,
             );
         }
         if let (Some(schedule), Some(radio)) = (&self.schedule, &self.radio)
             && radio::is_tool(name)
         {
-            return radio::call(schedule, radio, name, &args);
+            return radio::call(schedule, radio, name, args);
         }
         if let ("get_news", Some(news)) = (name, &self.news) {
             return news.get().await;
         }
         match (name, &self.weather, &self.home) {
-            ("get_weather", Some(weather), _) => weather.get(&args).await,
-            (_, _, Some(home)) if name.starts_with("ha_") => home.call(name, &args).await,
+            ("get_weather", Some(weather), _) => weather.get(args).await,
+            (_, _, Some(home)) if name.starts_with("ha_") => home.call(name, args).await,
             _ => anyhow::bail!("no such tool: {name}"),
         }
     }
+}
+
+/// `definition` offered as `name`, without the parameters the skill pins.
+fn as_offered(definition: &Value, name: &str, offer: &Offer) -> Value {
+    let mut d = definition.clone();
+    let f = &mut d["function"];
+    f["name"] = json!(name);
+    if let Some(props) = f["parameters"]["properties"].as_object_mut() {
+        props.retain(|p, _| !offer.pinned.contains_key(p));
+    }
+    if let Some(required) = f["parameters"]["required"].as_array_mut() {
+        required.retain(|p| p.as_str().is_none_or(|p| !offer.pinned.contains_key(p)));
+    }
+    d
 }
 
 /// Whether `url` answers with a success status; the body is not read.
@@ -298,7 +384,12 @@ mod tests {
 
     fn skills(plugins: Value, timeout_ms: u64) -> Skills {
         let plugins: BTreeMap<String, Plugin> = serde_json::from_value(plugins).unwrap();
-        Skills::new(&plugins, Duration::from_millis(timeout_ms), &client())
+        Skills::new(
+            &plugins,
+            Duration::from_millis(timeout_ms),
+            &client(),
+            Path::new(""),
+        )
     }
 
     fn with_schedule(mut skills: Skills) -> Skills {
@@ -456,6 +547,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pinned_parameters_are_hidden_and_filled_in() {
+        let server = MockServer::start().await;
+        Mock::given(path("/latest/EUR"))
+            .and(wiremock::matchers::query_param("symbols", "USD"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"rates": {"USD": 1.1}})))
+            .mount(&server)
+            .await;
+        let skill = |to: &str| {
+            json!({"title": "t", "tools": ["convert"],
+            "pinned": {"convert": {"to": to}}})
+        };
+        let skills = skills(
+            json!({"fx": {"title": "fx",
+                "connections": {"rates": {"type": "http", "base_url": server.uri(),
+                                          "allow_private": true}},
+                "tools": {"convert": {"description": "Курс", "uses": ["rates"],
+                    "parameters": {"type": "object", "required": ["base", "to"], "properties": {
+                        "base": {"type": "string"}, "to": {"type": "string"}}},
+                    "implementation": {"kind": "http", "url": "/latest/{base}",
+                        "query": {"symbols": "{to}"}, "result": "/rates"}}},
+                "skills": {"usd": skill("USD"), "eur": skill("EUR")}}}),
+            2_000,
+        );
+        let defs = skills.definitions().await;
+        let usd = defs
+            .iter()
+            .find(|d| d["function"]["name"] == "convert__usd")
+            .unwrap();
+        assert_eq!(usd["function"]["parameters"]["required"], json!(["base"]));
+        assert!(usd["function"]["parameters"]["properties"]["to"].is_null());
+        assert_eq!(names(&skills).await, ["convert__eur", "convert__usd"]);
+        let out = skills
+            .run(&call("convert__usd", r#"{"base": "EUR", "to": "GBP"}"#))
+            .await;
+        assert_eq!(out, r#"{"USD":1.1}"#);
+        let out = skills.run(&call("convert", r#"{"base": "EUR"}"#)).await;
+        assert!(out.contains("no such tool"), "{out}");
+    }
+
+    #[tokio::test]
     async fn prompt_hints_come_from_skills_on_offer() {
         let skills = with_schedule(skills(
             json!({"radio": {"connections": {"radio": {"type": "radio"}}},
@@ -464,7 +595,12 @@ mod tests {
             300,
         ));
         assert_eq!(skills.prompts(), ["Предлагай радио."]);
-        let bare = with_schedule(Skills::new(&BTreeMap::new(), Duration::ZERO, &client()));
+        let bare = with_schedule(Skills::new(
+            &BTreeMap::new(),
+            Duration::ZERO,
+            &client(),
+            Path::new(""),
+        ));
         assert!(bare.prompts().is_empty());
     }
 }

@@ -13,7 +13,7 @@ use crate::audio::pcm_from_le_bytes;
 use crate::config::{LlmRoute, Secret, SttRoute, TtsRoute};
 
 /// Cloudflare in front of some providers rejects clients without a user agent.
-const USER_AGENT: &str = concat!("stationd/", env!("CARGO_PKG_VERSION"));
+pub(crate) const USER_AGENT: &str = concat!("stationd/", env!("CARGO_PKG_VERSION"));
 const ERROR_BODY_CHARS: usize = 300;
 const BALANCE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Hard cap on a whole streamed answer; pauses are bounded by the route timeout.
