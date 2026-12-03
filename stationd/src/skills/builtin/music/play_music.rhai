@@ -53,7 +53,6 @@ fn resolve(query) {
         duration_s: body.duration_s,
         query: q,
         expires_at: body.expires_at,
-        paused: false,
     }
 }
 

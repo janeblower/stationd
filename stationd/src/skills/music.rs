@@ -28,11 +28,14 @@ pub fn definitions() -> Vec<Value> {
             }, "required": ["query"]}
         }}),
         bare("pause_music", "Pause the music."),
-        bare("resume_music", "Resume the paused music."),
+        bare(
+            "resume_music",
+            "Resume the music, also after the speaker's own pause or stop.",
+        ),
         bare("stop_music", "Stop the music."),
         bare(
             "now_playing",
-            "What music is playing now: title, artist, whether paused.",
+            "The music started last: title, artist, and its state on the speaker:              playing, paused, stopped or unknown.",
         ),
     ]
 }

@@ -240,6 +240,17 @@ fn default_rules() -> Vec<Rule> {
             "resume_music",
             "Продолжаю.",
         ),
+        // Only while the speaker holds our track paused; else the model decides.
+        Rule {
+            args: [("if_paused".to_owned(), Value::Bool(true))]
+                .into_iter()
+                .collect(),
+            ..direct(
+                r"^(продолжи|продолжи играть|играй дальше)$",
+                "resume_music",
+                "Продолжаю.",
+            )
+        },
         whisper(
             r"^(говори|отвечай|разговаривай) шепотом$|^включи (режим )?шепот",
             true,
@@ -477,6 +488,13 @@ mod tests {
         );
         let (_, stop) = rules.find("Выключи музыку!").unwrap();
         assert_eq!(stop.tool.as_deref(), Some("stop_music"));
+        for bare in ["Продолжи.", "Играй дальше", "продолжи играть"]
+        {
+            let (_, resume) = rules.find(bare).unwrap();
+            assert_eq!(resume.tool.as_deref(), Some("resume_music"), "{bare}");
+            assert_eq!(resume.args["if_paused"], true);
+        }
+        assert_eq!(route("Продолжи рассказ"), None);
     }
 
     #[test]

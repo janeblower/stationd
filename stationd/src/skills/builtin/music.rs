@@ -1,5 +1,7 @@
 use super::*;
 use crate::config::HttpConnection;
+use crate::device::Player;
+use crate::proto::Directive;
 use crate::skills::{Health, Local, lock, web};
 use wiremock::matchers::{header, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -61,14 +63,13 @@ async fn plays_pauses_resumes_and_stops() {
     let now = run("now_playing", json!({})).await.unwrap();
     assert_eq!(
         now,
-        json!({"title": "Yesterday", "artist": "The Beatles", "paused": false})
+        json!({"title": "Yesterday", "artist": "The Beatles", "state": "unknown"})
     );
 
     let out = run("pause_music", json!({})).await.unwrap();
     assert_eq!(out, json!({"paused": "Yesterday"}));
     let names: Vec<String> = rx.try_recv().unwrap().into_iter().map(|d| d.name).collect();
     assert_eq!(names, ["player_pause", "clear_queue"]);
-    assert_eq!(run("now_playing", json!({})).await.unwrap()["paused"], true);
 
     let out = run("resume_music", json!({})).await.unwrap();
     assert_eq!(out, json!({"playing": "Yesterday"}));
@@ -177,4 +178,89 @@ async fn failures_say_what_happened() {
     let again = host(&schedule, &local, "http://127.0.0.1:9");
     let err = call("resume_music", again, json!({})).await.unwrap_err();
     assert!(err.starts_with("Сервис музыки недоступен: "), "{err}");
+}
+
+fn stream(directives: &[Directive], key: &str) -> prost_types::value::Kind {
+    let stream = match &directives[0].payload.as_ref().unwrap().fields["stream"].kind {
+        Some(prost_types::value::Kind::StructValue(s)) => s.clone(),
+        other => panic!("{other:?}"),
+    };
+    stream.fields[key].kind.clone().unwrap()
+}
+
+fn report(local: &Local, state: &'static str, stream_id: &str) {
+    *lock(&local.player) = Some(Player {
+        state,
+        stream_id: stream_id.into(),
+        offset_ms: 61_000,
+    });
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_speakers_player_decides_what_resume_does() {
+    use prost_types::value::Kind::{NumberValue, StringValue};
+    let server = resolver("битлз", 200, found("https://g/v?1", 10_000)).await;
+    let (schedule, local) = (schedule(), Arc::<Local>::default());
+    let mut rx = schedule.subscribe();
+    let run = |name: &'static str, args: Value| {
+        let host = host(&schedule, &local, &server.uri());
+        async move { call(name, host, args).await }
+    };
+    run("play_music", json!({"query": "битлз"})).await.unwrap();
+    let started = rx.try_recv().unwrap();
+    let StringValue(id) = stream(&started, "id") else {
+        panic!("no stream id")
+    };
+    let state = |now: Value| now["state"].as_str().map(str::to_owned);
+
+    report(&local, "playing", &id);
+    assert_eq!(
+        state(run("now_playing", json!({})).await.unwrap()).as_deref(),
+        Some("playing")
+    );
+    for args in [json!({}), json!({"if_paused": true})] {
+        let err = run("resume_music", args).await.unwrap_err();
+        assert!(err == "Музыка уже играет", "{err}");
+    }
+    assert!(rx.try_recv().is_err(), "nothing sent while it plays");
+
+    // Paused by the speaker itself: stationd never heard of it.
+    report(&local, "paused", &id);
+    assert_eq!(
+        state(run("now_playing", json!({})).await.unwrap()).as_deref(),
+        Some("paused")
+    );
+    let out = run("resume_music", json!({"if_paused": true}))
+        .await
+        .unwrap();
+    assert_eq!(out, json!({"playing": "Yesterday"}));
+    let resumed = rx.try_recv().unwrap();
+    assert_eq!(stream(&resumed, "id"), StringValue(id.clone()));
+    assert_eq!(stream(&resumed, "offset_ms"), NumberValue(61_000.0));
+
+    report(&local, "playing", "someone-else");
+    assert_eq!(
+        state(run("now_playing", json!({})).await.unwrap()).as_deref(),
+        Some("stopped")
+    );
+    let err = run("resume_music", json!({"if_paused": true}))
+        .await
+        .unwrap_err();
+    assert_eq!(err, "the music is not paused");
+
+    // No device state: resume sends the play anyway.
+    *lock(&local.player) = None;
+    assert_eq!(
+        state(run("now_playing", json!({})).await.unwrap()).as_deref(),
+        Some("unknown")
+    );
+    let err = run("resume_music", json!({"if_paused": true}))
+        .await
+        .unwrap_err();
+    assert_eq!(err, "the music is not paused");
+    assert!(rx.try_recv().is_err());
+    run("resume_music", json!({})).await.unwrap();
+    let again = rx.try_recv().unwrap();
+    assert_eq!(stream(&again, "id"), StringValue(id));
+    assert_eq!(stream(&again, "offset_ms"), NumberValue(0.0));
 }

@@ -1,5 +1,5 @@
-// Resumes the paused music: the same stream id makes the player resume,
-// unless the link went stale and is resolved again.
+// Resumes the music unless the speaker plays it: the same stream id from
+// the player's offset, or a fresh link from that offset once it went stale.
 // Asks yt-resolver for a direct link. A resolver that fails or refuses the
 // token is marked down, so the next request fails at once.
 fn resolve(query) {
@@ -53,13 +53,12 @@ fn resolve(query) {
         duration_s: body.duration_s,
         query: q,
         expires_at: body.expires_at,
-        paused: false,
     }
 }
 
-// Plays `track` and remembers it as the one playing.
-fn start(track) {
-    player_play(track.id, track.url, track.title);
+// Plays `track` from `offset_ms` and remembers it as the one playing.
+fn start(track, offset_ms) {
+    player_play(track.id, track.url, track.title, offset_ms);
     store_set("track", track);
 }
 
@@ -71,12 +70,22 @@ let track = store_get("track");
 if track == () {
     throw "nothing was played";
 }
+let player = device_player();
+let ours = player != () && player.stream_id == track.id;
+if ours && (player.state == "playing" || player.state == "buffering") {
+    throw "Музыка уже играет";
+}
+// The speaker's own «пауза» may leave the player stopped, not paused.
+let resting = ours && (player.state == "paused" || player.state == "stopped");
+// A bare «продолжи» may be about anything else.
+if args.if_paused == true && !resting {
+    throw "the music is not paused";
+}
+let offset_ms = if resting { player.offset_ms } else { 0 };
 let title = track.title;
 // The link is bound to the home's address and expires.
 if track.expires_at != () && track.expires_at - 120 <= now().unix {
     track = resolve(track.query);
-} else {
-    track.paused = false;
 }
-start(track);
+start(track, offset_ms);
 #{ playing: title }
