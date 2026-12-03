@@ -4,6 +4,7 @@
 |---|---|---|
 | `install.sh` | Запускается на компьютере или на колонке | Ставит оба скрипта, список сетей, переключает chrony, убирает Bridge из автозапуска |
 | `stationd-setup` | `/data/opt/yap/stationd/bin/` (пакет yse) | Ставит бинарник из пакета и запускает `install.sh` |
+| `install-stationd.sh` | Запускается на колонке | Скачивает релиз, сверяет sha256, запускает `stationd-setup` |
 | `package.sh` | Запускается на компьютере или в CI | Собирает `.yap` и `.tar.gz` |
 | `yap-index.sh` | Запускается в CI | Пишет `index.json` реестра yse |
 | `S96stationd` | `/etc/init.d/S96stationd` | Автозапуск `stationd` вместо Quasar Bridge |
@@ -46,7 +47,8 @@ sh stationd/deploy/package.sh stationd/target/aarch64-unknown-linux-musl/release
   `bin/stationd`, `bin/stationd-setup`, `deploy/` с этими скриптами;
 - `stationd-<версия>-aarch64.tar.gz` — то же в каталоге
   `stationd-<версия>-aarch64/` плюс `README.md`, без `plugin.toml`;
-- `SHA256SUMS`.
+- `stationd-<версия>-aarch64-linux-musl` и `.sha256` — голый бинарник;
+- `install-stationd.sh` и `SHA256SUMS`.
 
 Релиз делает CI на тег `v<версия из Cargo.toml>` и прикладывает к нему
 ещё `index.json` со всеми опубликованными версиями. Установка —

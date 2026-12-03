@@ -131,6 +131,37 @@ cd stationd/ui && npm ci && npm run build
 архивов в `index.json` абсолютные — поправьте их) и укажите его в
 `sources`.
 
+### Установка из релиза без yse
+
+К каждому релизу приложены `install-stationd.sh`, архив
+`stationd-<версия>-aarch64.tar.gz`, голый бинарник
+`stationd-<версия>-aarch64-linux-musl` с `.sha256` и общий `SHA256SUMS`.
+Скрипт выполняется на колонке: скачивает архив последнего релиза (или
+`--version X.Y.Z`), сверяет sha256, распаковывает во временный каталог и
+запускает из архива `stationd-setup` — тот же, что и в пакете yse.
+
+С компьютера, скрипт передаётся колонке через SSH:
+
+```sh
+$SSH 'sh -s' <install-stationd.sh
+$SSH 'sh -s -- --version 0.1.0' <install-stationd.sh
+```
+
+Встроенный `wget` колонки (busybox) не умеет HTTPS, поэтому для загрузки
+нужен `curl` или `wget` из Entware (`yse install curl`). Без них скопируйте
+архив и `SHA256SUMS` сами и укажите архив:
+
+```sh
+$SSH 'mkdir -p /data/opt/tmp && cat >/data/opt/tmp/SHA256SUMS' <SHA256SUMS
+$SSH 'cat >/data/opt/tmp/stationd-0.1.0-aarch64.tar.gz' <stationd-0.1.0-aarch64.tar.gz
+$SSH 'sh -s -- --archive /data/opt/tmp/stationd-0.1.0-aarch64.tar.gz' <install-stationd.sh
+```
+
+Вместо `SHA256SUMS` рядом с архивом можно передать `--sha256 <хеш>`.
+Повторный запуск обновляет бинарник (старый остаётся как
+`bin/stationd.prev`) и загрузочные скрипты; `config.json` и `keys/` не
+трогаются.
+
 ### Как работает автозапуск
 
 `S96stationd` запускает `stationd` в цикле с перезапуском: после падения
