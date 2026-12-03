@@ -35,7 +35,7 @@ stationd/
     fixtures.rs           тестовые данные протокола
     config/               пакеты (plugins.rs), провайдеры речи (speech.rs), старый формат (legacy.rs)
     skills/               определения инструментов, их вызов, проверка подключений
-    skills/builtin/       скрипты Rhai встроенных инструментов, по пакетам
+    skills/builtin/       встроенные пакеты: package.json и скрипты Rhai, тесты
     skills/rhai_tool/     песочница Rhai и функции хоста (host.rs)
     skills/mcp.rs         клиент MCP
     skills/search.rs      web_search: Tavily и запасная модель
@@ -113,23 +113,27 @@ npm run dev      # dev-сервер; /api проксируется на STATIOND
 После правки `src` пересоберите `dist` и закоммитьте его вместе с
 исходниками.
 
-Встроенные пакеты — их подключения, инструменты и навыки с названиями и
-примерами фраз — описаны в `BUILTIN` (`src/config/plugins.rs`). Панель
-получает их через `GET /api/catalog`, своего каталога у неё нет.
+Встроенные пакеты — манифесты `src/skills/builtin/<пакет>/package.json`;
+`build.rs` вставляет в них скрипты и вшивает в бинарник, `BUILTIN`
+(`src/config/plugins.rs`) их разбирает. Панель получает их через
+`GET /api/catalog`, своего каталога у неё нет.
 
 ## Добавление встроенного навыка
 
 1. Что делает инструмент — скрипт `src/skills/builtin/<пакет>/<инструмент>.rhai`.
    Если скрипту не хватает функций хоста, новая функция — в
    `src/skills/rhai_tool/host.rs` и в [rhai-host.md](rhai-host.md).
-2. Имя, описание и схема параметров — `definition()` или `definitions()` в модуле
-   `src/skills/`, подключённый в `Skills::definitions_in`
-   (`src/skills/mod.rs`).
-3. Инструмент (`script!`) и навык — в `BUILTIN`
-   (`src/config/plugins.rs`); новый тип подключения — вариант
+2. Инструмент (имя, описание, схема, `uses`, `"script": "<инструмент>.rhai"`)
+   и навык — в `package.json` пакета; новый пакет — новая папка с
+   `package.json` и блоком `builtin`. Описание, зависящее от подключения,
+   — `fn definition()` в скрипте.
+3. Новый тип подключения — вариант
    `Connection` с проверкой в `validate_connection` и проверкой связи в
    `Skills::probe`.
-4. Тест скрипта — в `src/skills/builtin/<пакет>.rs`.
+4. Тест скрипта — в `src/skills/builtin/<пакет>.rs`. Что видит модель,
+   сверяется со снимком `src/skills/builtin/definitions.json`; после
+   намеренной правки описания он пересоздаётся тестом с
+   `STATIOND_SNAPSHOT=1`.
 5. Если новое подключение настраивается — строки в
    `ui/src/connections.jsx`, сборка панели.
 6. Документация: `docs/skills/<навык>.md` и строка в
