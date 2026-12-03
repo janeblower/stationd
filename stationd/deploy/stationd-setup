@@ -1,0 +1,21 @@
+#!/bin/sh
+# Installs or upgrades stationd on the speaker from an unpacked package
+# (yse puts it in /data/opt/yap/stationd). Never touches config.json or keys/.
+set -eu
+pkg=$(cd "$(dirname "$0")/.." && pwd)
+dir=/data/opt/stationd
+mkdir -p "$dir/bin" "$dir/keys"
+chmod 700 "$dir/keys"
+if ! cmp -s "$pkg/bin/stationd" "$dir/bin/stationd"; then
+	if [ -f "$dir/bin/stationd" ]; then cp "$dir/bin/stationd" "$dir/bin/stationd.prev"; fi
+	cp "$pkg/bin/stationd" "$dir/bin/stationd.new"
+	chmod 755 "$dir/bin/stationd.new"
+	# rename, not overwrite: the running binary would be "text file busy"
+	mv "$dir/bin/stationd.new" "$dir/bin/stationd"
+fi
+sh "$pkg/deploy/install.sh"
+if [ -f "$dir/config.json" ]; then
+	/etc/init.d/S96stationd restart
+else
+	echo "stationd-setup: no $dir/config.json yet; write it (docs/setup.md), then /etc/init.d/S96stationd start"
+fi
