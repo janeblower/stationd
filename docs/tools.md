@@ -43,6 +43,7 @@
 | [`stop_radio`](#stop_radio) | Радио | Радиостанции, Колонка |
 | [`play_music`](#play_music) | Музыка | yt-resolver, Колонка |
 | [`pause_music`, `resume_music`, `stop_music`, `now_playing`](#pause_music) | Музыка | yt-resolver, Колонка |
+| [`web_search`](#web_search) | Поиск в интернете | Tavily |
 | [`set_volume`](#set_volume) | Громкость | Колонка |
 | [`mute_sound`](#mute_sound) | Громкость | Колонка |
 | [`get_volume`](#get_volume) | Громкость | Колонка |
@@ -358,6 +359,18 @@ HA перечисляет только состояния, изменившие�
 "duration_s": 126}`. Ошибки: `Не нашла`, `Сервис музыки недоступен`,
 `Сервис музыки не принял ключ` (последние две помечают подключение
 недоступным до следующей проверки), `Не получилось включить: HTTP …`.
+
+## web_search
+
+Ищет в интернете через [Tavily](connections.md#tavily), при отказе —
+моделью с поиском. Подробно — [skills/search.md](skills/search.md).
+
+| Параметр | Тип | Обязательный | Что это |
+|---|---|---|---|
+| `query` | string | да | Что искать, на языке пользователя |
+
+Ограничен 20 с. Результат: `{"answer": "…", "results": [{"title", "content"}]}`
+от Tavily или `{"answer": "…", "source": "<модель>"}` от запасной модели.
 
 ## pause_music
 

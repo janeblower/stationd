@@ -79,9 +79,10 @@ $SSH '/etc/init.d/S96stationd start; tail -n 20 /data/opt/stationd/stationd.log'
 | [docs/architecture.md](docs/architecture.md) | Как устроено: aliced, stationd, провайдеры, каскад, директивы |
 | [docs/concepts.md](docs/concepts.md) | Подключения, инструменты, навыки и пакеты |
 | [docs/skills/](docs/skills/README.md) | Каждый навык: фразы, настройки, ограничения |
+| [docs/router.md](docs/router.md) | Маршрутизатор: правила, модели выбора, маршруты |
 | [docs/tools.md](docs/tools.md) | Справочник инструментов модели |
 | [docs/speech-engines.md](docs/speech-engines.md) | Свои движки речи: Wyoming, Home Assistant, Vosk, sherpa-onnx, HTTP |
-| [docs/connections.md](docs/connections.md) | Подключение Home Assistant, Open-Meteo, RSS, радио, yt-resolver, колонки |
+| [docs/connections.md](docs/connections.md) | Подключение Home Assistant, Open-Meteo, RSS, радио, yt-resolver, Tavily, колонки |
 | [docs/vs-yandex.md](docs/vs-yandex.md) | Сравнение с нативной Алисой |
 | [docs/device.md](docs/device.md) | Что колонка распознаёт сама, блокировка Яндекса, резервные копии |
 | [docs/setup.md](docs/setup.md) | Сборка, установка, справочник конфига, ключи, панель |

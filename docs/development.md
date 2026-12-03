@@ -13,7 +13,8 @@ stationd/
     session.rs            состояние одного соединения aliced (протокол Uniproxy)
     wire.rs, proto.rs     кадры WebSocket и подмножество protobuf Uniproxy
     audio.rs              PCM → Ogg/Opus, ресэмплинг
-    brain.rs              каскад STT → LLM → TTS, раунды инструментов, прогрев
+    brain.rs              каскад STT → LLM → TTS, раунды инструментов, маршруты, прогрев
+    router.rs             маршрутизатор: правила, модели выбора, маршруты
     brain/stream.rs       потоковый синтез по предложениям
     sentences.rs          разбиение ответа на предложения
     providers.rs          клиенты OpenAI-совместимого API, SSE, tool calls, баланс

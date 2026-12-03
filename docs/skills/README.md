@@ -19,6 +19,7 @@
 | [Новости](news.md) | RSS | `get_news` |
 | [Радио](radio.md) | Радиостанции, Колонка | `play_radio`, `stop_radio` |
 | [Музыка](music.md) | yt-resolver, Колонка | `play_music`, `pause_music`, `resume_music`, `stop_music`, `now_playing` |
+| [Поиск в интернете](search.md) | Tavily | `web_search` |
 | [Громкость](volume.md) | Колонка | `set_volume`, `mute_sound`, `get_volume` |
 | [Звуки для сна](sounds.md) | Колонка | `play_sound`, `stop_sound`, `list_timers`, `cancel_timer` |
 | [Ночной режим](night.md) | Колонка | нет; выключен по умолчанию |

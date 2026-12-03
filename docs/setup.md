@@ -286,7 +286,9 @@ $SSH 'sh -s -- --archive /data/opt/tmp/stationd-0.1.0-aarch64.tar.gz' <install-s
 |---|---|---|
 | `base_url` | — | Корень OpenAI-совместимого API, `http(s)://` |
 | `key_file` | — | Файл с ключом |
-| `balance_check` | `false` | Провайдер отдаёт баланс на `GET {base_url}/credits` (OpenRouter). Баланс проверяется при старте и раз в 10 мин и виден в панели |
+| `balance_check` | `false` | Провайдер отдаёт баланс на `GET {base_url}/credits` (OpenRouter). Баланс проверяется при старте и раз в 10 мин и виден в панели; вместе с ним — лимиты ключа из `GET {base_url}/key` |
+| `keep_warm` | `true` | `HEAD {base_url}` раз в 45 с без ключа держит соединение открытым, чтобы запрос не ждал TLS |
+| `decisions_path` | — | Точка решений для [маршрутизатора](router.md): путь на хосте `base_url` или полный адрес; для OpenRouter и CommandCode известна |
 
 Остальные виды — только для речи, ключ на них не нужен. Подробно и с
 примерами — [speech-engines.md](speech-engines.md).

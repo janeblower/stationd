@@ -227,6 +227,23 @@ meduza.io (не отвечала из сети колонки), Коммерса
 - Проверка связи: `health_path`, затем `GET /resolve` без запроса с токеном
   — 401 или 403 значит, что токен не подходит.
 
+## Tavily
+
+Навык: [Поиск в интернете](skills/search.md). Подключение вида
+[`http`](#http) с фиксированным id `tavily` во встроенном пакете `search`:
+
+```json
+"plugins": {"search": {"connections": {"tavily": {
+  "type": "http",
+  "base_url": "https://api.tavily.com",
+  "auth": {"header": "Authorization", "scheme": "Bearer"},
+  "health_path": "/usage"
+}}}}
+```
+
+- Секрет — API key Tavily, в `keys/connection-tavily`; задаётся в панели.
+- Проверка связи — `GET /usage` с ключом, кредиты не тратит.
+
 ## Колонка
 
 Навыки: [Таймеры](skills/timers.md), [Напоминания](skills/reminders.md),
