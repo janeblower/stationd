@@ -1247,6 +1247,27 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_builtin_script_copied_into_a_user_package_runs_there() {
+        let (_, script) = config::builtin_script("play_radio").unwrap();
+        let plugins = json!({
+            "radio": {"connections": {"radio": {"type": "radio", "stations": {"Джаз": "https://j/p.m3u8"}}}},
+            "mine": {"title": "Моё",
+                "tools": {"my_radio": {"description": "d", "uses": ["radio", "device"],
+                    "parameters": {"type": "object", "properties": {"station": {"type": "string"}}},
+                    "implementation": {"kind": "rhai", "script": script}}},
+                "skills": {"mine": {"title": "Моё", "tools": ["my_radio"]}}}});
+        let parsed: BTreeMap<String, Plugin> = serde_json::from_value(plugins.clone()).unwrap();
+        config::plugins_valid(&parsed).unwrap();
+        let skills = with_schedule(skills(plugins, 3_000));
+        let mut rx = skills.schedule.as_ref().unwrap().subscribe();
+        let out = skills
+            .run(&call("my_radio", r#"{"station": "джаз"}"#))
+            .await;
+        assert_eq!(out, r#"{"playing":"Джаз"}"#);
+        assert_eq!(rx.try_recv().unwrap()[0].name, "audio_play");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn long_errors_are_cut_before_the_model() {
         let skills = skills(
             json!({"calc": {"title": "c",

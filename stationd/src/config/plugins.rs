@@ -1097,7 +1097,7 @@ impl Plan {
     }
 }
 
-pub(super) fn validate(plugins: &BTreeMap<String, Plugin>) -> Result<(), String> {
+pub fn validate(plugins: &BTreeMap<String, Plugin>) -> Result<(), String> {
     let mut skills: BTreeSet<&str> = BUILTIN
         .iter()
         .flat_map(|b| b.skills)
@@ -1354,10 +1354,19 @@ fn validate_rhai_tool(t: &Tool, r: &RhaiTool, known: &Known) -> Result<(), Strin
     for (i, c) in t.uses.iter().enumerate() {
         let reachable = c == HA
             || c == DEVICE
-            || matches!(known.connections.get(c.as_str()), Some(Connection::Http(_)));
+            || matches!(
+                known.connections.get(c.as_str()),
+                Some(
+                    Connection::Http(_)
+                        | Connection::OpenMeteo(_)
+                        | Connection::Rss(_)
+                        | Connection::Radio(_)
+                )
+            );
         if !reachable {
             return Err(format!(
-                "uses may name http connections, {HA} and {DEVICE}, not {c}"
+                "uses may name http, open_meteo, rss and radio connections, {HA} and {DEVICE}, \
+                 not {c}"
             ));
         }
         if t.uses[..i].contains(c) {
