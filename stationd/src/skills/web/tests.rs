@@ -112,6 +112,8 @@ fn private_address_literals_need_the_connection_flag() {
         "fd00::1",
         "fe80::1",
         "::ffff:192.168.0.1",
+        "::127.0.0.1",
+        "64:ff9b::10.0.0.1",
     ] {
         assert!(private(ip.parse().unwrap()), "{ip}");
     }

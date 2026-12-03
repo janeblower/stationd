@@ -513,14 +513,18 @@ pub fn private(ip: IpAddr) -> bool {
                 || (a == 100 && (b & 0xc0) == 64)
         }
         IpAddr::V6(v6) => {
-            let first = v6.segments()[0];
-            v6.to_ipv4_mapped()
+            let s = v6.segments();
+            // IPv4-compatible and NAT64 addresses reach the IPv4 address inside.
+            let nat64 = (s[..6] == [0x64, 0xff9b, 0, 0, 0, 0])
+                .then(|| std::net::Ipv4Addr::from(u32::from(s[6]) << 16 | u32::from(s[7])));
+            v6.to_ipv4()
+                .or(nat64)
                 .is_some_and(|v4| private(IpAddr::V4(v4)))
                 || v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
-                || (first & 0xfe00) == 0xfc00
-                || (first & 0xffc0) == 0xfe80
+                || (s[0] & 0xfe00) == 0xfc00
+                || (s[0] & 0xffc0) == 0xfe80
         }
     }
 }
