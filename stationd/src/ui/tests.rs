@@ -351,7 +351,7 @@ async fn old_skills_section_is_served_and_saved_as_plugins() {
 }
 
 #[tokio::test]
-async fn catalog_lists_built_in_plugins() {
+async fn catalog_lists_built_in_plugins_and_router_defaults() {
     let f = Fixture::new();
     let cookie = f.session().await;
     let resp = f
@@ -373,6 +373,7 @@ async fn catalog_lists_built_in_plugins() {
             "news",
             "radio",
             "music",
+            "search",
             "device"
         ]
     );
@@ -381,6 +382,8 @@ async fn catalog_lists_built_in_plugins() {
         body["plugins"][3]["tools"][0]["uses"],
         json!(["radio", "device"])
     );
+    assert_eq!(body["router"]["routes"]["search"]["call"], "web_search");
+    assert_eq!(body["router_backends"][1]["model"], "typesafe/jev");
 }
 
 #[tokio::test]

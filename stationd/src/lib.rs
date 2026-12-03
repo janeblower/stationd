@@ -8,6 +8,7 @@ pub mod journal;
 pub mod local_asr;
 pub mod proto;
 pub mod providers;
+pub mod router;
 pub mod schedule;
 pub mod sentences;
 pub mod session;

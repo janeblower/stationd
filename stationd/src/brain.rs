@@ -15,15 +15,20 @@ use crate::audio::encode_ogg_opus;
 use crate::config::{Config, LlmRoute, Provider, Secret, SttRoute, TtsRoute};
 use crate::dialog::{Dialog, speakable, system_prompt};
 use crate::fallback::{self, ChainError, Cooldowns, Success};
-use crate::providers::{self, ChatMessage, Completion, Endpoint, ProviderError, Speech, ToolCall};
+use crate::providers::{
+    self, ChatMessage, Completion, Endpoint, FunctionCall, ProviderError, Speech, ToolCall,
+};
+use crate::router::{Answer, Backend, Decision, Router, Rule, Rules, decisions_url};
 use crate::schedule::Schedule;
 use crate::sentences::Splitter;
 use crate::session::Reply;
 use crate::skills::night::{Night, quieter};
-use crate::skills::{Health, Skills};
+use crate::skills::{Health, Skills, search};
 use crate::speech;
 use crate::voices::{self, Moment};
 
+#[cfg(test)]
+mod route_tests;
 mod stream;
 
 pub use stream::Piece;
@@ -33,6 +38,11 @@ const SECONDS_PER_DAY: i64 = 86_400;
 const MAX_TOOL_ROUNDS: usize = 3;
 const TOOL_LOG_CHARS: usize = 160;
 const WARM_UP_TIMEOUT: Duration = Duration::from_secs(5);
+/// Below this share of free-model requests left, the router puts free
+/// decision models last.
+const FREE_LOW: f64 = 0.1;
+/// A decision model given less than this would only time out.
+const MIN_DECISION_TIME: Duration = Duration::from_millis(30);
 
 /// A canned reply, synthesized once and kept on disk so it plays even when
 /// every provider is down.
@@ -89,6 +99,9 @@ pub struct Brain {
     cooldowns: Cooldowns,
     dialog: Mutex<Dialog>,
     balances: Mutex<BTreeMap<String, f64>>,
+    /// OpenRouter key limits by provider, as last polled.
+    limits: Mutex<BTreeMap<String, serde_json::Value>>,
+    rules: Rules,
     conversation_seed: AtomicU64,
     error_phrase: OnceCell<Reply>,
     no_balance_phrase: OnceCell<Reply>,
@@ -100,13 +113,18 @@ impl Brain {
             config.assistant.history_turns,
             Duration::from_secs(config.assistant.history_ttl_s),
         );
+        let mut skills = Skills::new(
+            &config.plugins,
+            Duration::from_millis(config.tool_timeout_ms),
+            &http,
+            &config.dir,
+        );
+        skills.online = online_search(&config, &keys, &skills);
+        let rules = Rules::new(config.router.as_ref().map_or(&[][..], |r| &r.rules));
         Self {
-            skills: Skills::new(
-                &config.plugins,
-                Duration::from_millis(config.tool_timeout_ms),
-                &http,
-                &config.dir,
-            ),
+            skills,
+            rules,
+            limits: Mutex::new(BTreeMap::new()),
             config,
             keys,
             http,
@@ -211,10 +229,42 @@ impl Brain {
         user: &str,
         sentences: &mpsc::UnboundedSender<String>,
     ) -> Result<Success<Thought>, ChainError> {
+        self.think_as(user, None, sentences).await
+    }
+
+    /// Like [`Self::think`], along the route the router picked: a rule may
+    /// answer without the model, a route narrows the tools and may run one
+    /// before the model.
+    pub async fn think_as(
+        &self,
+        user: &str,
+        decision: Option<&Decision>,
+        sentences: &mpsc::UnboundedSender<String>,
+    ) -> Result<Success<Thought>, ChainError> {
+        let used = Mutex::new(Vec::new());
+        if let Some(rule) = decision.and_then(|d| d.rule.as_ref())
+            && let Some(done) = self.direct(user, rule, sentences, &used).await
+        {
+            return Ok(done);
+        }
+        let route = decision.and_then(|d| self.router()?.routes.get(&d.route));
+        // A route whose skills offer nothing now gets every tool.
+        let skills = route
+            .and_then(|r| r.skills.as_deref())
+            .filter(|s| self.skills.offers_any(s));
+        let mut prelude = Vec::new();
+        if let Some(filler) = route.and_then(|r| r.filler.as_deref()) {
+            say(sentences, &mut prelude, filler);
+        }
+        let found = match route.and_then(|r| r.call.as_deref()) {
+            Some(tool) => self.prefetch(tool, user, &used).await,
+            None => None,
+        };
         let base = system_prompt(&self.config.assistant.system_prompt, &self.local_now());
         let system = [base]
             .into_iter()
-            .chain(self.skills.prompts())
+            .chain(self.skills.prompts_in(skills))
+            .chain(found.clone())
             .collect::<Vec<_>>()
             .join(
                 "
@@ -229,17 +279,22 @@ impl Brain {
             }
             dialog.messages(system, user, Instant::now())
         };
-        let tools = self.skills.definitions().await;
+        // With the result in hand the model only has to answer.
+        let tools = match found {
+            Some(_) => Vec::new(),
+            None => self.skills.definitions_in(skills).await,
+        };
         // Shared by every model in the chain, so a fallback model sees the
         // tools already run instead of switching a light twice.
         let transcript = Mutex::new(messages);
-        let used = Mutex::new(Vec::new());
         let label = |r: &LlmRoute| format!("llm {}/{}", r.provider, r.model);
         let answer = fallback::run(&self.config.llm, label, &self.cooldowns, |route| {
             let (tools, transcript, used) = (&tools, &transcript, &used);
             async move {
                 let ep = self.paid_endpoint(&route.provider, &route.model)?;
                 let mut said = Vec::new();
+                // What a filler said, so the model's own first words do not repeat it.
+                let mut echo: Option<String> = None;
                 for round in 0..=MAX_TOOL_ROUNDS {
                     let messages = lock(transcript).clone();
                     // Without tools the last round has to answer in words.
@@ -257,19 +312,23 @@ impl Brain {
                         offered,
                         |p| {
                             for sentence in splitter.push(p) {
-                                say(sentences, &mut said, &sentence);
+                                if let Some(s) = unrepeated(echo.take(), sentence) {
+                                    say(sentences, &mut said, &s);
+                                }
                             }
                         },
                     )
                     .await;
-                    let done = match streamed {
+                    let mut done = match streamed {
                         Ok(done) => done,
                         Err(err) if said.is_empty() => return Err(err),
                         Err(err) => return Ok(thought(said, Some(err), used)),
                     };
                     // Said now, so it plays while the tools run.
-                    if let Some(rest) = splitter.finish() {
-                        say(sentences, &mut said, &rest);
+                    if let Some(rest) = splitter.finish()
+                        && let Some(s) = unrepeated(echo.take(), rest)
+                    {
+                        say(sentences, &mut said, &s);
                     }
                     if done.cut {
                         lock(used).push(format!("{} cut by max_tokens", label(route)));
@@ -282,6 +341,11 @@ impl Brain {
                             done.tool_calls.iter().find_map(|c| self.skills.filler(c))
                     {
                         say(sentences, &mut said, &filler);
+                        // The model sees it said this, and does not say it again.
+                        if done.text.trim().is_empty() {
+                            done.text.clone_from(&filler);
+                        }
+                        echo = Some(filler);
                     }
                     self.use_tools(done, transcript, used).await;
                 }
@@ -292,9 +356,164 @@ impl Brain {
             }
         })
         .await?;
+        let mut answer = answer;
+        if !prelude.is_empty() {
+            prelude.push(answer.value.text);
+            answer.value.text = prelude.join(" ");
+        }
         self.dialog()
             .remember(user, &answer.value.text, Instant::now());
         Ok(answer)
+    }
+
+    /// Picks the route for `text`; `None` while the router is off.
+    pub async fn route(&self, text: &str) -> Option<Decision> {
+        let router = self.router()?;
+        let started = Instant::now();
+        if let Some((n, rule)) = self.rules.find(text) {
+            return Some(Decision {
+                route: rule.route.clone(),
+                by: format!("rule {n}"),
+                confidence: None,
+                took: started.elapsed(),
+                rule: rule.tool.is_some().then(|| rule.clone()),
+            });
+        }
+        let backends = router.ordered(|p| self.free_low(p));
+        if backends.is_empty() {
+            return Some(Decision::chat("no rule matched", started.elapsed()));
+        }
+        let criteria = router.criteria();
+        let deadline = started + router.timeout();
+        let label = |b: &Backend| format!("router {}/{}", b.provider, b.model);
+        let chain = fallback::run(&backends, label, &self.cooldowns, |b| {
+            let criteria = &criteria;
+            async move {
+                let left = deadline.saturating_duration_since(Instant::now());
+                // Not an error that rests the backend: it was never asked.
+                if left < MIN_DECISION_TIME {
+                    return Err(ProviderError::BadResponse("no time left".into()));
+                }
+                let missing = || ProviderError::Transport("no decisions endpoint".into());
+                let url = self
+                    .config
+                    .providers
+                    .get(&b.provider)
+                    .and_then(Provider::openai)
+                    .and_then(decisions_url)
+                    .ok_or_else(missing)?;
+                let key = self.keys.get(&b.provider).ok_or_else(missing)?;
+                providers::decide(&self.http, &url, key, &b.model, text, criteria, left).await
+            }
+        });
+        // A little past the deadline, so a backend that ran out of time is
+        // recorded as timed out and rests.
+        let decided = tokio::time::timeout(router.timeout() + MIN_DECISION_TIME, chain).await;
+        let took = started.elapsed();
+        Some(match decided {
+            Err(_) => Decision::chat("timeout", took),
+            Ok(Err(err)) => Decision::chat(format!("failed: {err}"), took),
+            Ok(Ok(s)) => match s.value {
+                Answer::Refusal => Decision::chat(format!("{} refused", s.route), took),
+                Answer::Choice { route, confidence }
+                    if confidence < router.min_confidence
+                        || !router.routes.contains_key(&route) =>
+                {
+                    Decision {
+                        confidence: Some(confidence),
+                        ..Decision::chat(format!("{}: {route} not taken", s.route), took)
+                    }
+                }
+                Answer::Choice { route, confidence } => Decision {
+                    route,
+                    by: s.route,
+                    confidence: Some(confidence),
+                    took,
+                    rule: None,
+                },
+            },
+        })
+    }
+
+    fn router(&self) -> Option<&Router> {
+        self.config.router.as_ref().filter(|r| r.enabled)
+    }
+
+    /// Whether `provider` has used up nearly all of today's free requests.
+    fn free_low(&self, provider: &str) -> bool {
+        let limits = lock(&self.limits);
+        let free = limits
+            .get(provider)
+            .map(|l| &l["free_model_daily_requests"]);
+        match free.map(|f| (f["remaining"].as_f64(), f["limit"].as_f64())) {
+            Some((Some(left), Some(limit))) if limit > 0.0 => left / limit < FREE_LOW,
+            _ => false,
+        }
+    }
+
+    /// Runs `rule`'s tool and says its answer, without the model. `None`
+    /// when the tool is not on offer or fails: the model takes over.
+    async fn direct(
+        &self,
+        user: &str,
+        rule: &Rule,
+        sentences: &mpsc::UnboundedSender<String>,
+        used: &Mutex<Vec<String>>,
+    ) -> Option<Success<Thought>> {
+        let (tool, text) = (rule.tool.as_deref()?, rule.say.as_deref()?);
+        if !self.skills.offers(tool) {
+            return None;
+        }
+        let args = serde_json::Value::Object(rule.args.clone()).to_string();
+        let result = self.run_logged(tool, args, used).await;
+        if is_error(&result) {
+            return None;
+        }
+        let mut said = Vec::new();
+        say(sentences, &mut said, text);
+        let answer = thought(said, None, used);
+        self.dialog().remember(user, &answer.text, Instant::now());
+        Some(Success {
+            value: answer,
+            route: "rule".into(),
+            failures: Vec::new(),
+        })
+    }
+
+    /// Runs `tool` on the user's words; its result, for the system prompt,
+    /// unless it failed or is not on offer.
+    async fn prefetch(&self, tool: &str, user: &str, used: &Mutex<Vec<String>>) -> Option<String> {
+        if !self.skills.offers(tool) {
+            return None;
+        }
+        let args = serde_json::json!({ "query": user }).to_string();
+        let result = self.run_logged(tool, args, used).await;
+        (!is_error(&result)).then(|| {
+            format!(
+                "Результат {tool} по запросу пользователя уже получен, ответь по нему \
+                 коротко: {result}"
+            )
+        })
+    }
+
+    async fn run_logged(&self, tool: &str, arguments: String, used: &Mutex<Vec<String>>) -> String {
+        let call = ToolCall {
+            id: "call_0".into(),
+            kind: "function".into(),
+            function: FunctionCall {
+                name: tool.to_owned(),
+                arguments,
+            },
+        };
+        let started = Instant::now();
+        let result = self.skills.run(&call).await;
+        let ms = started.elapsed().as_millis();
+        let shown: String = result.chars().take(TOOL_LOG_CHARS).collect();
+        lock(used).push(format!(
+            "{tool}{} {ms} ms (router): {shown}",
+            call.function.arguments
+        ));
+        result
     }
 
     /// Runs the tools the model asked for, all at once, and adds the calls
@@ -475,24 +694,20 @@ impl Brain {
         })
     }
 
-    /// Opens a connection to the first model's provider, so a question does
-    /// not wait for a TLS handshake. Any answer will do, so no key is sent.
-    pub async fn warm_up(&self) -> reqwest::Result<()> {
-        let Some(provider) = self
+    /// Keeps a connection open to every provider with `keep_warm`, so a
+    /// question does not wait for a TLS handshake. Any answer will do, so
+    /// no key is sent.
+    pub async fn warm_up(&self) -> Vec<(String, reqwest::Result<()>)> {
+        let warm = self
             .config
-            .llm
-            .first()
-            .and_then(|r| self.config.providers.get(&r.provider))
-            .and_then(Provider::openai)
-        else {
-            return Ok(());
-        };
-        self.http
-            .head(&provider.base_url)
-            .timeout(WARM_UP_TIMEOUT)
-            .send()
-            .await
-            .map(drop)
+            .providers
+            .iter()
+            .filter_map(|(name, p)| Some((name, p.openai().filter(|p| p.keep_warm)?)));
+        join_all(warm.map(|(name, p)| async move {
+            let head = self.http.head(&p.base_url).timeout(WARM_UP_TIMEOUT);
+            (name.clone(), head.send().await.map(drop))
+        }))
+        .await
     }
 
     /// Queries every provider that reports its balance and remembers the result.
@@ -502,16 +717,30 @@ impl Brain {
             if !provider.openai().is_some_and(|p| p.balance_check) {
                 continue;
             }
-            let result = match self.endpoint(name) {
-                Ok(ep) => providers::balance(&self.http, ep).await,
-                Err(err) => Err(err),
+            let (result, limits) = match self.endpoint(name) {
+                Ok(ep) => {
+                    tokio::join!(
+                        providers::balance(&self.http, ep),
+                        providers::key_limits(&self.http, ep)
+                    )
+                }
+                Err(err) => (Err(err.clone()), Err(err)),
             };
             if let Ok(left) = result {
                 self.balances().insert(name.clone(), left);
             }
+            match limits {
+                Ok(limits) => lock(&self.limits).insert(name.clone(), limits),
+                Err(_) => lock(&self.limits).remove(name),
+            };
             results.push((name.clone(), result));
         }
         results
+    }
+
+    /// Key limits by provider, as last polled.
+    pub fn limits(&self) -> BTreeMap<String, serde_json::Value> {
+        lock(&self.limits).clone()
     }
 
     /// Like [`Self::endpoint`], but refuses paid models of a provider whose
@@ -580,6 +809,65 @@ fn say(to: &mpsc::UnboundedSender<String>, said: &mut Vec<String>, sentence: &st
     }
 }
 
+/// `sentence` without the filler's first word when it starts with it, as
+/// in «Включаю …» after «Включаю …»; `None` when nothing new is left.
+fn unrepeated(filler: Option<String>, sentence: String) -> Option<String> {
+    let Some(filler) = filler else {
+        return Some(sentence);
+    };
+    let words = |s: &str| -> Vec<String> {
+        s.split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .map(str::to_lowercase)
+            .collect()
+    };
+    let (said, now) = (words(&filler), words(&sentence));
+    if now.is_empty() || now.first() != said.first() {
+        return Some(sentence);
+    }
+    if now == said {
+        return None;
+    }
+    let rest = sentence
+        .trim_start_matches(char::is_alphanumeric)
+        .trim_start_matches(|c: char| !c.is_alphanumeric() && c != '«' && c != '"');
+    let mut chars = rest.chars();
+    let first = chars.next()?;
+    Some(first.to_uppercase().chain(chars).collect())
+}
+
+fn is_error(result: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(result).is_ok_and(|v| v.get("error").is_some())
+}
+
+/// The web search model for when Tavily fails, while the search skill is on.
+fn online_search(
+    config: &Config,
+    keys: &BTreeMap<String, Secret>,
+    skills: &Skills,
+) -> Option<search::Online> {
+    let settings = skills.plan().enabled_settings("search")?;
+    let provider = settings
+        .fallback_provider
+        .as_deref()
+        .unwrap_or(search::DEFAULT_FALLBACK_PROVIDER);
+    let model = settings
+        .fallback_model
+        .as_deref()
+        .unwrap_or(search::DEFAULT_FALLBACK_MODEL)
+        .trim();
+    if model.is_empty() {
+        return None;
+    }
+    let p = config.providers.get(provider)?.openai()?;
+    Some(search::Online {
+        base_url: p.base_url.clone(),
+        key: keys.get(provider)?.clone(),
+        provider: provider.to_owned(),
+        model: model.to_owned(),
+    })
+}
+
 fn thought(said: Vec<String>, cut: Option<ProviderError>, used: &Mutex<Vec<String>>) -> Thought {
     Thought {
         text: said.join(" "),
@@ -618,6 +906,8 @@ mod tests {
                 base_url: format!("{}/{p}", server.uri()),
                 key_file: String::new(),
                 balance_check: p == "paid",
+                keep_warm: true,
+                decisions_path: None,
             })
         };
         Config {
@@ -667,6 +957,7 @@ mod tests {
                 history_turns: 4,
                 history_ttl_s: 300,
             },
+            router: None,
             ui: None,
             dir: Default::default(),
         }
@@ -684,12 +975,15 @@ mod tests {
         brain_with(config(server))
     }
 
-    fn completion(text: &str) -> ResponseTemplate {
+    pub(super) fn completion(text: &str) -> ResponseTemplate {
         ResponseTemplate::new(200)
             .set_body_json(json!({"choices": [{"message": {"content": text}}]}))
     }
 
-    async fn think(b: &Brain, user: &str) -> (Vec<String>, Result<Success<Thought>, ChainError>) {
+    pub(super) async fn think(
+        b: &Brain,
+        user: &str,
+    ) -> (Vec<String>, Result<Success<Thought>, ChainError>) {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let result = b.think(user, &tx).await;
         drop(tx);
@@ -700,7 +994,7 @@ mod tests {
         (said, result)
     }
 
-    fn event_stream(events: &[serde_json::Value]) -> ResponseTemplate {
+    pub(super) fn event_stream(events: &[serde_json::Value]) -> ResponseTemplate {
         let body: String = events
             .iter()
             .map(|e| {
@@ -714,19 +1008,25 @@ mod tests {
         ResponseTemplate::new(200).set_body_raw(body, "text/event-stream")
     }
 
-    fn delta(text: &str) -> serde_json::Value {
+    pub(super) fn delta(text: &str) -> serde_json::Value {
         json!({"choices": [{"delta": {"content": text}}]})
     }
 
     #[tokio::test]
-    async fn warm_up_touches_the_first_model_provider_without_the_key() {
+    async fn warm_up_touches_providers_that_keep_warm_without_the_key() {
         let server = MockServer::start().await;
         Mock::given(method("HEAD"))
             .respond_with(ResponseTemplate::new(404))
             .expect(1)
             .mount(&server)
             .await;
-        brain(&server).warm_up().await.unwrap();
+        let mut cfg = config(&server);
+        if let Some(Provider::Openai(p)) = cfg.providers.get_mut("paid") {
+            p.keep_warm = false;
+        }
+        let warmed = brain_with(cfg).warm_up().await;
+        assert_eq!(warmed.len(), 1);
+        assert!(warmed[0].1.is_ok());
         let requests = server.received_requests().await.unwrap();
         assert_eq!(requests[0].url.path(), "/free");
         assert!(!requests[0].headers.contains_key("authorization"));
@@ -766,7 +1066,7 @@ mod tests {
         assert_eq!(history[2].content, answer.value.text);
     }
 
-    fn tool_call(name: &str, arguments: &str) -> serde_json::Value {
+    pub(super) fn tool_call(name: &str, arguments: &str) -> serde_json::Value {
         json!({"choices": [{"delta": {"tool_calls": [
             {"index": 0, "id": "call_1", "type": "function",
              "function": {"name": name, "arguments": arguments}}
@@ -783,7 +1083,7 @@ mod tests {
         brain_with(cfg)
     }
 
-    const FEED: &str = "<rss><channel><title>ТАСС</title>                        <item><title>Снег в Москве</title></item></channel></rss>";
+    pub(super) const FEED: &str = "<rss><channel><title>ТАСС</title>                        <item><title>Снег в Москве</title></item></channel></rss>";
 
     /// The model asks for a tool first and answers once it has the result.
     async fn mount_two_rounds(server: &MockServer, provider: &str, answer: &str) {
@@ -800,7 +1100,7 @@ mod tests {
             .await;
     }
 
-    async fn llm_bodies(server: &MockServer) -> Vec<String> {
+    pub(super) async fn llm_bodies(server: &MockServer) -> Vec<String> {
         server
             .received_requests()
             .await

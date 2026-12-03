@@ -165,7 +165,11 @@ impl Server {
             ("GET", "/api/tools") => {
                 Response::json(200, &json!({ "tools": self.brain.tools().await }))
             }
-            ("GET", "/api/catalog") => Response::json(200, &json!({ "plugins": BUILTIN })),
+            ("GET", "/api/catalog") => Response::json(
+                200,
+                &json!({ "plugins": BUILTIN, "router": crate::router::Router::default(),
+                          "router_backends": crate::router::default_backends() }),
+            ),
             ("GET", "/api/connections") => Response::json(
                 200,
                 &json!({ "connections": self.brain.connections(), "mcp": self.brain.mcp_tools(),
@@ -590,9 +594,15 @@ impl Server {
             .refresh_balances()
             .await
             .into_iter()
-            .map(|(provider, result)| match result {
-                Ok(left) => json!({ "provider": provider, "balance": left }),
-                Err(err) => json!({ "provider": provider, "error": err.to_string() }),
+            .map(|(provider, result)| {
+                let mut entry = match result {
+                    Ok(left) => json!({ "provider": provider, "balance": left }),
+                    Err(err) => json!({ "provider": provider, "error": err.to_string() }),
+                };
+                if let Some(limits) = self.brain.limits().remove(&provider) {
+                    entry["limits"] = limits;
+                }
+                entry
             })
             .collect();
         let cooldowns: Vec<_> = self

@@ -52,8 +52,15 @@ async fn main() -> anyhow::Result<()> {
     {
         return list_mcp_tools(url, key_file).await;
     }
+    if let [_, flag, config_path, phrases @ ..] = args.as_slice()
+        && flag == "--ask"
+    {
+        return ask(Path::new(config_path), phrases).await;
+    }
     let [_, config_path] = args.as_slice() else {
-        bail!("usage: stationd CONFIG.json | stationd --mcp-tools URL KEY_FILE");
+        bail!(
+            "usage: stationd CONFIG.json | stationd --mcp-tools URL KEY_FILE |              stationd --ask CONFIG.json PHRASE..."
+        );
     };
     let config = Config::load(Path::new(config_path))?;
     let keys = config.load_keys()?;
@@ -228,16 +235,20 @@ async fn keep_night(brain: Arc<Brain>, schedule: Arc<Schedule>) {
 
 async fn keep_warm(brain: Arc<Brain>) {
     let mut every = tokio::time::interval(WARM_UP_INTERVAL);
-    let mut was_ok = true;
+    let mut failing = std::collections::BTreeSet::new();
     loop {
         every.tick().await;
-        let result = brain.warm_up().await;
-        match &result {
-            Err(err) if was_ok => log(format_args!("llm warm-up failed: {err}")),
-            Ok(()) if !was_ok => log(format_args!("llm warm-up works again")),
-            _ => {}
+        for (provider, result) in brain.warm_up().await {
+            match result {
+                Err(err) if failing.insert(provider.clone()) => {
+                    log(format_args!("warm-up {provider} failed: {err}"))
+                }
+                Ok(()) if failing.remove(&provider) => {
+                    log(format_args!("warm-up {provider} works again"))
+                }
+                _ => {}
+            }
         }
-        was_ok = result.is_ok();
     }
 }
 
@@ -279,6 +290,45 @@ async fn list_mcp_tools(url: &str, key_file: &str) -> anyhow::Result<()> {
         println!("{} ({}): {}", t.remote, t.name, t.description);
     }
     println!("{} tools", tools.len());
+    Ok(())
+}
+
+/// Routes and answers each phrase as a voice request would be, printing
+/// the text only: no speaker, so the device's tools are not offered.
+async fn ask(config_path: &Path, phrases: &[String]) -> anyhow::Result<()> {
+    let config = Config::load(config_path)?;
+    let keys = config.load_keys()?;
+    let brain = Brain::new(config, keys, http_client()?);
+    brain.warm_up().await;
+    for phrase in phrases {
+        let started = Instant::now();
+        let decision = brain.route(phrase).await;
+        if let Some(d) = &decision {
+            let sure = d.confidence.map(|c| format!(" {c:.2}")).unwrap_or_default();
+            println!(
+                "[{phrase}] route {} by {}{sure} in {} ms",
+                d.route,
+                d.by,
+                d.took.as_millis()
+            );
+        }
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let thought = brain.think_as(phrase, decision.as_ref(), &tx).await;
+        drop(tx);
+        while let Some(sentence) = rx.recv().await {
+            println!("  > {sentence}");
+        }
+        match thought {
+            Ok(t) => {
+                for tool in &t.value.tools {
+                    println!("  tool {tool}");
+                }
+                let ms = started.elapsed().as_millis();
+                println!("  {} in {ms} ms", t.route);
+            }
+            Err(err) => println!("  failed: {err}"),
+        }
+    }
     Ok(())
 }
 
@@ -516,7 +566,16 @@ async fn answer(
     let started = Instant::now();
     let (said_tx, mut said_rx) = mpsc::unbounded_channel();
     let thinking = async move {
-        let thought = brain.think(text, &said_tx).await;
+        let decision = brain.route(text).await;
+        if let Some(d) = &decision {
+            let sure = d.confidence.map(|c| format!(" {c:.2}")).unwrap_or_default();
+            let ms = d.took.as_millis();
+            log(format_args!(
+                "{id}: route {} by {}{sure} in {ms} ms",
+                d.route, d.by
+            ));
+        }
+        let thought = brain.think_as(text, decision.as_ref(), &said_tx).await;
         drop(said_tx);
         (thought, started.elapsed())
     };

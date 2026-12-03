@@ -13,6 +13,7 @@ ogg = "0.9.2"
 prost = "0.14.6"
 prost-types = "0.14.6"
 rcgen = { version = "0.14.10", default-features = false, features = ["ring", "pem"] }
+regex = { version = "1.13.2", default-features = false, features = ["std", "unicode-case", "unicode-perl"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json", "multipart", "http2"] }
 rhai = { version = "1.27.0", default-features = false, features = ["std", "no_module", "no_time", "no_custom_syntax", "only_i64", "serde"] }
 ring = "0.17.14"

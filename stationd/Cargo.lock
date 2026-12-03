@@ -1572,6 +1572,7 @@ dependencies = [
  "prost",
  "prost-types",
  "rcgen",
+ "regex",
  "reqwest",
  "rhai",
  "ring",

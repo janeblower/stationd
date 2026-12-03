@@ -512,6 +512,86 @@ pub async fn balance(http: &Client, ep: Endpoint<'_>) -> Result<f64, ProviderErr
     }
 }
 
+/// Asks a decision model (OpenRouter's Decisions API or CommandCode's
+/// `systemone`) which of `criteria` fits `state`.
+pub async fn decide(
+    http: &Client,
+    url: &str,
+    key: &Secret,
+    model: &str,
+    state: &str,
+    criteria: &serde_json::Map<String, Value>,
+    timeout: Duration,
+) -> Result<crate::router::Answer, ProviderError> {
+    use crate::router::Answer;
+    let body = json!({
+        "model": model,
+        "state": state,
+        "questions": {"route": {
+            "type": "choice",
+            "instructions": crate::router::INSTRUCTIONS,
+            "criteria": criteria,
+        }},
+    });
+    let req = http
+        .post(url)
+        .bearer_auth(key.expose())
+        .timeout(timeout)
+        .json(&body);
+    let body = json_body(send(req).await?).await?;
+    let answer = body
+        .pointer("/answers/route")
+        .ok_or_else(|| ProviderError::BadResponse("no route in the decision".into()))?;
+    if answer["type"] == "refusal" {
+        return Ok(Answer::Refusal);
+    }
+    match (answer["choice"].as_str(), answer["confidence"].as_f64()) {
+        (Some(route), Some(confidence)) => Ok(Answer::Choice {
+            route: route.to_owned(),
+            confidence,
+        }),
+        _ => Err(ProviderError::BadResponse(format!(
+            "unexpected decision: {}",
+            answer
+                .to_string()
+                .chars()
+                .take(ERROR_BODY_CHARS)
+                .collect::<String>()
+        ))),
+    }
+}
+
+/// The key's spending limit and usage, and its free-model requests today,
+/// as OpenRouter's `GET /key` reports them; ids and the label are left out.
+pub async fn key_limits(http: &Client, ep: Endpoint<'_>) -> Result<Value, ProviderError> {
+    let url = format!("{}/key", ep.base_url.trim_end_matches('/'));
+    let req = http
+        .get(url)
+        .bearer_auth(ep.key.expose())
+        .timeout(BALANCE_TIMEOUT);
+    let body = json_body(send(req).await?).await?;
+    let data = body
+        .get("data")
+        .ok_or_else(|| ProviderError::BadResponse("no data in key info".into()))?;
+    let kept = [
+        "limit",
+        "limit_remaining",
+        "limit_reset",
+        "usage_daily",
+        "usage_weekly",
+        "usage_monthly",
+        "free_model_daily_requests",
+    ];
+    let mut out: serde_json::Map<String, Value> = kept
+        .iter()
+        .filter_map(|k| Some(((*k).to_owned(), data.get(*k)?.clone())))
+        .collect();
+    if let Some(at) = data.pointer("/effective_budget/resets_at") {
+        out.insert("resets_at".into(), at.clone());
+    }
+    Ok(Value::Object(out))
+}
+
 async fn send(req: RequestBuilder) -> Result<Response, ProviderError> {
     let resp = req.send().await?;
     let status = resp.status();
@@ -1112,6 +1192,81 @@ mod tests {
         };
         let err = chat(&client(), ep, &llm(), &[], |_| {}).await.unwrap_err();
         assert_eq!(err, ProviderError::NoCredits);
+    }
+
+    #[tokio::test]
+    async fn decisions_give_a_choice_or_a_refusal() {
+        use crate::router::Answer;
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/alpha/decisions"))
+            .and(header("authorization", "Bearer sk-test"))
+            .and(body_partial_json(
+                json!({"model": "m", "state": "включи свет",
+                "questions": {"route": {"type": "choice", "criteria": {"home": "дом"}}}}),
+            ))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"answers": {"route":
+                {"type": "choice", "choice": "home", "confidence": 0.93,
+                 "probabilities": {"home": 0.93}}}})),
+            )
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"answers": {"route": {"type": "refusal"}}})),
+            )
+            .mount(&server)
+            .await;
+        let url = format!("{}/alpha/decisions", server.uri());
+        let criteria = json!({"home": "дом"}).as_object().unwrap().clone();
+        let (http, key) = (client(), key());
+        let ask = || {
+            decide(
+                &http,
+                &url,
+                &key,
+                "m",
+                "включи свет",
+                &criteria,
+                Duration::from_secs(2),
+            )
+        };
+        assert_eq!(
+            ask().await.unwrap(),
+            Answer::Choice {
+                route: "home".into(),
+                confidence: 0.93
+            }
+        );
+        assert_eq!(ask().await.unwrap(), Answer::Refusal);
+    }
+
+    #[tokio::test]
+    async fn key_limits_keep_usage_and_free_requests_only() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/key"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": {
+                "label": "sk-or-v1-abc...", "creator_user_id": "user_1", "limit": 10,
+                "limit_remaining": 9.5, "limit_reset": "monthly", "usage_daily": 0.02,
+                "usage_weekly": 0.1, "usage_monthly": 0.5,
+                "effective_budget": {"resets_at": "2027-01-01T00:00:00.000Z"},
+                "free_model_daily_requests": {"used": 545, "limit": 1000, "remaining": 455}}})))
+            .mount(&server)
+            .await;
+        let key = key();
+        let ep = Endpoint {
+            base_url: &server.uri(),
+            key: &key,
+        };
+        let limits = key_limits(&client(), ep).await.unwrap();
+        assert_eq!(limits["free_model_daily_requests"]["remaining"], 455);
+        assert_eq!(limits["resets_at"], "2027-01-01T00:00:00.000Z");
+        assert_eq!(limits["usage_daily"], 0.02);
+        assert!(limits.get("label").is_none() && limits.get("creator_user_id").is_none());
     }
 
     #[tokio::test]

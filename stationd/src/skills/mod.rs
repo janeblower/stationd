@@ -31,6 +31,7 @@ mod phone;
 mod radio;
 pub(crate) mod rhai_tool;
 pub mod scripts;
+pub mod search;
 pub mod sounds;
 mod timers;
 pub mod volume;
@@ -80,6 +81,8 @@ pub struct Skills {
     /// Home Assistant's `notify.mobile_app_*` services as last listed.
     phones: Mutex<Option<Vec<String>>>,
     music: music::Player,
+    /// The web search model behind `web_search` when Tavily fails.
+    pub(crate) online: Option<search::Online>,
 }
 
 struct UserTool {
@@ -174,6 +177,7 @@ impl Skills {
             sound_port: None,
             phones: Mutex::new(None),
             music: music::Player::default(),
+            online: None,
         }
     }
 
@@ -254,9 +258,12 @@ impl Skills {
     /// An MCP tool is offered only while its server lists it.
     fn offered(&self) -> BTreeMap<String, Offer> {
         // Music stays on offer while its resolver is down, so the model gets
-        // the error to say instead of improvising without the tools.
+        // the error to say instead of improvising without the tools; search
+        // has a fallback model.
         let mut offered = self.plan.offered(|id| {
-            id == music::CONNECTION || !matches!(self.state(id), Health::Down { .. })
+            id == music::CONNECTION
+                || (id == search::CONNECTION && self.online.is_some())
+                || !matches!(self.state(id), Health::Down { .. })
         });
         let unavailable = self.unavailable();
         offered.retain(|_, o| match self.mcp_client(&o.tool) {
@@ -284,9 +291,40 @@ impl Skills {
             .collect()
     }
 
+    /// The offered tools that `skills` list; all of them without a list.
+    fn offered_in(&self, skills: Option<&[String]>) -> BTreeMap<String, Offer> {
+        let mut offered = self.offered();
+        if let Some(ids) = skills {
+            let listed: Vec<&String> = self
+                .plan
+                .skills
+                .iter()
+                .filter(|s| ids.contains(&s.id))
+                .flat_map(|s| &s.tools)
+                .collect();
+            offered.retain(|_, o| listed.contains(&&o.tool));
+        }
+        offered
+    }
+
+    /// Whether `skills` have a tool on offer now.
+    pub fn offers_any(&self, skills: &[String]) -> bool {
+        !self.offered_in(Some(skills)).is_empty()
+    }
+
+    /// Whether tool `name` is on offer now.
+    pub fn offers(&self, name: &str) -> bool {
+        self.offered().contains_key(name)
+    }
+
     /// Prompt hints of the skills that have a tool on offer.
     pub fn prompts(&self) -> Vec<String> {
-        let offered = self.offered();
+        self.prompts_in(None)
+    }
+
+    /// Like [`Self::prompts`], for the tools that `skills` list.
+    pub fn prompts_in(&self, skills: Option<&[String]>) -> Vec<String> {
+        let offered = self.offered_in(skills);
         self.plan
             .prompts(&offered)
             .into_iter()
@@ -401,7 +439,12 @@ impl Skills {
 
     /// The tools to offer the model now.
     pub async fn definitions(&self) -> Vec<Value> {
-        let offered = self.offered();
+        self.definitions_in(None).await
+    }
+
+    /// Like [`Self::definitions`], only the tools that `skills` list.
+    pub async fn definitions_in(&self, skills: Option<&[String]>) -> Vec<Value> {
+        let offered = self.offered_in(skills);
         let on_offer = |prefix: &str| offered.values().any(|o| o.tool.starts_with(prefix));
         let mut tools: Vec<Value> = self.weather.iter().map(Weather::definition).collect();
         if self.news.is_some() {
@@ -442,6 +485,7 @@ impl Skills {
                 .and_then(Result::ok);
             tools.extend(home.definitions(catalog.as_deref()));
         }
+        tools.push(search::definition());
         tools.extend(self.user_tools.values().map(|t| t.definition.clone()));
         for (id, client) in &self.mcp {
             let listed = client.tools().unwrap_or_default();
@@ -494,6 +538,7 @@ impl Skills {
             Some(UserKind::Http { spec, .. }) => spec.timeout_ms.map(Duration::from_millis),
             Some(UserKind::Rhai { spec, .. }) => spec.timeout_ms.map(Duration::from_millis),
             None if music::is_tool(&offer.tool) => Some(MUSIC_TIMEOUT),
+            None if offer.tool == search::TOOL => Some(search::TIMEOUT),
             _ => None,
         };
         let limit = limit.unwrap_or(self.timeout);
@@ -536,6 +581,14 @@ impl Skills {
                 .any(|d| d["function"]["name"] == name)
         {
             return timers::call(schedule, name, args);
+        }
+        if name == search::TOOL {
+            // A Tavily that fails its check would only delay the fallback.
+            let tavily = self
+                .apis
+                .get(search::CONNECTION)
+                .filter(|_| !matches!(self.state(search::CONNECTION), Health::Down { .. }));
+            return search::call(tavily, self.online.as_ref(), &self.http, args).await;
         }
         if let Some(schedule) = &self.schedule
             && music::is_tool(name)

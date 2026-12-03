@@ -284,6 +284,14 @@ pub struct Settings {
     /// Loudness of speech at night, percent of normal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tts_percent: Option<u8>,
+    /// The provider of the web search model used when the search service
+    /// fails or runs out of credits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_provider: Option<String>,
+    /// That model, such as an OpenRouter `:online` one; empty turns the
+    /// fallback off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_model: Option<String>,
 }
 
 impl Settings {
@@ -379,7 +387,7 @@ pub const DEVICE: &str = "device";
 pub const HA: &str = "home_assistant";
 const HA_TOOLS: &[&str] = &["ha_find", "ha_state", "ha_call"];
 
-pub const BUILTIN: [BuiltinPlugin; 6] = [
+pub const BUILTIN: [BuiltinPlugin; 7] = [
     BuiltinPlugin {
         id: "home_assistant",
         title: "Home Assistant",
@@ -640,6 +648,38 @@ pub const BUILTIN: [BuiltinPlugin; 6] = [
             settings: &[],
             prompt: Some(
                 "Музыка: пока ищется трек, колонка уже говорит «Включаю …», поэтому после                  play_music назови только трек и исполнителя. Если play_music вернул ошибку,                  скажи её коротко, например «Не нашла» или «Сервис музыки недоступен». Для настроения («что-нибудь спокойное»)                  подбери конкретный запрос.",
+            ),
+        }],
+    },
+    BuiltinPlugin {
+        id: "search",
+        title: "Поиск в интернете",
+        description: "Свежие факты, новости, цены и результаты через Tavily.",
+        connection: BuiltinConnection {
+            id: "tavily",
+            kind: "http",
+            title: "Tavily",
+            description: "Поисковый API Tavily: 1000 запросов в месяц бесплатно. Ключ — API key                           из кабинета tavily.com.",
+        },
+        tools: &[BuiltinTool {
+            name: "web_search",
+            uses: &["tavily"],
+        }],
+        skills: &[BuiltinSkill {
+            id: "search",
+            title: "Поиск в интернете",
+            description: "Ищет в интернете то, чего модель не знает: новости, события, цены,                           результаты матчей. Если Tavily не ответил, спрашивает модель с поиском.",
+            examples: &[
+                "Кто выиграл вчерашний матч Спартака?",
+                "Сколько сейчас стоит биткоин?",
+                "Найди в интернете, когда выйдет новый iPhone",
+            ],
+            tools: &["web_search"],
+            ha_domains: &[],
+            off_by_default: false,
+            settings: &["fallback_provider", "fallback_model"],
+            prompt: Some(
+                "Поиск: для свежих фактов вызывай web_search и отвечай по найденному коротко,                  одной-двумя фразами, без ссылок и списков.",
             ),
         }],
     },

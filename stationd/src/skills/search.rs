@@ -1,0 +1,256 @@
+//! Web search through Tavily's REST API, and a web search model when
+//! Tavily fails or its credits run out.
+
+use std::time::Duration;
+
+use anyhow::{Context, bail};
+use reqwest::Client;
+use serde_json::{Value, json};
+
+use super::web;
+use crate::config::{LlmRoute, Secret};
+use crate::providers::{self, ChatMessage, Endpoint, Role};
+
+pub const CONNECTION: &str = "tavily";
+pub const TOOL: &str = "web_search";
+pub const DEFAULT_FALLBACK_PROVIDER: &str = "openrouter";
+pub const DEFAULT_FALLBACK_MODEL: &str = "google/gemini-2.5-flash-lite:online";
+/// Tavily, then the fallback model: both fit.
+pub const TIMEOUT: Duration = Duration::from_secs(20);
+const TAVILY_TIMEOUT: Duration = Duration::from_secs(7);
+const FALLBACK_TIMEOUT_MS: u64 = 12_000;
+const FALLBACK_MAX_TOKENS: u32 = 400;
+const MAX_QUERY_CHARS: usize = 400;
+const MAX_ANSWER_BYTES: u64 = 256 << 10;
+/// Per result; five of them stay well inside what the model is given.
+const CONTENT_CHARS: usize = 500;
+const FALLBACK_PROMPT: &str = "Найди в интернете ответ на вопрос и изложи найденные факты \
+                               коротко, по-русски, без ссылок.";
+
+pub fn definition() -> Value {
+    json!({"type": "function", "function": {
+        "name": TOOL,
+        "description": "Search the web for fresh facts: news, events, prices, results, \
+                        anything after your knowledge cutoff.",
+        "parameters": {"type": "object", "properties": {
+            "query": {"type": "string", "description": "What to search for, in the user's language"}
+        }, "required": ["query"]}
+    }})
+}
+
+/// A web search model, used when Tavily fails.
+pub struct Online {
+    pub base_url: String,
+    pub key: Secret,
+    pub provider: String,
+    pub model: String,
+}
+
+pub async fn call(
+    tavily: Option<&web::Api>,
+    online: Option<&Online>,
+    http: &Client,
+    args: &Value,
+) -> anyhow::Result<Value> {
+    let query: String = args
+        .get("query")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .chars()
+        .take(MAX_QUERY_CHARS)
+        .collect();
+    if query.is_empty() {
+        bail!("say what to search for");
+    }
+    let failed = match tavily {
+        Some(api) => match tokio::time::timeout(TAVILY_TIMEOUT, ask_tavily(api, &query)).await {
+            Ok(Ok(found)) => return Ok(found),
+            Ok(Err(err)) => err,
+            Err(_) => anyhow::anyhow!("Tavily timed out"),
+        },
+        None => anyhow::anyhow!("Tavily is down or not set up"),
+    };
+    let Some(online) = online else {
+        return Err(failed);
+    };
+    crate::journal::log(format_args!(
+        "web_search: {failed:#}; asking {}/{}",
+        online.provider, online.model
+    ));
+    ask_model(http, online, &query)
+        .await
+        .with_context(|| format!("{failed:#}; then {}", online.model))
+}
+
+async fn ask_tavily(api: &web::Api, query: &str) -> anyhow::Result<Value> {
+    let body = json!({"query": query, "search_depth": "basic", "max_results": 5,
+                      "include_answer": true});
+    let (status, answer) =
+        web::script_request(api, "POST", "/search", &[], Some(body), MAX_ANSWER_BYTES).await?;
+    match status {
+        200 => Ok(shorten(&answer)),
+        401 | 403 => bail!("Tavily refused the key (HTTP {status})"),
+        // 432 and 433 are Tavily's plan and pay-as-you-go limits.
+        429 | 432 | 433 => bail!("Tavily is out of credits or rate limited (HTTP {status})"),
+        _ => bail!("Tavily answered HTTP {status}"),
+    }
+}
+
+/// Tavily's answer and results, without what the voice cannot use.
+fn shorten(found: &Value) -> Value {
+    let results: Vec<Value> = found["results"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .map(|r| {
+            let content: String = r["content"]
+                .as_str()
+                .unwrap_or_default()
+                .chars()
+                .take(CONTENT_CHARS)
+                .collect();
+            json!({"title": r["title"], "content": content})
+        })
+        .collect();
+    json!({"answer": found["answer"], "results": results})
+}
+
+async fn ask_model(http: &Client, online: &Online, query: &str) -> anyhow::Result<Value> {
+    let route = LlmRoute {
+        provider: online.provider.clone(),
+        model: online.model.clone(),
+        timeout_ms: FALLBACK_TIMEOUT_MS,
+        max_tokens: Some(FALLBACK_MAX_TOKENS),
+        temperature: None,
+        extra: Default::default(),
+    };
+    let ep = Endpoint {
+        base_url: &online.base_url,
+        key: &online.key,
+    };
+    let messages = [
+        ChatMessage::new(Role::System, FALLBACK_PROMPT),
+        ChatMessage::new(Role::User, query),
+    ];
+    let text = providers::chat(http, ep, &route, &messages, |_| {}).await?;
+    Ok(json!({"answer": text.trim(), "source": online.model}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{HttpAuth, HttpConnection};
+    use wiremock::matchers::{body_partial_json, header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn tavily(server: &MockServer, dir: &std::path::Path) -> web::Api {
+        let key_file = dir.join("tavily");
+        std::fs::write(&key_file, "tvly-test\n").unwrap();
+        let conn = HttpConnection {
+            base_url: server.uri(),
+            auth: Some(HttpAuth {
+                header: "Authorization".into(),
+                scheme: Some("Bearer".into()),
+            }),
+            allowed_hosts: Vec::new(),
+            health_path: None,
+            allow_private: true,
+        };
+        web::Api::new(conn, key_file)
+    }
+
+    fn online(server: &MockServer) -> Online {
+        Online {
+            base_url: format!("{}/or", server.uri()),
+            key: Secret::new("sk-or"),
+            provider: "openrouter".into(),
+            model: "m:online".into(),
+        }
+    }
+
+    fn client() -> Client {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        providers::http_client().unwrap()
+    }
+
+    fn temp_dir() -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("stationd-search-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[tokio::test]
+    async fn tavily_gets_the_pinned_search_and_gives_a_short_result() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/search"))
+            .and(header("authorization", "Bearer tvly-test"))
+            .and(body_partial_json(json!({"query": "курс биткоина",
+                "search_depth": "basic", "max_results": 5, "include_answer": true})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "query": "курс биткоина", "answer": "Около 90 000 долларов.",
+                "results": [{"title": "BTC", "url": "https://x", "score": 0.9,
+                             "content": "б".repeat(900)}],
+                "response_time": 1.2})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let dir = temp_dir();
+        let api = tavily(&server, &dir);
+        let out = call(
+            Some(&api),
+            None,
+            &client(),
+            &json!({"query": " курс биткоина "}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["answer"], "Около 90 000 долларов.");
+        assert_eq!(out["results"][0]["title"], "BTC");
+        assert_eq!(
+            out["results"][0]["content"]
+                .as_str()
+                .unwrap()
+                .chars()
+                .count(),
+            500
+        );
+        assert!(out["results"][0].get("url").is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn out_of_credits_falls_back_to_the_online_model() {
+        let server = MockServer::start().await;
+        Mock::given(path("/search"))
+            .respond_with(ResponseTemplate::new(432).set_body_json(json!({"detail": {}})))
+            .mount(&server)
+            .await;
+        Mock::given(path("/or/chat/completions"))
+            .and(body_partial_json(json!({"model": "m:online"})))
+            .and(header("authorization", "Bearer sk-or"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(
+                    json!({"choices": [{"message": {"content": " Около 90 тысяч. "}}]}),
+                ),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let dir = temp_dir();
+        let api = tavily(&server, &dir);
+        let args = json!({"query": "курс биткоина"});
+        let out = call(Some(&api), Some(&online(&server)), &client(), &args)
+            .await
+            .unwrap();
+        assert_eq!(
+            out,
+            json!({"answer": "Около 90 тысяч.", "source": "m:online"})
+        );
+        let err = call(Some(&api), None, &client(), &args).await.unwrap_err();
+        assert!(format!("{err:#}").contains("out of credits"), "{err:#}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

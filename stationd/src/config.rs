@@ -64,6 +64,10 @@ pub struct Config {
     /// are left out keep their defaults.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub plugins: BTreeMap<String, Plugin>,
+    /// Picks a route for each request before the model; without it every
+    /// request goes to the model with every tool.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub router: Option<crate::router::Router>,
     /// The web UI for editing this config; without it the UI is off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ui: Option<Ui>,
@@ -390,6 +394,11 @@ impl Config {
             }
         }
         plugins::validate(&self.plugins).map_err(ConfigError::Invalid)?;
+        if let Some(router) = &self.router {
+            router
+                .validate(&self.providers)
+                .map_err(ConfigError::Invalid)?;
+        }
         Ok(())
     }
 

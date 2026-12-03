@@ -45,6 +45,22 @@ pub struct OpenAiProvider {
     /// The provider reports its balance at `GET {base_url}/credits` (OpenRouter).
     #[serde(default)]
     pub balance_check: bool,
+    /// A HEAD every ~45 s keeps a connection open, so a question does not
+    /// wait for a TLS handshake.
+    #[serde(default = "yes", skip_serializing_if = "is_true")]
+    pub keep_warm: bool,
+    /// Where the router's decision requests go: a path on the host of
+    /// `base_url` or a full URL; known for OpenRouter and CommandCode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decisions_path: Option<String>,
+}
+
+fn yes() -> bool {
+    true
+}
+
+fn is_true(v: &bool) -> bool {
+    *v
 }
 
 /// A Wyoming server (Home Assistant, Rhasspy): faster-whisper, Piper and others.
