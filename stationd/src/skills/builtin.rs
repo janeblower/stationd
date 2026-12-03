@@ -12,6 +12,7 @@ use crate::schedule::Schedule;
 
 mod device;
 mod music;
+mod news;
 mod radio;
 mod weather;
 

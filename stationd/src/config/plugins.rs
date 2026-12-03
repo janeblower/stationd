@@ -574,7 +574,7 @@ pub const BUILTIN: [BuiltinPlugin; 7] = [
         tools: &[BuiltinTool {
             name: "get_news",
             uses: &["rss"],
-            script: None,
+            script: script!("news", "get_news"),
         }],
         skills: &[BuiltinSkill {
             id: "news",

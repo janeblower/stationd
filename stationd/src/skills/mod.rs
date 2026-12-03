@@ -662,9 +662,6 @@ impl Skills {
                 return phone::call(home, &self.phones(), args).await;
             }
         }
-        if let ("get_news", Some(news)) = (name, &self.news) {
-            return news.get().await;
-        }
         match &self.home {
             Some(home) if name.starts_with("ha_") => home.call(name, args).await,
             _ => anyhow::bail!("no such tool: {name}"),
