@@ -1,6 +1,6 @@
 use super::*;
 use crate::config::Secret;
-use crate::providers::http_client;
+use crate::providers::{ProviderError, http_client};
 
 const PASSWORD: &str = "correct horse";
 const OLD_KEY: &str = "sk-old-0123456789";
@@ -414,6 +414,26 @@ async fn status_reports_version_and_log() {
         log.iter()
             .any(|l| l.as_str().unwrap().ends_with("ui status test line"))
     );
+}
+
+#[tokio::test]
+async fn status_reports_cooling_routes() {
+    let f = Fixture::new();
+    let cookie = f.session().await;
+    let now = tokio::time::Instant::now();
+    let cooldowns = f.server.brain.cooldowns();
+    cooldowns.record("llm openrouter/a", Err(&ProviderError::Timeout), now);
+    cooldowns.record("llm openrouter/b", Ok(()), now);
+    let resp = f
+        .server
+        .handle(&request("GET", "/api/status", Some(&cookie)))
+        .await;
+    let body = body_json(&resp);
+    let cooling = body["cooldowns"].as_array().unwrap();
+    assert_eq!(cooling.len(), 1);
+    assert_eq!(cooling[0]["route"], "llm openrouter/a");
+    let left = cooling[0]["remaining_ms"].as_u64().unwrap();
+    assert!(left > 0 && left <= 20_000, "{left}");
 }
 
 #[tokio::test]

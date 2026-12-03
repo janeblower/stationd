@@ -61,7 +61,7 @@ impl Cooldowns {
         out
     }
 
-    fn record(&self, route: &str, outcome: Result<(), &ProviderError>, now: Instant) {
+    pub(crate) fn record(&self, route: &str, outcome: Result<(), &ProviderError>, now: Instant) {
         let mut until = self.lock();
         match outcome.err().and_then(cooldown_for) {
             Some(rest) => {

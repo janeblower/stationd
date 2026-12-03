@@ -141,6 +141,11 @@ impl Brain {
         self.skills.check_connections().await;
     }
 
+    /// Routes resting after a failure, shared by every chain.
+    pub fn cooldowns(&self) -> &Cooldowns {
+        &self.cooldowns
+    }
+
     pub fn connections(&self) -> BTreeMap<String, Health> {
         self.skills.health()
     }

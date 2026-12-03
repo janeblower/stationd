@@ -245,11 +245,19 @@ impl Server {
                 Err(err) => json!({ "provider": provider, "error": err.to_string() }),
             })
             .collect();
+        let cooldowns: Vec<_> = self
+            .brain
+            .cooldowns()
+            .snapshot(tokio::time::Instant::now())
+            .into_iter()
+            .map(|(route, left)| json!({ "route": route, "remaining_ms": left.as_millis() }))
+            .collect();
         Response::json(
             200,
             &json!({
                 "version": env!("CARGO_PKG_VERSION"),
                 "balances": balances,
+                "cooldowns": cooldowns,
                 "log": journal::recent(),
             }),
         )
