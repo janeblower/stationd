@@ -154,7 +154,7 @@ fn default_routes() -> BTreeMap<String, Route> {
         (
             "search",
             route(
-                "нужна свежая информация из интернета: новости, спортивные результаты, цены, \
+                "нужна свежая информация из интернета: спортивные результаты, цены, \
                  текущие события, факты после 2024 года",
                 Some(&["search"]),
             ),
@@ -175,6 +175,13 @@ fn default_routes() -> BTreeMap<String, Route> {
         ),
         ("weather", route("прогноз погоды", Some(&["weather"]))),
         (
+            "news",
+            route(
+                "сводка новостей: последние новости, что нового в мире и в стране",
+                Some(&["news"]),
+            ),
+        ),
+        (
             CHAT,
             route(
                 "общие вопросы, объяснения, разговор, шутки, знания без интернета",
@@ -185,6 +192,9 @@ fn default_routes() -> BTreeMap<String, Route> {
     .into_iter()
     .map(|(name, r)| (name.to_owned(), r))
     .collect();
+    if let Some(news) = routes.get_mut("news") {
+        news.call = Some("get_news".into());
+    }
     if let Some(search) = routes.get_mut("search") {
         search.call = Some("web_search".into());
         search.filler = Some(Category::Search);
@@ -225,6 +235,10 @@ fn default_rules() -> Vec<Rule> {
             "home",
         ),
         rule(r"^(какая )?погода|^что с погодой", "weather"),
+        rule(
+            r"^(расскажи |какие |свежие |главные )?(последние |свежие |главные )?новости|^что нового",
+            "news",
+        ),
         rule(
             r"^(сколько (сейчас )?времени|сколько время|который (сейчас )?час|какое сегодня число|какой сегодня день)",
             "chat",
@@ -479,6 +493,14 @@ mod tests {
         ] {
             assert_eq!(route(search).as_deref(), Some("search"), "{search}");
         }
+        for news in [
+            "Новости на сегодня",
+            "Расскажи последние новости",
+            "Какие новости?",
+            "Что нового в мире",
+        ] {
+            assert_eq!(route(news).as_deref(), Some("news"), "{news}");
+        }
         assert_eq!(route("Сколько время").as_deref(), Some("chat"));
         assert_eq!(route("Который час?").as_deref(), Some("chat"));
         assert_eq!(route("Какое сегодня число").as_deref(), Some("chat"));
@@ -502,10 +524,14 @@ mod tests {
         let router = Router::default();
         router.validate(&BTreeMap::new()).unwrap();
         let criteria = router.criteria();
-        for name in ["home", "music", "search", "device", "weather", "chat"] {
+        for name in [
+            "home", "music", "search", "device", "weather", "news", "chat",
+        ] {
             assert!(criteria.contains_key(name), "{name}");
         }
         assert_eq!(router.routes["search"].call.as_deref(), Some("web_search"));
+        assert_eq!(router.routes["news"].call.as_deref(), Some("get_news"));
+        assert!(!router.routes["search"].description.contains("новост"));
     }
 
     #[test]
