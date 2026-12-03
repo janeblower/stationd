@@ -287,6 +287,24 @@ async fn a_slow_route_says_its_filler_once_and_quick_answers_none() {
 }
 
 #[tokio::test]
+async fn the_model_does_not_announce_the_search_after_the_route_filler() {
+    let server = MockServer::start().await;
+    Mock::given(path("/decide"))
+        .respond_with(decided("lookup", 0.9))
+        .mount(&server)
+        .await;
+    rss(&server, 200).await;
+    Mock::given(path("/free/chat/completions"))
+        .respond_with(completion("Сейчас поищу. Снег."))
+        .mount(&server)
+        .await;
+    let b = routed(&server, routes());
+    ready(&b, &["Ищу."]);
+    let (_, said, _) = think_routed(&b, "что случилось").await;
+    assert_eq!(said, ["Ищу.", "Снег."]);
+}
+
+#[tokio::test]
 async fn no_filler_without_audio_in_the_answering_voice() {
     let server = MockServer::start().await;
     Mock::given(path("/free/chat/completions"))

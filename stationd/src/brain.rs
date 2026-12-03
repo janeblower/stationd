@@ -383,7 +383,7 @@ impl Brain {
                         offered,
                         |p| {
                             for sentence in splitter.push(p) {
-                                if let Some(s) = mouth.unrepeated(sentence) {
+                                if let Some(s) = mouth.unrepeated(self, sentence) {
                                     speak(s, &mut said);
                                 }
                             }
@@ -397,7 +397,7 @@ impl Brain {
                     };
                     // Said now, so it plays while the tools run.
                     if let Some(rest) = splitter.finish()
-                        && let Some(s) = mouth.unrepeated(rest)
+                        && let Some(s) = mouth.unrepeated(self, rest)
                     {
                         speak(s, &mut said);
                     }
@@ -919,12 +919,6 @@ fn unrepeated(filler: Option<String>, sentence: String) -> Option<String> {
     let Some(filler) = filler else {
         return Some(sentence);
     };
-    let words = |s: &str| -> Vec<String> {
-        s.split(|c: char| !c.is_alphanumeric())
-            .filter(|w| !w.is_empty())
-            .map(str::to_lowercase)
-            .collect()
-    };
     let (said, now) = (words(&filler), words(&sentence));
     if now.is_empty() || now.first() != said.first() {
         return Some(sentence);
@@ -938,6 +932,13 @@ fn unrepeated(filler: Option<String>, sentence: String) -> Option<String> {
     let mut chars = rest.chars();
     let first = chars.next()?;
     Some(first.to_uppercase().chain(chars).collect())
+}
+
+fn words(s: &str) -> Vec<String> {
+    s.split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_lowercase)
+        .collect()
 }
 
 /// Whether `sentence` reports something done, as «Готово» or «Поставила

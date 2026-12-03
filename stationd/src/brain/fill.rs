@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
-use super::{Brain, lock, random_u64, say, unrepeated};
+use super::{Brain, lock, random_u64, say, unrepeated, words};
 use crate::config::TtsRoute;
 use crate::fillers::{self, Category, Entry};
 use crate::providers::Speech;
@@ -63,9 +63,19 @@ impl<'a> Mouth<'a> {
         Some(text)
     }
 
-    /// `sentence` without the start that repeats the filler just said.
-    pub(super) fn unrepeated(&self, sentence: String) -> Option<String> {
+    /// `sentence` without the start that repeats the filler just said;
+    /// `None` for the model's own announcement, as «Сейчас поищу» after «Ищу».
+    pub(super) fn unrepeated(&self, brain: &Brain, sentence: String) -> Option<String> {
         let echo = lock(&self.state).echo.take();
+        // Short sentences arrive joined, so the announcement may lead a longer piece.
+        let sentence = match sentence.split_once(['.', '!', '…']) {
+            Some((head, rest)) if echo.is_some() && brain.is_filler(head) => rest.trim().to_owned(),
+            None if echo.is_some() && brain.is_filler(&sentence) => String::new(),
+            _ => sentence,
+        };
+        if sentence.is_empty() {
+            return None;
+        }
         unrepeated(echo, sentence)
     }
 
@@ -136,6 +146,14 @@ impl Brain {
         let voice = self.answering_voice()?;
         let phrases = settings.phrases(category);
         self.fillers.pick(&voice.name, &phrases, random_u64())
+    }
+
+    fn is_filler(&self, sentence: &str) -> bool {
+        let said = words(sentence);
+        self.filler_settings()
+            .texts()
+            .iter()
+            .any(|t| words(t) == said)
     }
 
     /// The ready audio of `text`, if it is a filler of the answering voice.
