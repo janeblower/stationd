@@ -151,6 +151,11 @@ impl Brain {
         self.skills.health()
     }
 
+    /// Home Assistant scripts that could become tools.
+    pub async fn ha_scripts(&self) -> anyhow::Result<Vec<crate::skills::scripts::Found>> {
+        self.skills.ha_scripts().await
+    }
+
     /// The tool definitions the model would be offered now.
     pub async fn tools(&self) -> Vec<serde_json::Value> {
         self.skills.definitions().await

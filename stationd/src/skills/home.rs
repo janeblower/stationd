@@ -13,7 +13,8 @@ use tokio::sync::Mutex;
 use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::Message;
 
-use crate::config::{FORBIDDEN_HA_DOMAINS, HomeAssistantConnection};
+use super::scripts::{self, Found};
+use crate::config::{FORBIDDEN_HA_DOMAINS, HaScriptTool, HomeAssistantConnection};
 use crate::journal::log;
 
 const MAX_FOUND: usize = 40;
@@ -45,6 +46,7 @@ const INTERNAL_ID_PARTS: [&str; 5] = [
 ];
 /// A dead websocket must not eat the whole tool timeout on every call.
 const REGISTRY_TIMEOUT: Duration = Duration::from_secs(2);
+const SCRIPT: &str = "script";
 const AREAS_TEMPLATE: &str = "{% for s in states %}{{ s.entity_id }}\t\
                               {{ area_name(s.entity_id) or '' }}\n{% endfor %}";
 
@@ -252,6 +254,41 @@ impl Home {
         // HA lists only states that changed before it answered, often none
         // for Zigbee lights, so the target count is what confirms the call.
         Ok(json!({"ok": true, "targets": entity_ids.len(), "changed": states}))
+    }
+
+    /// Runs a script tool. `allowed` says whether voice may reach the
+    /// `script` domain at all; the entity filters apply as for `ha_call`.
+    pub async fn run_script(
+        &self,
+        tool: &HaScriptTool,
+        args: &Value,
+        allowed: bool,
+    ) -> anyhow::Result<Value> {
+        if !allowed || FORBIDDEN_HA_DOMAINS.contains(&SCRIPT) {
+            bail!("domain \"script\" may not be controlled by voice");
+        }
+        let id = format!("{SCRIPT}.{}", tool.script);
+        check_entity_id(&id)?;
+        if is_internal(&*self.internal_entities().await, &id) {
+            bail!("{id} is a device setting and may not be changed by voice");
+        }
+        let (path, body) = scripts::request(tool, args)?;
+        let answer: Value = self
+            .request(self.http.post(self.url(&path)).json(&body))
+            .await?;
+        *self.cache.lock().await = None;
+        Ok(scripts::result(tool, &answer))
+    }
+
+    /// The scripts Home Assistant has, with their fields as parameters.
+    pub async fn scripts(&self) -> anyhow::Result<Vec<Found>> {
+        let services = self.request::<Value>(self.http.get(self.url("services")));
+        let states = self.request::<Value>(self.http.get(self.url("states")));
+        let internal = self.internal_entities();
+        let (services, states, internal) = tokio::join!(services, states, internal);
+        let mut found = scripts::found(&services?, &states?);
+        found.retain(|f| !is_internal(&internal, &format!("{SCRIPT}.{}", f.id)));
+        Ok(found)
     }
 
     /// `entity_id | name | area` of every entity the model may control.

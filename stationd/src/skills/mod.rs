@@ -1,5 +1,6 @@
 //! Tools the model may call while answering: weather, news, Home Assistant,
-//! timers and reminders, radio, volume, and the `http` tools of plugins.
+//! timers and reminders, radio, volume, and the `http` and `ha_script` tools
+//! of plugins.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -12,7 +13,9 @@ use reqwest::Client;
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::config::{self, Connection, HttpTool, Implementation, Offer, Plan, Plugin};
+use crate::config::{
+    self, Connection, HaScriptTool, HttpTool, Implementation, Offer, Plan, Plugin,
+};
 use crate::journal::log;
 use crate::providers::ToolCall;
 use crate::schedule::Schedule;
@@ -20,6 +23,7 @@ use crate::schedule::Schedule;
 mod home;
 mod news;
 mod radio;
+pub mod scripts;
 mod timers;
 mod volume;
 mod weather;
@@ -55,16 +59,20 @@ pub struct Skills {
     radio: Option<config::RadioConnection>,
     /// `http` connections by id.
     apis: BTreeMap<String, web::Api>,
-    /// `http` tools by name.
-    http_tools: BTreeMap<String, UserTool>,
+    /// `http` and `ha_script` tools by name.
+    user_tools: BTreeMap<String, UserTool>,
     health: Mutex<BTreeMap<String, Health>>,
     pub(crate) schedule: Option<Arc<Schedule>>,
 }
 
 struct UserTool {
     definition: Value,
-    spec: HttpTool,
-    connection: String,
+    kind: UserKind,
+}
+
+enum UserKind {
+    Http { spec: HttpTool, connection: String },
+    Script(HaScriptTool),
 }
 
 impl Skills {
@@ -96,7 +104,7 @@ impl Skills {
             _ => None,
         };
         let mut apis = BTreeMap::new();
-        let mut http_tools = BTreeMap::new();
+        let mut user_tools = BTreeMap::new();
         for p in plugins.values() {
             for (id, c) in &p.connections {
                 if let Connection::Http(h) = c {
@@ -105,18 +113,17 @@ impl Skills {
                 }
             }
             for (name, t) in &p.tools {
-                if let (Implementation::Http(spec), Some(connection)) =
-                    (&t.implementation, t.uses.first())
-                {
-                    let definition = json!({"type": "function", "function": {
-                        "name": name, "description": t.description, "parameters": t.parameters}});
-                    let tool = UserTool {
-                        definition,
+                let kind = match (&t.implementation, t.uses.first()) {
+                    (Implementation::Http(spec), Some(connection)) => UserKind::Http {
                         spec: spec.clone(),
                         connection: connection.clone(),
-                    };
-                    http_tools.insert(name.clone(), tool);
-                }
+                    },
+                    (Implementation::HaScript(spec), _) => UserKind::Script(spec.clone()),
+                    _ => continue,
+                };
+                let definition = json!({"type": "function", "function": {
+                    "name": name, "description": t.description, "parameters": t.parameters}});
+                user_tools.insert(name.clone(), UserTool { definition, kind });
             }
         }
         Self {
@@ -128,7 +135,7 @@ impl Skills {
             news,
             radio,
             apis,
-            http_tools,
+            user_tools,
             health: Mutex::new(BTreeMap::new()),
             schedule: None,
         }
@@ -231,6 +238,14 @@ impl Skills {
         })
     }
 
+    /// The scripts of the configured Home Assistant, for importing as tools.
+    pub async fn ha_scripts(&self) -> anyhow::Result<Vec<scripts::Found>> {
+        let home = self.home.as_ref().context("Home Assistant is not set up")?;
+        tokio::time::timeout(PROBE_TIMEOUT, home.scripts())
+            .await
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("timed out")))
+    }
+
     /// The tools to offer the model now.
     pub async fn definitions(&self) -> Vec<Value> {
         let offered = self.offered();
@@ -254,7 +269,7 @@ impl Skills {
                 .and_then(Result::ok);
             tools.extend(home.definitions(catalog.as_deref()));
         }
-        tools.extend(self.http_tools.values().map(|t| t.definition.clone()));
+        tools.extend(self.user_tools.values().map(|t| t.definition.clone()));
         tools
             .iter()
             .flat_map(|d| {
@@ -288,23 +303,32 @@ impl Skills {
         if let Some(own) = args.as_object_mut() {
             own.extend(offer.pinned);
         }
-        let limit = self
-            .http_tools
-            .get(&offer.tool)
-            .and_then(|t| t.spec.timeout_ms)
-            .map_or(self.timeout, Duration::from_millis);
+        let limit = match self.user_tools.get(&offer.tool).map(|t| &t.kind) {
+            Some(UserKind::Http { spec, .. }) => spec.timeout_ms.map(Duration::from_millis),
+            _ => None,
+        };
+        let limit = limit.unwrap_or(self.timeout);
         tokio::time::timeout(limit, self.invoke(&offer.tool, &args))
             .await
             .unwrap_or_else(|_| Err(anyhow::anyhow!("timed out")))
     }
 
     async fn invoke(&self, name: &str, args: &Value) -> anyhow::Result<Value> {
-        if let Some(t) = self.http_tools.get(name) {
-            let api = self
-                .apis
-                .get(&t.connection)
-                .context("the tool has no connection")?;
-            return web::call(api, &t.spec, args).await.result;
+        match self.user_tools.get(name).map(|t| &t.kind) {
+            Some(UserKind::Http { spec, connection }) => {
+                let api = self
+                    .apis
+                    .get(connection)
+                    .context("the tool has no connection")?;
+                return web::call(api, spec, args).await.result;
+            }
+            Some(UserKind::Script(spec)) => {
+                let home = self.home.as_ref().context("Home Assistant is not set up")?;
+                return home
+                    .run_script(spec, args, self.plan.scripts_allowed())
+                    .await;
+            }
+            None => {}
         }
         if let Some(schedule) = &self.schedule
             && timers::definitions()
@@ -584,6 +608,64 @@ mod tests {
         assert_eq!(out, r#"{"USD":1.1}"#);
         let out = skills.run(&call("convert", r#"{"base": "EUR"}"#)).await;
         assert!(out.contains("no such tool"), "{out}");
+    }
+
+    fn ha_with_scripts(base: &str, token: &Path, scene: bool, script: &str) -> Value {
+        json!({
+            "home_assistant": {"connections": {"home_assistant": {
+                "type": "home_assistant", "base_url": base,
+                "token_file": token.display().to_string()}},
+                "skills": {"scene": {"enabled": scene}}},
+            "scripts": {"title": "s",
+                "tools": {"morning": {"description": "Утро", "uses": ["home_assistant"],
+                    "parameters": {"type": "object", "properties": {"level": {"type": "integer"}}},
+                    "implementation": {"kind": "ha_script", "script": script}}},
+                "skills": {"scripts": {"title": "s", "tools": ["morning"]}}}
+        })
+    }
+
+    #[tokio::test]
+    async fn ha_script_tools_start_only_their_script() {
+        let server = MockServer::start().await;
+        Mock::given(path("/api/services/script/turn_on"))
+            .and(header("authorization", "Bearer t"))
+            .and(wiremock::matchers::body_json(
+                json!({"entity_id": "script.morning", "variables": {"level": 2}}),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let token = std::env::temp_dir().join(format!("stationd-ha-{}", uuid::Uuid::new_v4()));
+        std::fs::write(&token, "t").unwrap();
+        let on = skills(
+            ha_with_scripts(&server.uri(), &token, true, "morning"),
+            2_000,
+        );
+        let morning = on
+            .definitions()
+            .await
+            .into_iter()
+            .find(|d| d["function"]["name"] == "morning")
+            .unwrap();
+        assert_eq!(morning["function"]["description"], "Утро");
+        let out = on.run(&call("morning", r#"{"level": 2}"#)).await;
+        assert_eq!(out, r#"{"ok":true,"started":"script.morning"}"#);
+
+        let off = skills(
+            ha_with_scripts(&server.uri(), &token, false, "morning"),
+            2_000,
+        );
+        let out = off.run(&call("morning", r#"{"level": 2}"#)).await;
+        assert!(out.contains("may not be controlled by voice"), "{out}");
+
+        let setting = skills(
+            ha_with_scripts(&server.uri(), &token, true, "permit_join"),
+            2_000,
+        );
+        let out = setting.run(&call("morning", "{}")).await;
+        assert!(out.contains("device setting"), "{out}");
+        std::fs::remove_file(token).unwrap();
     }
 
     #[tokio::test]

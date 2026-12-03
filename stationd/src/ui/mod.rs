@@ -7,7 +7,7 @@
 mod auth;
 pub mod http;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -21,7 +21,7 @@ use tokio::sync::Notify;
 use crate::brain::Brain;
 use crate::config::{BUILTIN, Config, Connection, Implementation, TtsRoute};
 use crate::journal::{self, log};
-use crate::skills::web;
+use crate::skills::{scripts, web};
 use auth::{Auth, SESSION_TTL_S};
 use http::{HttpError, Request, Response, read_request, write_response};
 
@@ -81,6 +81,18 @@ struct Import {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct ScriptImport {
+    /// The config being edited, saved or not.
+    config: Config,
+    /// Script ids to add or bring up to date.
+    scripts: Vec<String>,
+    /// Also list them in the plugin's own skill.
+    #[serde(default)]
+    skill: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Preview {
     route: TtsRoute,
     text: String,
@@ -133,6 +145,11 @@ impl Server {
             }
             ("POST", "/api/plugins/check") => check_plugin(req),
             ("POST", "/api/tools/test") => self.test_tool(req).await,
+            ("GET", "/api/ha/scripts") => match self.brain.ha_scripts().await {
+                Ok(found) => Response::json(200, &json!({ "scripts": found })),
+                Err(err) => Response::error(502, &format!("{err:#}")),
+            },
+            ("POST", "/api/ha/scripts/import") => self.import_scripts(req).await,
             _ => Response::error(404, "not found"),
         }
     }
@@ -329,6 +346,55 @@ impl Server {
             Err(err) => out["error"] = json!(format!("{err:#}")),
         }
         Response::json(200, &out)
+    }
+
+    /// Merges the picked Home Assistant scripts into the edited config's
+    /// script plugin and returns that plugin; nothing is written.
+    async fn import_scripts(&self, req: &Request) -> Response {
+        let import: ScriptImport = match serde_json::from_slice(&req.body) {
+            Ok(import) => import,
+            Err(err) => return Response::error(400, &err.to_string()),
+        };
+        let found = match self.brain.ha_scripts().await {
+            Ok(found) => found,
+            Err(err) => return Response::error(502, &format!("{err:#}")),
+        };
+        if let Some(id) = import
+            .scripts
+            .iter()
+            .find(|id| !found.iter().any(|f| &f.id == *id))
+        {
+            return Response::error(400, &format!("Home Assistant has no script {id}"));
+        }
+        let mut config = import.config;
+        config.dir = self.config_dir();
+        let taken: BTreeSet<String> = BUILTIN
+            .iter()
+            .flat_map(|b| b.tools)
+            .map(|t| t.name.to_owned())
+            .chain(
+                config
+                    .plugins
+                    .iter()
+                    .filter(|(id, _)| *id != scripts::PLUGIN)
+                    .flat_map(|(_, p)| p.tools.keys().cloned()),
+            )
+            .collect();
+        let plugin = scripts::merge(
+            config.plugins.get(scripts::PLUGIN),
+            &found,
+            &import.scripts,
+            import.skill,
+            &taken,
+        );
+        config.plugins.insert(scripts::PLUGIN.into(), plugin);
+        if let Err(err) = config.validate() {
+            return Response::error(400, &err.to_string());
+        }
+        Response::json(
+            200,
+            &json!({ "id": scripts::PLUGIN, "plugin": config.plugins.get(scripts::PLUGIN) }),
+        )
     }
 
     async fn preview(&self, req: &Request) -> Response {

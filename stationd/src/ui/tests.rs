@@ -12,12 +12,20 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_plugins(json!({}))
+    }
+
+    fn with_plugins(plugins: serde_json::Value) -> Self {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let dir = std::env::temp_dir().join(format!("stationd-ui-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("or.key"), OLD_KEY).unwrap();
         let config_path = dir.join("config.json");
-        std::fs::write(&config_path, config_json(&dir)).unwrap();
+        let mut config: serde_json::Value = serde_json::from_str(&config_json(&dir)).unwrap();
+        if plugins != json!({}) {
+            config["plugins"] = plugins;
+        }
+        std::fs::write(&config_path, config.to_string()).unwrap();
         let config = Config::load(&config_path).unwrap();
         let keys = [("openrouter".to_owned(), Secret::new(OLD_KEY))].into();
         let schedule = crate::schedule::Schedule::load(None, jiff::tz::TimeZone::UTC).unwrap();
@@ -592,4 +600,102 @@ async fn http_tools_can_be_tried_with_the_secret_hidden() {
     );
     let resp = f.server.handle(&try_it("set_timer", json!(null))).await;
     assert_eq!(resp.status, 400);
+}
+
+async fn ha_with_scripts() -> (wiremock::MockServer, PathBuf) {
+    use wiremock::matchers::path;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let ha = MockServer::start().await;
+    Mock::given(path("/api/services"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {"domain": "script", "services": {
+                "turn_on": {"name": "Turn on"},
+                "morning": {"name": "Утро", "description": "Утренний свет",
+                    "fields": {"level": {"required": true,
+                        "selector": {"number": {"min": 1, "max": 10}}}}}}}
+        ])))
+        .mount(&ha)
+        .await;
+    Mock::given(path("/api/states"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {"entity_id": "script.morning", "attributes": {"friendly_name": "Утро"}}
+        ])))
+        .mount(&ha)
+        .await;
+    let token = std::env::temp_dir().join(format!("stationd-ha-{}", uuid::Uuid::new_v4()));
+    std::fs::write(&token, "t").unwrap();
+    (ha, token)
+}
+
+#[tokio::test]
+async fn ha_scripts_are_listed_and_imported_as_tools() {
+    let (ha, token) = ha_with_scripts().await;
+    let f = Fixture::with_plugins(
+        json!({"home_assistant": {"connections": {"home_assistant": {
+        "type": "home_assistant", "base_url": ha.uri(),
+        "token_file": token.display().to_string()}}}}),
+    );
+    let cookie = f.session().await;
+    let resp = f
+        .server
+        .handle(&request("GET", "/api/ha/scripts", Some(&cookie)))
+        .await;
+    assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
+    let listed = body_json(&resp);
+    assert_eq!(listed["scripts"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["scripts"][0]["id"], "morning");
+    assert_eq!(
+        listed["scripts"][0]["parameters"]["required"],
+        json!(["level"])
+    );
+
+    let import = |config: serde_json::Value, scripts: serde_json::Value| {
+        post(
+            "/api/ha/scripts/import",
+            json!({"config": config, "scripts": scripts, "skill": true}),
+            Some(&cookie),
+        )
+    };
+    let resp = f
+        .server
+        .handle(&import(current_config(&f), json!(["morning"])))
+        .await;
+    assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
+    let body = body_json(&resp);
+    assert_eq!(body["id"], "ha_scripts");
+    let plugin = &body["plugin"];
+    assert_eq!(
+        plugin["tools"]["morning"]["implementation"]["kind"],
+        "ha_script"
+    );
+    assert_eq!(plugin["skills"]["ha_scripts"]["tools"], json!(["morning"]));
+
+    let mut config = current_config(&f);
+    config["plugins"]["ha_scripts"] = plugin.clone();
+    let resp = f.saved(json!({ "config": config })).await;
+    assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
+
+    let resp = f
+        .server
+        .handle(&import(current_config(&f), json!(["nope"])))
+        .await;
+    assert_eq!(resp.status, 400);
+    std::fs::remove_file(token).unwrap();
+}
+
+#[tokio::test]
+async fn ha_scripts_need_home_assistant() {
+    let f = Fixture::new();
+    let cookie = f.session().await;
+    let resp = f
+        .server
+        .handle(&request("GET", "/api/ha/scripts", Some(&cookie)))
+        .await;
+    assert_eq!(resp.status, 502);
+    assert!(
+        body_json(&resp)["error"]
+            .as_str()
+            .unwrap()
+            .contains("not set up")
+    );
 }

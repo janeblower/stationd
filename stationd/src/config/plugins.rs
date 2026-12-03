@@ -167,6 +167,22 @@ pub struct HttpTool {
     pub max_bytes: Option<u64>,
 }
 
+/// A Home Assistant script run as a tool; its `fields` are the parameters.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HaScriptTool {
+    /// The script's object id, as in `script.<id>`.
+    pub script: String,
+    /// Runs the script to its end and gives the model what it returns;
+    /// otherwise it is started and left to run.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub response: bool,
+    /// The description as last imported, so a re-import can tell an edited
+    /// description from a stale one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub imported_description: Option<String>,
+}
+
 pub const HTTP_METHODS: [&str; 5] = ["GET", "POST", "PUT", "PATCH", "DELETE"];
 pub const HTTP_MAX_TIMEOUT_MS: u64 = 30_000;
 pub const HTTP_MAX_BYTES: u64 = 4 << 20;
@@ -197,7 +213,7 @@ pub struct Tool {
 pub enum Implementation {
     Builtin,
     Http(HttpTool),
-    HaScript(Spec),
+    HaScript(HaScriptTool),
     Mcp(Spec),
     Rhai(Spec),
 }
@@ -676,6 +692,14 @@ impl Plan {
         domains.into_iter().cloned().collect()
     }
 
+    /// Whether `ha_script` tools may run: some enabled skill, such as the
+    /// built-in scenes and scripts, lets voice reach the `script` domain.
+    pub fn scripts_allowed(&self) -> bool {
+        self.skills
+            .iter()
+            .any(|s| s.enabled && s.ha_domains.iter().any(|d| d == "script"))
+    }
+
     /// Prompt hints of the enabled skills that have a tool on offer or need
     /// none.
     pub fn prompts(&self, offered: &BTreeMap<String, Offer>) -> Vec<&str> {
@@ -793,6 +817,7 @@ fn validate_user<'a>(
                 Err("name must be lowercase latin letters, digits and single _".into())
             }
             Implementation::Http(h) => validate_http_tool(t, h, known),
+            Implementation::HaScript(s) => validate_script_tool(t, s),
             other => Err(format!("kind {} is not supported yet", other.kind())),
         }
         .map_err(|e| format!("tool {name}: {e}"))?;
@@ -892,6 +917,22 @@ fn validate_http_tool(t: &Tool, h: &HttpTool, known: &Known) -> Result<(), Strin
         Some(n) => Err(format!("placeholder {{{n}}} is not a parameter")),
         None => Ok(()),
     }
+}
+
+fn validate_script_tool(t: &Tool, s: &HaScriptTool) -> Result<(), String> {
+    if t.description.trim().is_empty() {
+        return Err("description is required".into());
+    }
+    if t.uses != [HA] {
+        return Err(format!("uses must be [{HA}]"));
+    }
+    if !is_id(&s.script) {
+        return Err("script must be a script object id, such as morning".into());
+    }
+    if !t.parameters["properties"].is_object() {
+        return Err("parameters must be an object schema with properties".into());
+    }
+    Ok(())
 }
 
 fn collect_placeholders(text: &str, names: &mut Vec<String>) {
@@ -1509,6 +1550,49 @@ mod tests {
                 .unwrap_err()
                 .contains("bogus")
         );
+    }
+
+    fn script_tool(implementation: Value) -> Value {
+        json!({"scripts": {"title": "Скрипты", "tools": {"morning": {
+            "description": "Утро", "uses": ["home_assistant"],
+            "implementation": implementation}}}})
+    }
+
+    #[test]
+    fn ha_script_tools_are_validated() {
+        validate(&plugins(script_tool(
+            json!({"kind": "ha_script", "script": "morning"}),
+        )))
+        .unwrap();
+        let cases = [
+            (
+                json!({"kind": "ha_script", "script": "light.hall"}),
+                "script must be a script object id",
+            ),
+            (json!({"kind": "ha_script", "script": ""}), "script must be"),
+            (json!({"kind": "ha_script"}), "missing field `script`"),
+        ];
+        for (implementation, expected) in cases {
+            let err = invalid(script_tool(implementation.clone()));
+            assert!(err.contains(expected), "{implementation}: {err}");
+        }
+        let mut other = script_tool(json!({"kind": "ha_script", "script": "morning"}));
+        other["scripts"]["tools"]["morning"]["uses"] = json!(["rates"]);
+        assert!(invalid(other).contains("uses must be [home_assistant]"));
+    }
+
+    #[test]
+    fn scripts_need_an_enabled_skill_with_the_script_domain() {
+        assert!(Plan::new(&BTreeMap::new()).scripts_allowed());
+        let off = plugins(json!({"home_assistant": {"skills": {"scene": {"enabled": false}}}}));
+        assert!(!Plan::new(&off).scripts_allowed());
+        let mut own = off.clone();
+        own.extend(plugins(
+            json!({"scripts": {"title": "s", "skills": {"scripts": {
+            "title": "s", "ha_domains": ["script"]}}}}),
+        ));
+        validate(&own).unwrap();
+        assert!(Plan::new(&own).scripts_allowed());
     }
 
     #[test]
