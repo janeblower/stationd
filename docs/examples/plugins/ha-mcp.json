@@ -1,0 +1,32 @@
+{
+  "id": "ha_mcp",
+  "title": "Home Assistant по MCP",
+  "description": "Инструменты Assist из интеграции Model Context Protocol Server в Home Assistant. Секрет подключения — долгоживущий токен HA.",
+  "connections": {
+    "ha_mcp": {
+      "type": "mcp",
+      "base_url": "http://homeassistant.local:8123/api/mcp",
+      "allow_private": true,
+      "auth": {
+        "header": "Authorization",
+        "scheme": "Bearer"
+      }
+    }
+  },
+  "skills": {
+    "ha_assist": {
+      "title": "Дом через Assist",
+      "description": "Включает и выключает открытые голосу устройства и называет их состояние.",
+      "examples": [
+        "Выключи свет на кухне",
+        "Что сейчас включено?"
+      ],
+      "tools": [
+        "ha_mcp__HassTurnOn",
+        "ha_mcp__HassTurnOff",
+        "ha_mcp__GetLiveContext"
+      ],
+      "prompt": "Перед вопросом о состоянии дома вызывай ha_mcp__GetLiveContext."
+    }
+  }
+}

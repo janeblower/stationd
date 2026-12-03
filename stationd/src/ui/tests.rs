@@ -791,3 +791,24 @@ async fn mcp_tools_are_listed_and_tried_from_the_edited_config() {
     );
     assert!(health["mcp"].is_object(), "{health}");
 }
+
+#[tokio::test]
+async fn the_mcp_example_plugin_imports() {
+    let f = Fixture::new();
+    let cookie = f.session().await;
+    let manifest: serde_json::Value =
+        serde_json::from_str(include_str!("../../../docs/examples/plugins/ha-mcp.json")).unwrap();
+    let resp = f
+        .server
+        .handle(&post(
+            "/api/plugins/check",
+            json!({ "config": current_config(&f), "plugin": manifest }),
+            Some(&cookie),
+        ))
+        .await;
+    assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
+    assert_eq!(
+        body_json(&resp)["plugin"]["connections"]["ha_mcp"]["type"],
+        "mcp"
+    );
+}
