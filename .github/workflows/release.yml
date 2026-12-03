@@ -54,4 +54,4 @@ jobs:
       - name: Publish release
         run: |
           gh release create "$TAG" --verify-tag --title "stationd $TAG" --generate-notes \
-            dist/*.yap dist/*.tar.gz dist/SHA256SUMS dist/index.json
+            dist/*
