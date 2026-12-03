@@ -1269,6 +1269,70 @@ mod tests {
         assert_eq!(rx.try_recv().unwrap()[0].name, "audio_play");
     }
 
+    /// Every built-in tool's definition as the model sees it, for a config
+    /// that fills in each dynamic part.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn builtin_definitions_match_the_snapshot() {
+        let server = MockServer::start().await;
+        Mock::given(path("/api/states"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {"entity_id": "light.kitchen", "state": "on",
+                 "attributes": {"friendly_name": "Свет на кухне"}},
+                {"entity_id": "switch.kettle", "state": "off",
+                 "attributes": {"friendly_name": "Чайник"}},
+                {"entity_id": "sensor.t", "state": "21", "attributes": {"friendly_name": "T"}},
+                {"entity_id": "todo.shopping_list", "state": "2",
+                 "attributes": {"friendly_name": "Покупки"}},
+                {"entity_id": "todo.dela", "state": "0", "attributes": {"friendly_name": "Дела"}}
+            ])))
+            .mount(&server)
+            .await;
+        Mock::given(path("/api/template"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("light.kitchen\tКухня\n"))
+            .mount(&server)
+            .await;
+        let token = std::env::temp_dir().join(format!("stationd-ha-{}", uuid::Uuid::new_v4()));
+        std::fs::write(&token, "t").unwrap();
+        let skills = with_schedule(skills(
+            json!({
+                "home_assistant": {"connections": {"home_assistant": {"type": "home_assistant",
+                    "base_url": server.uri(), "token_file": token.display().to_string()}},
+                    "skills": {"lists": {"settings": {"todo_entity": "todo.dela"}}}},
+                "weather": {"connections": {"open_meteo": {"type": "open_meteo",
+                    "name": "Москва", "latitude": 55.75, "longitude": 37.62}}},
+                "news": {"connections": {"rss": {"type": "rss", "feeds": ["http://127.0.0.1:9/"]}}},
+                "radio": {"connections": {"radio": {"type": "radio", "default": "Шансон",
+                    "stations": {"DFM": "https://d", "Шансон": "https://s"}}}},
+                "music": {"connections": {"yt_resolver": {"type": "http",
+                    "base_url": "http://127.0.0.1:9", "allow_private": true}}},
+                "device": {"skills": {"sounds": {"settings": {"sounds": {"Камин": "https://f"}}}}}
+            }),
+            3_000,
+        ));
+        *lock(&skills.local.phones) = Some(vec!["mobile_app_pixel".into()]);
+        let got: BTreeMap<String, Value> = skills
+            .definitions()
+            .await
+            .into_iter()
+            .map(|d| (d["function"]["name"].as_str().unwrap().to_owned(), d))
+            .collect();
+        std::fs::remove_file(token).unwrap();
+        let file =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("src/skills/builtin/definitions.json");
+        if std::env::var_os("STATIOND_SNAPSHOT").is_some() {
+            std::fs::write(&file, serde_json::to_string_pretty(&got).unwrap() + "\n").unwrap();
+        }
+        let want: BTreeMap<String, Value> =
+            serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(
+            got.keys().collect::<Vec<_>>(),
+            want.keys().collect::<Vec<_>>()
+        );
+        for (name, d) in &want {
+            assert_eq!(&got[name], d, "{name}");
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn long_errors_are_cut_before_the_model() {
         let skills = skills(

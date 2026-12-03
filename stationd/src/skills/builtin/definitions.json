@@ -1,0 +1,550 @@
+{
+  "cancel_timer": {
+    "function": {
+      "description": "Cancel a timer, alarm, reminder or sleep timer by its id from list_timers.",
+      "name": "cancel_timer",
+      "parameters": {
+        "properties": {
+          "id": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  "find_phone": {
+    "function": {
+      "description": "Ring the user's phone loudly, even when it is silenced, to find it. Without a phone named, rings the only one or asks which.",
+      "name": "find_phone",
+      "parameters": {
+        "properties": {
+          "phone": {
+            "enum": [
+              "mobile_app_pixel"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  "get_news": {
+    "function": {
+      "description": "Latest news headlines with short descriptions from Russian news agencies. Retell the few most important ones briefly.",
+      "name": "get_news",
+      "parameters": {
+        "properties": {},
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  "get_volume": {
+    "function": {
+      "description": "The current speaker volume level 0–10 and whether it is muted.",
+      "name": "get_volume",
+      "parameters": {
+        "properties": {},
+        "required": [],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  "get_weather": {
+    "function": {
+      "description": "Current weather and daily forecast (today first). Without city: Москва.",
+      "name": "get_weather",
+      "parameters": {
+        "properties": {
+          "city": {
+            "description": "City name, if not home",
+            "type": "string"
+          },
+          "days": {
+            "description": "Forecast days, 1-7, default 3",
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  "ha_call": {
+    "function": {
+      "description": "Call a Home Assistant service, e.g. light turn_on with data {\"brightness_pct\": 50}, climate set_temperature with {\"temperature\": 22}. Put every target of one command into a single call's entity_id list, e.g. all lights at once. Scenes and scripts are the user's presets: run them with scene turn_on or script turn_on. Allowed domains: climate, cover, fan, light, media_player, scene, script, switch.\nControllable entities (entity_id | name | area):\nlight.kitchen | Свет на кухне | Кухня\nswitch.kettle | Чайник",
+      "name": "ha_call",
+      "parameters": {
+        "properties": {
+          "data": {
+            "description": "Extra service fields",
+            "type": "object"
+          },
+          "domain": {
+            "type": "string"
+          },
+          "entity_id": {
+            "description": "e.g. [\"light.kitchen\", \"light.hall\"]",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "service": {
+            "description": "e.g. turn_on, turn_off, toggle",
+            "type": "string"
+          }
+        },
+        "required": [
+          "domain",
+          "service",
+          "entity_id"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  "ha_find": {
+    "function": {
+      "description": "Find smart home devices and sensors by room or name words and/or domain. Returns entity_id | name | state | area.",
+      "name": "ha_find",
+      "parameters": {
+        "properties": {
+          "domain": {
+            "description": "e.g. light, switch, sensor",
+            "type": "string"
+          },
+          "query": {
+            "description": "Room or device words, Russian",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  "ha_state": {
+    "function": {
+      "description": "Full state and attributes of one entity.",
+      "name": "ha_state",
+      "parameters": {
+        "properties": {
+          "entity_id": {
+            "description": "e.g. light.kitchen",
+            "type": "string"
+          }
+        },
+        "required": [
+          "entity_id"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  "list_timers": {
+    "function": {
+      "description": "List the running timers, alarms, pending reminders and the sleep timer.",
+      "name": "list_timers",
+      "parameters": {
+        "properties": {},
+        "required": [],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  "mute_sound": {
+    "function": {
+      "description": "Mute (выключи звук) or unmute (включи звук) the speaker.",
+      "name": "mute_sound",
+      "parameters": {
+        "properties": {
+          "muted": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "muted"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  "now_playing": {
+    "function": {
+      "description": "The music started last: title, artist, and its state on the speaker:              playing, paused, stopped or unknown.",
+      "name": "now_playing",
+      "parameters": {
+        "properties": {},
+        "required": [],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  "pause_music": {
+    "function": {
+      "description": "Pause the music.",
+      "name": "pause_music",
+      "parameters": {
+        "properties": {},
+        "required": [],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  "pause_timer": {
+    "function": {
+      "description": "Pause a running timer by its id from list_timers.",
+      "name": "pause_timer",
+      "parameters": {
+        "properties": {
+          "id": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  "play_music": {
+    "function": {
+      "description": "Find a song, an artist or music for a mood on YouTube Music and play it on the speaker.",
+      "name": "play_music",
+      "parameters": {
+        "properties": {
+          "query": {
+            "description": "Song and artist as the user said them; for a mood, a concrete search such as «спокойная фортепианная музыка»",
+            "type": "string"
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  "play_radio": {
+    "function": {
+      "description": "Play an internet radio station on the speaker. Without a station, plays Шансон.",
+      "name": "play_radio",
+      "parameters": {
+        "properties": {
+          "station": {
+            "enum": [
+              "DFM",
+              "Шансон"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  "play_sound": {
+    "function": {
+      "description": "Play a sleep sound on the speaker until stopped, or for minutes (a sleep timer). шум = белый шум.",
+      "name": "play_sound",
+      "parameters": {
+        "properties": {
+          "minutes": {
+            "description": "Stop after this many minutes, if said",
+            "type": "integer"
+          },
+          "sound": {
+            "enum": [
+              "дождь",
+              "море",
+              "белый шум",
+              "розовый шум",
+              "коричневый шум",
+              "Камин"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "sound"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  "resume_music": {
+    "function": {
+      "description": "Resume the music, also after the speaker's own pause or stop.",
+      "name": "resume_music",
+      "parameters": {
+        "properties": {},
+        "required": [],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  "resume_timer": {
+    "function": {
+      "description": "Resume a paused timer by its id from list_timers.",
+      "name": "resume_timer",
+      "parameters": {
+        "properties": {
+          "id": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  "set_alarm": {
+    "function": {
+      "description": "Set an alarm on the speaker at a local time: once (the next such time, or on date), or every week on days. It rings by itself, even offline, and raises the volume step by step while ringing.",
+      "name": "set_alarm",
+      "parameters": {
+        "properties": {
+          "date": {
+            "description": "YYYY-MM-DD, for a one-time alarm on another day",
+            "type": "string"
+          },
+          "days": {
+            "description": "Weekdays to repeat on, 1 = Monday … 7 = Sunday; по будням = [1,2,3,4,5]",
+            "items": {
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "time": {
+            "description": "Local time, HH:MM",
+            "type": "string"
+          },
+          "title": {
+            "description": "What the alarm is for, if said",
+            "type": "string"
+          }
+        },
+        "required": [
+          "time"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  "set_reminder": {
+    "function": {
+      "description": "Say a reminder aloud at a local date and time.",
+      "name": "set_reminder",
+      "parameters": {
+        "properties": {
+          "at": {
+            "description": "Local time, YYYY-MM-DDTHH:MM",
+            "type": "string"
+          },
+          "text": {
+            "description": "What to remind about",
+            "type": "string"
+          }
+        },
+        "required": [
+          "at",
+          "text"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  "set_timer": {
+    "function": {
+      "description": "Start a timer on the speaker; it rings when the time is up.",
+      "name": "set_timer",
+      "parameters": {
+        "properties": {
+          "seconds": {
+            "description": "Duration in seconds, up to 86400",
+            "type": "integer"
+          },
+          "title": {
+            "description": "What the timer is for, if said",
+            "type": "string"
+          }
+        },
+        "required": [
+          "seconds"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  "set_volume": {
+    "function": {
+      "description": "Set the speaker volume, by level or by percent. минимум = level 1, максимум = level 10, на ноль = level 0, на половину = 50 percent. A level above 10 is refused: ask again. After it, answer with one or two words, like «Готово».",
+      "name": "set_volume",
+      "parameters": {
+        "properties": {
+          "level": {
+            "description": "0 to 10",
+            "type": "integer"
+          },
+          "percent": {
+            "description": "0 to 100, if said in percent",
+            "type": "integer"
+          }
+        },
+        "required": [],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  "stop_music": {
+    "function": {
+      "description": "Stop the music.",
+      "name": "stop_music",
+      "parameters": {
+        "properties": {},
+        "required": [],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  "stop_radio": {
+    "function": {
+      "description": "Stop the radio or other music playing on the speaker.",
+      "name": "stop_radio",
+      "parameters": {
+        "properties": {},
+        "required": [],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  "stop_sound": {
+    "function": {
+      "description": "Stop the sleep sound now.",
+      "name": "stop_sound",
+      "parameters": {
+        "properties": {},
+        "required": [],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  "todo_add": {
+    "function": {
+      "description": "Add an item to a list; call once per item.",
+      "name": "todo_add",
+      "parameters": {
+        "properties": {
+          "entity": {
+            "description": "A todo.* list; without it todo.dela, the shopping list. Lists: todo.shopping_list (Покупки), todo.dela (Дела)",
+            "type": "string"
+          },
+          "item": {
+            "description": "One item, as said",
+            "type": "string"
+          }
+        },
+        "required": [
+          "item"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  "todo_list": {
+    "function": {
+      "description": "Read the open items of a list.",
+      "name": "todo_list",
+      "parameters": {
+        "properties": {
+          "entity": {
+            "description": "A todo.* list; without it todo.dela, the shopping list. Lists: todo.shopping_list (Покупки), todo.dela (Дела)",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  "todo_remove": {
+    "function": {
+      "description": "Remove an item from a list by its name; call once per item.",
+      "name": "todo_remove",
+      "parameters": {
+        "properties": {
+          "entity": {
+            "description": "A todo.* list; without it todo.dela, the shopping list. Lists: todo.shopping_list (Покупки), todo.dela (Дела)",
+            "type": "string"
+          },
+          "item": {
+            "description": "One item, as said",
+            "type": "string"
+          }
+        },
+        "required": [
+          "item"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  "whisper_mode": {
+    "function": {
+      "description": "Turn whisper mode on (говори шёпотом) or off (выключи шёпот, говори нормально): all replies are whispered until it is turned off. After it, answer with a few words. For a one-off «скажи шёпотом …» pass                 once: true, which whispers only this reply and then answer the request.",
+      "name": "whisper_mode",
+      "parameters": {
+        "properties": {
+          "on": {
+            "type": "boolean"
+          },
+          "once": {
+            "description": "Only this reply",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "on"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  }
+}
