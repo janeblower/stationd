@@ -602,12 +602,12 @@ pub const BUILTIN: [BuiltinPlugin; 7] = [
             BuiltinTool {
                 name: "play_radio",
                 uses: &["radio", DEVICE],
-                script: None,
+                script: script!("radio", "play_radio"),
             },
             BuiltinTool {
                 name: "stop_radio",
                 uses: &["radio", DEVICE],
-                script: None,
+                script: script!("radio", "stop_radio"),
             },
         ],
         skills: &[BuiltinSkill {

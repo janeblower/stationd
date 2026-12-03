@@ -11,6 +11,7 @@ use crate::config::{self, BUILTIN};
 use crate::schedule::Schedule;
 
 mod device;
+mod radio;
 
 /// Runs built-in tool `name` on `host`; the error is what the model reads.
 async fn call(name: &str, mut host: Host, args: Value) -> Result<Value, String> {
@@ -50,4 +51,13 @@ async fn script_errors_reach_the_model_as_thrown() {
 
 async fn rust(name: &str, _host: &Host, _args: &Value) -> anyhow::Result<Value> {
     anyhow::bail!("{name} has no script")
+}
+
+#[test]
+fn every_builtin_script_compiles() {
+    for tool in BUILTIN.iter().flat_map(|p| p.tools) {
+        if let Some(script) = tool.script {
+            assert_eq!(rhai_tool::check(script), Ok(()), "{}", tool.name);
+        }
+    }
 }

@@ -157,8 +157,7 @@ impl Skills {
         let mut apis = BTreeMap::new();
         let mut views = BTreeMap::new();
         if let Some(Connection::Radio(r)) = connection("radio", "radio") {
-            let view = json!({"stations": r.stations, "default": r.default_station()});
-            views.insert("radio".to_owned(), view);
+            views.insert("radio".to_owned(), radio::view(r));
         }
         if let Some(Connection::Rss(r)) = connection("news", "rss") {
             views.insert("rss".to_owned(), json!({ "feeds": r.feeds }));
@@ -665,11 +664,6 @@ impl Skills {
             if name == "find_phone" {
                 return phone::call(home, &self.phones(), args).await;
             }
-        }
-        if let (Some(schedule), Some(radio)) = (&self.schedule, &self.radio)
-            && radio::is_tool(name)
-        {
-            return radio::call(schedule, radio, name, args);
         }
         if let ("get_news", Some(news)) = (name, &self.news) {
             return news.get().await;
