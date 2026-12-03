@@ -368,7 +368,7 @@ async fn imported_plugins_are_checked_without_saving() {
     );
     assert_eq!(body["plugin"]["skills"]["music"]["enabled"], true);
     let bad = json!({"id": "x", "title": "x", "tools": {"t": {"description": "d",
-        "implementation": {"kind": "mcp"}}}});
+        "implementation": {"kind": "rhai"}}}});
     let resp = f.server.handle(&check(bad)).await;
     assert_eq!(resp.status, 400);
     assert!(
@@ -698,4 +698,96 @@ async fn ha_scripts_need_home_assistant() {
             .unwrap()
             .contains("not set up")
     );
+}
+
+#[tokio::test]
+async fn mcp_tools_are_listed_and_tried_from_the_edited_config() {
+    use wiremock::matchers::{body_partial_json, header};
+    use wiremock::{Mock, MockServer, Request as Seen, ResponseTemplate};
+    let server = MockServer::start().await;
+    let reply = |result: serde_json::Value| {
+        move |req: &Seen| {
+            let id = serde_json::from_slice::<serde_json::Value>(&req.body).unwrap()["id"].clone();
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"jsonrpc": "2.0", "id": id, "result": result.clone()}))
+        }
+    };
+    let rpc = |method: &str| {
+        Mock::given(header("authorization", "Bearer typed"))
+            .and(body_partial_json(json!({ "method": method })))
+    };
+    rpc("server/discover")
+        .respond_with(reply(json!({"capabilities": {"tools": {}}})))
+        .mount(&server)
+        .await;
+    rpc("tools/list")
+        .respond_with(reply(
+            json!({"tools": [{"name": "lamp.on", "description": "Свет",
+            "inputSchema": {"type": "object", "properties": {"room": {"type": "string"}}}}]}),
+        ))
+        .mount(&server)
+        .await;
+    rpc("tools/call")
+        .respond_with(reply(
+            json!({"content": [{"type": "text", "text": "включено"}]}),
+        ))
+        .mount(&server)
+        .await;
+    let f = Fixture::new();
+    let cookie = f.session().await;
+    let mut config = current_config(&f);
+    config["plugins"] = json!({"home": {"title": "Дом",
+        "connections": {"ha": {"type": "mcp", "base_url": format!("{}/mcp", server.uri()),
+            "allow_private": true, "auth": {"scheme": "Bearer"}}},
+        "skills": {"home": {"title": "Дом", "tools": ["ha__lamp_on"]}}}});
+    let list = |key: serde_json::Value| {
+        post(
+            "/api/mcp/tools",
+            json!({"config": config, "connection": "ha", "key": key}),
+            Some(&cookie),
+        )
+    };
+    let resp = f.server.handle(&list(json!("typed"))).await;
+    assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
+    let tools = body_json(&resp)["tools"].clone();
+    assert_eq!(tools[0]["name"], "ha__lamp_on");
+    assert_eq!(tools[0]["remote"], "lamp.on");
+    assert_eq!(
+        tools[0]["parameters"]["properties"]["room"]["type"],
+        "string"
+    );
+    let resp = f.server.handle(&list(json!(null))).await;
+    assert_eq!(resp.status, 502);
+    assert!(String::from_utf8_lossy(&resp.body).contains("secret is not set"));
+
+    let resp = f
+        .server
+        .handle(&post(
+            "/api/tools/test",
+            json!({"config": config, "tool": "ha__lamp_on", "arguments": {"room": "кухня"},
+                "key": "typed"}),
+            Some(&cookie),
+        ))
+        .await;
+    let body = body_json(&resp);
+    assert_eq!(body["result"], "включено", "{body}");
+    assert_eq!(body["request"]["name"], "lamp.on");
+    assert!(!body.to_string().contains("typed"));
+
+    let resp = f
+        .saved(json!({ "config": config, "connection_keys": {"ha": "typed"} }))
+        .await;
+    assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
+    let shown = body_json(
+        &f.server
+            .handle(&request("GET", "/api/config", Some(&cookie)))
+            .await,
+    );
+    assert_eq!(shown["connection_keys"]["ha"], true);
+    let health = body_json(
+        &f.server
+            .handle(&request("GET", "/api/connections", Some(&cookie)))
+            .await,
+    );
+    assert!(health["mcp"].is_object(), "{health}");
 }

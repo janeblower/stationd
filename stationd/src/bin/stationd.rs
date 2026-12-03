@@ -1,4 +1,6 @@
 //! `stationd CONFIG.json`
+//! `stationd --mcp-tools URL KEY_FILE`: lists an MCP server's tools, with
+//! the key file's token as a bearer token (`-` for none), and exits.
 //!
 //! Local Uniproxy replacement: answers aliced's voice requests with the
 //! STT → LLM → TTS cascade described in the config.
@@ -40,12 +42,17 @@ const SCHEDULE_FILE: &str = "schedule.json";
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().collect();
-    let [_, config_path] = args.as_slice() else {
-        bail!("usage: stationd CONFIG.json");
-    };
     rustls::crypto::ring::default_provider()
         .install_default()
         .map_err(|_| anyhow::anyhow!("crypto provider already installed"))?;
+    if let [_, flag, url, key_file] = args.as_slice()
+        && flag == "--mcp-tools"
+    {
+        return list_mcp_tools(url, key_file).await;
+    }
+    let [_, config_path] = args.as_slice() else {
+        bail!("usage: stationd CONFIG.json | stationd --mcp-tools URL KEY_FILE");
+    };
     let config = Config::load(Path::new(config_path))?;
     let keys = config.load_keys()?;
     let listen = config.listen.clone();
@@ -199,6 +206,34 @@ async fn watch_balances(brain: Arc<Brain>) {
             }
         }
     }
+}
+
+/// Reads the server's tool list only; the token never leaves the process
+/// except to that server.
+async fn list_mcp_tools(url: &str, key_file: &str) -> anyhow::Result<()> {
+    use stationd::skills::{mcp, web};
+    let conn = config::HttpConnection {
+        base_url: url.to_owned(),
+        auth: (key_file != "-").then(|| config::HttpAuth {
+            header: "Authorization".into(),
+            scheme: Some("Bearer".into()),
+        }),
+        allowed_hosts: Vec::new(),
+        health_path: None,
+        allow_private: true,
+    };
+    let client = Arc::new(mcp::Client::once(
+        "check",
+        web::Api::new(conn, key_file.into()),
+    ));
+    let tools = tokio::time::timeout(Duration::from_secs(15), client.refresh())
+        .await
+        .context("timed out")??;
+    for t in &tools {
+        println!("{} ({}): {}", t.remote, t.name, t.description);
+    }
+    println!("{} tools", tools.len());
+    Ok(())
 }
 
 async fn watch_connections(brain: Arc<Brain>) {

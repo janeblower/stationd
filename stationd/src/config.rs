@@ -18,7 +18,7 @@ pub use plugins::{
     BUILTIN, Connection, DEVICE, HTTP_MAX_BYTES, HaScriptTool, HomeAssistantConnection, HttpAuth,
     HttpConnection, HttpTool, Implementation, Offer, OpenMeteoConnection, Plan, Plugin,
     RadioConnection, RssConnection, Skill, Tool, connection_key_file, fill, parse_manifest,
-    whole_placeholder,
+    split_mcp, whole_placeholder,
 };
 
 #[derive(Debug, thiserror::Error)]

@@ -21,7 +21,7 @@ use tokio::sync::Notify;
 use crate::brain::Brain;
 use crate::config::{BUILTIN, Config, Connection, Implementation, TtsRoute};
 use crate::journal::{self, log};
-use crate::skills::{scripts, web};
+use crate::skills::{mcp, scripts, web};
 use auth::{Auth, SESSION_TTL_S};
 use http::{HttpError, Request, Response, read_request, write_response};
 
@@ -31,6 +31,8 @@ const CSRF_HEADER: &str = "x-stationd";
 const FAILED_LOGIN_DELAY: Duration = Duration::from_secs(1);
 const IO_TIMEOUT: Duration = Duration::from_secs(15);
 const PREVIEW_MAX_CHARS: usize = 300;
+/// Listing an MCP server can take three round trips.
+const MCP_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub struct Server {
     config_path: PathBuf,
@@ -67,6 +69,16 @@ struct ToolTest {
     #[serde(default)]
     arguments: serde_json::Value,
     /// A secret typed in but not saved yet.
+    #[serde(default)]
+    key: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct McpList {
+    /// The config being edited, saved or not.
+    config: Config,
+    connection: String,
     #[serde(default)]
     key: Option<String>,
 }
@@ -140,9 +152,11 @@ impl Server {
                 Response::json(200, &json!({ "tools": self.brain.tools().await }))
             }
             ("GET", "/api/catalog") => Response::json(200, &json!({ "plugins": BUILTIN })),
-            ("GET", "/api/connections") => {
-                Response::json(200, &json!({ "connections": self.brain.connections() }))
-            }
+            ("GET", "/api/connections") => Response::json(
+                200,
+                &json!({ "connections": self.brain.connections(), "mcp": self.brain.mcp_tools() }),
+            ),
+            ("POST", "/api/mcp/tools") => self.mcp_tools(req).await,
             ("POST", "/api/plugins/check") => check_plugin(req),
             ("POST", "/api/tools/test") => self.test_tool(req).await,
             ("GET", "/api/ha/scripts") => match self.brain.ha_scripts().await {
@@ -310,6 +324,13 @@ impl Server {
         if let Err(err) = config.validate() {
             return Response::error(400, &err.to_string());
         }
+        if let Some((id, _)) = crate::config::split_mcp(&test.tool) {
+            let client = match self.mcp_client(&config, id, test.key) {
+                Ok(client) => client,
+                Err(resp) => return resp,
+            };
+            return mcp_test(&client, &test.tool, &test.arguments).await;
+        }
         let found = config
             .plugins
             .values()
@@ -346,6 +367,56 @@ impl Server {
             Err(err) => out["error"] = json!(format!("{err:#}")),
         }
         Response::json(200, &out)
+    }
+
+    /// Lists an MCP server's tools now, with the edited connection.
+    async fn mcp_tools(&self, req: &Request) -> Response {
+        let list: McpList = match serde_json::from_slice(&req.body) {
+            Ok(list) => list,
+            Err(err) => return Response::error(400, &err.to_string()),
+        };
+        let mut config = list.config;
+        config.dir = self.config_dir();
+        if let Err(err) = config.validate() {
+            return Response::error(400, &err.to_string());
+        }
+        let client = match self.mcp_client(&config, &list.connection, list.key) {
+            Ok(client) => client,
+            Err(resp) => return resp,
+        };
+        match tokio::time::timeout(MCP_TIMEOUT, client.refresh()).await {
+            Ok(Ok(tools)) => Response::json(200, &json!({ "tools": tools })),
+            Ok(Err(err)) => Response::error(502, &format!("{err:#}")),
+            Err(_) => Response::error(502, "timed out"),
+        }
+    }
+
+    /// The running daemon's client while the connection is as saved, so a
+    /// refresh also renews what it offers; otherwise a one-off client.
+    fn mcp_client(
+        &self,
+        config: &Config,
+        id: &str,
+        key: Option<String>,
+    ) -> Result<Arc<mcp::Client>, Response> {
+        let conn = config
+            .plugins
+            .values()
+            .find_map(|p| match p.connections.get(id) {
+                Some(Connection::Mcp(h)) => Some(h),
+                _ => None,
+            })
+            .ok_or_else(|| Response::error(400, &format!("{id} is not an mcp connection")))?;
+        let key = key.filter(|k| !k.trim().is_empty());
+        if let Some(running) = self.brain.mcp(id)
+            && running.api.conn == *conn
+            && key.is_none()
+        {
+            return Ok(running);
+        }
+        let mut api = web::Api::new(conn.clone(), config.connection_key_file(id));
+        api.key = key;
+        Ok(Arc::new(mcp::Client::once(id, api)))
     }
 
     /// Merges the picked Home Assistant scripts into the edited config's
@@ -516,12 +587,33 @@ fn key_present_at(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|m| m.len() > 0)
 }
 
+/// Runs an MCP tool once from the UI: the list first, so a tool from an
+/// unsaved connection is known, then the call.
+async fn mcp_test(client: &Arc<mcp::Client>, tool: &str, args: &serde_json::Value) -> Response {
+    let run = async {
+        if client.tool(tool).is_none() {
+            client.refresh().await?;
+        }
+        let remote = client.tool(tool).map(|t| t.remote);
+        let request = json!({ "method": "tools/call", "name": remote, "arguments": args });
+        anyhow::Ok((request, client.call(tool, args).await))
+    };
+    let out = match tokio::time::timeout(MCP_TIMEOUT, run).await {
+        Ok(Ok((request, Ok(result)))) => json!({ "request": request, "result": result }),
+        Ok(Ok((request, Err(err)))) => json!({ "request": request, "error": format!("{err:#}") }),
+        Ok(Err(err)) => json!({ "error": format!("{err:#}") }),
+        Err(_) => json!({ "error": "timed out" }),
+    };
+    Response::json(200, &out)
+}
+
+/// Connections that take a secret from a key file: `http` and `mcp`.
 fn http_connections(
     config: &Config,
 ) -> impl Iterator<Item = (&str, &crate::config::HttpConnection)> {
     config.plugins.values().flat_map(|p| {
         p.connections.iter().filter_map(|(id, c)| match c {
-            Connection::Http(h) => Some((id.as_str(), h)),
+            Connection::Http(h) | Connection::Mcp(h) => Some((id.as_str(), h)),
             _ => None,
         })
     })

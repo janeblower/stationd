@@ -38,7 +38,9 @@ pub enum Connection {
     Rss(RssConnection),
     Radio(RadioConnection),
     Http(HttpConnection),
-    Mcp(Spec),
+    /// An MCP server over Streamable HTTP; `base_url` is its endpoint and
+    /// its tools are listed by the server, not the config.
+    Mcp(HttpConnection),
 }
 
 impl Connection {
@@ -642,6 +644,19 @@ impl Plan {
                 });
             }
         }
+        let mcp: BTreeSet<&str> = plugins
+            .values()
+            .flat_map(|p| &p.connections)
+            .filter(|(_, c)| matches!(c, Connection::Mcp(_)))
+            .map(|(id, _)| id.as_str())
+            .collect();
+        let listed: Vec<String> = plan.skills.iter().flat_map(|s| s.tools.clone()).collect();
+        for name in listed {
+            if let Some((c, _)) = split_mcp(&name).filter(|(c, _)| mcp.contains(c)) {
+                let uses = vec![c.to_owned()];
+                plan.tools.entry(name).or_insert(uses);
+            }
+        }
         plan
     }
 
@@ -798,9 +813,13 @@ fn validate_user<'a>(
     }
     for (cid, c) in &p.connections {
         match c {
-            Connection::Http(_) if is_id(cid) => validate_connection(c),
-            Connection::Http(_) => Err("id must be lowercase latin letters, digits and _".into()),
-            Connection::Mcp(_) => Err(format!("type {} is not supported yet", c.kind())),
+            Connection::Http(_) | Connection::Mcp(_) if !is_id(cid) => {
+                Err("id must be lowercase latin letters, digits and _".into())
+            }
+            Connection::Mcp(_) if cid.contains("__") => {
+                Err("an mcp connection id may not contain __".into())
+            }
+            Connection::Http(_) | Connection::Mcp(_) => validate_connection(c),
             _ => Err(format!("type {} belongs to a built-in plugin", c.kind())),
         }
         .map_err(|e| format!("connection {cid}: {e}"))?;
@@ -818,6 +837,10 @@ fn validate_user<'a>(
             }
             Implementation::Http(h) => validate_http_tool(t, h, known),
             Implementation::HaScript(s) => validate_script_tool(t, s),
+            Implementation::Mcp(_) => Err(
+                "mcp tools come from their connection; list them in a skill as <connection>__<tool>"
+                    .into(),
+            ),
             other => Err(format!("kind {} is not supported yet", other.kind())),
         }
         .map_err(|e| format!("tool {name}: {e}"))?;
@@ -838,10 +861,14 @@ fn validate_user_skill(s: &Skill, known: &Known) -> Result<(), String> {
     if let Some(t) = s.pinned.keys().find(|t| !s.tools.contains(t)) {
         return Err(format!("pins tool {t} it does not list"));
     }
+    let mcp = |t: &str| {
+        split_mcp(t)
+            .is_some_and(|(c, _)| matches!(known.connections.get(c), Some(Connection::Mcp(_))))
+    };
     if let Some(t) = s
         .tools
         .iter()
-        .find(|t| builtin_tool(t).is_none() && !known.tools.contains_key(t.as_str()))
+        .find(|t| builtin_tool(t).is_none() && !known.tools.contains_key(t.as_str()) && !mcp(t))
     {
         return Err(format!("unknown tool {t}"));
     }
@@ -1005,6 +1032,10 @@ fn validate_connection(c: &Connection) -> Result<(), String> {
     let web = is_web;
     match c {
         Connection::Http(h) => validate_http_connection(h),
+        Connection::Mcp(h) if h.health_path.is_some() => {
+            Err("health_path does not apply: an mcp server is checked by listing its tools".into())
+        }
+        Connection::Mcp(h) => validate_http_connection(h),
         Connection::HomeAssistant(ha) if !web(&ha.base_url) => {
             Err("base_url must be http(s)".into())
         }
@@ -1070,6 +1101,17 @@ fn validate_http_connection(h: &HttpConnection) -> Result<(), String> {
     Ok(())
 }
 
+/// The connection id and the server's tool name in `<connection>__<tool>`,
+/// the name an mcp tool is listed under in skills and offered to the model.
+pub fn split_mcp(name: &str) -> Option<(&str, &str)> {
+    name.split_once("__").filter(|(c, t)| {
+        is_id(c)
+            && !t.is_empty()
+            && t.chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
+    })
+}
+
 /// Where the secret of connection `id` is kept, under the config's directory.
 pub fn connection_key_file(config_dir: &std::path::Path, id: &str) -> std::path::PathBuf {
     config_dir.join("keys").join(format!("connection-{id}"))
@@ -1110,6 +1152,30 @@ mod tests {
 
     fn names(set: &BTreeMap<String, Offer>) -> Vec<&str> {
         set.keys().map(String::as_str).collect()
+    }
+
+    #[test]
+    fn mcp_tools_are_listed_by_name_and_use_their_connection() {
+        let p = plugins(json!({"srv": {"title": "s",
+            "connections": {"ha_mcp": {"type": "mcp", "base_url": "http://ha:8123/api/mcp",
+                "allow_private": true, "auth": {"scheme": "Bearer"}}},
+            "skills": {"home": {"title": "Дом", "tools": ["ha_mcp__HassTurnOn", "ha_mcp__get-state"],
+                "pinned": {"ha_mcp__HassTurnOn": {"domain": "light"}}}}}}));
+        validate(&p).unwrap();
+        let plan = Plan::new(&p);
+        assert_eq!(plan.tools["ha_mcp__HassTurnOn"], ["ha_mcp"]);
+        let offered = plan.offered(|_| true);
+        assert_eq!(offered["ha_mcp__HassTurnOn"].pinned["domain"], "light");
+        assert!(
+            !plan
+                .offered(|c| c != "ha_mcp")
+                .contains_key("ha_mcp__get-state")
+        );
+        assert_eq!(
+            split_mcp("ha_mcp__get-state"),
+            Some(("ha_mcp", "get-state"))
+        );
+        assert_eq!(split_mcp("ha_mcp__a.b"), None);
     }
 
     #[test]
@@ -1232,7 +1298,28 @@ mod tests {
             (json!({"Bad Id": {"title": "x"}}), "lowercase"),
             (
                 json!({"x": {"title": "x", "connections": {"api": {"type": "mcp", "url": "u"}}}}),
-                "type mcp is not supported yet",
+                "unknown field `url`",
+            ),
+            (
+                json!({"x": {"title": "x", "connections": {"api": {"type": "mcp",
+                    "base_url": "https://m.example/mcp", "health_path": "/h"}}}}),
+                "health_path does not apply",
+            ),
+            (
+                json!({"x": {"title": "x", "connections": {"a__b": {"type": "mcp",
+                    "base_url": "https://m.example/mcp"}}}}),
+                "may not contain __",
+            ),
+            (
+                json!({"x": {"title": "x", "tools": {"fetch": {"description": "d",
+                    "implementation": {"kind": "mcp"}}}}}),
+                "come from their connection",
+            ),
+            (
+                json!({"x": {"title": "x",
+                    "connections": {"api": {"type": "http", "base_url": "https://a.example"}},
+                    "skills": {"s": {"title": "t", "tools": ["api__x"]}}}}),
+                "unknown tool api__x",
             ),
             (
                 json!({"x": {"title": "x", "connections": {"ha2": ha()}}}),

@@ -151,6 +151,15 @@ impl Brain {
         self.skills.health()
     }
 
+    /// An MCP connection's client and each MCP connection's listed tools.
+    pub fn mcp(&self, id: &str) -> Option<Arc<crate::skills::mcp::Client>> {
+        self.skills.mcp(id)
+    }
+
+    pub fn mcp_tools(&self) -> BTreeMap<String, Option<Vec<crate::skills::mcp::Tool>>> {
+        self.skills.mcp_tools()
+    }
+
     /// Home Assistant scripts that could become tools.
     pub async fn ha_scripts(&self) -> anyhow::Result<Vec<crate::skills::scripts::Found>> {
         self.skills.ha_scripts().await

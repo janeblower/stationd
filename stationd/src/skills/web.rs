@@ -208,17 +208,27 @@ pub async fn call(api: &Api, tool: &HttpTool, args: &Value) -> Exchange {
 /// Sends the request, following redirects only within the allowed hosts,
 /// and reads at most `max` bytes of the answer.
 async fn send(api: &Api, p: Prepared, max: u64) -> anyhow::Result<(StatusCode, Vec<u8>, bool)> {
+    let resp = open(api, p.method, p.url, &p.headers, p.body).await?;
+    let status = resp.status();
+    let (bytes, cut) = read_limited(resp, max).await?;
+    Ok((status, bytes, cut))
+}
+
+/// Sends a request with the connection's secret, following redirects only
+/// within the allowed hosts, and returns the answer unread.
+pub(crate) async fn open(
+    api: &Api,
+    mut method: Method,
+    mut url: Url,
+    headers: &[(String, String)],
+    mut body: Option<Value>,
+) -> anyhow::Result<reqwest::Response> {
+    api.check(&url)?;
     let client = api.client()?;
     let secret = api.secret()?;
-    let Prepared {
-        mut method,
-        mut url,
-        headers,
-        mut body,
-    } = p;
     for _ in 0..=MAX_REDIRECTS {
         let mut req = client.request(method.clone(), url.clone());
-        for (name, value) in &headers {
+        for (name, value) in headers {
             req = req.header(name, value);
         }
         if let (Some(auth), Some(secret)) = (&api.conn.auth, &secret) {
@@ -254,13 +264,15 @@ async fn send(api: &Api, p: Prepared, max: u64) -> anyhow::Result<(StatusCode, V
             url = next;
             continue;
         }
-        let (bytes, cut) = read_limited(resp, max).await?;
-        return Ok((status, bytes, cut));
+        return Ok(resp);
     }
     bail!("more than {MAX_REDIRECTS} redirects")
 }
 
-async fn read_limited(mut resp: reqwest::Response, max: u64) -> anyhow::Result<(Vec<u8>, bool)> {
+pub(crate) async fn read_limited(
+    mut resp: reqwest::Response,
+    max: u64,
+) -> anyhow::Result<(Vec<u8>, bool)> {
     let max = usize::try_from(max).unwrap_or(usize::MAX);
     let mut out = Vec::new();
     while let Some(chunk) = resp.chunk().await? {

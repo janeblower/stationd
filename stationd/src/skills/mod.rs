@@ -1,6 +1,6 @@
 //! Tools the model may call while answering: weather, news, Home Assistant,
-//! timers and reminders, radio, volume, and the `http` and `ha_script` tools
-//! of plugins.
+//! timers and reminders, radio, volume, the `http` and `ha_script` tools of
+//! plugins, and the tools of MCP servers.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -21,6 +21,7 @@ use crate::providers::ToolCall;
 use crate::schedule::Schedule;
 
 mod home;
+pub mod mcp;
 mod news;
 mod radio;
 pub mod scripts;
@@ -59,6 +60,8 @@ pub struct Skills {
     radio: Option<config::RadioConnection>,
     /// `http` connections by id.
     apis: BTreeMap<String, web::Api>,
+    /// MCP servers by connection id.
+    mcp: BTreeMap<String, Arc<mcp::Client>>,
     /// `http` and `ha_script` tools by name.
     user_tools: BTreeMap<String, UserTool>,
     health: Mutex<BTreeMap<String, Health>>,
@@ -104,12 +107,20 @@ impl Skills {
             _ => None,
         };
         let mut apis = BTreeMap::new();
+        let mut mcp = BTreeMap::new();
         let mut user_tools = BTreeMap::new();
         for p in plugins.values() {
             for (id, c) in &p.connections {
-                if let Connection::Http(h) = c {
-                    let key_file = config::connection_key_file(config_dir, id);
-                    apis.insert(id.clone(), web::Api::new(h.clone(), key_file));
+                let key_file = config::connection_key_file(config_dir, id);
+                match c {
+                    Connection::Http(h) => {
+                        apis.insert(id.clone(), web::Api::new(h.clone(), key_file));
+                    }
+                    Connection::Mcp(h) => {
+                        let api = web::Api::new(h.clone(), key_file);
+                        mcp.insert(id.clone(), Arc::new(mcp::Client::new(id, api)));
+                    }
+                    _ => {}
                 }
             }
             for (name, t) in &p.tools {
@@ -135,6 +146,7 @@ impl Skills {
             news,
             radio,
             apis,
+            mcp,
             user_tools,
             health: Mutex::new(BTreeMap::new()),
             schedule: None,
@@ -162,7 +174,11 @@ impl Skills {
             "home_assistant" if !self.home.as_ref().is_some_and(Home::available) => {
                 down("token file is missing or empty")
             }
-            _ if self.apis.get(id).is_some_and(|a| !a.ready()) => down("the secret is not set"),
+            _ if self.apis.get(id).is_some_and(|a| !a.ready())
+                || self.mcp.get(id).is_some_and(|c| !c.api.ready()) =>
+            {
+                down("the secret is not set")
+            }
             _ => self
                 .health
                 .lock()
@@ -175,9 +191,34 @@ impl Skills {
 
     /// Tools to offer now, by the name the model sees: those of enabled
     /// skills whose connections are up.
+    /// An MCP tool is offered only while its server lists it.
     fn offered(&self) -> BTreeMap<String, Offer> {
-        self.plan
-            .offered(|id| !matches!(self.state(id), Health::Down { .. }))
+        let mut offered = self
+            .plan
+            .offered(|id| !matches!(self.state(id), Health::Down { .. }));
+        offered.retain(|_, o| match self.mcp_client(&o.tool) {
+            Some(client) => client.tool(&o.tool).is_some(),
+            None => true,
+        });
+        offered
+    }
+
+    /// The MCP server behind tool `name`, if it is an MCP tool.
+    fn mcp_client(&self, name: &str) -> Option<&Arc<mcp::Client>> {
+        config::split_mcp(name).and_then(|(c, _)| self.mcp.get(c))
+    }
+
+    /// An MCP connection's client, to reuse its session from the UI.
+    pub fn mcp(&self, id: &str) -> Option<Arc<mcp::Client>> {
+        self.mcp.get(id).cloned()
+    }
+
+    /// Each MCP connection's tools as last listed; `None` before the first listing.
+    pub fn mcp_tools(&self) -> BTreeMap<String, Option<Vec<mcp::Tool>>> {
+        self.mcp
+            .iter()
+            .map(|(id, c)| (id.clone(), c.tools()))
+            .collect()
     }
 
     /// Prompt hints of the skills that have a tool on offer.
@@ -234,7 +275,10 @@ impl Skills {
                 let station = radio.default_station()?;
                 reachable(&self.http, radio.stations.get(station)?).await
             }
-            _ => web::probe(self.apis.get(id)?).await,
+            _ => match self.mcp.get(id) {
+                Some(client) => client.refresh().await.map(drop),
+                None => web::probe(self.apis.get(id)?).await,
+            },
         })
     }
 
@@ -270,6 +314,10 @@ impl Skills {
             tools.extend(home.definitions(catalog.as_deref()));
         }
         tools.extend(self.user_tools.values().map(|t| t.definition.clone()));
+        for (id, client) in &self.mcp {
+            let listed = client.tools().unwrap_or_default();
+            tools.extend(listed.iter().map(|t| t.definition(id)));
+        }
         tools
             .iter()
             .flat_map(|d| {
@@ -314,6 +362,9 @@ impl Skills {
     }
 
     async fn invoke(&self, name: &str, args: &Value) -> anyhow::Result<Value> {
+        if let Some(client) = self.mcp_client(name) {
+            return client.call(name, args).await;
+        }
         match self.user_tools.get(name).map(|t| &t.kind) {
             Some(UserKind::Http { spec, connection }) => {
                 let api = self
@@ -666,6 +717,76 @@ mod tests {
         let out = setting.run(&call("morning", "{}")).await;
         assert!(out.contains("device setting"), "{out}");
         std::fs::remove_file(token).unwrap();
+    }
+
+    #[tokio::test]
+    async fn mcp_tools_follow_the_server_list_and_vanish_with_it() {
+        let server = MockServer::start().await;
+        let rpc = |method: &str| {
+            Mock::given(wiremock::matchers::body_partial_json(
+                json!({ "method": method }),
+            ))
+        };
+        let reply = |result: Value| {
+            move |req: &wiremock::Request| {
+                let id = serde_json::from_slice::<Value>(&req.body).unwrap()["id"].clone();
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"jsonrpc": "2.0", "id": id, "result": result.clone()}))
+            }
+        };
+        let tool = |name: &str| {
+            json!({"name": name, "description": name,
+                "inputSchema": {"type": "object", "properties": {"room": {"type": "string"}}}})
+        };
+        rpc("server/discover")
+            .respond_with(reply(json!({"capabilities": {"tools": {}}})))
+            .mount(&server)
+            .await;
+        rpc("tools/list")
+            .respond_with(reply(json!({"tools": [tool("Turn.On"), tool("off")]})))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        rpc("tools/list")
+            .respond_with(reply(json!({"tools": [tool("Turn.On")]})))
+            .mount(&server)
+            .await;
+        rpc("tools/call")
+            .and(wiremock::matchers::body_partial_json(
+                json!({"params": {"name": "Turn.On",
+                "arguments": {"room": "кухня"}}}),
+            ))
+            .respond_with(reply(
+                json!({"content": [{"type": "text", "text": "Нет такой комнаты"}],
+                "isError": true}),
+            ))
+            .mount(&server)
+            .await;
+        let skills = skills(
+            json!({"home": {"title": "Дом",
+                "connections": {"ha": {"type": "mcp", "base_url": format!("{}/mcp", server.uri()),
+                    "allow_private": true}},
+                "skills": {"home": {"title": "Дом", "tools": ["ha__Turn_On", "ha__off"],
+                    "pinned": {"ha__Turn_On": {"room": "кухня"}}}}}}),
+            2_000,
+        );
+        assert!(
+            names(&skills).await.is_empty(),
+            "nothing before the first listing"
+        );
+        skills.check_connections().await;
+        assert_eq!(skills.health()["ha"], Health::Up);
+        let defs = skills.definitions().await;
+        assert_eq!(names(&skills).await, ["ha__Turn_On", "ha__off"]);
+        assert!(defs[0]["function"]["parameters"]["properties"]["room"].is_null());
+        let out = skills.run(&call("ha__Turn_On", "{}")).await;
+        assert_eq!(out, r#"{"error":"Нет такой комнаты"}"#);
+
+        skills.check_connections().await;
+        assert_eq!(names(&skills).await, ["ha__Turn_On"]);
+        let out = skills.run(&call("ha__off", "{}")).await;
+        assert!(out.contains("no such tool"), "{out}");
+        assert_eq!(skills.mcp_tools()["ha"].as_ref().unwrap().len(), 1);
     }
 
     #[tokio::test]
