@@ -17,6 +17,7 @@ flowchart LR
         stationd --- ui
     end
     stationd -- "STT, LLM, TTS<br/>(OpenAI-совместимый API)" --> providers[(Провайдеры)]
+    stationd -- "STT, TTS<br/>(Wyoming, HA, WebSocket, HTTP)" --> engines[(Свои движки речи)]
     stationd -- инструменты --> integrations[(Home Assistant,<br/>Open-Meteo, RSS)]
     aliced -- "поток радио" --> radio[(HLS-радиостанции)]
 ```
@@ -30,7 +31,10 @@ flowchart LR
 - **stationd** отвечает `aliced` тем же протоколом, что настоящий
   Uniproxy: события `AAPI` + protobuf, звук — кадры Ogg/Opus.
 - **Провайдеры** — любые сервисы с OpenAI-совместимым API: распознавание
-  (`/audio/transcriptions`), чат (`/chat/completions`) и синтез.
+  (`/audio/transcriptions`), чат (`/chat/completions`) и синтез. Для
+  речи есть и свои виды провайдеров: Wyoming, Home Assistant, WebSocket
+  (Vosk, sherpa-onnx) и HTTP по шаблону, см.
+  [speech-engines.md](speech-engines.md).
 - **Подключения** — внешние системы, к которым обращаются инструменты
   модели, см. [concepts.md](concepts.md).
 
@@ -65,6 +69,25 @@ flowchart LR
 | Сбой сети, таймаут, 5xx | 20 с |
 | 429 | По `Retry-After`, иначе 60 с; не больше 10 мин |
 | 401–404, «нет денег» на балансе | 5 мин |
+
+Виды провайдеров смешиваются в одной цепочке: например, `stt` может
+начинаться с wyoming-faster-whisper в домашней сети, а облачная модель
+OpenRouter остаётся запасной. Цепочка `llm` принимает только
+OpenAI-совместимых провайдеров, WebSocket — только распознавание.
+
+| Вид | Распознавание | Синтез | Чем ограничено время |
+|---|---|---|---|
+| `openai` | `POST /audio/transcriptions` | `POST /audio/speech`, поток PCM | `timeout_ms` на ответ, у синтеза — на первый звук и каждую паузу |
+| `wyoming` | `transcribe`, `audio-start/chunk/stop` → `transcript` | `synthesize` → `audio-chunk`, поток | `timeout_ms` на весь разговор / на первый звук и паузы |
+| `home_assistant` | `POST /api/stt/<сущность>` | `POST /api/tts_get_url`, затем WAV | `timeout_ms` на весь запрос |
+| `websocket` | PCM кадрами, итог по JSON | — | `timeout_ms` на весь разговор |
+| `http` | шаблон запроса, файл в multipart или телом | шаблон запроса, звук/base64/ссылка | `timeout_ms` на весь запрос |
+
+Записанная фраза приходит от колонки в Ogg/Opus. Для Wyoming, Home
+Assistant, WebSocket и HTTP с `audio: wav` она декодируется и
+пересчитывается в 16 кГц 16 бит моно. Ответный звук любого вида
+приводится к 16-битному моно; частоту приводит к 48 кГц кодер Ogg/Opus.
+Ответ синтеза ограничен 16 МиБ, ответ распознавания — 64 КиБ.
 
 Переписка с моделью общая для всей цепочки `llm`: если первая модель уже
 вызвала инструменты и упала, запасная продолжает с их результатами и не
