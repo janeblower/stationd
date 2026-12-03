@@ -436,22 +436,22 @@ pub const BUILTIN: [BuiltinPlugin; 7] = [
             BuiltinTool {
                 name: "todo_list",
                 uses: &[HA],
-                script: None,
+                script: script!("home_assistant", "todo_list"),
             },
             BuiltinTool {
                 name: "todo_add",
                 uses: &[HA],
-                script: None,
+                script: script!("home_assistant", "todo_add"),
             },
             BuiltinTool {
                 name: "todo_remove",
                 uses: &[HA],
-                script: None,
+                script: script!("home_assistant", "todo_remove"),
             },
             BuiltinTool {
                 name: "find_phone",
                 uses: &[HA],
-                script: None,
+                script: script!("home_assistant", "find_phone"),
             },
         ],
         skills: &[

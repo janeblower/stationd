@@ -11,6 +11,7 @@ use crate::config::{self, BUILTIN};
 use crate::schedule::Schedule;
 
 mod device;
+mod lists;
 mod music;
 mod news;
 mod radio;
@@ -18,9 +19,7 @@ mod weather;
 
 /// Runs built-in tool `name` on `host`; the error is what the model reads.
 pub(super) async fn call(name: &str, mut host: Host, args: Value) -> Result<Value, String> {
-    let Some((package, script)) = config::builtin_script(name) else {
-        return rust(name, &host, &args).await.map_err(|e| format!("{e:#}"));
-    };
+    let (package, script) = config::builtin_script(name).expect("a scripted tool");
     let tool = BUILTIN
         .iter()
         .flat_map(|p| p.tools)
@@ -50,10 +49,6 @@ async fn script_errors_reach_the_model_as_thrown() {
         .await
         .unwrap_err();
     assert_eq!(err, "seconds is required");
-}
-
-async fn rust(name: &str, _host: &Host, _args: &Value) -> anyhow::Result<Value> {
-    anyhow::bail!("{name} has no script")
 }
 
 #[test]

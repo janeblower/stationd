@@ -654,14 +654,6 @@ impl Skills {
                 .filter(|_| !matches!(self.state(search::CONNECTION), Health::Down { .. }));
             return search::call(tavily, self.online.as_ref(), &self.http, args).await;
         }
-        if let Some(home) = &self.home {
-            if lists::is_tool(name) {
-                return lists::call(home, &self.todo_default(), name, args).await;
-            }
-            if name == "find_phone" {
-                return phone::call(home, &self.phones(), args).await;
-            }
-        }
         anyhow::bail!("no such tool: {name}")
     }
 }

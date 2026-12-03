@@ -1,7 +1,6 @@
-//! «Найди телефон»: a critical notification through the Home Assistant
-//! companion app, which rings even when the phone is silenced.
+//! «Найди телефон»: the phones Home Assistant can ring through its companion
+//! app. The script in `builtin/home_assistant` rings them.
 
-use anyhow::bail;
 use serde_json::{Value, json};
 
 use super::home::Home;
@@ -37,38 +36,6 @@ pub fn definition(phones: &[String]) -> Value {
     }})
 }
 
-pub async fn call(home: &Home, phones: &[String], args: &Value) -> anyhow::Result<Value> {
-    let asked = args
-        .get("phone")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let phone = match (asked, phones) {
-        ("", [only]) => only,
-        ("", _) => bail!("several phones: {phones:?}; ask the user which"),
-        (asked, _) => match phones.iter().find(|p| *p == asked) {
-            Some(p) => p,
-            None => bail!("no phone {asked:?}; known: {phones:?}"),
-        },
-    };
-    home.post(&format!("services/notify/{phone}"), &notification())
-        .await?;
-    Ok(json!({"ringing": phone}))
-}
-
-/// Android plays `alarm_stream` past silent mode; iOS needs a critical sound.
-fn notification() -> Value {
-    json!({
-        "title": "Найди телефон",
-        "message": "Колонка ищет этот телефон",
-        "data": {
-            "ttl": 0,
-            "priority": "high",
-            "channel": "alarm_stream",
-            "push": {"sound": {"name": "default", "critical": 1, "volume": 1.0}}
-        }
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -81,12 +48,5 @@ mod tests {
         ]);
         assert_eq!(mobile_apps(&services), ["mobile_app_phone"]);
         assert!(mobile_apps(&json!({})).is_empty());
-    }
-
-    #[test]
-    fn the_notification_rings_past_silent_mode() {
-        let n = notification();
-        assert_eq!(n["data"]["channel"], "alarm_stream");
-        assert_eq!(n["data"]["push"]["sound"]["critical"], 1);
     }
 }
