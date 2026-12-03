@@ -80,6 +80,7 @@ $SSH '/etc/init.d/S96stationd start; tail -n 20 /data/opt/stationd/stationd.log'
 | [docs/concepts.md](docs/concepts.md) | Подключения, инструменты, навыки и пакеты |
 | [docs/skills/](docs/skills/README.md) | Каждый навык: фразы, настройки, ограничения |
 | [docs/router.md](docs/router.md) | Маршрутизатор: правила, модели выбора, маршруты |
+| [docs/fillers.md](docs/fillers.md) | Фразы-заполнители: «Ищу.», «Секунду.» пока готовится ответ |
 | [docs/tools.md](docs/tools.md) | Справочник инструментов модели |
 | [docs/speech-engines.md](docs/speech-engines.md) | Свои движки речи: Wyoming, Home Assistant, Vosk, sherpa-onnx, HTTP |
 | [docs/connections.md](docs/connections.md) | Подключение Home Assistant, Open-Meteo, RSS, радио, yt-resolver, Tavily, колонки |
