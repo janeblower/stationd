@@ -13,6 +13,7 @@ const HA = at("home_assistant", "home_assistant");
 const WEATHER = at("weather", "open_meteo");
 const RSS = at("news", "rss");
 const RADIO = at("radio", "radio");
+const YT = at("music", "yt_resolver");
 
 // Rows use the settings catalog format; `when` hides a row until its section is on.
 const ROWS = {
@@ -67,6 +68,21 @@ const ROWS = {
       help: "«Название = адрес» по одному на строку; пусто — набор по умолчанию. Плеер колонки играет HLS (.m3u8), Icecast-потоки не играют.",
     },
     { path: `${RADIO}.default`, when: RADIO, label: "Станция по умолчанию", placeholder: "Радио Рекорд", help: "Для «включи радио» без названия; должна быть в списке." },
+  ],
+  yt_resolver: [
+    {
+      path: YT,
+      kind: "section",
+      label: "Подключение",
+      help: "Адрес вашего yt-resolver и его токен (ключ). Сервис в домашней сети, поэтому частные адреса разрешены.",
+      fresh: () => ({
+        type: "http",
+        base_url: "https://yt.example.com",
+        auth: { header: "Authorization", scheme: "Bearer" },
+        health_path: "/healthz",
+        allow_private: true,
+      }),
+    },
   ],
   device: [{ path: "listen", readOnly: true, label: "Адрес для aliced", help: "Сюда подключается голосовой клиент колонки; через это соединение stationd отправляет ей директивы." }],
 };
@@ -142,7 +158,7 @@ function Connection(props) {
         </Show>
       </p>
       <For each={rows()}>{(s) => <Row s={s} />}</For>
-      <Show when={["http", "mcp"].includes(c().type) && c().plugin}>
+      <Show when={["http", "mcp"].includes(c().type) && c().plugin && getPath(cfg, at(c().plugin, props.id))}>
         <HttpConnectionEditor plugin={c().plugin} id={props.id} guard={props.guard} />
       </Show>
     </details>
