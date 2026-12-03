@@ -27,7 +27,7 @@ export function createPluginChoice({ fixed, initial, fallback } = {}) {
     id: () => (isNew() ? named.id() : pick()),
     problem: () =>
       isNew()
-        ? (!named.shown().trim() && "Нужно название плагина.") || idProblem(named.id(), plugins(cfg).map((p) => p.id))
+        ? (!named.shown().trim() && "Нужно название пакета.") || idProblem(named.id(), plugins(cfg).map((p) => p.id))
         : "",
     apply: (c) => {
       if (isNew()) setPath(c, `plugins.${named.id()}`, { title: named.shown().trim() });
@@ -42,20 +42,20 @@ export function PluginChoice(props) {
     <div class="grid wide">
       <Show
         when={!ch.fixed}
-        fallback={<Text label="Плагин" value={title(ch.fixed)} readOnly onValue={() => {}} />}
+        fallback={<Text label="Пакет" value={title(ch.fixed)} readOnly onValue={() => {}} />}
       >
         <Pick
-          label="Плагин"
+          label="Пакет"
           options={[...ch.users().map((p) => p.id), NEW]}
-          labels={{ ...Object.fromEntries(ch.users().map((p) => [p.id, p.title])), [NEW]: "Новый плагин…" }}
+          labels={{ ...Object.fromEntries(ch.users().map((p) => [p.id, p.title])), [NEW]: "Новый пакет…" }}
           value={ch.pick()}
           onValue={ch.setPick}
         />
         <Show when={ch.isNew()}>
           <TitleId
             named={ch.named}
-            label="Название плагина"
-            idLabel="Id плагина"
+            label="Название пакета"
+            idLabel="Id пакета"
             placeholder={ch.named.shown()}
             error={props.showErrors && ch.problem()}
           />
@@ -101,15 +101,15 @@ export function PluginDialog(props) {
     act.run(async () => {
       await checkPlugin(apply, name.id());
       edit(apply);
-      say({ text: `Плагин «${name.title().trim()}» создан. Подключения, инструменты и навыки добавляются кнопками в его заголовке.` });
+      say({ text: `Пакет «${name.title().trim()}» создан. Подключения, инструменты и навыки добавляются кнопками в его заголовке.` });
       props.onClose();
     });
   };
   return (
-    <Modal title="Новый плагин" onClose={props.onClose}>
+    <Modal title="Новый пакет" onClose={props.onClose}>
       <form class="mform" onSubmit={add}>
         <p class="hint">
-          Плагин — набор подключений, инструментов и навыков, который можно выгрузить в файл и поставить на другую
+          Пакет — набор подключений, инструментов и навыков, который можно выгрузить в файл и поставить на другую
           колонку.
         </p>
         <div class="grid">
@@ -202,7 +202,7 @@ function ScriptImport(props) {
         c.plugins ??= {};
         c.plugins[id] = plugin;
       });
-      say({ text: `Скрипты добавлены в плагин «${plugin.title ?? id}». Они заработают после сохранения.` });
+      say({ text: `Скрипты добавлены в пакет «${plugin.title ?? id}». Они заработают после сохранения.` });
       props.onClose();
     });
   };
@@ -219,7 +219,7 @@ function ScriptImport(props) {
           }
         >
           <p class="hint">
-            Отмеченные скрипты станут инструментами плагина «Скрипты Home Assistant»: поля скрипта — параметрами,
+            Отмеченные скрипты станут инструментами пакета «Скрипты Home Assistant»: поля скрипта — параметрами,
             описание — описанием для модели. Уже импортированные обновятся; описание, изменённое здесь, останется
             вашим.
           </p>

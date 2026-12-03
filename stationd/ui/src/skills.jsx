@@ -54,7 +54,7 @@ export function Skills(props) {
           связи. Выключенный навык не тратит токены: модель не видит его инструментов.
         </p>
         <button onClick={props.refresh}>Обновить</button>
-        <button onClick={() => setDialog({ kind: "plugin" })}>Новый плагин</button>
+        <button onClick={() => setDialog({ kind: "plugin" })}>Новый пакет</button>
         <ImportButton guard={props.guard} onPreview={setPreview} />
         <Show when={haConfigured()}>
           <button onClick={() => props.guard(loadScripts)}>Импорт скриптов HA</button>
@@ -97,7 +97,7 @@ function PluginGroup(props) {
   const skillIds = () => (p()?.skills ?? []).map((s) => s.id);
   const remove = async () => {
     const yes = await ask({
-      title: `Удалить плагин «${p().title}»?`,
+      title: `Удалить пакет «${p().title}»?`,
       text: "Вместе с ним уйдут его подключения, инструменты и навыки. Удаление вступит в силу после сохранения.",
       action: "Удалить",
     });
@@ -114,7 +114,7 @@ function PluginGroup(props) {
           {p().title}
           <Show when={!p().builtin}>
             {" "}
-            <span class="badge">плагин {props.id}</span>
+            <span class="badge">пакет {props.id}</span>
           </Show>
         </h3>
         <Show when={!p().builtin}>
@@ -243,7 +243,7 @@ function ImportButton(props) {
   return (
     <>
       <input ref={input} type="file" accept=".json,application/json" hidden onChange={pick} />
-      <button onClick={() => input.click()}>Импорт плагина…</button>
+      <button onClick={() => input.click()}>Импорт пакета…</button>
     </>
   );
 }
@@ -261,13 +261,13 @@ function ImportPreview(props) {
       c.plugins ??= {};
       c.plugins[p.id] = p.plugin;
     });
-    say({ text: `Плагин «${p.plugin.title}» добавлен. Он заработает после сохранения.` });
+    say({ text: `Пакет «${p.plugin.title}» добавлен. Он заработает после сохранения.` });
     props.onClose();
   };
   return (
     <div class="card">
       <b>
-        Плагин «{p.plugin.title}» ({p.id}) {p.replaces ? "заменит уже установленный" : "добавит"}:
+        Пакет «{p.plugin.title}» ({p.id}) {p.replaces ? "заменит уже установленный" : "добавит"}:
       </b>
       <dl class="facts">
         <div>
@@ -294,7 +294,7 @@ function ImportPreview(props) {
         )}
       </For>
       <p class="hint">
-        Плагин проверен stationd. Он попадёт в конфиг после «Сохранить». Секреты подключений в плагин не входят:
+        Пакет проверен stationd. Он попадёт в конфиг после «Сохранить». Секреты подключений в пакет не входят:
         задайте их на странице <a href="#connections">Подключения</a>.
       </p>
       <div class="bar end">
