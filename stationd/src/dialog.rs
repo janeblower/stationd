@@ -9,8 +9,22 @@ use tokio::time::Instant;
 
 use crate::providers::{ChatMessage, Role};
 
+/// A remembered tool result is cut to this, so history stays small.
+const STEP_RESULT_CHARS: usize = 300;
+
+/// Said to the model with every request: past answers in the history must
+/// not stand in for tools or for the clock.
+const RULES: &str = "Никогда не сообщай о действии (поставила, включила, выключила, \
+                     остановила, удалила, готово), если не вызвала для него инструмент \
+                     в этом ходе: прошлые ответы не в счёт. На вопросы о будильниках, \
+                     таймерах и напоминаниях вызывай list_timers. Время и дату бери \
+                     только из строки «Сейчас», а не из прошлых ответов.";
+
 struct Turn {
     user: String,
+    /// The tool calls and results of the turn, so the model sees that past
+    /// actions came from tools.
+    steps: Vec<ChatMessage>,
     assistant: String,
     at: Instant,
 }
@@ -35,10 +49,12 @@ impl Dialog {
     pub fn messages(&mut self, system: String, user: &str, now: Instant) -> Vec<ChatMessage> {
         self.forget_expired(now);
         let history = self.turns.iter().flat_map(|t| {
-            [
-                ChatMessage::new(Role::User, t.user.clone()),
-                ChatMessage::new(Role::Assistant, t.assistant.clone()),
-            ]
+            std::iter::once(ChatMessage::new(Role::User, t.user.clone()))
+                .chain(t.steps.iter().cloned())
+                .chain(std::iter::once(ChatMessage::new(
+                    Role::Assistant,
+                    t.assistant.clone(),
+                )))
         });
         std::iter::once(ChatMessage::new(Role::System, system))
             .chain(history)
@@ -52,15 +68,26 @@ impl Dialog {
         self.turns.is_empty()
     }
 
-    pub fn remember(&mut self, user: &str, assistant: &str, now: Instant) {
+    /// `steps` are the turn's tool calls and results; anything else in them
+    /// is left out, and long results are cut.
+    pub fn remember(&mut self, user: &str, steps: &[ChatMessage], assistant: &str, now: Instant) {
         if self.max_turns == 0 {
             return;
         }
         while self.turns.len() >= self.max_turns {
             self.turns.pop_front();
         }
+        let steps = steps
+            .iter()
+            .filter(|m| m.role == Role::Tool || !m.tool_calls.is_empty())
+            .map(|m| ChatMessage {
+                content: cut(&m.content, STEP_RESULT_CHARS),
+                ..m.clone()
+            })
+            .collect();
         self.turns.push_back(Turn {
             user: user.to_owned(),
+            steps,
             assistant: assistant.to_owned(),
             at: now,
         });
@@ -77,14 +104,41 @@ impl Dialog {
     }
 }
 
-/// Appends the local date and time, which the model cannot know otherwise.
+fn cut(text: &str, max: usize) -> String {
+    match text.char_indices().nth(max) {
+        Some((at, _)) => format!("{}…", &text[..at]),
+        None => text.to_owned(),
+    }
+}
+
+/// Appends the rules and the local date and time, which the model cannot
+/// know otherwise, with tomorrow's date so it need not count weekdays.
 pub fn system_prompt(base: &str, now: &ZonedDateTime) -> String {
+    let tomorrow = match now.date().tomorrow() {
+        Ok(d) => format!(
+            " Завтра {}, {}.",
+            d.strftime("%d.%m.%Y"),
+            weekday_ru(d.weekday())
+        ),
+        Err(_) => String::new(),
+    };
     format!(
-        "{base}\n\nСейчас {}, {}, {}. Часовой пояс: {}.",
+        "{base}\n\n{RULES}\n\nСейчас {}, {}, {}.{tomorrow} Часовой пояс: {}.",
         now.strftime("%d.%m.%Y"),
         weekday_ru(now.weekday()),
         now.strftime("%H:%M"),
         now.time_zone().iana_name().unwrap_or("UTC"),
+    )
+}
+
+/// Put after the user's words, where the model looks last, so it does not
+/// repeat a time from an earlier answer.
+pub fn time_note(now: &ZonedDateTime) -> String {
+    format!(
+        "\n\n(Сейчас {}, {}, {}.)",
+        now.strftime("%H:%M"),
+        weekday_ru(now.weekday()),
+        now.strftime("%d.%m.%Y"),
     )
 }
 
@@ -126,7 +180,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn history_is_sent_in_order() {
         let mut d = Dialog::new(4, Duration::from_secs(300));
-        d.remember("привет", "здравствуй", Instant::now());
+        d.remember("привет", &[], "здравствуй", Instant::now());
         let msgs = d.messages("sys".into(), "как дела", Instant::now());
         assert_eq!(
             roles(&msgs),
@@ -142,10 +196,10 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn old_turns_expire_and_count_is_capped() {
         let mut d = Dialog::new(2, Duration::from_secs(60));
-        d.remember("a", "1", Instant::now());
+        d.remember("a", &[], "1", Instant::now());
         tokio::time::advance(Duration::from_secs(50)).await;
-        d.remember("b", "2", Instant::now());
-        d.remember("c", "3", Instant::now());
+        d.remember("b", &[], "2", Instant::now());
+        d.remember("c", &[], "3", Instant::now());
         let msgs = d.messages("s".into(), "d", Instant::now());
         assert_eq!(msgs.len(), 6, "only the last two turns are kept");
         assert!(!d.is_fresh(Instant::now()));
@@ -158,7 +212,7 @@ mod tests {
     fn zero_turns_disables_memory() {
         let mut d = Dialog::new(0, Duration::from_secs(60));
         let now = Instant::now();
-        d.remember("a", "1", now);
+        d.remember("a", &[], "1", now);
         assert_eq!(d.messages("s".into(), "b", now).len(), 2);
     }
 
@@ -168,10 +222,55 @@ mod tests {
             .parse()
             .unwrap();
         let p = system_prompt("Ты помощник.", &now);
-        assert_eq!(
-            p,
-            "Ты помощник.\n\nСейчас 02.12.2026, среда, 20:15. Часовой пояс: Asia/Bangkok."
+        assert!(
+            p.starts_with("Ты помощник.\n\nНикогда не сообщай о действии"),
+            "{p}"
         );
+        assert!(p.contains("вызывай list_timers"), "{p}");
+        assert!(
+            p.ends_with(
+                "Сейчас 02.12.2026, среда, 20:15. Завтра 03.12.2026, четверг. \
+                 Часовой пояс: Asia/Bangkok."
+            ),
+            "{p}"
+        );
+        assert_eq!(time_note(&now), "\n\n(Сейчас 20:15, среда, 02.12.2026.)");
+    }
+
+    #[test]
+    fn tool_steps_are_remembered_cut_and_replayed() {
+        use crate::providers::{FunctionCall, ToolCall};
+        let mut d = Dialog::new(4, Duration::from_secs(300));
+        let now = Instant::now();
+        let call = ToolCall {
+            id: "call_1".into(),
+            kind: "function".into(),
+            function: FunctionCall {
+                name: "set_alarm".into(),
+                arguments: r#"{"time":"12:58"}"#.into(),
+            },
+        };
+        let steps = [
+            ChatMessage::calling("", vec![call]),
+            ChatMessage::tool_result("call_1", "x".repeat(1000)),
+            ChatMessage::new(Role::User, "исправься"),
+        ];
+        d.remember("разбуди в 12:58", &steps, "Поставила.", now);
+        let msgs = d.messages("s".into(), "что с будильником", now);
+        let kinds: Vec<_> = msgs.iter().map(|m| m.role).collect();
+        assert_eq!(
+            kinds,
+            [
+                Role::System,
+                Role::User,
+                Role::Assistant,
+                Role::Tool,
+                Role::Assistant,
+                Role::User
+            ]
+        );
+        assert_eq!(msgs[2].tool_calls[0].function.name, "set_alarm");
+        assert_eq!(msgs[3].content.chars().count(), STEP_RESULT_CHARS + 1);
     }
 
     #[test]

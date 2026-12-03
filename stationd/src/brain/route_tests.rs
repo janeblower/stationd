@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use serde_json::json;
 use tokio::sync::mpsc;
-use wiremock::matchers::path;
+use wiremock::matchers::{body_string_contains, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use super::tests::{FEED, brain_with, completion, config, event_stream, llm_bodies, tool_call};
@@ -243,4 +243,79 @@ fn a_repeated_filler_word_is_dropped() {
         unrepeated(None, "Включаю.".into()).as_deref(),
         Some("Включаю.")
     );
+}
+
+fn news_brain(server: &MockServer) -> Brain {
+    let mut cfg = config(server);
+    cfg.plugins = serde_json::from_value(json!({"news": {"connections": {"rss":
+        {"type": "rss", "feeds": [format!("{}/rss", server.uri())]}}}}))
+    .unwrap();
+    brain_with(cfg)
+}
+
+#[tokio::test]
+async fn a_claimed_action_without_a_tool_is_asked_again_and_not_spoken() {
+    let server = MockServer::start().await;
+    rss(&server, 200).await;
+    let llm = || Mock::given(path("/free/chat/completions"));
+    llm()
+        .and(body_string_contains("\"role\":\"tool\""))
+        .respond_with(completion("В Москве снег."))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    llm()
+        .and(body_string_contains("не вызвала инструмент"))
+        .respond_with(event_stream(&[tool_call("get_news", "{}")]))
+        .with_priority(2)
+        .mount(&server)
+        .await;
+    llm()
+        .respond_with(completion("Готово, будильник на 12:58."))
+        .with_priority(3)
+        .mount(&server)
+        .await;
+    let b = news_brain(&server);
+    let (said, answer) = super::tests::think(&b, "Поставь будильник").await;
+    assert_eq!(said, ["В Москве снег."]);
+    let tools = answer.unwrap().value.tools;
+    assert!(tools[0].starts_with("claimed without a tool"), "{tools:?}");
+    let bodies = llm_bodies(&server).await;
+    assert!(bodies[0].contains("Никогда не сообщай о действии"));
+    assert!(
+        bodies[0].contains(r"Поставь будильник\n\n(Сейчас "),
+        "{}",
+        bodies[0]
+    );
+}
+
+#[tokio::test]
+async fn a_second_claim_without_a_tool_is_reported_as_not_done() {
+    let server = MockServer::start().await;
+    Mock::given(path("/free/chat/completions"))
+        .respond_with(completion("Готово. Будильник поставлен."))
+        .mount(&server)
+        .await;
+    let b = news_brain(&server);
+    let (said, _) = super::tests::think(&b, "Поставь будильник").await;
+    assert_eq!(said, [NOT_DONE]);
+    assert_eq!(llm_bodies(&server).await.len(), 2);
+}
+
+#[tokio::test]
+async fn plain_answers_and_answers_without_tools_are_not_held() {
+    let server = MockServer::start().await;
+    Mock::given(path("/free/chat/completions"))
+        .respond_with(completion("Готово, вот анекдот."))
+        .mount(&server)
+        .await;
+    let b = brain_with(config(&server));
+    let (said, _) = super::tests::think(&b, "Расскажи анекдот").await;
+    assert_eq!(
+        said,
+        ["Готово, вот анекдот."],
+        "no tools offered, nothing to guard"
+    );
+    assert!(!claims_action("Сейчас 12:53."));
+    assert!(claims_action("Остановила музыку."));
 }

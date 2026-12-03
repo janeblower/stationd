@@ -13,10 +13,10 @@ use tokio::time::Instant;
 
 use crate::audio::encode_ogg_opus;
 use crate::config::{Config, LlmRoute, Provider, Secret, SttRoute, TtsRoute};
-use crate::dialog::{Dialog, speakable, system_prompt};
+use crate::dialog::{Dialog, speakable, system_prompt, time_note};
 use crate::fallback::{self, ChainError, Cooldowns, Success};
 use crate::providers::{
-    self, ChatMessage, Completion, Endpoint, FunctionCall, ProviderError, Speech, ToolCall,
+    self, ChatMessage, Completion, Endpoint, FunctionCall, ProviderError, Role, Speech, ToolCall,
 };
 use crate::router::{Answer, Backend, Decision, Router, Rule, Rules, decisions_url};
 use crate::schedule::Schedule;
@@ -43,6 +43,11 @@ const WARM_UP_TIMEOUT: Duration = Duration::from_secs(5);
 const FREE_LOW: f64 = 0.1;
 /// A decision model given less than this would only time out.
 const MIN_DECISION_TIME: Duration = Duration::from_millis(30);
+/// Said when the model twice claims an action without calling a tool.
+const NOT_DONE: &str = "Не получилось это сделать.";
+const CLAIM_CORRECTION: &str = "Ты сообщила о действии, но не вызвала инструмент, поэтому \
+                                ничего не сделано. Вызови нужный инструмент сейчас или \
+                                честно скажи, что сделать это не можешь.";
 
 /// A canned reply, synthesized once and kept on disk so it plays even when
 /// every provider is down.
@@ -256,9 +261,9 @@ impl Brain {
         if let Some(filler) = route.and_then(|r| r.filler.as_deref()) {
             say(sentences, &mut prelude, filler);
         }
-        let found = match route.and_then(|r| r.call.as_deref()) {
+        let (found, mut steps) = match route.and_then(|r| r.call.as_deref()) {
             Some(tool) => self.prefetch(tool, user, &used).await,
-            None => None,
+            None => (None, Vec::new()),
         };
         let base = system_prompt(&self.config.assistant.system_prompt, &self.local_now());
         let system = [base]
@@ -271,7 +276,7 @@ impl Brain {
 
 ",
             );
-        let messages = {
+        let mut messages = {
             let mut dialog = self.dialog();
             if dialog.is_fresh(Instant::now()) {
                 self.conversation_seed
@@ -279,6 +284,10 @@ impl Brain {
             }
             dialog.messages(system, user, Instant::now())
         };
+        if let Some(last) = messages.last_mut() {
+            last.content.push_str(&time_note(&self.local_now()));
+        }
+        let turn_start = messages.len();
         // With the result in hand the model only has to answer.
         let tools = match found {
             Some(_) => Vec::new(),
@@ -295,13 +304,31 @@ impl Brain {
                 let mut said = Vec::new();
                 // What a filler said, so the model's own first words do not repeat it.
                 let mut echo: Option<String> = None;
-                for round in 0..=MAX_TOOL_ROUNDS {
+                // A model taking over sees the tools the one before it ran.
+                let mut called = lock(transcript)[turn_start..]
+                    .iter()
+                    .any(|m| m.role == Role::Tool);
+                let mut corrected = false;
+                let mut round = 0;
+                while round <= MAX_TOOL_ROUNDS {
                     let messages = lock(transcript).clone();
                     // Without tools the last round has to answer in words.
                     let offered = if round == MAX_TOOL_ROUNDS {
                         &[][..]
                     } else {
                         &tools[..]
+                    };
+                    // An answer that claims an action no tool did is held back.
+                    let guarding = !offered.is_empty() && !called;
+                    let mut held: Option<Vec<String>> = None;
+                    let mut speak = |sentence: String, said: &mut Vec<String>| {
+                        if let Some(held) = held.as_mut() {
+                            held.push(sentence);
+                        } else if guarding && said.is_empty() && claims_action(&sentence) {
+                            held = Some(vec![sentence]);
+                        } else {
+                            say(sentences, said, &sentence);
+                        }
                     };
                     let mut splitter = Splitter::default();
                     let streamed = providers::chat_with_tools(
@@ -313,7 +340,7 @@ impl Brain {
                         |p| {
                             for sentence in splitter.push(p) {
                                 if let Some(s) = unrepeated(echo.take(), sentence) {
-                                    say(sentences, &mut said, &s);
+                                    speak(s, &mut said);
                                 }
                             }
                         },
@@ -328,14 +355,34 @@ impl Brain {
                     if let Some(rest) = splitter.finish()
                         && let Some(s) = unrepeated(echo.take(), rest)
                     {
-                        say(sentences, &mut said, &s);
+                        speak(s, &mut said);
                     }
                     if done.cut {
                         lock(used).push(format!("{} cut by max_tokens", label(route)));
                     }
+                    if let Some(held) = held {
+                        if !done.tool_calls.is_empty() {
+                            for sentence in &held {
+                                say(sentences, &mut said, sentence);
+                            }
+                        } else if !corrected {
+                            corrected = true;
+                            lock(used).push(format!("claimed without a tool: {}", held.join(" ")));
+                            let mut t = lock(transcript);
+                            t.push(ChatMessage::new(Role::Assistant, held.join(" ")));
+                            t.push(ChatMessage::new(Role::User, CLAIM_CORRECTION));
+                            continue;
+                        } else {
+                            lock(used).push(format!("claimed again: {}", held.join(" ")));
+                            say(sentences, &mut said, NOT_DONE);
+                            break;
+                        }
+                    }
                     if done.tool_calls.is_empty() || round == MAX_TOOL_ROUNDS {
                         break;
                     }
+                    round += 1;
+                    called = true;
                     if said.is_empty()
                         && let Some(filler) =
                             done.tool_calls.iter().find_map(|c| self.skills.filler(c))
@@ -361,8 +408,9 @@ impl Brain {
             prelude.push(answer.value.text);
             answer.value.text = prelude.join(" ");
         }
+        steps.extend(lock(&transcript).iter().skip(turn_start).cloned());
         self.dialog()
-            .remember(user, &answer.value.text, Instant::now());
+            .remember(user, &steps, &answer.value.text, Instant::now());
         Ok(answer)
     }
 
@@ -465,14 +513,15 @@ impl Brain {
             return None;
         }
         let args = serde_json::Value::Object(rule.args.clone()).to_string();
-        let result = self.run_logged(tool, args, used).await;
+        let (result, steps) = self.run_logged(tool, args, used).await;
         if is_error(&result) {
             return None;
         }
         let mut said = Vec::new();
         say(sentences, &mut said, text);
         let answer = thought(said, None, used);
-        self.dialog().remember(user, &answer.text, Instant::now());
+        self.dialog()
+            .remember(user, &steps, &answer.text, Instant::now());
         Some(Success {
             value: answer,
             route: "rule".into(),
@@ -481,22 +530,34 @@ impl Brain {
     }
 
     /// Runs `tool` on the user's words; its result, for the system prompt,
-    /// unless it failed or is not on offer.
-    async fn prefetch(&self, tool: &str, user: &str, used: &Mutex<Vec<String>>) -> Option<String> {
+    /// unless it failed or is not on offer, and the call for the history.
+    async fn prefetch(
+        &self,
+        tool: &str,
+        user: &str,
+        used: &Mutex<Vec<String>>,
+    ) -> (Option<String>, Vec<ChatMessage>) {
         if !self.skills.offers(tool) {
-            return None;
+            return (None, Vec::new());
         }
         let args = serde_json::json!({ "query": user }).to_string();
-        let result = self.run_logged(tool, args, used).await;
-        (!is_error(&result)).then(|| {
+        let (result, steps) = self.run_logged(tool, args, used).await;
+        let found = (!is_error(&result)).then(|| {
             format!(
                 "Результат {tool} по запросу пользователя уже получен, ответь по нему \
                  коротко: {result}"
             )
-        })
+        });
+        (found, steps)
     }
 
-    async fn run_logged(&self, tool: &str, arguments: String, used: &Mutex<Vec<String>>) -> String {
+    /// The result, and the call with it as history steps.
+    async fn run_logged(
+        &self,
+        tool: &str,
+        arguments: String,
+        used: &Mutex<Vec<String>>,
+    ) -> (String, Vec<ChatMessage>) {
         let call = ToolCall {
             id: "call_0".into(),
             kind: "function".into(),
@@ -513,7 +574,9 @@ impl Brain {
             "{tool}{} {ms} ms (router): {shown}",
             call.function.arguments
         ));
-        result
+        let steps = vec![ChatMessage::tool_result(call.id.clone(), result.clone())];
+        let steps = [vec![ChatMessage::calling("", vec![call])], steps].concat();
+        (result, steps)
     }
 
     /// Runs the tools the model asked for, all at once, and adds the calls
@@ -836,6 +899,42 @@ fn unrepeated(filler: Option<String>, sentence: String) -> Option<String> {
     Some(first.to_uppercase().chain(chars).collect())
 }
 
+/// Whether `sentence` reports something done, as «Готово» or «Поставила
+/// будильник» do.
+fn claims_action(sentence: &str) -> bool {
+    const CLAIMS: [&str; 24] = [
+        "готово",
+        "поставила",
+        "поставлю",
+        "ставлю",
+        "установила",
+        "завела",
+        "включаю",
+        "включила",
+        "выключаю",
+        "выключила",
+        "остановила",
+        "останавливаю",
+        "возобновляю",
+        "продолжаю",
+        "удалила",
+        "отменила",
+        "добавила",
+        "убрала",
+        "сделала",
+        "запустила",
+        "поставлен",
+        "установлен",
+        "включен",
+        "выключен",
+    ];
+    sentence
+        .to_lowercase()
+        .replace('ё', "е")
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|w| CLAIMS.contains(&w))
+}
+
 fn is_error(result: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(result).is_ok_and(|v| v.get("error").is_some())
 }
@@ -1132,7 +1231,19 @@ mod tests {
         assert!(bodies[0].contains("\"tools\""));
         assert!(bodies[1].contains("Снег в Москве"), "{}", bodies[1]);
         let history = b.dialog().messages("s".into(), "x", Instant::now());
-        assert_eq!(history.len(), 4, "tool turns are not remembered");
+        let roles: Vec<_> = history.iter().map(|m| m.role).collect();
+        assert_eq!(
+            roles,
+            [
+                Role::System,
+                Role::User,
+                Role::Assistant,
+                Role::Tool,
+                Role::Assistant,
+                Role::User
+            ],
+            "the tool call is remembered with the turn"
+        );
     }
 
     #[tokio::test]
