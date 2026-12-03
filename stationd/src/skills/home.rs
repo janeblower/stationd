@@ -1,5 +1,6 @@
-//! Home Assistant over its REST and websocket APIs: find entities, read and
-//! change them.
+//! Home Assistant over its REST and websocket APIs: the entities voice may
+//! see, their states, service calls with their safety checks, lists and
+//! notifications. The scripts in `builtin/home_assistant` use them.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -17,16 +18,9 @@ use super::scripts::{self, Found};
 use crate::config::{FORBIDDEN_HA_DOMAINS, HaScriptTool, HomeAssistantConnection};
 use crate::journal::log;
 
-const MAX_FOUND: usize = 40;
 /// Entities listed in the `ha_call` description; past this the list costs
 /// more prompt than the `ha_find` round it saves.
 const MAX_LISTED: usize = 60;
-const MAX_STATE_CHARS: usize = 1_500;
-/// Russian words change endings ("спальня", "в спальне"), so query words
-/// match by their first letters.
-const STEM_CHARS: usize = 4;
-/// Shorter words are prepositions ("в", "на") that match everything.
-const MIN_WORD_CHARS: usize = 3;
 /// Keys in service data that would retarget the call past `entity_id`.
 const TARGET_KEYS: [&str; 5] = ["entity_id", "area_id", "device_id", "floor_id", "label_id"];
 /// Entity categories live only in the entity registry, which neither the
@@ -142,74 +136,6 @@ impl Home {
                 }, "required": ["domain", "service", "entity_id"]}),
             ),
         ]
-    }
-
-    pub async fn call(&self, name: &str, args: &Value) -> anyhow::Result<Value> {
-        let text = |key: &str| args.get(key).and_then(Value::as_str).unwrap_or_default();
-        match name {
-            "ha_find" => self.find(text("query"), text("domain")).await,
-            "ha_state" => self.state(text("entity_id")).await,
-            "ha_call" => {
-                let data = args.get("data").and_then(Value::as_object);
-                let ids: Vec<&str> = match args.get("entity_id") {
-                    Some(Value::Array(ids)) => ids
-                        .iter()
-                        .map(|id| id.as_str().unwrap_or_default())
-                        .collect(),
-                    _ => vec![text("entity_id")],
-                };
-                self.call_service(text("domain"), text("service"), &ids, data)
-                    .await
-            }
-            other => bail!("unknown tool {other}"),
-        }
-    }
-
-    async fn find(&self, query: &str, domain: &str) -> anyhow::Result<Value> {
-        let entities = self.entities().await?;
-        let stems: Vec<String> = normalize(query)
-            .split_whitespace()
-            .filter(|w| w.chars().count() >= MIN_WORD_CHARS)
-            .map(|w| w.chars().take(STEM_CHARS).collect())
-            .collect();
-        let scored: Vec<(usize, &Entity)> = entities
-            .iter()
-            .filter(|e| domain.is_empty() || e.id.starts_with(&format!("{domain}.")))
-            .map(|e| {
-                let haystack = normalize(&format!("{} {} {}", e.id, e.name, e.area));
-                (stems.iter().filter(|s| haystack.contains(*s)).count(), e)
-            })
-            .collect();
-        let best = scored.iter().map(|(score, _)| *score).max().unwrap_or(0);
-        if !stems.is_empty() && best == 0 {
-            return Ok(json!({"found": 0}));
-        }
-        let matches: Vec<String> = scored
-            .iter()
-            .filter(|(score, _)| *score == best)
-            .map(|(_, e)| format!("{} | {} | {} | {}", e.id, e.name, e.state, e.area))
-            .collect();
-        Ok(json!({
-            "found": matches.len(),
-            "entities": matches.iter().take(MAX_FOUND).collect::<Vec<_>>(),
-        }))
-    }
-
-    async fn state(&self, entity_id: &str) -> anyhow::Result<Value> {
-        let state = self.state_value(entity_id).await?;
-        let mut text = format!(
-            "state: {}; attributes: {}",
-            state.get("state").unwrap_or(&Value::Null),
-            state.get("attributes").unwrap_or(&Value::Null)
-        );
-        if text.len() > MAX_STATE_CHARS {
-            let cut = (0..=MAX_STATE_CHARS)
-                .rev()
-                .find(|i| text.is_char_boundary(*i))
-                .unwrap_or(0);
-            text.truncate(cut);
-        }
-        Ok(Value::String(text))
     }
 
     /// An entity's state and attributes as Home Assistant gives them.
@@ -596,10 +522,6 @@ fn check_todo(entity: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn normalize(text: &str) -> String {
-    text.to_lowercase().replace('ё', "е")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -616,7 +538,26 @@ mod tests {
         path.display().to_string()
     }
 
-    async fn home(server: &MockServer, token: Option<&str>) -> Home {
+    /// Runs the tools the way stationd does, as their scripts.
+    trait Tools {
+        async fn call(&self, name: &str, args: &Value) -> Result<Value, String>;
+    }
+
+    impl Tools for Arc<Home> {
+        async fn call(&self, name: &str, args: &Value) -> Result<Value, String> {
+            let host = crate::skills::rhai_tool::Host {
+                home: Some(self.clone()),
+                ..Default::default()
+            };
+            crate::skills::builtin::call(name, host, args.clone()).await
+        }
+    }
+
+    async fn home(server: &MockServer, token: Option<&str>) -> Arc<Home> {
+        Arc::new(bare(server, token).await)
+    }
+
+    async fn bare(server: &MockServer, token: Option<&str>) -> Home {
         let _ = rustls::crypto::ring::default_provider().install_default();
         Home {
             registry_url: registry().await,
@@ -711,7 +652,7 @@ mod tests {
             .await;
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn find_matches_room_words_and_caches_the_list() {
         let server = MockServer::start().await;
         mount_states(&server).await;
@@ -742,7 +683,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn config_entities_are_refused() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
@@ -761,7 +702,7 @@ mod tests {
         assert!(err.contains("permit_join"), "{err}");
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn unreadable_registry_falls_back_to_setting_ids() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
@@ -770,8 +711,9 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
-        let mut h = home(&server, Some("t0k")).await;
+        let mut h = bare(&server, Some("t0k")).await;
         h.registry_url = "ws://127.0.0.1:9/api/websocket".into();
+        let h = Arc::new(h);
         let light = json!({"domain": "light", "service": "turn_on", "entity_id": "light.bedroom"});
         h.call("ha_call", &light).await.unwrap();
         for id in [
@@ -783,7 +725,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn registry_refuses_a_wrong_token() {
         let server = MockServer::start().await;
         let h = home(&server, Some("wrong")).await;
@@ -803,7 +745,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn call_sends_service_with_entity_and_data() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
@@ -830,7 +772,7 @@ mod tests {
         assert_eq!(got["changed"][0]["state"], "on");
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn one_call_switches_many_entities() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
@@ -855,7 +797,7 @@ mod tests {
         assert_eq!(got["targets"], 2, "{got}");
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn catalog_lists_controllable_entities_and_presets() {
         let server = MockServer::start().await;
         mount_states(&server).await;
@@ -872,7 +814,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn disallowed_domains_and_bad_names_are_refused() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
@@ -894,7 +836,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn missing_token_is_reported_not_sent() {
         let server = MockServer::start().await;
         let h = home(&server, None).await;
@@ -907,7 +849,91 @@ mod tests {
         assert!(h.available(), "picked up without restart");
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn tools_answer_exactly() {
+        let server = MockServer::start().await;
+        mount_states(&server).await;
+        Mock::given(path("/api/states/light.kitchen"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "entity_id": "light.kitchen", "state": "on",
+                "attributes": {"friendly_name": "Свет", "brightness": 128, "rgb": [1.5, 2]}
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(path("/api/states/light.bare"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/services/light/toggle"))
+            .and(body_json(json!({"entity_id": ["", "light.kitchen"]})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+            .expect(0)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/services/light/turn_off"))
+            .and(body_json(json!({"entity_id": ["light.kitchen"]})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {"entity_id": "light.kitchen", "state": "off", "attributes": {}},
+                {"entity_id": "light.other"}
+            ])))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let h = home(&server, Some("t0k")).await;
+        let found = json!({"query": "Свет на КУХНЕ", "domain": "light"});
+        assert_eq!(
+            h.call("ha_find", &found).await.unwrap(),
+            json!({"found": 1, "entities": ["light.kitchen | Свет на кухне | on | "]})
+        );
+        let found = json!({"query": "в", "domain": 5});
+        assert_eq!(
+            h.call("ha_find", &found).await.unwrap(),
+            json!({"found": 4, "entities": [
+                "light.bedroom | Люстра | off | Спальня",
+                "light.kitchen | Свет на кухне | on | ",
+                "sensor.bedroom_t | Температура | 21.5 | ",
+                "script.movie | Кино | off | "
+            ]})
+        );
+        let state = json!({"entity_id": "light.kitchen"});
+        assert_eq!(
+            h.call("ha_state", &state).await.unwrap(),
+            json!(
+                "state: \"on\"; attributes: {\"brightness\":128,\"friendly_name\":\"Свет\",\"rgb\":[1.5,2]}"
+            )
+        );
+        let bare = json!({"entity_id": "light.bare"});
+        assert_eq!(
+            h.call("ha_state", &bare).await.unwrap(),
+            json!("state: null; attributes: null")
+        );
+        let err = h.call("ha_state", &json!({})).await.unwrap_err();
+        assert_eq!(err, "bad entity_id \"\"");
+        let off = json!({"domain": "light", "service": "turn_off", "entity_id": ["light.kitchen"],
+                         "data": "x"});
+        assert_eq!(
+            h.call("ha_call", &off).await.unwrap(),
+            json!({"ok": true, "targets": 1, "changed": [
+                {"entity_id": "light.kitchen", "state": "off"},
+                {"entity_id": "light.other", "state": null}
+            ]})
+        );
+        let odd =
+            json!({"domain": "light", "service": "toggle", "entity_id": [5, "light.kitchen"]});
+        assert_eq!(
+            h.call("ha_call", &odd).await.unwrap_err(),
+            "bad entity_id \"\""
+        );
+        let none = json!({"service": "turn_on", "entity_id": "light.kitchen"});
+        assert_eq!(
+            h.call("ha_call", &none).await.unwrap_err(),
+            "domain \"\" may not be controlled by voice"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn state_is_fetched_and_bounded() {
         let server = MockServer::start().await;
         Mock::given(path("/api/states/sensor.bedroom_t"))
@@ -923,6 +949,6 @@ mod tests {
             .await
             .unwrap();
         let text = got.as_str().unwrap();
-        assert!(text.contains("21.5") && text.len() <= MAX_STATE_CHARS);
+        assert!(text.contains("21.5") && text.len() <= 1_500);
     }
 }

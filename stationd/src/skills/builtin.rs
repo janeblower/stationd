@@ -17,7 +17,7 @@ mod radio;
 mod weather;
 
 /// Runs built-in tool `name` on `host`; the error is what the model reads.
-async fn call(name: &str, mut host: Host, args: Value) -> Result<Value, String> {
+pub(super) async fn call(name: &str, mut host: Host, args: Value) -> Result<Value, String> {
     let Some((package, script)) = config::builtin_script(name) else {
         return rust(name, &host, &args).await.map_err(|e| format!("{e:#}"));
     };
