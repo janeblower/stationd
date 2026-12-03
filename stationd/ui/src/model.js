@@ -9,9 +9,13 @@ export const [health, setHealth] = createSignal({});
 export const [mcpLists, setMcpLists] = createSignal({});
 // Built-in tool -> why the running stationd keeps it back, e.g. no phone in HA.
 export const [unavailable, setUnavailable] = createSignal({});
+// The router section a fresh «включить» starts from.
+export const [routerDefaults, setRouterDefaults] = createSignal({});
 
 export async function loadCatalog() {
-  setBuiltins((await (await api("/api/catalog")).json()).plugins);
+  const catalog = await (await api("/api/catalog")).json();
+  setBuiltins(catalog.plugins);
+  setRouterDefaults({ ...catalog.router, backends: catalog.router_backends });
 }
 
 export async function loadHealth() {

@@ -2,7 +2,8 @@ import { createSignal, createStore, For, Show, snapshot } from "solid-js";
 import { api } from "./api.js";
 import { Actions } from "./create.jsx";
 import { Modal, ask, say } from "./dialog.jsx";
-import { Pick, Text } from "./fields.jsx";
+import { Check, Pick, Text } from "./fields.jsx";
+import { Limits } from "./limits.jsx";
 import { CheckProvider, freshProvider, KIND_HINTS, KINDS, KindFields, providerProblem, withProvider } from "./speechkinds.jsx";
 import { cfg, edit, keys, kindOf, newKeys, providerNames, put, setNewKeys, setPath } from "./state.js";
 
@@ -95,6 +96,9 @@ export function Providers(props) {
                     </dd>
                   </div>
                 </Show>
+                <Show when={balance()?.limits}>
+                  <Limits limits={balance().limits} />
+                </Show>
                 <Show when={state()}>
                   <div>
                     <dt>Связь</dt>
@@ -112,6 +116,17 @@ export function Providers(props) {
                     placeholder="не менять"
                     value={newKeys[n]}
                     onValue={(v) => setNewKeys((k) => void put(k, n, v.trim()))}
+                  />
+                  <Text
+                    label="Путь решений маршрутизатора"
+                    placeholder="известен для OpenRouter и CommandCode"
+                    value={p()?.decisions_path}
+                    onValue={set("decisions_path")}
+                  />
+                  <Check
+                    label="Держать соединение (HEAD раз в 45 с)"
+                    value={p()?.keep_warm !== false}
+                    onValue={(on) => edit((s) => put(s.providers[n], "keep_warm", on ? undefined : false))}
                   />
                 </Show>
                 <CheckProvider name={n} config={() => snapshot(cfg)} />

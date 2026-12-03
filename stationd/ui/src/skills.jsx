@@ -3,7 +3,7 @@ import { api } from "./api.js";
 import { ConnectionDialog } from "./connections.jsx";
 import { PluginDialog, SkillDialog, loadScripts } from "./create.jsx";
 import { ask, say } from "./dialog.jsx";
-import { Check, Lines, Num, Pairs, Text } from "./fields.jsx";
+import { Check, Lines, Num, Pairs, Pick, Text } from "./fields.jsx";
 import { CodeArea, SkillEditor } from "./plugedit.jsx";
 import { ToolDialog } from "./tools.jsx";
 import {
@@ -16,7 +16,7 @@ import {
   plugins,
   skillState,
 } from "./model.js";
-import { cfg, edit, getPath, prune, savedConfig, setPath } from "./state.js";
+import { cfg, edit, getPath, providerNames, prune, savedConfig, setPath } from "./state.js";
 
 const skillPath = (s) => `plugins.${s.plugin}.skills.${s.id}`;
 const findSkill = (c, id) => all(c, "skills").find((s) => s.id === id);
@@ -250,6 +250,26 @@ function SkillSettings(props) {
           value={v("sounds")}
           onValue={set("sounds")}
         />
+      </Show>
+      <Show when={has("fallback_model")}>
+        <div class="grid">
+          <Pick
+            label="Запасной поиск: провайдер"
+            options={providerNames("llm")}
+            value={v("fallback_provider") ?? "openrouter"}
+            onValue={set("fallback_provider")}
+          />
+          <Text
+            label="Модель с поиском"
+            placeholder="google/gemini-2.5-flash-lite:online"
+            value={v("fallback_model")}
+            onValue={set("fallback_model")}
+          />
+        </div>
+        <p class="hint">
+          Если Tavily недоступен или кончились кредиты, ищет эта модель (у OpenRouter — суффикс :online, около $0.015 за
+          запрос). Пусто — модель по умолчанию; пробел — без запасного поиска.
+        </p>
       </Show>
       <Show when={has("start")}>
         <div class="grid">

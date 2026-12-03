@@ -1,6 +1,7 @@
 import { createSignal, For, Show, onSettled } from "solid-js";
 import { api } from "./api.js";
 import { POLICY_MODES } from "./chains.jsx";
+import { Limits } from "./limits.jsx";
 import { all, connectionState, skillState } from "./model.js";
 import { cfg, changes } from "./state.js";
 
@@ -22,6 +23,7 @@ export function Overview(props) {
   const features = () => [
     ["Офлайн-распознавание колонки", !!cfg.local_asr, "#chains"],
     ["Выбор голоса по правилу", !!cfg.voice_policy, "#chains"],
+    ["Маршрутизатор", !!cfg.router?.enabled, "#router"],
     ...all(cfg, "connections")
       .filter((c) => c.type !== "device")
       .map((c) => [c.title, connectionState(cfg, c.id) !== "off", "#connections"]),
@@ -47,6 +49,14 @@ export function Overview(props) {
               <div>
                 <dt>Баланс {b.provider}</dt>
                 <dd>{b.error ? <span class="bad">{b.error}</span> : `$${b.balance.toFixed(2)}`}</dd>
+              </div>
+            )}
+          </For>
+          <For each={(status()?.balances ?? []).filter((b) => b.limits)}>
+            {(b) => (
+              <div class="wide">
+                <dt>Лимиты ключа {b.provider}</dt>
+                <Limits limits={b.limits} />
               </div>
             )}
           </For>

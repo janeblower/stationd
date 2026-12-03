@@ -14,6 +14,7 @@ const WEATHER = at("weather", "open_meteo");
 const RSS = at("news", "rss");
 const RADIO = at("radio", "radio");
 const YT = at("music", "yt_resolver");
+const TAVILY = at("search", "tavily");
 
 // Rows use the settings catalog format; `when` hides a row until its section is on.
 const ROWS = {
@@ -81,6 +82,20 @@ const ROWS = {
         auth: { header: "Authorization", scheme: "Bearer" },
         health_path: "/healthz",
         allow_private: true,
+      }),
+    },
+  ],
+  tavily: [
+    {
+      path: TAVILY,
+      kind: "section",
+      label: "Подключение",
+      help: "Поисковый API Tavily. Ключ задаётся после добавления; проверка связи — запрос к /usage, он кредитов не тратит.",
+      fresh: () => ({
+        type: "http",
+        base_url: "https://api.tavily.com",
+        auth: { header: "Authorization", scheme: "Bearer" },
+        health_path: "/usage",
       }),
     },
   ],

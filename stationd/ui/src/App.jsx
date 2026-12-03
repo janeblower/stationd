@@ -7,6 +7,7 @@ import { AskHost, ask, message, say } from "./dialog.jsx";
 import { Log } from "./log.jsx";
 import { Overview } from "./overview.jsx";
 import { Providers } from "./providers.jsx";
+import { Router } from "./router.jsx";
 import { Settings } from "./settings.jsx";
 import { Skills } from "./skills.jsx";
 import { Tools } from "./tools.jsx";
@@ -19,6 +20,7 @@ const PAGES = {
   tools: "Инструменты",
   skills: "Навыки",
   chains: "Цепочки",
+  router: "Маршруты",
   providers: "Провайдеры",
   settings: "Настройки",
   log: "Журнал",
@@ -45,6 +47,7 @@ const ICONS = {
       <path d="M8.5 6h3a3 3 0 0 1 3 3M8.5 18h3a3 3 0 0 0 3-3" />
     </>
   ),
+  router: () => <path d="M4 12h6l4-6h6M14 18h6M10 12l4 6M17 3l3 3-3 3M17 15l3 3-3 3" />,
   providers: () => <path d="M7 18a4 4 0 0 1-.6-8A6 6 0 0 1 18 9a4.5 4.5 0 0 1-.5 9z" />,
   settings: () => (
     <>
@@ -81,6 +84,7 @@ const OWNS = {
   tools: isTool,
   skills: (p) => (p === "plugins" || p.startsWith("plugins.")) && !isConnection(p) && !isTool(p),
   chains: ["stt", "llm", "tts", "voice_policy", "local_asr"],
+  router: ["router"],
   providers: ["providers"],
   settings: ["assistant", "tool_timeout_ms", "timezone", "ui"],
 };
@@ -281,6 +285,9 @@ export function App() {
                     </Match>
                     <Match when={page() === "chains"}>
                       <Chains guard={guard} />
+                    </Match>
+                    <Match when={page() === "router"}>
+                      <Router />
                     </Match>
                     <Match when={page() === "providers"}>
                       <Providers guard={guard} />
