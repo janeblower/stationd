@@ -299,25 +299,37 @@ impl<I: IdSource> Session<I> {
 
     fn text_input(&mut self, message_id: String, req: AliceRequest) -> Vec<Effect> {
         let event = req.request.and_then(|r| r.event).unwrap_or_default();
-        if event.name.as_deref() != Some(SAY_ACTION) {
-            return Vec::new();
-        }
-        let Some(text) = said_text(event.payload.as_ref()) else {
-            return Vec::new();
-        };
         let header = req.header.unwrap_or_default();
+        let request = VoiceRequest {
+            message_id: message_id.clone(),
+            stream: 0,
+            request_id: header.request_id,
+            sequence_number: header.sequence_number,
+            audio: Vec::new(),
+        };
+        let said = (event.name.as_deref() == Some(SAY_ACTION))
+            .then(|| said_text(event.payload.as_ref()))
+            .flatten();
+        let Some(text) = said else {
+            // A command the spotter heard, as «стоп» after an answer: aliced
+            // plays its error unless the request gets an answer in 15 s.
+            return self.silent_reply(&request);
+        };
         let text = text.to_owned();
-        self.in_flight.insert(
-            message_id.clone(),
-            VoiceRequest {
-                message_id: message_id.clone(),
-                stream: 0,
-                request_id: header.request_id,
-                sequence_number: header.sequence_number,
-                audio: Vec::new(),
-            },
-        );
+        self.in_flight.insert(message_id.clone(), request);
         vec![Effect::Say { message_id, text }]
+    }
+
+    /// Finishes `req` with no speech and nothing to do.
+    fn silent_reply(&mut self, req: &VoiceRequest) -> Vec<Effect> {
+        let mut response = self.alice_response(req, "");
+        response.voice_response = Some(VoiceResponse::default());
+        response.response = Some(Response::default());
+        let id = &req.message_id;
+        vec![
+            Effect::Send(self.event(id, None, ServerEv::ServerRequestReady(Unit {}))),
+            Effect::Send(self.event(id, None, ServerEv::AliceResponse(Box::new(response)))),
+        ]
     }
 
     fn on_audio(&mut self, stream: u32, data: &[u8]) {
@@ -606,9 +618,31 @@ mod tests {
     }
 
     #[test]
-    fn other_text_input_is_ignored() {
+    fn other_text_input_gets_a_silent_answer() {
         let mut s = session();
-        assert!(s.on_frame(text_input("t1", "other", "x"), 0).is_empty());
+        let fx = s.on_frame(text_input("t1", "other", "стоп"), 0);
+        let out: Vec<Outbound> = fx
+            .into_iter()
+            .map(|e| match e {
+                Effect::Send(o) => o,
+                other => panic!("expected only sends, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(out.len(), 2);
+        assert!(matches!(
+            server_event(&out[0]).1,
+            ServerEv::ServerRequestReady(_)
+        ));
+        let ServerEv::AliceResponse(resp) = server_event(&out[1]).1 else {
+            panic!()
+        };
+        let resp = resp.clone();
+        assert_eq!(resp.header.unwrap().request_id.as_deref(), Some("req-t1"));
+        let voice = resp.voice_response.unwrap();
+        assert!(!voice.has_voice_response && voice.output_speech.is_none());
+        let response = resp.response.unwrap();
+        assert!(response.cards.is_empty() && response.directives.is_empty());
+        assert!(s.reply_audio("t1", vec![1]).is_empty());
     }
 
     #[test]
