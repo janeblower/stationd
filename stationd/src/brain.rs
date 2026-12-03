@@ -1609,7 +1609,8 @@ mod tests {
             provider: provider.into(),
             model: String::new(),
             language: Some("ru".into()),
-            timeout_ms: 300,
+            // A refused connection fails at once; this only bounds a slow CI runner.
+            timeout_ms: 5000,
         };
         cfg.stt.splice(0..0, [local("dead"), local("wy")]);
         let piper = TtsRoute {
