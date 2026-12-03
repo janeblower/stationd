@@ -10,9 +10,6 @@
 
 - Яндекс Станция Миди с root и SSH (в примерах порт 2222 и ключ
   `station_ed25519`).
-- Установленный Quasar Bridge в `/data/opt/quasar-bridge`. Он уже
-  направил `aliced` на `ws://127.0.0.1:8443/uni.ws`; `stationd` занимает
-  его порт и его место в автозапуске.
 - Ключи API провайдеров с OpenAI-совместимым API (например, OpenRouter).
 - На компьютере сборки: Rust, [zig](https://ziglang.org) и
   `cargo-zigbuild`. Node.js нужен только для пересборки веб-панели.
@@ -76,11 +73,16 @@ cd stationd/ui && npm ci && npm run build
    ```
 
    Скрипт ставит `/etc/init.d/S96stationd` и `/etc/init.d/S71netblock`,
-   переименовывает загрузочный скрипт Bridge в `/etc/init.d/quasar-bridge`
-   (он больше не стартует сам), кладёт список сетей в
-   `/data/opt/netblock/yandex-nets` и переключает chrony на
-   `ru.pool.ntp.org`. Блокировка начинает действовать после
-   `/etc/init.d/S71netblock start` или перезагрузки.
+   кладёт список сетей в `/data/opt/netblock/yandex-nets`, переключает
+   chrony на `ru.pool.ntp.org` и направляет `aliced` на `stationd`:
+   `aliced.uniProxyUrl` в `/system/vendor/quasar/quasar.cfg` становится
+   `ws://127.0.0.1:8443/uni.ws`, `uniProxyQuicUrl` — пустым. Исходный
+   `quasar.cfg` один раз сохраняется в `/data/opt/backup/quasar.cfg.orig`.
+   Если адрес пришлось менять, скрипт просит перезагрузить колонку.
+   Оставшийся от Quasar Bridge `/etc/init.d/S96quasar-bridge`
+   переименовывается в `/etc/init.d/quasar-bridge` и больше не стартует.
+   Блокировка начинает действовать после `/etc/init.d/S71netblock start`
+   или перезагрузки.
 5. Запуск и проверка:
 
    ```sh
@@ -168,13 +170,10 @@ $SSH 'sh -s -- --archive /data/opt/tmp/stationd-0.1.0-aarch64.tar.gz' <install-s
 пауза 1 с, затем удваивается до 60 с и сбрасывается, если процесс
 проработал минуту. Журнал при превышении 1 МБ копируется в
 `stationd.log.1` и обнуляется; проверка при каждом запуске и раз в 10 мин.
-Если бинарника или конфига нет, или за 15 с никто не слушает 8443, скрипт
-запускает Quasar Bridge.
+Без бинарника или конфига `start` завершается с ошибкой.
 
 ```sh
 /etc/init.d/S96stationd start|stop|restart|status
-/etc/init.d/S96stationd bridge     # перейти на Bridge, сохраняется после перезагрузки
-/etc/init.d/S96stationd stationd   # вернуться на stationd
 ```
 
 Обновление бинарника — в [operations.md](operations.md#обновление).
@@ -464,7 +463,6 @@ $SSH 'umask 077; cat >/data/opt/stationd/keys/ui-password' <файл-с-паро
 |---|---|
 | Новый бинарник | `cd /data/opt/stationd/bin && cp stationd.prev stationd && /etc/init.d/S96stationd restart` |
 | Конфиг | `cd /data/opt/stationd && cp config.json.bak config.json && /etc/init.d/S96stationd restart` |
-| `stationd` целиком | `/etc/init.d/S96stationd bridge` — запуск Quasar Bridge, сохраняется после перезагрузки. Bridge только посредник перед облаком Яндекса и без него не отвечает, поэтому сначала снимите блокировку: `/etc/init.d/S71netblock stop` |
 | Блокировка Яндекса | `/etc/init.d/S71netblock stop` до следующей загрузки. Насовсем: удалить `/etc/init.d/S71netblock` и вернуть `pool ntp.yantp.net iburst` в `/etc/chrony.conf` |
 | Удалить `stationd` | См. раздел Uninstall в [stationd/deploy/README.md](../stationd/deploy/README.md) |
 

@@ -104,7 +104,7 @@ $SSH 'tail -n 5 /data/opt/stationd/stationd.log'
 
 ## После перезагрузки
 
-1. `/etc/init.d/S96stationd status` — `stationd` запущен, Bridge нет.
+1. `/etc/init.d/S96stationd status` — `stationd` запущен.
 2. `/etc/init.d/S71netblock status` завершается без ошибки: правила
    REJECT, правила порта 1961 и число local-zone.
 3. В `maind.log` есть `Generate204 ... OK`, нет `InternetWatcher: start

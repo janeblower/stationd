@@ -2,12 +2,12 @@
 
 | Файл | Куда ставится | Что делает |
 |---|---|---|
-| `install.sh` | Запускается на компьютере или на колонке | Ставит оба скрипта, список сетей, переключает chrony, убирает Bridge из автозапуска |
+| `install.sh` | Запускается на компьютере или на колонке | Ставит оба скрипта и список сетей, направляет `aliced` на `stationd`, переключает chrony |
 | `stationd-setup` | `/data/opt/yap/stationd/bin/` (пакет yse) | Ставит бинарник из пакета и запускает `install.sh` |
 | `install-stationd.sh` | Запускается на колонке | Скачивает релиз, сверяет sha256, запускает `stationd-setup` |
 | `package.sh` | Запускается на компьютере или в CI | Собирает `.yap` и `.tar.gz` |
 | `yap-index.sh` | Запускается в CI | Пишет `index.json` реестра yse |
-| `S96stationd` | `/etc/init.d/S96stationd` | Автозапуск `stationd` вместо Quasar Bridge |
+| `S96stationd` | `/etc/init.d/S96stationd` | Автозапуск `stationd` |
 | `S71netblock` | `/etc/init.d/S71netblock` | Сетевая блокировка Яндекса |
 | `yandex-nets` | `/data/opt/netblock/yandex-nets` | Сети AS13238 для блокировки |
 
@@ -29,9 +29,15 @@ sh stationd/deploy/install.sh -p 2222 -i station_ed25519 root@192.168.x.x
 - ставит `S71netblock` и `S96stationd` в `/etc/init.d/` (временно
   монтируя корневую ФС на запись);
 - меняет в `/etc/chrony.conf` `ntp.yantp.net` на `ru.pool.ntp.org`;
-- переименовывает `/etc/init.d/S96quasar-bridge` в
-  `/etc/init.d/quasar-bridge`: Bridge больше не стартует сам, но
-  `S96stationd` может запустить его как запасной.
+- ставит в `/system/vendor/quasar/quasar.cfg` `aliced.uniProxyUrl` =
+  `ws://127.0.0.1:8443/uni.ws` и пустой `uniProxyQuicUrl`; исходный файл
+  один раз копируется в `/data/opt/backup/quasar.cfg.orig`. Правка —
+  `sed` с проверкой результата: если ключ не найден или встречается
+  дважды, файл не меняется и скрипт завершается с ошибкой. После
+  изменения нужна перезагрузка;
+- если от Quasar Bridge остался `/etc/init.d/S96quasar-bridge`,
+  переименовывает его в `/etc/init.d/quasar-bridge`, чтобы он не
+  стартовал.
 
 Повторный запуск безопасен.
 
@@ -59,17 +65,14 @@ sh stationd/deploy/package.sh stationd/target/aarch64-unknown-linux-musl/release
 Запускает `stationd` из `/data/opt/stationd` в цикле с перезапуском: после
 падения пауза 1 с, удваивается до 60 с, сбрасывается после минуты работы.
 Журнал больше 1 МБ копируется в `stationd.log.1` и обнуляется; проверка
-при каждом запуске и раз в 10 мин. Если бинарника или конфига нет или
-за 15 с никто не слушает `127.0.0.1:8443`, запускается Quasar Bridge.
+при каждом запуске и раз в 10 мин. Без бинарника или конфига `start`
+завершается с ошибкой.
 
 ```sh
 /etc/init.d/S96stationd start|stop|restart|status
-/etc/init.d/S96stationd bridge     # перейти на Bridge, сохраняется после перезагрузки
-/etc/init.d/S96stationd stationd   # вернуться на stationd
 ```
 
-Режим Bridge хранится в `/data/opt/stationd/mode`, PID надзирателя — в
-`/tmp/stationd-supervisor.pid`.
+PID надзирателя — в `/tmp/stationd-supervisor.pid`.
 
 ## S71netblock
 
@@ -106,13 +109,16 @@ sync; mount -o remount,ro /
 /etc/init.d/S49chrony restart
 ```
 
-Удалить `stationd` (Bridge снова стартует при загрузке):
+Удалить `stationd` и вернуть исходный `quasar.cfg`. После перезагрузки
+`aliced` снова обращается к облаку Яндекса, поэтому сначала снимите
+блокировку:
 
 ```sh
 /etc/init.d/S96stationd stop
-mount -o remount,rw / && mv /etc/init.d/quasar-bridge /etc/init.d/S96quasar-bridge \
+mount -o remount,rw / && cat /data/opt/backup/quasar.cfg.orig >/system/vendor/quasar/quasar.cfg \
   && rm /etc/init.d/S96stationd; sync; mount -o remount,ro /
+reboot
 ```
 
-Bridge без облака Яндекса не отвечает, поэтому снимите блокировку раньше
-или вместе с удалением `stationd`.
+Если `stationd` ставился поверх Quasar Bridge, в `quasar.cfg.orig` уже
+адрес Bridge, а заводской файл — `/data/opt/backup/quasar.cfg.pre-quasar-bridge`.
