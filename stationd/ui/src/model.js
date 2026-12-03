@@ -63,7 +63,7 @@ function builtinPlugin(b, p) {
     description: b.description,
     builtin: true,
     connections: [{ ...b.connection, plugin: b.id, configured }],
-    tools: b.tools.map((t) => ({ ...t, plugin: b.id })),
+    tools: b.tools.map((t) => ({ ...t, plugin: b.id, builtin: true })),
     skills: b.skills.map((s) => ({
       ...s,
       plugin: b.id,

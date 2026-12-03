@@ -260,9 +260,13 @@ export function CodeArea(props) {
 }
 
 const HOST_API =
-  "args — аргументы; http(подключение, метод, путь, #{запрос}, тело или ()) → #{status, body}; " +
-  "ha_state(entity) → #{state, attributes}; ha_call(домен, сервис, entity или [entity], #{данные} или ()); " +
-  "set_volume(0..10); set_timer(секунды, подпись); log(текст); now() → #{unix, date, time, hour, minute, weekday}.";
+  "args — аргументы; http(подключение, метод, путь или URL, #{запрос}, тело или ()) → #{status, body}; " +
+  "connection(id), connection_error(id), connection_fail(id, причина); " +
+  "ha_state, ha_call, ha_entities, ha_services, ha_phones, ha_notify, ha_todo_items/add/remove; " +
+  "schedule_timer/reminder/alarm/list/cancel/pause/resume/sleep/sleep_clear; player_play/pause/stop; " +
+  "volume_get/set/mute; whisper_set/once; sound_noises, sound_url; rss_fetch; skill_settings(id); " +
+  "store_get/store_set — память пакета; json_encode; log(текст); now() → #{unix, unix_ms, date, time, hour, minute, weekday}. " +
+  "Подробно — docs/rhai-host.md; встроенные инструменты на вкладке «Инструменты» — готовые примеры.";
 
 /** Fields of a `rhai` tool: a script that reaches only the connections it uses. */
 export function RhaiToolFields(props) {
@@ -284,8 +288,12 @@ export function RhaiToolFields(props) {
     compile(script);
   };
   compile(v("implementation", "script") ?? "");
+  const builtinReach = ["open_meteo", "rss", "radio"];
   const reachable = () => [
     ...httpConnections().map((c) => c.id),
+    ...all(cfg, "connections")
+      .filter((c) => builtinReach.includes(c.id) && c.configured)
+      .map((c) => c.id),
     ...(all(cfg, "connections").some((c) => c.id === "home_assistant") ? ["home_assistant"] : []),
     "device",
   ];

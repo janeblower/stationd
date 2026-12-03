@@ -12,6 +12,8 @@ import {
   RHAI_TEMPLATE,
   RhaiToolEditor,
   RhaiToolFields,
+  CodeArea,
+  NO_TLS,
   ScriptToolEditor,
   TryOut,
   httpConnections,
@@ -65,7 +67,17 @@ export function Tools(props) {
         <ToolDialog guard={props.guard} onClose={() => setAdding(false)} />
       </Show>
       <Show when={offered()} fallback={<p class="hint">Загрузка…</p>}>
-        <For each={offered()}>{(t) => <Tool name={t.name} description={t.description} guard={props.guard} editor={live(base(t.name))?.name === t.name} />}</For>
+        <For each={offered()}>
+          {(t) => (
+            <Tool
+              name={t.name}
+              description={t.description}
+              parameters={t.parameters}
+              guard={props.guard}
+              editor={live(base(t.name))?.name === t.name}
+            />
+          )}
+        </For>
         <Show when={missing().length}>
           <h3>Сейчас не предлагаются</h3>
           <p class="hint">Ни один включённый навык их не использует, либо подключение не настроено или недоступно.</p>
@@ -142,6 +154,12 @@ function Tool(props) {
           <RhaiToolEditor plugin={tool().plugin} name={tool().name} guard={props.guard} />
         </details>
       </Show>
+      <Show when={tool()?.builtin && tool().script && props.editor}>
+        <details class="wide">
+          <summary>Скрипт</summary>
+          <BuiltinScript tool={tool()} description={description()} parameters={props.parameters} guard={props.guard} />
+        </details>
+      </Show>
       <Show when={tool()?.kind === "ha_script" && props.editor}>
         <details class="wide">
           <summary>Изменить</summary>
@@ -149,6 +167,73 @@ function Tool(props) {
         </details>
       </Show>
     </div>
+  );
+}
+
+/** A built-in tool's script, read-only, with a way to start a tool of one's own from it. */
+function BuiltinScript(props) {
+  const [copying, setCopying] = createSignal(false);
+  return (
+    <div class="pad">
+      <CodeArea label="Скрипт Rhai (встроенный, только чтение)" value={props.tool.script} readOnly />
+      <div class="bar">
+        <p class="hint grow">
+          Встроенный инструмент делает ровно это. Копия в своём пакете работает так же и правится как любой скрипт Rhai;
+          встроенный при этом не меняется.
+        </p>
+        <button onClick={() => setCopying(true)} disabled={!scriptsEditable()}>
+          Скопировать в свой пакет
+        </button>
+      </div>
+      <Show when={!scriptsEditable()}>
+        <p class="alert warn">{NO_TLS}</p>
+      </Show>
+      <Show when={copying()}>
+        <CopyDialog {...props} onClose={() => setCopying(false)} />
+      </Show>
+    </div>
+  );
+}
+
+function CopyDialog(props) {
+  let box;
+  focusFirst(() => box);
+  const [name, setName] = createSignal(`my_${props.tool.name}`);
+  const choice = createPluginChoice();
+  const [tried, setTried] = createSignal(false);
+  const act = useAction(props.guard);
+  const nameError = () => idProblem(name(), all(cfg, "tools").map((t) => t.name));
+  const apply = (c) => {
+    choice.apply(c);
+    setPath(c, `plugins.${choice.id()}.tools.${name()}`, {
+      description: props.description || `Копия встроенного ${props.tool.name}.`,
+      parameters: structuredClone(props.parameters ?? { type: "object", properties: {} }),
+      uses: [...props.tool.uses],
+      implementation: { kind: "rhai", script: props.tool.script },
+    });
+  };
+  const add = (e) => {
+    e.preventDefault();
+    setTried(true);
+    if (nameError() || choice.problem()) return;
+    act.run(async () => {
+      await checkPlugin(apply, choice.id());
+      edit(apply);
+      say({ text: `Инструмент «${name()}» добавлен. Чтобы модель его получила, отметьте его в навыке.` });
+      props.onClose();
+    });
+  };
+  return (
+    <Modal title={`Копия ${props.tool.name}`} onClose={props.onClose}>
+      <form class="mform" ref={box} onSubmit={add}>
+        <p class="hint">Описание, параметры, подключения и скрипт копируются как есть.</p>
+        <div class="grid">
+          <Text label="Имя для модели (латиница)" value={name()} error={tried() && nameError()} onValue={(v) => setName(v.trim())} />
+          <PluginChoice choice={choice} showErrors={tried()} />
+        </div>
+        <Actions error={act.error()} busy={act.busy()} disabled={!scriptsEditable()} action="Скопировать" onClose={props.onClose} />
+      </form>
+    </Modal>
   );
 }
 
