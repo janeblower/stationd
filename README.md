@@ -68,7 +68,7 @@ $SSH '/etc/init.d/S96stationd start; tail -n 20 /data/opt/stationd/stationd.log'
 | Документ | О чём |
 |---|---|
 | [docs/architecture.md](docs/architecture.md) | Как устроено: aliced, stationd, провайдеры, каскад, директивы |
-| [docs/concepts.md](docs/concepts.md) | Подключения, инструменты, навыки и плагины |
+| [docs/concepts.md](docs/concepts.md) | Подключения, инструменты, навыки и пакеты |
 | [docs/skills/](docs/skills/README.md) | Каждый навык: фразы, настройки, ограничения |
 | [docs/tools.md](docs/tools.md) | Справочник инструментов модели |
 | [docs/connections.md](docs/connections.md) | Подключение Home Assistant, Open-Meteo, RSS, радио, колонки |
