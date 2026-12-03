@@ -547,7 +547,7 @@ pub const BUILTIN: [BuiltinPlugin; 7] = [
         tools: &[BuiltinTool {
             name: "get_weather",
             uses: &["open_meteo"],
-            script: None,
+            script: script!("weather", "get_weather"),
         }],
         skills: &[BuiltinSkill {
             id: "weather",

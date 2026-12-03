@@ -155,6 +155,10 @@ impl Skills {
         };
         let mut apis = BTreeMap::new();
         let mut views = BTreeMap::new();
+        if let Some(Connection::OpenMeteo(w)) = connection("weather", weather::CONNECTION) {
+            apis.insert(weather::CONNECTION.to_owned(), weather::api());
+            views.insert(weather::CONNECTION.to_owned(), weather::view(w));
+        }
         if let Some(Connection::Radio(r)) = connection("radio", "radio") {
             views.insert("radio".to_owned(), radio::view(r));
         }
@@ -661,9 +665,8 @@ impl Skills {
         if let ("get_news", Some(news)) = (name, &self.news) {
             return news.get().await;
         }
-        match (name, &self.weather, &self.home) {
-            ("get_weather", Some(weather), _) => weather.get(args).await,
-            (_, _, Some(home)) if name.starts_with("ha_") => home.call(name, args).await,
+        match &self.home {
+            Some(home) if name.starts_with("ha_") => home.call(name, args).await,
             _ => anyhow::bail!("no such tool: {name}"),
         }
     }
