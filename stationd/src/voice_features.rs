@@ -663,6 +663,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(debug_assertions, ignore = "timing means something only in a release build")]
     fn five_seconds_take_little_time() {
         let pcm = utterance(0.5, 4.0, 4.0, voiced);
         let started = std::time::Instant::now();
