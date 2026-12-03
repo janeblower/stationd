@@ -1,20 +1,26 @@
-//! Timers and reminders, kept in a file so they outlive a restart.
+//! Timers, alarms, reminders and sleep timers, kept in a file so they
+//! outlive a restart.
 //!
-//! A timer runs on the speaker itself and rings its own sound; the entry here
-//! only lets the model list and cancel it. A reminder is spoken: when it is
-//! due, a [`say_directive`] is pushed to the connected aliced.
+//! Timers and alarms run on the speaker itself and ring its own sound; the
+//! entry here only lets the model list and cancel them. A reminder is
+//! spoken: when it is due, a [`say_directive`] is pushed to the connected
+//! aliced. A sleep timer stops the speaker's player.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use anyhow::{Context, bail};
 use jiff::Timestamp;
-use jiff::civil::DateTime;
+use jiff::civil::{Date, DateTime, Time};
 use jiff::tz::TimeZone;
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
-use crate::device::{say_directive, timer_cancel_directive, timer_set_directive};
+use crate::device::{
+    AlarmDays, alarm_add_directive, alarm_cancel_directive, audio_stop_directive, say_directive,
+    timer_cancel_directive, timer_pause_directive, timer_resume_directive, timer_set_directive,
+};
 use crate::proto::Directive;
 
 const MAX_TIMER_S: i64 = 24 * 3600;
@@ -28,6 +34,9 @@ const MAX_TEXT_CHARS: usize = 200;
 pub enum Kind {
     Timer,
     Reminder,
+    Alarm,
+    /// Stops the player: the end of a sleep sound.
+    Stop,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -37,6 +46,12 @@ pub struct Entry {
     /// Unix seconds.
     pub at: i64,
     pub text: String,
+    /// Weekdays a repeating alarm rings on, 1 = Monday.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub days: Vec<u8>,
+    /// Seconds a paused timer had left.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused_left: Option<i64>,
 }
 
 pub struct Schedule {
@@ -44,6 +59,8 @@ pub struct Schedule {
     tz: TimeZone,
     entries: Mutex<Vec<Entry>>,
     push: broadcast::Sender<Vec<Directive>>,
+    /// Unix seconds of the last alarm that came due.
+    last_alarm: AtomicI64,
 }
 
 impl Schedule {
@@ -62,6 +79,7 @@ impl Schedule {
             tz,
             entries: Mutex::new(entries),
             push: broadcast::channel(PUSH_BACKLOG).0,
+            last_alarm: AtomicI64::new(0),
         })
     }
 
@@ -82,6 +100,8 @@ impl Schedule {
             kind: Kind::Timer,
             at: now.as_second() + seconds,
             text: title.to_owned(),
+            days: Vec::new(),
+            paused_left: None,
         };
         let start = u64::try_from(now.as_second()).unwrap_or_default();
         let set = timer_set_directive(&device_id(entry.id), start, seconds as u32, title);
@@ -111,10 +131,136 @@ impl Schedule {
             kind: Kind::Reminder,
             at: when.as_second(),
             text: text.trim().to_owned(),
+            days: Vec::new(),
+            paused_left: None,
         };
         entries.push(entry.clone());
         self.save(&entries)?;
         Ok(entry)
+    }
+
+    /// Sets a speaker alarm at the local `time`, `HH:MM`: on `days`
+    /// (1 = Monday) every week, else once on `date` or at the next `time`.
+    pub fn add_alarm(
+        &self,
+        now: Timestamp,
+        time: &str,
+        date: Option<&str>,
+        days: &[u8],
+        title: &str,
+    ) -> anyhow::Result<Entry> {
+        let time: Time = time
+            .trim()
+            .parse()
+            .with_context(|| format!("{time:?} is not HH:MM"))?;
+        if days.iter().any(|d| !(1..=7).contains(d)) {
+            bail!("days go from 1 (Monday) to 7 (Sunday)");
+        }
+        let mut days = days.to_vec();
+        days.sort_unstable();
+        days.dedup();
+        let date: Option<Date> = match date.map(str::trim).filter(|d| !d.is_empty()) {
+            Some(_) if !days.is_empty() => bail!("give either days or a date, not both"),
+            Some(d) => Some(
+                d.parse()
+                    .with_context(|| format!("{d:?} is not YYYY-MM-DD"))?,
+            ),
+            None => None,
+        };
+        let at = match date {
+            Some(d) => d
+                .to_datetime(time)
+                .to_zoned_datetime(self.tz.clone())?
+                .timestamp(),
+            None => next_ring(now, time, &days, &self.tz)?,
+        };
+        if at <= now {
+            bail!("{} has already passed", self.local_time(at.as_second()));
+        }
+        let mut entries = self.entries();
+        check_room(&entries, title)?;
+        let entry = Entry {
+            id: next_id(&entries),
+            kind: Kind::Alarm,
+            at: at.as_second(),
+            text: title.trim().to_owned(),
+            days,
+            paused_left: None,
+        };
+        let ring = match entry.days.as_slice() {
+            [] => AlarmDays::Once(at.to_zoned_datetime(self.tz.clone()).date()),
+            days => AlarmDays::Weekdays(days.to_vec()),
+        };
+        let add = alarm_add_directive(&device_id(entry.id), time, &ring, &self.tz, &entry.text);
+        self.send(vec![add])?;
+        entries.push(entry.clone());
+        self.save(&entries)?;
+        Ok(entry)
+    }
+
+    /// Stops the speaker's player after `minutes`, ending a sleep sound.
+    /// A newer sleep timer replaces the older one.
+    pub fn add_stop(&self, now: Timestamp, minutes: i64, text: &str) -> anyhow::Result<Entry> {
+        if !(1..=MAX_TIMER_S / 60).contains(&minutes) {
+            bail!("a sleep timer runs from 1 to {} minutes", MAX_TIMER_S / 60);
+        }
+        let mut entries = self.entries();
+        entries.retain(|e| e.kind != Kind::Stop);
+        check_room(&entries, text)?;
+        let entry = Entry {
+            id: next_id(&entries),
+            kind: Kind::Stop,
+            at: now.as_second() + minutes * 60,
+            text: text.to_owned(),
+            days: Vec::new(),
+            paused_left: None,
+        };
+        entries.push(entry.clone());
+        self.save(&entries)?;
+        Ok(entry)
+    }
+
+    /// Drops the sleep timer, if there is one.
+    pub fn clear_stop(&self) -> anyhow::Result<()> {
+        let mut entries = self.entries();
+        if entries.iter().any(|e| e.kind == Kind::Stop) {
+            entries.retain(|e| e.kind != Kind::Stop);
+            self.save(&entries)?;
+        }
+        Ok(())
+    }
+
+    /// Pauses (`true`) or resumes a speaker timer.
+    pub fn pause(&self, now: Timestamp, id: u32, pause: bool) -> anyhow::Result<Entry> {
+        let mut entries = self.entries();
+        let Some(e) = entries
+            .iter_mut()
+            .find(|e| e.id == id && e.kind == Kind::Timer)
+        else {
+            bail!("no timer {id}");
+        };
+        match (pause, e.paused_left) {
+            (true, Some(_)) => bail!("timer {id} is already paused"),
+            (false, None) => bail!("timer {id} is not paused"),
+            (true, None) => {
+                self.send(vec![timer_pause_directive(&device_id(id))])?;
+                e.paused_left = Some((e.at - now.as_second()).max(0));
+            }
+            (false, Some(left)) => {
+                self.send(vec![timer_resume_directive(&device_id(id))])?;
+                e.at = now.as_second() + left;
+                e.paused_left = None;
+            }
+        }
+        let entry = e.clone();
+        self.save(&entries)?;
+        Ok(entry)
+    }
+
+    /// Whether an alarm came due within `window_s` before `now`.
+    pub fn alarm_rang_within(&self, now: Timestamp, window_s: i64) -> bool {
+        let last = self.last_alarm.load(Ordering::Relaxed);
+        last > 0 && now.as_second() - last <= window_s
     }
 
     pub fn list(&self) -> Vec<Entry> {
@@ -128,33 +274,54 @@ impl Schedule {
         let Some(pos) = entries.iter().position(|e| e.id == id) else {
             bail!("no timer or reminder {id}");
         };
-        if entries[pos].kind == Kind::Timer {
-            self.send(vec![timer_cancel_directive(&device_id(id))])?;
+        match entries[pos].kind {
+            Kind::Timer => self.send(vec![timer_cancel_directive(&device_id(id))])?,
+            Kind::Alarm => self.send(vec![alarm_cancel_directive(&device_id(id))])?,
+            Kind::Reminder | Kind::Stop => {}
         }
         let entry = entries.remove(pos);
         self.save(&entries)?;
         Ok(entry)
     }
 
-    /// Drops what is due at `now` and speaks the due reminders. Reminders
-    /// wait while no aliced is connected; timers ring on the speaker anyway.
+    /// Drops what is due at `now`, speaks the due reminders and stops the
+    /// player for a due sleep timer; a repeating alarm moves to its next
+    /// day. What needs aliced waits while none is connected; timers and
+    /// alarms ring on the speaker anyway.
     pub fn fire_due(&self, now: Timestamp) -> anyhow::Result<Vec<Entry>> {
         let connected = self.push.receiver_count() > 0;
         let mut entries = self.entries();
-        let (due, kept): (Vec<Entry>, Vec<Entry>) = entries
-            .iter()
-            .cloned()
-            .partition(|e| e.at <= now.as_second() && (connected || e.kind == Kind::Timer));
+        let (due, mut kept): (Vec<Entry>, Vec<Entry>) = entries.iter().cloned().partition(|e| {
+            let on_speaker = matches!(e.kind, Kind::Timer | Kind::Alarm);
+            e.at <= now.as_second() && e.paused_left.is_none() && (connected || on_speaker)
+        });
         if due.is_empty() {
             return Ok(due);
         }
-        let said: Vec<Directive> = due
+        let pushed: Vec<Directive> = due
             .iter()
-            .filter(|e| e.kind == Kind::Reminder)
-            .map(|e| say_directive(&format!("Напоминаю: {}", e.text)))
+            .filter_map(|e| match e.kind {
+                Kind::Reminder => Some(say_directive(&format!("Напоминаю: {}", e.text))),
+                Kind::Stop => Some(audio_stop_directive()),
+                Kind::Timer | Kind::Alarm => None,
+            })
             .collect();
-        if !said.is_empty() {
-            self.send(said)?;
+        if !pushed.is_empty() {
+            self.send(pushed)?;
+        }
+        for e in due.iter().filter(|e| e.kind == Kind::Alarm) {
+            self.last_alarm.store(e.at, Ordering::Relaxed);
+            let next = Timestamp::from_second(e.at)
+                .ok()
+                .filter(|_| !e.days.is_empty())
+                .map(|at| at.to_zoned_datetime(self.tz.clone()).time())
+                .and_then(|time| next_ring(now, time, &e.days, &self.tz).ok());
+            if let Some(next) = next {
+                kept.push(Entry {
+                    at: next.as_second(),
+                    ..e.clone()
+                });
+            }
         }
         *entries = kept;
         self.save(&entries)?;
@@ -206,6 +373,27 @@ fn check_room(entries: &[Entry], text: &str) -> anyhow::Result<()> {
         bail!("the text is longer than {MAX_TEXT_CHARS} characters");
     }
     Ok(())
+}
+
+/// The first `time` after `now` on one of `days` (1 = Monday), or on any day
+/// when `days` is empty.
+fn next_ring(now: Timestamp, time: Time, days: &[u8], tz: &TimeZone) -> anyhow::Result<Timestamp> {
+    let today = now.to_zoned_datetime(tz.clone()).date();
+    for ahead in 0..=7 {
+        let date = today.checked_add(jiff::Span::new().days(ahead))?;
+        let weekday = u8::try_from(date.weekday().to_monday_one_offset()).unwrap_or_default();
+        if !days.is_empty() && !days.contains(&weekday) {
+            continue;
+        }
+        let at = date
+            .to_datetime(time)
+            .to_zoned_datetime(tz.clone())?
+            .timestamp();
+        if at > now {
+            return Ok(at);
+        }
+    }
+    bail!("no day to ring on")
 }
 
 fn next_id(entries: &[Entry]) -> u32 {
@@ -362,6 +550,114 @@ mod tests {
         assert!(s.add_reminder(now(), "2026-12-03T08:00", "x").is_err());
         assert!(s.add_timer(now(), 60, "").is_err());
         assert_eq!(s.list().len(), MAX_ENTRIES);
+    }
+
+    #[test]
+    fn alarm_rings_at_the_next_matching_local_time() {
+        let s = schedule(None);
+        let mut rx = s.subscribe();
+        // 23:00 Wednesday local; 07:00 comes tomorrow, Thursday.
+        let once = s.add_alarm(now(), "07:00", None, &[], "").unwrap();
+        assert_eq!(s.local_time(once.at), "2026-12-03T07:00:00");
+        let raw = crate::proto::AlarmAddDirective::decode(
+            rx.try_recv().unwrap()[0].payload_raw.as_slice(),
+        )
+        .unwrap();
+        assert_eq!(raw.alarm.unwrap().alarm_id, "stationd-1");
+        let weekend = s
+            .add_alarm(now(), "09:30", None, &[6, 7], "выходные")
+            .unwrap();
+        assert_eq!(s.local_time(weekend.at), "2026-12-05T09:30:00");
+        let dated = s
+            .add_alarm(now(), "06:00", Some("2026-12-10"), &[], "")
+            .unwrap();
+        assert_eq!(s.local_time(dated.at), "2026-12-10T06:00:00");
+        assert!(
+            s.add_alarm(now(), "06:00", Some("2026-12-01"), &[], "")
+                .is_err()
+        );
+        assert!(s.add_alarm(now(), "25:00", None, &[], "").is_err());
+        assert!(s.add_alarm(now(), "06:00", None, &[8], "").is_err());
+        assert!(
+            s.add_alarm(now(), "06:00", Some("2026-12-10"), &[1], "")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn a_repeating_alarm_moves_on_and_a_one_time_alarm_goes() {
+        let s = schedule(None);
+        let mut rx = s.subscribe();
+        let daily = s
+            .add_alarm(now(), "07:00", None, &[1, 2, 3, 4, 5], "")
+            .unwrap();
+        let once = s.add_alarm(now(), "07:00", None, &[], "").unwrap();
+        let ring = Timestamp::from_second(daily.at).unwrap();
+        assert!(!s.alarm_rang_within(ring, 1800));
+        let fired = s.fire_due(ring).unwrap();
+        assert_eq!(fired.len(), 2);
+        assert!(s.alarm_rang_within(ring + jiff::SignedDuration::from_secs(60), 1800));
+        let left = s.list();
+        assert_eq!(left.len(), 1);
+        assert_eq!(
+            (left[0].id, s.local_time(left[0].at).as_str()),
+            (daily.id, "2026-12-04T07:00:00")
+        );
+        s.cancel(once.id).unwrap_err();
+        s.cancel(daily.id).unwrap();
+        let mut names = Vec::new();
+        while let Ok(pushed) = rx.try_recv() {
+            names.extend(pushed.into_iter().map(|d| d.name));
+        }
+        assert_eq!(
+            names,
+            [
+                "alarm_add_directive",
+                "alarm_add_directive",
+                "alarm_cancel_directive"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_paused_timer_keeps_its_time_left() {
+        let s = schedule(None);
+        let mut rx = s.subscribe();
+        s.add_timer(now(), 300, "").unwrap();
+        rx.try_recv().unwrap();
+        let later = now() + jiff::SignedDuration::from_secs(100);
+        let paused = s.pause(later, 1, true).unwrap();
+        assert_eq!(paused.paused_left, Some(200));
+        assert_eq!(rx.try_recv().unwrap()[0].name, "timer_pause_directive");
+        assert!(s.pause(later, 1, true).is_err());
+        let much_later = now() + jiff::SignedDuration::from_secs(1000);
+        assert!(s.fire_due(much_later).unwrap().is_empty());
+        let resumed = s.pause(much_later, 1, false).unwrap();
+        assert_eq!(
+            (resumed.at, resumed.paused_left),
+            (much_later.as_second() + 200, None)
+        );
+        assert_eq!(rx.try_recv().unwrap()[0].name, "timer_resume_directive");
+        assert!(s.pause(much_later, 1, false).is_err());
+        assert!(s.pause(much_later, 9, true).is_err());
+    }
+
+    #[test]
+    fn a_sleep_timer_stops_the_player_and_replaces_the_last_one() {
+        let s = schedule(None);
+        let mut rx = s.subscribe();
+        s.add_stop(now(), 30, "дождь").unwrap();
+        let last = s.add_stop(now(), 10, "море").unwrap();
+        assert_eq!(s.list().len(), 1);
+        assert!(s.add_stop(now(), 0, "").is_err());
+        let fired = s
+            .fire_due(Timestamp::from_second(last.at).unwrap())
+            .unwrap();
+        assert_eq!(fired[0].kind, Kind::Stop);
+        assert_eq!(rx.try_recv().unwrap()[0].name, "audio_stop");
+        s.add_stop(now(), 10, "").unwrap();
+        s.clear_stop().unwrap();
+        assert!(s.list().is_empty());
     }
 
     #[test]

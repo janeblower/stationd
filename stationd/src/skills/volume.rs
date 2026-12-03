@@ -98,8 +98,14 @@ fn level(args: &Value) -> anyhow::Result<u8> {
     u8::try_from(level).context("level out of range")
 }
 
-/// maind keeps its own scale 0–20, two steps per Yandex level.
 fn current(data: &Path) -> anyhow::Result<Value> {
+    let (level, muted) = level_now(data)?;
+    Ok(json!({ "level": level, "muted": muted }))
+}
+
+/// The level 0–10 and whether muted, as maind last set them. maind keeps
+/// its own scale 0–20, two steps per Yandex level.
+pub fn level_now(data: &Path) -> anyhow::Result<(u8, bool)> {
     let read = |file: &str| {
         let path = data.join(file);
         std::fs::read_to_string(&path)
@@ -112,7 +118,7 @@ fn current(data: &Path) -> anyhow::Result<Value> {
     };
     let platform = read("last_vendor_volume")?;
     let muted = read("is_speaker_muted").unwrap_or(0) != 0;
-    Ok(json!({ "level": platform.div_ceil(2), "muted": muted }))
+    Ok((u8::try_from(platform.div_ceil(2)).unwrap_or(u8::MAX), muted))
 }
 
 #[cfg(test)]

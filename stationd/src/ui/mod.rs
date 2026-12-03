@@ -162,7 +162,8 @@ impl Server {
             ("GET", "/api/catalog") => Response::json(200, &json!({ "plugins": BUILTIN })),
             ("GET", "/api/connections") => Response::json(
                 200,
-                &json!({ "connections": self.brain.connections(), "mcp": self.brain.mcp_tools() }),
+                &json!({ "connections": self.brain.connections(), "mcp": self.brain.mcp_tools(),
+                          "unavailable": self.brain.unavailable() }),
             ),
             ("POST", "/api/mcp/tools") => self.mcp_tools(req).await,
             ("POST", "/api/plugins/check") => check_plugin(req),

@@ -51,9 +51,9 @@ const AREAS_TEMPLATE: &str = "{% for s in states %}{{ s.entity_id }}\t\
                               {{ area_name(s.entity_id) or '' }}\n{% endfor %}";
 
 #[derive(Debug, Clone, PartialEq)]
-struct Entity {
-    id: String,
-    name: String,
+pub(super) struct Entity {
+    pub(super) id: String,
+    pub(super) name: String,
     state: String,
     area: String,
 }
@@ -324,7 +324,7 @@ impl Home {
         Ok(())
     }
 
-    async fn entities(&self) -> anyhow::Result<Arc<Vec<Entity>>> {
+    pub(super) async fn entities(&self) -> anyhow::Result<Arc<Vec<Entity>>> {
         let mut cache = self.cache.lock().await;
         let ttl = Duration::from_secs(self.config.cache_s);
         if let Some((at, entities)) = cache.as_ref()
@@ -455,6 +455,15 @@ impl Home {
             );
         }
         Ok(resp.json().await?)
+    }
+
+    pub(super) async fn get(&self, path: &str) -> anyhow::Result<Value> {
+        self.request(self.http.get(self.url(path))).await
+    }
+
+    pub(super) async fn post(&self, path: &str, body: &Value) -> anyhow::Result<Value> {
+        self.request(self.http.post(self.url(path)).json(body))
+            .await
     }
 
     /// Whether Home Assistant answers its API root with this token.

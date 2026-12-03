@@ -1,6 +1,7 @@
-//! Tools the model may call while answering: weather, news, Home Assistant,
-//! timers and reminders, radio, volume, the `http` and `ha_script` tools of
-//! plugins, and the tools of MCP servers.
+//! Tools the model may call while answering: weather, news, Home Assistant
+//! with its lists and phones, timers, alarms and reminders, radio, sleep
+//! sounds, volume, the `http` and `ha_script` tools of plugins, and the
+//! tools of MCP servers.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -21,13 +22,17 @@ use crate::providers::ToolCall;
 use crate::schedule::Schedule;
 
 mod home;
+mod lists;
 pub mod mcp;
 mod news;
+pub mod night;
+mod phone;
 mod radio;
 pub(crate) mod rhai_tool;
 pub mod scripts;
+pub mod sounds;
 mod timers;
-mod volume;
+pub mod volume;
 mod weather;
 pub mod web;
 
@@ -67,6 +72,10 @@ pub struct Skills {
     user_tools: BTreeMap<String, UserTool>,
     health: Mutex<BTreeMap<String, Health>>,
     pub(crate) schedule: Option<Arc<Schedule>>,
+    /// Where the sleep sounds are served on loopback.
+    pub(crate) sound_port: Option<u16>,
+    /// Home Assistant's `notify.mobile_app_*` services as last listed.
+    phones: Mutex<Option<Vec<String>>>,
 }
 
 struct UserTool {
@@ -158,7 +167,45 @@ impl Skills {
             user_tools,
             health: Mutex::new(BTreeMap::new()),
             schedule: None,
+            sound_port: None,
+            phones: Mutex::new(None),
         }
+    }
+
+    pub fn plan(&self) -> &Plan {
+        &self.plan
+    }
+
+    /// Built-in tools that are kept back although their connections are up,
+    /// with the reason.
+    pub fn unavailable(&self) -> BTreeMap<String, String> {
+        let mut out = BTreeMap::new();
+        if self.home.is_some() && self.phones().is_empty() {
+            let reason = match *lock(&self.phones) {
+                None => "список телефонов ещё не получен",
+                Some(_) => "в Home Assistant нет телефона с приложением (notify.mobile_app_*)",
+            };
+            out.insert("find_phone".to_owned(), reason.to_owned());
+        }
+        out
+    }
+
+    fn phones(&self) -> Vec<String> {
+        lock(&self.phones).clone().unwrap_or_default()
+    }
+
+    fn todo_default(&self) -> String {
+        self.plan
+            .enabled_settings("lists")
+            .and_then(|s| s.todo_entity.clone())
+            .unwrap_or_else(|| lists::DEFAULT_LIST.to_owned())
+    }
+
+    fn own_sounds(&self) -> BTreeMap<String, String> {
+        self.plan
+            .enabled_settings("sounds")
+            .map(|s| s.sounds.clone())
+            .unwrap_or_default()
     }
 
     /// Every configured connection's state.
@@ -204,9 +251,10 @@ impl Skills {
         let mut offered = self
             .plan
             .offered(|id| !matches!(self.state(id), Health::Down { .. }));
+        let unavailable = self.unavailable();
         offered.retain(|_, o| match self.mcp_client(&o.tool) {
             Some(client) => client.tool(&o.tool).is_some(),
-            None => true,
+            None => !unavailable.contains_key(&o.tool),
         });
         offered
     }
@@ -261,6 +309,7 @@ impl Skills {
             Some((id.clone(), health))
         });
         let results = futures_util::future::join_all(probes).await;
+        self.list_phones().await;
         let mut health = self.health.lock().unwrap_or_else(PoisonError::into_inner);
         for (id, now) in results.into_iter().flatten() {
             if health.get(&id) != Some(&now) {
@@ -270,6 +319,25 @@ impl Skills {
                 }
             }
             health.insert(id, now);
+        }
+    }
+
+    /// Lists the phones while the «Найди телефон» skill could use them.
+    async fn list_phones(&self) {
+        let Some(home) = &self.home else { return };
+        if self.plan.enabled_settings("phone").is_none() || !home.available() {
+            return;
+        }
+        match tokio::time::timeout(PROBE_TIMEOUT, phone::phones(home)).await {
+            Ok(Ok(found)) => {
+                let mut phones = lock(&self.phones);
+                if phones.as_ref() != Some(&found) {
+                    log(format_args!("phones: {found:?}"));
+                }
+                *phones = Some(found);
+            }
+            Ok(Err(err)) => log(format_args!("phones: {err:#}")),
+            Err(_) => log(format_args!("phones: timed out")),
         }
     }
 
@@ -335,6 +403,25 @@ impl Skills {
             tools.extend(timers::definitions());
             tools.extend(volume::definitions());
             tools.extend(self.radio.iter().flat_map(radio::definitions));
+            tools.extend(sounds::definitions(&self.own_sounds()));
+        }
+        if let Some(home) = &self.home {
+            if on_offer("todo_") {
+                let lists: Vec<(String, String)> =
+                    tokio::time::timeout(self.timeout, home.entities())
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .map(|all| {
+                            all.iter()
+                                .filter(|e| e.id.starts_with("todo."))
+                                .map(|e| (e.id.clone(), e.name.clone()))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                tools.extend(lists::definitions(&self.todo_default(), &lists));
+            }
+            tools.push(phone::definition(&self.phones()));
         }
         if let Some(home) = &self.home
             && on_offer("ha_")
@@ -441,6 +528,19 @@ impl Skills {
             return timers::call(schedule, name, args);
         }
         if let Some(schedule) = &self.schedule
+            && sounds::is_tool(name)
+        {
+            return sounds::call(schedule, self.sound_port, &self.own_sounds(), name, args);
+        }
+        if let Some(home) = &self.home {
+            if lists::is_tool(name) {
+                return lists::call(home, &self.todo_default(), name, args).await;
+            }
+            if name == "find_phone" {
+                return phone::call(home, &self.phones(), args).await;
+            }
+        }
+        if let Some(schedule) = &self.schedule
             && volume::is_tool(name)
         {
             return volume::call(
@@ -464,6 +564,10 @@ impl Skills {
             _ => anyhow::bail!("no such tool: {name}"),
         }
     }
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// `definition` offered as `name`, without the parameters the skill pins.
@@ -580,11 +684,16 @@ mod tests {
             [
                 "set_timer",
                 "set_reminder",
+                "set_alarm",
                 "list_timers",
                 "cancel_timer",
+                "pause_timer",
+                "resume_timer",
                 "set_volume",
                 "mute_sound",
-                "get_volume"
+                "get_volume",
+                "play_sound",
+                "stop_sound"
             ]
         );
         let set: Value =
@@ -607,7 +716,9 @@ mod tests {
     async fn disabled_skills_offer_no_tools_and_refuse_calls() {
         let skills = with_schedule(skills(
             json!({"device": {"skills": {"timers": {"enabled": false},
-                                         "volume": {"enabled": false}}}}),
+                                         "volume": {"enabled": false},
+                                         "alarms": {"enabled": false},
+                                         "sounds": {"enabled": false}}}}),
             300,
         ));
         let _rx = skills.schedule.as_ref().unwrap().subscribe();
@@ -628,7 +739,8 @@ mod tests {
         let plugins = json!({"radio": {"connections": {"radio":
             {"type": "radio", "stations": {"Рекорд": "https://r/p.m3u8"}}}},
             "device": {"skills": {"timers": {"enabled": false}, "reminders": {"enabled": false},
-                                  "volume": {"enabled": false}}}});
+                                  "volume": {"enabled": false}, "alarms": {"enabled": false},
+                                  "sounds": {"enabled": false}}}});
         assert!(skills(plugins.clone(), 300).definitions().await.is_empty());
         let skills = with_schedule(skills(plugins, 300));
         let mut rx = skills.schedule.as_ref().unwrap().subscribe();
@@ -667,7 +779,17 @@ mod tests {
         std::fs::write(&token, "t").unwrap();
         skills.check_connections().await;
         assert_eq!(skills.health()["home_assistant"], Health::Up);
-        assert_eq!(names(&skills).await, ["ha_find", "ha_state", "ha_call"]);
+        assert_eq!(
+            names(&skills).await,
+            [
+                "todo_list",
+                "todo_add",
+                "todo_remove",
+                "ha_find",
+                "ha_state",
+                "ha_call"
+            ]
+        );
         let out = skills.run(&call("ha_find", "{not json")).await;
         assert!(out.contains("error"), "{out}");
         std::fs::remove_file(token).unwrap();

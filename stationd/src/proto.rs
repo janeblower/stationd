@@ -384,11 +384,82 @@ pub struct TimerDescription {
     pub title: String,
 }
 
-/// `TTimerCancelDirective`, `TTimerStopDirective`.
+/// `TTimerCancelDirective`, `TTimerPauseDirective`, `TTimerResumeDirective`,
+/// and `TAlarmCancelDirective`, whose second field is the alarm id.
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct TimerIdDirective {
     #[prost(string, tag = "1")]
     pub name: String,
     #[prost(string, tag = "2")]
     pub timer_id: String,
+}
+
+/// `TAlarmCapability.TAlarmAddDirective`.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct AlarmAddDirective {
+    #[prost(string, tag = "1")]
+    pub name: String,
+    #[prost(message, optional, tag = "2")]
+    pub alarm: Option<Alarm>,
+}
+
+/// `NAlice.NData.TAlarm`.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct Alarm {
+    #[prost(string, tag = "1")]
+    pub alarm_id: String,
+    #[prost(message, optional, tag = "2")]
+    pub local_time: Option<AlarmTime>,
+    #[prost(message, repeated, tag = "5")]
+    pub activation_days: Vec<ActivationDay>,
+    #[prost(message, optional, tag = "7")]
+    pub timezone: Option<Timezone>,
+    #[prost(string, tag = "10")]
+    pub title: String,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct AlarmTime {
+    #[prost(uint32, tag = "1")]
+    pub hours: u32,
+    #[prost(uint32, tag = "2")]
+    pub minutes: u32,
+    #[prost(uint32, tag = "3")]
+    pub seconds: u32,
+}
+
+/// `TAlarm.TActivationDay`: a weekday (1 = Monday) or one date.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct ActivationDay {
+    #[prost(oneof = "activation_day::Day", tags = "1, 2")]
+    pub day: Option<activation_day::Day>,
+}
+
+pub mod activation_day {
+    #[derive(Clone, PartialEq, prost::Oneof)]
+    pub enum Day {
+        #[prost(int32, tag = "1")]
+        Weekday(i32),
+        #[prost(message, tag = "2")]
+        Date(super::AlarmDate),
+    }
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct AlarmDate {
+    #[prost(uint32, tag = "1")]
+    pub year: u32,
+    #[prost(uint32, tag = "2")]
+    pub month: u32,
+    #[prost(uint32, tag = "3")]
+    pub day: u32,
+}
+
+/// `NAlice.NData.TTimezone`.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct Timezone {
+    #[prost(string, tag = "1")]
+    pub timezone_name: String,
+    #[prost(int64, tag = "2")]
+    pub offset_seconds: i64,
 }

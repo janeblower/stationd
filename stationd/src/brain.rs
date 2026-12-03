@@ -19,6 +19,7 @@ use crate::providers::{self, ChatMessage, Completion, Endpoint, ProviderError, S
 use crate::schedule::Schedule;
 use crate::sentences::Splitter;
 use crate::session::Reply;
+use crate::skills::night::{Night, quieter};
 use crate::skills::{Health, Skills};
 use crate::voices::{self, Moment};
 
@@ -135,6 +136,30 @@ impl Brain {
     pub fn with_schedule(mut self, schedule: Arc<Schedule>) -> Self {
         self.skills.schedule = Some(schedule);
         self
+    }
+
+    /// Plays the generated sleep sounds from loopback `port`.
+    pub fn with_sounds(mut self, port: u16) -> Self {
+        self.skills.sound_port = Some(port);
+        self
+    }
+
+    /// Night mode, while its skill is on.
+    pub fn night(&self) -> Option<Night> {
+        self.skills.plan().enabled_settings("night").map(Night::new)
+    }
+
+    /// How loud speech is now: quieter inside the night mode window.
+    pub(crate) fn tts_gain(&self) -> f32 {
+        match self.night() {
+            Some(night) if night.active(self.local_now().time()) => night.tts_gain(),
+            _ => 1.0,
+        }
+    }
+
+    /// Built-in tools held back although their connections are up.
+    pub fn unavailable(&self) -> BTreeMap<String, String> {
+        self.skills.unavailable()
     }
 
     /// Checks the connections tools depend on; see [`Skills::check_connections`].
@@ -316,8 +341,10 @@ impl Brain {
         let label = |r: &&TtsRoute| format!("tts {}", r.name);
         fallback::run(&routes, label, &self.cooldowns, |route| async move {
             let ep = self.paid_endpoint(&route.provider, &route.model)?;
-            let speech = providers::speak(&self.http, ep, route, text).await?;
+            let mut speech = providers::speak(&self.http, ep, route, text).await?;
+            let gain = self.tts_gain();
             tokio::task::spawn_blocking(move || {
+                quieter(&mut speech.pcm, gain);
                 encode_ogg_opus(&speech.pcm, speech.rate, rand_serial())
             })
             .await

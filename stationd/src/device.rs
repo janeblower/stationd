@@ -8,7 +8,10 @@
 use prost::Message;
 use prost_types::{Struct, Value, value::Kind};
 
-use crate::proto::{Directive, TimerDescription, TimerIdDirective, TimerSetDirective};
+use crate::proto::{
+    ActivationDay, Alarm, AlarmAddDirective, AlarmDate, AlarmTime, Directive, TimerDescription,
+    TimerIdDirective, TimerSetDirective, Timezone, activation_day::Day,
+};
 
 /// The server action whose request is answered by speaking its `text`.
 pub const SAY_ACTION: &str = "stationd_say";
@@ -56,12 +59,81 @@ pub fn timer_set_directive(id: &str, now: u64, seconds: u32, title: &str) -> Dir
 }
 
 pub fn timer_cancel_directive(id: &str) -> Directive {
-    const NAME: &str = "timer_cancel_directive";
-    let raw = TimerIdDirective {
+    id_directive("timer_cancel_directive", id)
+}
+
+pub fn timer_pause_directive(id: &str) -> Directive {
+    id_directive("timer_pause_directive", id)
+}
+
+pub fn timer_resume_directive(id: &str) -> Directive {
+    id_directive("timer_resume_directive", id)
+}
+
+pub fn alarm_cancel_directive(id: &str) -> Directive {
+    id_directive("alarm_cancel_directive", id)
+}
+
+/// When an alarm rings: on these weekdays (1 = Monday), or once on a date.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AlarmDays {
+    Weekdays(Vec<u8>),
+    Once(jiff::civil::Date),
+}
+
+/// An alarm at the local `time` in `tz`. The speaker rings it itself and
+/// raises the volume step by step while it rings.
+pub fn alarm_add_directive(
+    id: &str,
+    time: jiff::civil::Time,
+    days: &AlarmDays,
+    tz: &jiff::tz::TimeZone,
+    title: &str,
+) -> Directive {
+    const NAME: &str = "alarm_add_directive";
+    let activation_days = match days {
+        AlarmDays::Weekdays(days) => days
+            .iter()
+            .map(|d| ActivationDay {
+                day: Some(Day::Weekday(i32::from(*d))),
+            })
+            .collect(),
+        AlarmDays::Once(date) => vec![ActivationDay {
+            day: Some(Day::Date(AlarmDate {
+                year: u32::try_from(date.year()).unwrap_or_default(),
+                month: u32::try_from(date.month()).unwrap_or_default(),
+                day: u32::try_from(date.day()).unwrap_or_default(),
+            })),
+        }],
+    };
+    let offset = tz.to_offset(jiff::Timestamp::now()).seconds();
+    let alarm = Alarm {
+        alarm_id: id.to_owned(),
+        local_time: Some(AlarmTime {
+            hours: u32::try_from(time.hour()).unwrap_or_default(),
+            minutes: u32::try_from(time.minute()).unwrap_or_default(),
+            seconds: 0,
+        }),
+        activation_days,
+        timezone: Some(Timezone {
+            timezone_name: tz.iana_name().unwrap_or("UTC").to_owned(),
+            offset_seconds: i64::from(offset),
+        }),
+        title: title.to_owned(),
+    };
+    let raw = AlarmAddDirective {
         name: NAME.into(),
-        timer_id: id.to_owned(),
+        alarm: Some(alarm),
     };
     client_action(NAME, raw.encode_to_vec())
+}
+
+fn id_directive(name: &str, id: &str) -> Directive {
+    let raw = TimerIdDirective {
+        name: name.into(),
+        timer_id: id.to_owned(),
+    };
+    client_action(name, raw.encode_to_vec())
 }
 
 /// Plays `url` on the speaker's own player. Unlike the alarm capability, the
@@ -244,6 +316,58 @@ mod tests {
         assert_eq!(field(&p, &["new_level"]), Some(&Kind::NumberValue(7.0)));
         assert_eq!(sound_mute_directive(true).name, "sound_mute");
         assert_eq!(sound_mute_directive(false).name, "sound_unmute");
+    }
+
+    #[test]
+    fn alarm_add_carries_time_days_and_zone() {
+        let tz = jiff::tz::TimeZone::get("Asia/Bangkok").unwrap();
+        let time = jiff::civil::time(6, 30, 0, 0);
+        let d = alarm_add_directive("a1", time, &AlarmDays::Weekdays(vec![1, 5]), &tz, "работа");
+        assert_eq!(d.name, "alarm_add_directive");
+        let raw = AlarmAddDirective::decode(d.payload_raw.as_slice()).unwrap();
+        let alarm = raw.alarm.unwrap();
+        assert_eq!(alarm.alarm_id, "a1");
+        let t = alarm.local_time.unwrap();
+        assert_eq!((t.hours, t.minutes), (6, 30));
+        let days: Vec<_> = alarm.activation_days.into_iter().map(|d| d.day).collect();
+        assert_eq!(days, [Some(Day::Weekday(1)), Some(Day::Weekday(5))]);
+        let zone = alarm.timezone.unwrap();
+        assert_eq!(
+            (zone.timezone_name.as_str(), zone.offset_seconds),
+            ("Asia/Bangkok", 7 * 3600)
+        );
+        let once = alarm_add_directive(
+            "a2",
+            time,
+            &AlarmDays::Once(jiff::civil::date(2026, 12, 4)),
+            &tz,
+            "",
+        );
+        let raw = AlarmAddDirective::decode(once.payload_raw.as_slice()).unwrap();
+        let day = raw.alarm.unwrap().activation_days[0].day.clone();
+        assert_eq!(
+            day,
+            Some(Day::Date(AlarmDate {
+                year: 2026,
+                month: 12,
+                day: 4
+            }))
+        );
+    }
+
+    #[test]
+    fn timer_pause_resume_and_alarm_cancel_name_their_target() {
+        for (d, name) in [
+            (timer_pause_directive("t1"), "timer_pause_directive"),
+            (timer_resume_directive("t1"), "timer_resume_directive"),
+            (alarm_cancel_directive("t1"), "alarm_cancel_directive"),
+        ] {
+            let raw = TimerIdDirective::decode(d.payload_raw.as_slice()).unwrap();
+            assert_eq!(
+                (d.name.as_str(), raw.name.as_str(), raw.timer_id.as_str()),
+                (name, name, "t1")
+            );
+        }
     }
 
     #[test]

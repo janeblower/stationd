@@ -59,7 +59,7 @@ impl Brain {
         while let Some(result) = next.next().await {
             match result {
                 Ok((speech, _, voiced)) => {
-                    let (more, audio) = encode(ogg, speech).await?;
+                    let (more, audio) = encode(ogg, speech, self.tts_gain()).await?;
                     ogg = more;
                     emit(Piece {
                         audio,
@@ -126,7 +126,7 @@ impl Brain {
                 while let Ok(more) = pcm_rx.try_recv() {
                     speech.pcm.extend(more.pcm);
                 }
-                let (more, audio) = encode(ogg, speech).await?;
+                let (more, audio) = encode(ogg, speech, self.tts_gain()).await?;
                 ogg = more;
                 if !audio.is_empty() {
                     emit(Piece {
@@ -182,9 +182,11 @@ impl Brain {
 
 async fn encode(
     mut ogg: OggOpusStream,
-    speech: Speech,
+    mut speech: Speech,
+    gain: f32,
 ) -> Result<(OggOpusStream, Vec<u8>), ChainError> {
     tokio::task::spawn_blocking(move || {
+        crate::skills::night::quieter(&mut speech.pcm, gain);
         let audio = ogg.push(&speech.pcm, speech.rate)?;
         Ok::<_, AudioError>((ogg, audio))
     })

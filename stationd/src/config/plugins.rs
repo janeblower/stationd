@@ -258,6 +258,46 @@ pub struct Skill {
     /// Tool arguments the skill fixes, by tool and parameter.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub pinned: BTreeMap<String, Map<String, Value>>,
+    /// Settings of a built-in skill; each one takes only its own.
+    #[serde(default, skip_serializing_if = "Settings::is_empty")]
+    pub settings: Settings,
+}
+
+/// Settings of built-in skills, all optional.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Settings {
+    /// The list `todo_*` tools use when none is named.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub todo_entity: Option<String>,
+    /// Sleep sounds of the user's own, by name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sounds: BTreeMap<String, String>,
+    /// Local `HH:MM` when night mode begins.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end: Option<String>,
+    /// Highest volume level at night, 0–10.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_level: Option<u8>,
+    /// Loudness of speech at night, percent of normal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tts_percent: Option<u8>,
+}
+
+impl Settings {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Names of the settings that are set.
+    fn names(&self) -> Vec<String> {
+        match serde_json::to_value(self) {
+            Ok(Value::Object(m)) => m.keys().cloned().collect(),
+            _ => Vec::new(),
+        }
+    }
 }
 
 impl Skill {
@@ -272,6 +312,7 @@ impl Skill {
             prompt: None,
             offline: false,
             pinned: BTreeMap::new(),
+            settings: Settings::default(),
         }
     }
 }
@@ -325,6 +366,10 @@ pub struct BuiltinSkill {
     pub examples: &'static [&'static str],
     pub tools: &'static [&'static str],
     pub ha_domains: &'static [&'static str],
+    /// Off until switched on: it changes how the speaker behaves unasked.
+    pub off_by_default: bool,
+    /// The [`Settings`] it takes.
+    pub settings: &'static [&'static str],
 }
 
 /// The speaker itself: always there, never in the config.
@@ -356,6 +401,22 @@ pub const BUILTIN: [BuiltinPlugin; 5] = [
                 name: "ha_call",
                 uses: &[HA],
             },
+            BuiltinTool {
+                name: "todo_list",
+                uses: &[HA],
+            },
+            BuiltinTool {
+                name: "todo_add",
+                uses: &[HA],
+            },
+            BuiltinTool {
+                name: "todo_remove",
+                uses: &[HA],
+            },
+            BuiltinTool {
+                name: "find_phone",
+                uses: &[HA],
+            },
         ],
         skills: &[
             BuiltinSkill {
@@ -369,6 +430,8 @@ pub const BUILTIN: [BuiltinPlugin; 5] = [
                 ],
                 tools: HA_TOOLS,
                 ha_domains: &["light"],
+                off_by_default: false,
+                settings: &[],
             },
             BuiltinSkill {
                 id: "switch",
@@ -377,6 +440,8 @@ pub const BUILTIN: [BuiltinPlugin; 5] = [
                 examples: &["Включи чайник", "Выключи розетку в спальне"],
                 tools: HA_TOOLS,
                 ha_domains: &["switch"],
+                off_by_default: false,
+                settings: &[],
             },
             BuiltinSkill {
                 id: "scene",
@@ -385,6 +450,8 @@ pub const BUILTIN: [BuiltinPlugin; 5] = [
                 examples: &["Включи сцену кино", "Запусти скрипт «ухожу»"],
                 tools: HA_TOOLS,
                 ha_domains: &["scene", "script"],
+                off_by_default: false,
+                settings: &[],
             },
             BuiltinSkill {
                 id: "devices",
@@ -396,6 +463,32 @@ pub const BUILTIN: [BuiltinPlugin; 5] = [
                 ],
                 tools: HA_TOOLS,
                 ha_domains: &["cover", "climate", "media_player", "fan"],
+                off_by_default: false,
+                settings: &[],
+            },
+            BuiltinSkill {
+                id: "lists",
+                title: "Списки",
+                description: "Добавляет, читает и вычёркивает пункты списка покупок или другого                               списка дел Home Assistant (todo).",
+                examples: &[
+                    "Добавь молоко в список покупок",
+                    "Что в списке покупок?",
+                    "Удали хлеб из списка",
+                ],
+                tools: &["todo_list", "todo_add", "todo_remove"],
+                ha_domains: &[],
+                off_by_default: false,
+                settings: &["todo_entity"],
+            },
+            BuiltinSkill {
+                id: "phone",
+                title: "Найди телефон",
+                description: "Звонит на телефон с приложением Home Assistant: критическое                               уведомление со звуком даже в беззвучном режиме.",
+                examples: &["Найди телефон", "Где мой телефон?"],
+                tools: &["find_phone"],
+                ha_domains: &[],
+                off_by_default: false,
+                settings: &[],
             },
         ],
     },
@@ -420,6 +513,8 @@ pub const BUILTIN: [BuiltinPlugin; 5] = [
             examples: &["Какая погода?", "Погода в Москве на выходные"],
             tools: &["get_weather"],
             ha_domains: &[],
+            off_by_default: false,
+            settings: &[],
         }],
     },
     BuiltinPlugin {
@@ -443,6 +538,8 @@ pub const BUILTIN: [BuiltinPlugin; 5] = [
             examples: &["Что нового?", "Расскажи новости"],
             tools: &["get_news"],
             ha_domains: &[],
+            off_by_default: false,
+            settings: &[],
         }],
     },
     BuiltinPlugin {
@@ -472,12 +569,14 @@ pub const BUILTIN: [BuiltinPlugin; 5] = [
             examples: &["Включи радио Максимум", "Включи радио", "Выключи радио"],
             tools: &["play_radio", "stop_radio"],
             ha_domains: &[],
+            off_by_default: false,
+            settings: &[],
         }],
     },
     BuiltinPlugin {
         id: "device",
         title: "Колонка",
-        description: "Таймеры, напоминания и громкость самой колонки.",
+        description: "Таймеры, будильники, напоминания, громкость, звуки для сна и ночной \n                      режим самой колонки.",
         connection: BuiltinConnection {
             id: DEVICE,
             kind: "device",
@@ -514,6 +613,26 @@ pub const BUILTIN: [BuiltinPlugin; 5] = [
                 name: "get_volume",
                 uses: &[DEVICE],
             },
+            BuiltinTool {
+                name: "pause_timer",
+                uses: &[DEVICE],
+            },
+            BuiltinTool {
+                name: "resume_timer",
+                uses: &[DEVICE],
+            },
+            BuiltinTool {
+                name: "set_alarm",
+                uses: &[DEVICE],
+            },
+            BuiltinTool {
+                name: "play_sound",
+                uses: &[DEVICE],
+            },
+            BuiltinTool {
+                name: "stop_sound",
+                uses: &[DEVICE],
+            },
         ],
         skills: &[
             BuiltinSkill {
@@ -525,9 +644,18 @@ pub const BUILTIN: [BuiltinPlugin; 5] = [
                     "Поставь таймер на 5 минут",
                     "Какие у меня таймеры?",
                     "Отмени таймер",
+                    "Поставь таймер на паузу",
                 ],
-                tools: &["set_timer", "list_timers", "cancel_timer"],
+                tools: &[
+                    "set_timer",
+                    "list_timers",
+                    "cancel_timer",
+                    "pause_timer",
+                    "resume_timer",
+                ],
                 ha_domains: &[],
+                off_by_default: false,
+                settings: &[],
             },
             BuiltinSkill {
                 id: "reminders",
@@ -539,6 +667,8 @@ pub const BUILTIN: [BuiltinPlugin; 5] = [
                 ],
                 tools: &["set_reminder", "list_timers", "cancel_timer"],
                 ha_domains: &[],
+                off_by_default: false,
+                settings: &[],
             },
             BuiltinSkill {
                 id: "volume",
@@ -548,6 +678,47 @@ pub const BUILTIN: [BuiltinPlugin; 5] = [
                 examples: &["Громкость 5", "Выключи звук", "Какая громкость?"],
                 tools: &["set_volume", "mute_sound", "get_volume"],
                 ha_domains: &[],
+                off_by_default: false,
+                settings: &[],
+            },
+            BuiltinSkill {
+                id: "alarms",
+                title: "Будильники",
+                description: "Ставит штатный будильник колонки: разовый или по дням недели.                               Звенит сам, без сети, и сам плавно прибавляет громкость.",
+                examples: &[
+                    "Разбуди меня в 7 утра",
+                    "Поставь будильник на 6:30 по будням",
+                    "Какие у меня будильники?",
+                    "Удали будильник на 7",
+                ],
+                tools: &["set_alarm", "list_timers", "cancel_timer"],
+                ha_domains: &[],
+                off_by_default: false,
+                settings: &[],
+            },
+            BuiltinSkill {
+                id: "sounds",
+                title: "Звуки для сна",
+                description: "Шум дождя, моря, белый, розовый и коричневый шум, которые stationd                               генерирует сам, и свои ссылки; можно выключить через N минут.",
+                examples: &[
+                    "Включи шум дождя",
+                    "Включи белый шум на 30 минут",
+                    "Выключи звуки",
+                ],
+                tools: &["play_sound", "stop_sound", "list_timers", "cancel_timer"],
+                ha_domains: &[],
+                off_by_default: false,
+                settings: &["sounds"],
+            },
+            BuiltinSkill {
+                id: "night",
+                title: "Ночной режим",
+                description: "В заданные часы не даёт громкости подняться выше потолка и говорит                               тише.",
+                examples: &[],
+                tools: &[],
+                ha_domains: &[],
+                off_by_default: true,
+                settings: &["start", "end", "max_level", "tts_percent"],
             },
         ],
     },
@@ -583,6 +754,7 @@ pub struct PlannedSkill {
     pub ha_domains: Vec<String>,
     pub prompt: Option<String>,
     pub pinned: BTreeMap<String, Map<String, Value>>,
+    pub settings: Settings,
 }
 
 type Pins = Map<String, Value>;
@@ -614,12 +786,13 @@ impl Plan {
                 let domains = own.and_then(|o| o.ha_domains.clone());
                 plan.skills.push(PlannedSkill {
                     id: s.id.to_owned(),
-                    enabled: own.is_none_or(|o| o.enabled),
+                    enabled: own.map_or(!s.off_by_default, |o| o.enabled),
                     tools: s.tools.iter().map(|t| (*t).to_owned()).collect(),
                     ha_domains: domains
                         .unwrap_or_else(|| s.ha_domains.iter().map(|d| (*d).to_owned()).collect()),
                     prompt: None,
                     pinned: BTreeMap::new(),
+                    settings: own.map(|o| o.settings.clone()).unwrap_or_default(),
                 });
             }
         }
@@ -640,6 +813,7 @@ impl Plan {
                     ha_domains: s.ha_domains.clone().unwrap_or_default(),
                     prompt: s.prompt.clone(),
                     pinned: s.pinned.clone(),
+                    settings: Settings::default(),
                 });
             }
         }
@@ -704,6 +878,14 @@ impl Plan {
             .flat_map(|s| &s.ha_domains)
             .collect();
         domains.into_iter().cloned().collect()
+    }
+
+    /// The settings of skill `id` while it is enabled.
+    pub fn enabled_settings(&self, id: &str) -> Option<&Settings> {
+        self.skills
+            .iter()
+            .find(|s| s.id == id && s.enabled)
+            .map(|s| &s.settings)
     }
 
     /// Whether `ha_script` tools may run: some enabled skill, such as the
@@ -785,11 +967,21 @@ fn validate_builtin(b: &BuiltinPlugin, p: &Plugin) -> Result<(), String> {
         let own = Skill {
             enabled: s.enabled,
             ha_domains: s.ha_domains.clone(),
+            settings: s.settings.clone(),
             ..Skill::switched(true)
         };
         if *s != own {
             return Err(format!("skill {id}: a built-in skill sets only enabled"));
         }
+        if let Some(name) = s
+            .settings
+            .names()
+            .into_iter()
+            .find(|n| !known.settings.contains(&n.as_str()))
+        {
+            return Err(format!("skill {id}: takes no setting {name}"));
+        }
+        check_settings(&s.settings).map_err(|e| format!("skill {id}: {e}"))?;
         if s.ha_domains.is_some() && known.ha_domains.is_empty() {
             return Err(format!("skill {id}: takes no ha_domains"));
         }
@@ -856,6 +1048,9 @@ fn validate_user<'a>(
 fn validate_user_skill(s: &Skill, known: &Known) -> Result<(), String> {
     if s.title.as_deref().is_none_or(|t| t.trim().is_empty()) {
         return Err("title is required".into());
+    }
+    if !s.settings.is_empty() {
+        return Err("settings belong to built-in skills".into());
     }
     if let Some(t) = s.pinned.keys().find(|t| !s.tools.contains(t)) {
         return Err(format!("pins tool {t} it does not list"));
@@ -1043,6 +1238,36 @@ fn is_web(url: &str) -> bool {
     url.starts_with("https://") || url.starts_with("http://")
 }
 
+fn check_settings(s: &Settings) -> Result<(), String> {
+    if let Some(e) = &s.todo_entity {
+        let ok = e
+            .strip_prefix("todo.")
+            .is_some_and(|rest| !rest.is_empty() && is_id(rest));
+        if !ok {
+            return Err(format!("todo_entity must be todo.<id>, not {e}"));
+        }
+    }
+    if let Some((name, url)) = s
+        .sounds
+        .iter()
+        .find(|(n, u)| n.trim().is_empty() || !is_web(u))
+    {
+        return Err(format!("sound {name:?}: url must be http(s), not {url:?}"));
+    }
+    for time in [&s.start, &s.end].into_iter().flatten() {
+        if time.parse::<jiff::civil::Time>().is_err() {
+            return Err(format!("{time:?} is not HH:MM"));
+        }
+    }
+    if s.max_level.is_some_and(|l| l > 10) {
+        return Err("max_level must be 0..=10".into());
+    }
+    if s.tts_percent.is_some_and(|p| !(10..=100).contains(&p)) {
+        return Err("tts_percent must be 10..=100".into());
+    }
+    Ok(())
+}
+
 fn check_ha_domains(s: &Skill) -> Result<(), String> {
     match s
         .ha_domains
@@ -1215,9 +1440,14 @@ mod tests {
                 "get_volume",
                 "list_timers",
                 "mute_sound",
+                "pause_timer",
+                "play_sound",
+                "resume_timer",
+                "set_alarm",
                 "set_reminder",
                 "set_timer",
-                "set_volume"
+                "set_volume",
+                "stop_sound"
             ]
         );
         assert!(plan.offered(|c| c != DEVICE).is_empty());
@@ -1230,7 +1460,8 @@ mod tests {
                                "skills": {"scene": {"enabled": false}}},
             "weather": {"connections": {"open_meteo":
                 {"type": "open_meteo", "name": "x", "latitude": 1.0, "longitude": 2.0}}},
-            "device": {"skills": {"timers": {"enabled": false}, "volume": {"enabled": false}}}
+            "device": {"skills": {"timers": {"enabled": false}, "volume": {"enabled": false},
+                                  "alarms": {"enabled": false}, "sounds": {"enabled": false}}}
         }));
         validate(&p).unwrap();
         let plan = Plan::new(&p);
@@ -1239,12 +1470,16 @@ mod tests {
             names(&all),
             [
                 "cancel_timer",
+                "find_phone",
                 "get_weather",
                 "ha_call",
                 "ha_find",
                 "ha_state",
                 "list_timers",
-                "set_reminder"
+                "set_reminder",
+                "todo_add",
+                "todo_list",
+                "todo_remove"
             ]
         );
         let ha_down = plan.offered(|c| c != "home_assistant");
@@ -1253,6 +1488,46 @@ mod tests {
             plan.ha_domains(),
             ["climate", "cover", "fan", "light", "media_player", "switch"]
         );
+    }
+
+    #[test]
+    fn built_in_settings_are_checked_and_night_mode_starts_off() {
+        let plan = Plan::new(&BTreeMap::new());
+        assert!(plan.enabled_settings("night").is_none());
+        assert!(plan.enabled_settings("lists").is_some());
+        let p = plugins(json!({"device": {"skills": {"night": {"enabled": true,
+            "settings": {"start": "22:30", "max_level": 4}}}}}));
+        validate(&p).unwrap();
+        let night = Plan::new(&p).enabled_settings("night").cloned().unwrap();
+        assert_eq!(
+            (night.start.as_deref(), night.max_level),
+            (Some("22:30"), Some(4))
+        );
+        for (bad, error) in [
+            (
+                json!({"device": {"skills": {"night": {"settings": {"max_level": 11}}}}}),
+                "max_level",
+            ),
+            (
+                json!({"device": {"skills": {"night": {"settings": {"start": "25:00"}}}}}),
+                "HH:MM",
+            ),
+            (
+                json!({"device": {"skills": {"timers": {"settings": {"start": "22:00"}}}}}),
+                "takes no setting start",
+            ),
+            (
+                json!({"home_assistant": {"skills": {"lists": {"settings": {"todo_entity": "light.x"}}}}}),
+                "todo.",
+            ),
+            (
+                json!({"device": {"skills": {"sounds": {"settings": {"sounds": {"Лес": "file:///x"}}}}}}),
+                "http",
+            ),
+        ] {
+            let err = validate(&plugins(bad)).unwrap_err();
+            assert!(err.contains(error), "{err}");
+        }
     }
 
     #[test]

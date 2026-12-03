@@ -38,6 +38,8 @@ const CONNECTION_CHECK_INTERVAL: Duration = Duration::from_secs(60);
 const WARM_UP_INTERVAL: Duration = Duration::from_secs(45);
 const SCHEDULE_TICK: Duration = Duration::from_secs(1);
 const SCHEDULE_FILE: &str = "schedule.json";
+/// How soon a «громче» past the night cap is taken back.
+const NIGHT_CHECK_INTERVAL: Duration = Duration::from_secs(3);
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -74,7 +76,15 @@ async fn main() -> anyhow::Result<()> {
     let schedule_path = Path::new(config_path).with_file_name(SCHEDULE_FILE);
     let tz = jiff::tz::TimeZone::get(&config.timezone).context("timezone")?;
     let schedule = Arc::new(Schedule::load(Some(schedule_path), tz)?);
-    let brain = Arc::new(Brain::new(config, keys, http_client()?).with_schedule(schedule.clone()));
+    let sounds = TcpListener::bind("127.0.0.1:0")
+        .await
+        .context("bind the sleep sound server")?;
+    let sound_port = sounds.local_addr().context("sleep sound server")?.port();
+    let brain = Arc::new(
+        Brain::new(config, keys, http_client()?)
+            .with_schedule(schedule.clone())
+            .with_sounds(sound_port),
+    );
     let listener = TcpListener::bind(&listen)
         .await
         .with_context(|| format!("bind {listen}"))?;
@@ -84,6 +94,8 @@ async fn main() -> anyhow::Result<()> {
     tokio::spawn(watch_connections(brain.clone()));
     tokio::spawn(keep_warm(brain.clone()));
     tokio::spawn(fire_schedule(schedule.clone()));
+    tokio::spawn(stationd::skills::sounds::serve(sounds));
+    tokio::spawn(keep_night(brain.clone(), schedule.clone()));
     let restart = Arc::new(Notify::new());
     if let Some(settings) = ui_settings {
         let path = PathBuf::from(config_path);
@@ -186,6 +198,30 @@ async fn fire_schedule(schedule: Arc<Schedule>) {
                 }
             }
             Err(err) => log(format_args!("schedule: {err:#}")),
+        }
+    }
+}
+
+async fn keep_night(brain: Arc<Brain>, schedule: Arc<Schedule>) {
+    let mut every = tokio::time::interval(NIGHT_CHECK_INTERVAL);
+    let mut failing = false;
+    loop {
+        every.tick().await;
+        let Some(night) = brain.night() else {
+            continue;
+        };
+        let data = Path::new(stationd::skills::volume::QUASAR_DATA);
+        match night.enforce(&schedule, data, jiff::Timestamp::now()) {
+            Ok(Some(level)) => log(format_args!(
+                "night mode: volume {level} lowered to {}",
+                night.max_level
+            )),
+            Ok(None) => failing = false,
+            Err(err) if !failing => {
+                failing = true;
+                log(format_args!("night mode: {err:#}"));
+            }
+            Err(_) => {}
         }
     }
 }
