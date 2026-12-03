@@ -328,3 +328,8 @@ button.add-item { align-self: flex-start; }
 .code textarea:focus { outline: none; }
 .code textarea[readonly] { background: var(--sunk); }
 code.fingerprint { display: block; margin: 4px 0; }
+
+.scroll { overflow-x: auto; }
+table.measure { border-collapse: collapse; font-size: 0.85em; width: 100%; }
+table.measure th, table.measure td { padding: 4px 6px; border-bottom: 1px solid var(--rule); text-align: right; white-space: nowrap; }
+table.measure td:last-child, table.measure th:last-child { text-align: left; white-space: normal; }

@@ -145,6 +145,12 @@ export function Chains(props) {
             <Num label="Таймаут, мс" placeholder="4000" value={r.timeout_ms} onValue={set("timeout_ms")} />
             <Num label="Скорость" placeholder="1.0" value={r.speed} onValue={set("speed")} />
             <Area label="Указания по манере речи" value={r.instructions} onValue={set("instructions")} />
+            <Text
+              label="Перед каждой фразой"
+              placeholder="[whispers]"
+              value={r.prefix}
+              onValue={set("prefix")}
+            />
           </>
         )}
       </Chain>
