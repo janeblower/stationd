@@ -12,7 +12,7 @@
 
 **Пакет** — набор подключений, инструментов и навыков. Встроенные
 возможности оформлены как встроенные пакеты: Home Assistant, Погода,
-Новости, Радио, Колонка. Их инструменты и навыки описаны в коде, в конфиге
+Новости, Радио, Музыка, Колонка. Их инструменты и навыки описаны в коде, в конфиге
 лежат только настройки подключений и выключатели навыков. Свои пакеты
 собираются в панели или импортируются из JSON — см.
 [plugins.md](plugins.md).
@@ -25,6 +25,7 @@
 | Open-Meteo (`open_meteo`) | Погода | Погода без ключа | [connections.md](connections.md#open-meteo) |
 | RSS (`rss`) | Новости | Ленты новостей | [connections.md](connections.md#rss) |
 | Радиостанции (`radio`) | Радио | Список HLS-потоков | [connections.md](connections.md#радиостанции) |
+| yt-resolver (`yt_resolver`) | Музыка | Ваш сервис поиска треков YouTube Music, вид `http` | [connections.md](connections.md#yt-resolver) |
 | Колонка (`device`) | Колонка | Сама колонка: директивы `aliced` | [connections.md](connections.md#колонка) |
 | HTTP (`http`) | свой пакет | Любой веб-API для своих инструментов | [connections.md](connections.md#http) |
 
@@ -42,6 +43,7 @@
 | Open-Meteo | Минимальный запрос прогноза для домашнего места |
 | RSS | Хотя бы одна лента отвечает 2xx; тело не читается |
 | Радиостанции | Станция по умолчанию отвечает 2xx |
+| yt-resolver | `/healthz` отвечает 2xx, а `/resolve` без запроса с токеном — не 401/403 |
 | Колонка | Всегда на связи |
 | HTTP | С `health_path` — он отвечает 2xx; без него `HEAD` базового адреса отвечает без ошибки 5xx. Если нужен секрет, а его нет, — недоступно сразу |
 
@@ -76,6 +78,7 @@ JSON-схема параметров. Модель решает сама, ког
 | `get_weather` | Open-Meteo |
 | `get_news` | RSS |
 | `play_radio`, `stop_radio` | Радиостанции, Колонка |
+| `play_music`, `pause_music`, `resume_music`, `stop_music`, `now_playing` | yt-resolver, Колонка |
 | `set_timer`, `set_reminder`, `list_timers`, `cancel_timer` | Колонка |
 | `set_volume`, `mute_sound`, `get_volume` | Колонка |
 | `todo_list`, `todo_add`, `todo_remove`, `find_phone` | Home Assistant |
@@ -99,6 +102,7 @@ JSON-схема параметров. Модель решает сама, ког
 | [Погода](skills/weather.md) | Погода | `weather` | `get_weather` |
 | [Новости](skills/news.md) | Новости | `news` | `get_news` |
 | [Радио](skills/radio.md) | Радио | `radio` | `play_radio`, `stop_radio` |
+| [Музыка](skills/music.md) | Музыка | `music` | `play_music`, `pause_music`, `resume_music`, `stop_music`, `now_playing` |
 | [Таймеры](skills/timers.md) | Колонка | `timers` | `set_timer`, `list_timers`, `cancel_timer`, `pause_timer`, `resume_timer` |
 | [Будильники](skills/alarms.md) | Колонка | `alarms` | `set_alarm`, `list_timers`, `cancel_timer` |
 | [Напоминания](skills/reminders.md) | Колонка | `reminders` | `set_reminder`, `list_timers`, `cancel_timer` |

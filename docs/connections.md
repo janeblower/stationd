@@ -203,10 +203,34 @@ meduza.io (не отвечала из сети колонки), Коммерса
 Список станций хранится как словарь, порядок в конфиге не сохраняется;
 поэтому станцию по умолчанию задаёт `default`, а не первая строка.
 
+## yt-resolver
+
+Навык: [Музыка](skills/music.md). Сервис и его установка —
+[deploy/helm/yt-resolver](../deploy/helm/yt-resolver/README.md).
+
+Подключение вида [`http`](#http) с фиксированным id `yt_resolver` во
+встроенном пакете `music`:
+
+```json
+"plugins": {"music": {"connections": {"yt_resolver": {
+  "type": "http",
+  "base_url": "https://yt.example.com",
+  "auth": {"header": "Authorization", "scheme": "Bearer"},
+  "health_path": "/healthz",
+  "allow_private": true
+}}}}
+```
+
+- Секрет — токен сервиса, в `keys/connection-yt_resolver`; задаётся в
+  панели, через API не возвращается.
+- `allow_private` нужен, если адрес сервиса резолвится в домашнюю сеть.
+- Проверка связи: `health_path`, затем `GET /resolve` без запроса с токеном
+  — 401 или 403 значит, что токен не подходит.
+
 ## Колонка
 
 Навыки: [Таймеры](skills/timers.md), [Напоминания](skills/reminders.md),
-[Громкость](skills/volume.md), [Радио](skills/radio.md).
+[Громкость](skills/volume.md), [Радио](skills/radio.md), [Музыка](skills/music.md).
 
 Подключение есть всегда и в конфиге не описывается: это соединение `aliced` → `stationd` на
 адресе `listen` (`127.0.0.1:8443`). По нему `stationd` отправляет колонке

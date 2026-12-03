@@ -31,6 +31,9 @@ root и SSH. Другие модели не проверялись. Что пр�
   - умный дом через Home Assistant: свет, розетки и выключатели, сцены и
     скрипты;
   - погода (Open-Meteo), новости (RSS), интернет-радио;
+  - музыка с YouTube Music через свой сервис
+    [yt-resolver](deploy/helm/yt-resolver/README.md): «включи Кино»,
+    пауза, «что играет»;
   - списки покупок и дел (`todo` Home Assistant), «найди телефон»
     (критическое уведомление через приложение HA);
   - таймеры с паузой и будильники (звенит сама колонка), напоминания
@@ -77,7 +80,7 @@ $SSH '/etc/init.d/S96stationd start; tail -n 20 /data/opt/stationd/stationd.log'
 | [docs/concepts.md](docs/concepts.md) | Подключения, инструменты, навыки и пакеты |
 | [docs/skills/](docs/skills/README.md) | Каждый навык: фразы, настройки, ограничения |
 | [docs/tools.md](docs/tools.md) | Справочник инструментов модели |
-| [docs/connections.md](docs/connections.md) | Подключение Home Assistant, Open-Meteo, RSS, радио, колонки |
+| [docs/connections.md](docs/connections.md) | Подключение Home Assistant, Open-Meteo, RSS, радио, yt-resolver, колонки |
 | [docs/vs-yandex.md](docs/vs-yandex.md) | Сравнение с нативной Алисой |
 | [docs/device.md](docs/device.md) | Что колонка распознаёт сама, блокировка Яндекса, резервные копии |
 | [docs/setup.md](docs/setup.md) | Сборка, установка, справочник конфига, ключи, панель |
