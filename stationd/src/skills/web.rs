@@ -334,8 +334,9 @@ fn extract(pointer: Option<&str>, body: &[u8], cut: bool, max: u64) -> anyhow::R
     })
 }
 
-/// A request a script makes: `path` under the connection's base URL, the
-/// same host, redirect, private network and size rules as `http` tools.
+/// A request a script makes: `path` under the connection's base URL or a
+/// full URL on an allowed host, with the same host, redirect, private
+/// network and size rules as `http` tools.
 /// The answer is JSON when it parses, text otherwise, and never shows the
 /// secret, even if the server echoes it back.
 pub async fn script_request(
@@ -356,10 +357,13 @@ pub async fn script_request(
     if body.is_some() && method == "GET" {
         bail!("a GET request has no body");
     }
-    if !path.starts_with('/') {
-        bail!("path must start with /");
-    }
-    let mut url = Url::parse(&under(&api.conn.base_url, path))?;
+    let mut url = if path.starts_with('/') {
+        Url::parse(&under(&api.conn.base_url, path))?
+    } else if path.starts_with("https://") || path.starts_with("http://") {
+        Url::parse(path)?
+    } else {
+        bail!("path must start with / or be a full URL on an allowed host");
+    };
     if !query.is_empty() {
         url.query_pairs_mut().extend_pairs(query);
     }

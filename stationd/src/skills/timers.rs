@@ -1,11 +1,7 @@
-//! Timer, alarm and reminder tools over the [`Schedule`].
+//! Definitions of the timer, alarm and reminder tools; their scripts in
+//! `builtin/device` act on the [`crate::schedule::Schedule`].
 
-use std::sync::Arc;
-
-use anyhow::Context;
 use serde_json::{Value, json};
-
-use crate::schedule::{Entry, Schedule};
 
 pub fn definitions() -> Vec<Value> {
     let tool = |name: &str, description: &str, properties: Value, required: &[&str]| {
@@ -76,68 +72,4 @@ pub fn definitions() -> Vec<Value> {
             &["id"],
         ),
     ]
-}
-
-pub fn call(schedule: &Arc<Schedule>, name: &str, args: &Value) -> anyhow::Result<Value> {
-    let now = jiff::Timestamp::now();
-    let text = |key: &str| args.get(key).and_then(Value::as_str).unwrap_or_default();
-    let entry = match name {
-        "set_timer" => {
-            let seconds = args
-                .get("seconds")
-                .and_then(Value::as_i64)
-                .context("seconds is required")?;
-            schedule.add_timer(now, seconds, text("title"))?
-        }
-        "set_reminder" => schedule.add_reminder(now, text("at"), text("text"))?,
-        "set_alarm" => {
-            let days: Vec<u8> = match args.get("days") {
-                Some(Value::Array(days)) => days
-                    .iter()
-                    .map(|d| d.as_u64().and_then(|d| u8::try_from(d).ok()))
-                    .collect::<Option<_>>()
-                    .context("days are numbers 1 to 7")?,
-                _ => Vec::new(),
-            };
-            let date = Some(text("date")).filter(|d| !d.is_empty());
-            schedule.add_alarm(now, text("time"), date, &days, text("title"))?
-        }
-        "cancel_timer" => schedule.cancel(id(args)?)?,
-        "pause_timer" => schedule.pause(now, id(args)?, true)?,
-        "resume_timer" => schedule.pause(now, id(args)?, false)?,
-        "list_timers" => {
-            let list: Vec<Value> = schedule
-                .list()
-                .iter()
-                .map(|e| describe(schedule, e, now))
-                .collect();
-            return Ok(json!({ "items": list }));
-        }
-        _ => anyhow::bail!("no such tool: {name}"),
-    };
-    Ok(describe(schedule, &entry, now))
-}
-
-fn id(args: &Value) -> anyhow::Result<u32> {
-    args.get("id")
-        .and_then(Value::as_u64)
-        .and_then(|id| u32::try_from(id).ok())
-        .context("id is required")
-}
-
-fn describe(schedule: &Schedule, e: &Entry, now: jiff::Timestamp) -> Value {
-    let mut out = json!({
-        "id": e.id,
-        "kind": e.kind,
-        "text": e.text,
-        "at": schedule.local_time(e.at),
-        "seconds_left": e.paused_left.unwrap_or((e.at - now.as_second()).max(0)),
-    });
-    if !e.days.is_empty() {
-        out["weekdays"] = json!(e.days);
-    }
-    if e.paused_left.is_some() {
-        out["paused"] = json!(true);
-    }
-    out
 }

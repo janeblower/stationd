@@ -5,6 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -22,6 +23,8 @@ use crate::journal::log;
 use crate::providers::ToolCall;
 use crate::schedule::Schedule;
 
+#[cfg(test)]
+mod builtin;
 mod home;
 mod lists;
 pub mod mcp;
@@ -68,7 +71,7 @@ pub struct Skills {
     http: Client,
     weather: Option<Weather>,
     home: Option<Arc<Home>>,
-    news: Option<News>,
+    news: Option<Arc<News>>,
     radio: Option<config::RadioConnection>,
     /// `http` connections by id.
     apis: BTreeMap<String, web::Api>,
@@ -78,19 +81,29 @@ pub struct Skills {
     user_tools: BTreeMap<String, UserTool>,
     /// The filler of each user tool that has one.
     tool_fillers: BTreeMap<String, Category>,
-    health: Mutex<BTreeMap<String, Health>>,
+    /// Settings of the built-in connections scripts may read.
+    views: BTreeMap<String, Value>,
+    pub(crate) local: Arc<Local>,
     pub(crate) schedule: Option<Arc<Schedule>>,
     /// Where the sleep sounds are served on loopback.
     pub(crate) sound_port: Option<u16>,
-    /// Home Assistant's `notify.mobile_app_*` services as last listed.
-    phones: Mutex<Option<Vec<String>>>,
     music: music::Player,
     /// The web search model behind `web_search` when Tavily fails.
     pub(crate) online: Option<search::Online>,
+}
+
+/// State of stationd itself that tools read and change.
+#[derive(Default)]
+pub struct Local {
     /// Whisper mode as last switched by voice.
-    pub(crate) whisper: std::sync::atomic::AtomicBool,
+    pub whisper: AtomicBool,
     /// Whisper only the reply being made, reset by each request.
-    pub(crate) whisper_once: std::sync::atomic::AtomicBool,
+    pub whisper_once: AtomicBool,
+    /// Home Assistant's `notify.mobile_app_*` services as last listed.
+    pub(crate) phones: Mutex<Option<Vec<String>>>,
+    pub(crate) health: Mutex<BTreeMap<String, Health>>,
+    /// Each package's values kept between calls, in memory only.
+    pub(crate) store: Mutex<BTreeMap<String, BTreeMap<String, Value>>>,
 }
 
 struct UserTool {
@@ -99,9 +112,16 @@ struct UserTool {
 }
 
 enum UserKind {
-    Http { spec: HttpTool, connection: String },
+    Http {
+        spec: HttpTool,
+        connection: String,
+    },
     Script(HaScriptTool),
-    Rhai { spec: RhaiTool, uses: Vec<String> },
+    Rhai {
+        spec: RhaiTool,
+        uses: Vec<String>,
+        package: String,
+    },
 }
 
 impl Skills {
@@ -127,7 +147,7 @@ impl Skills {
             _ => None,
         };
         let news = match connection("news", "rss") {
-            Some(Connection::Rss(n)) => Some(News::new(http.clone(), n.clone(), timeout)),
+            Some(Connection::Rss(n)) => Some(Arc::new(News::new(http.clone(), n.clone(), timeout))),
             _ => None,
         };
         let radio = match connection("radio", "radio") {
@@ -135,10 +155,18 @@ impl Skills {
             _ => None,
         };
         let mut apis = BTreeMap::new();
+        let mut views = BTreeMap::new();
+        if let Some(Connection::Radio(r)) = connection("radio", "radio") {
+            let view = json!({"stations": r.stations, "default": r.default_station()});
+            views.insert("radio".to_owned(), view);
+        }
+        if let Some(Connection::Rss(r)) = connection("news", "rss") {
+            views.insert("rss".to_owned(), json!({ "feeds": r.feeds }));
+        }
         let mut mcp = BTreeMap::new();
         let mut user_tools = BTreeMap::new();
         let mut tool_fillers = BTreeMap::new();
-        for p in plugins.values() {
+        for (package, p) in plugins {
             for (id, c) in &p.connections {
                 let key_file = config::connection_key_file(config_dir, id);
                 match c {
@@ -165,6 +193,7 @@ impl Skills {
                     (Implementation::Rhai(spec), _) => UserKind::Rhai {
                         spec: spec.clone(),
                         uses: t.uses.clone(),
+                        package: package.clone(),
                     },
                     _ => continue,
                 };
@@ -185,14 +214,12 @@ impl Skills {
             mcp,
             user_tools,
             tool_fillers,
-            health: Mutex::new(BTreeMap::new()),
+            views,
+            local: Arc::default(),
             schedule: None,
             sound_port: None,
-            phones: Mutex::new(None),
             music: music::Player::default(),
             online: None,
-            whisper: std::sync::atomic::AtomicBool::new(false),
-            whisper_once: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -205,7 +232,7 @@ impl Skills {
     pub fn unavailable(&self) -> BTreeMap<String, String> {
         let mut out = BTreeMap::new();
         if self.home.is_some() && self.phones().is_empty() {
-            let reason = match *lock(&self.phones) {
+            let reason = match *lock(&self.local.phones) {
                 None => "список телефонов ещё не получен",
                 Some(_) => "в Home Assistant нет телефона с приложением (notify.mobile_app_*)",
             };
@@ -215,7 +242,7 @@ impl Skills {
     }
 
     fn phones(&self) -> Vec<String> {
-        lock(&self.phones).clone().unwrap_or_default()
+        lock(&self.local.phones).clone().unwrap_or_default()
     }
 
     fn todo_default(&self) -> String {
@@ -258,10 +285,7 @@ impl Skills {
             {
                 down("the secret is not set")
             }
-            _ => self
-                .health
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
+            _ => lock(&self.local.health)
                 .get(id)
                 .cloned()
                 .unwrap_or(Health::Unknown),
@@ -370,7 +394,7 @@ impl Skills {
         });
         let results = futures_util::future::join_all(probes).await;
         self.list_phones().await;
-        let mut health = self.health.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut health = lock(&self.local.health);
         for (id, now) in results.into_iter().flatten() {
             if health.get(&id) != Some(&now) {
                 match &now {
@@ -390,7 +414,7 @@ impl Skills {
         }
         match tokio::time::timeout(PROBE_TIMEOUT, phone::phones(home)).await {
             Ok(Ok(found)) => {
-                let mut phones = lock(&self.phones);
+                let mut phones = lock(&self.local.phones);
                 if phones.as_ref() != Some(&found) {
                     log(format_args!("phones: {found:?}"));
                 }
@@ -427,18 +451,29 @@ impl Skills {
             .unwrap_or_else(|_| Err(anyhow::anyhow!("timed out")))
     }
 
-    /// What a `rhai` tool that `uses` these connections may reach; `apis`
-    /// may come from a config being edited.
+    /// What a `rhai` tool of `package` that `uses` these connections may
+    /// reach; `apis` may come from a config being edited.
     pub fn rhai_host(
         &self,
+        package: &str,
         uses: &[String],
         apis: &BTreeMap<String, web::Api>,
         dry_run: bool,
     ) -> rhai_tool::Host {
         let used = |id: &str| uses.iter().any(|u| u == id);
+        let own = self.apis.iter().filter(|(id, _)| !apis.contains_key(*id));
+        let settings = self
+            .plan
+            .skills
+            .iter()
+            .filter(|s| s.enabled)
+            .filter_map(|s| Some((s.id.clone(), serde_json::to_value(&s.settings).ok()?)))
+            .collect();
         rhai_tool::Host {
+            uses: uses.to_vec(),
             apis: apis
                 .iter()
+                .chain(own)
                 .filter(|(id, _)| used(id))
                 .map(|(id, a)| (id.clone(), a.clone()))
                 .collect(),
@@ -449,6 +484,18 @@ impl Skills {
                 .as_ref()
                 .map_or(jiff::tz::TimeZone::UTC, |s| s.tz().clone()),
             dry_run,
+            connections: self
+                .views
+                .iter()
+                .filter(|(id, _)| used(id))
+                .map(|(id, v)| (id.clone(), v.clone()))
+                .collect(),
+            rss: self.news.clone().filter(|_| used("rss")),
+            settings,
+            local: self.local.clone(),
+            sound_port: self.sound_port,
+            package: package.to_owned(),
+            ..rhai_tool::Host::default()
         }
     }
 
@@ -581,25 +628,22 @@ impl Skills {
                     .run_script(spec, args, self.plan.scripts_allowed())
                     .await;
             }
-            Some(UserKind::Rhai { spec, uses }) => {
-                let host = self.rhai_host(uses, &self.apis, false);
-                let out = rhai_tool::run(host, spec.script.clone(), args.clone(), limit).await;
-                for line in &out.logs {
-                    log(format_args!("tool {name}: {line}"));
-                }
-                return out.result;
+            Some(UserKind::Rhai {
+                spec,
+                uses,
+                package,
+            }) => {
+                let host = self.rhai_host(package, uses, &self.apis, false);
+                return script(name, host, spec.script.clone(), args, limit).await;
             }
             None => {}
         }
-        if let Some(schedule) = &self.schedule
-            && timers::definitions()
-                .iter()
-                .any(|d| d["function"]["name"] == name)
+        if let (Some((package, tool)), Some(uses)) =
+            (config::builtin_script(name), self.plan.tools.get(name))
         {
-            return timers::call(schedule, name, args);
-        }
-        if name == whisper::TOOL {
-            return whisper::call(&self.whisper, &self.whisper_once, args);
+            let mut host = self.rhai_host(package, uses, &self.apis, false);
+            host.builtin = true;
+            return script(name, host, tool.to_owned(), args, limit).await;
         }
         if name == search::TOOL {
             // A Tavily that fails its check would only delay the fallback.
@@ -626,16 +670,6 @@ impl Skills {
             if name == "find_phone" {
                 return phone::call(home, &self.phones(), args).await;
             }
-        }
-        if let Some(schedule) = &self.schedule
-            && volume::is_tool(name)
-        {
-            return volume::call(
-                schedule,
-                std::path::Path::new(volume::QUASAR_DATA),
-                name,
-                args,
-            );
         }
         if let (Some(schedule), Some(radio)) = (&self.schedule, &self.radio)
             && radio::is_tool(name)
@@ -702,7 +736,7 @@ impl Skills {
                 music::CONNECTION,
                 down.reason
             ));
-            lock(&self.health).insert(
+            lock(&self.local.health).insert(
                 music::CONNECTION.to_owned(),
                 Health::Down {
                     error: down.reason.clone(),
@@ -713,7 +747,22 @@ impl Skills {
     }
 }
 
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+/// Runs a script tool and journals what it logged.
+async fn script(
+    name: &str,
+    host: rhai_tool::Host,
+    script: String,
+    args: &Value,
+    limit: Duration,
+) -> anyhow::Result<Value> {
+    let out = rhai_tool::run(host, script, args.clone(), limit).await;
+    for line in &out.logs {
+        log(format_args!("tool {name}: {line}"));
+    }
+    out.result
+}
+
+pub(crate) fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 

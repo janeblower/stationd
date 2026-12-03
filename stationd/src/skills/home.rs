@@ -51,11 +51,11 @@ const AREAS_TEMPLATE: &str = "{% for s in states %}{{ s.entity_id }}\t\
                               {{ area_name(s.entity_id) or '' }}\n{% endfor %}";
 
 #[derive(Debug, Clone, PartialEq)]
-pub(super) struct Entity {
-    pub(super) id: String,
-    pub(super) name: String,
-    state: String,
-    area: String,
+pub(crate) struct Entity {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) state: String,
+    pub(crate) area: String,
 }
 
 pub struct Home {
@@ -324,7 +324,7 @@ impl Home {
         Ok(())
     }
 
-    pub(super) async fn entities(&self) -> anyhow::Result<Arc<Vec<Entity>>> {
+    pub(crate) async fn entities(&self) -> anyhow::Result<Arc<Vec<Entity>>> {
         let mut cache = self.cache.lock().await;
         let ttl = Duration::from_secs(self.config.cache_s);
         if let Some((at, entities)) = cache.as_ref()
@@ -457,13 +457,75 @@ impl Home {
         Ok(resp.json().await?)
     }
 
-    pub(super) async fn get(&self, path: &str) -> anyhow::Result<Value> {
+    pub(crate) async fn get(&self, path: &str) -> anyhow::Result<Value> {
         self.request(self.http.get(self.url(path))).await
     }
 
     pub(super) async fn post(&self, path: &str, body: &Value) -> anyhow::Result<Value> {
         self.request(self.http.post(self.url(path)).json(body))
             .await
+    }
+
+    /// Sends `data` to a `notify` service, such as a phone's `mobile_app_*`.
+    pub(crate) async fn notify(&self, service: &str, data: &Value) -> anyhow::Result<Value> {
+        if service.is_empty() || !service.chars().all(is_slug_char) {
+            bail!("bad notify service {service:?}");
+        }
+        self.post(&format!("services/notify/{service}"), data).await
+    }
+
+    /// Open items of todo list `entity` as `(summary, uid)`; an item
+    /// without a uid is named by its summary.
+    pub(crate) async fn todo_items(&self, entity: &str) -> anyhow::Result<Vec<(String, String)>> {
+        check_todo(entity)?;
+        let answer = self
+            .post(
+                "services/todo/get_items?return_response",
+                &json!({"entity_id": entity, "status": ["needs_action"]}),
+            )
+            .await?;
+        let items = answer["service_response"][entity]["items"]
+            .as_array()
+            .with_context(|| format!("Home Assistant has no list {entity}"))?;
+        Ok(items
+            .iter()
+            .map(|i| {
+                let field = |k: &str| {
+                    i.get(k)
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned()
+                };
+                let uid = field("uid");
+                (
+                    field("summary"),
+                    if uid.is_empty() {
+                        field("summary")
+                    } else {
+                        uid
+                    },
+                )
+            })
+            .collect())
+    }
+
+    pub(crate) async fn todo_add(&self, entity: &str, item: &str) -> anyhow::Result<Value> {
+        check_todo(entity)?;
+        self.post(
+            "services/todo/add_item",
+            &json!({"entity_id": entity, "item": item}),
+        )
+        .await
+    }
+
+    /// Removes the item `uid` names, or the item so summarized.
+    pub(crate) async fn todo_remove(&self, entity: &str, uid: &str) -> anyhow::Result<Value> {
+        check_todo(entity)?;
+        self.post(
+            "services/todo/remove_item",
+            &json!({"entity_id": entity, "item": uid}),
+        )
+        .await
     }
 
     /// Whether Home Assistant answers its API root with this token.
@@ -522,6 +584,16 @@ fn check_entity_id(id: &str) -> anyhow::Result<()> {
         }
         _ => bail!("bad entity_id {id:?}"),
     }
+}
+
+fn check_todo(entity: &str) -> anyhow::Result<()> {
+    let ok = entity.strip_prefix("todo.").is_some_and(|id| {
+        !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    });
+    if !ok {
+        bail!("{entity:?} is not a todo.* list");
+    }
+    Ok(())
 }
 
 fn normalize(text: &str) -> String {

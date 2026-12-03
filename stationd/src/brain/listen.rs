@@ -79,8 +79,8 @@ impl Brain {
                     .is_some_and(|n| n.active(self.local_now().time()))
         };
         style.whisper
-            || self.skills.whisper.load(Ordering::Relaxed)
-            || self.skills.whisper_once.load(Ordering::Relaxed)
+            || self.skills.local.whisper.load(Ordering::Relaxed)
+            || self.skills.local.whisper_once.load(Ordering::Relaxed)
             || night()
     }
 
@@ -96,7 +96,7 @@ impl Brain {
     /// The latest measurements and the user's medians, for the panel.
     pub fn voice_status(&self) -> Value {
         let mut status = self.heard.status();
-        status["whisper_mode"] = Value::Bool(self.skills.whisper.load(Ordering::Relaxed));
+        status["whisper_mode"] = Value::Bool(self.skills.local.whisper.load(Ordering::Relaxed));
         status
     }
 }

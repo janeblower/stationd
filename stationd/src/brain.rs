@@ -236,10 +236,11 @@ impl Brain {
     /// is left alone.
     pub(crate) fn rhai_test_host(
         &self,
+        package: &str,
         uses: &[String],
         apis: &BTreeMap<String, crate::skills::web::Api>,
     ) -> crate::skills::rhai_tool::Host {
-        self.skills.rhai_host(uses, apis, true)
+        self.skills.rhai_host(package, uses, apis, true)
     }
 
     /// The tool definitions the model would be offered now.
@@ -274,6 +275,7 @@ impl Brain {
     ) -> Result<Success<Thought>, ChainError> {
         let used = Mutex::new(Vec::new());
         self.skills
+            .local
             .whisper_once
             .store(false, std::sync::atomic::Ordering::Relaxed);
         if let Some(rule) = decision.and_then(|d| d.rule.as_ref())

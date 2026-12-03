@@ -1,49 +1,110 @@
-//! `rhai` tools: a user script run in a sandboxed engine. It reaches the
-//! outside only through host functions, and those only through the
-//! connections its tool `uses`, with auth added by stationd.
+//! `rhai` tools: a script run in a sandboxed engine. It reaches the outside
+//! only through host functions, and those only through the connections its
+//! tool `uses`, with auth added by stationd. The built-in tools are such
+//! scripts too, with looser size limits.
 //!
-//! The engine runs on a blocking thread; host functions wait there for the
-//! async calls they make, each bounded by what is left of the deadline.
+//! The engines and compiled scripts are kept for the life of the process.
+//! A script runs on a blocking thread; host functions find what it may
+//! reach in a thread-local and wait there for the async calls they make,
+//! each bounded by what is left of the deadline.
 
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
+use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
-use rhai::{Dynamic, Engine, EvalAltResult, Map, Scope};
+use rhai::{AST, Dynamic, Engine, EvalAltResult, Scope};
 use serde_json::{Value, json};
 use tokio::runtime::Handle;
 
+use super::Local;
 use super::home::Home;
-use super::{timers, volume, web};
+use super::news::News;
+use super::web;
 use crate::config::RHAI_MAX_SCRIPT_BYTES;
 use crate::schedule::Schedule;
 
-const MAX_OPERATIONS: u64 = 1_000_000;
+mod host;
+
+/// How far a script may go before it is stopped.
+struct Limits {
+    operations: u64,
+    strings: usize,
+    arrays: usize,
+    maps: usize,
+}
+
+const USER: Limits = Limits {
+    operations: 1_000_000,
+    strings: 64 << 10,
+    arrays: 4096,
+    maps: 1024,
+};
+/// A Home Assistant with thousands of entities must still be searchable.
+const BUILTIN: Limits = Limits {
+    operations: 10_000_000,
+    strings: 1 << 20,
+    arrays: 1 << 16,
+    maps: 1 << 16,
+};
 const MAX_EXPR_DEPTH: usize = 32;
 const MAX_FUNCTION_EXPR_DEPTH: usize = 16;
 const MAX_CALL_LEVELS: usize = 24;
-const MAX_STRING_BYTES: usize = 64 << 10;
-const MAX_ARRAY_ITEMS: usize = 4096;
-const MAX_MAP_ITEMS: usize = 1024;
 const MAX_HOST_CALLS: u32 = 32;
-const MAX_HTTP_BYTES: u64 = 256 << 10;
 const MAX_LOG_LINES: usize = 20;
 const MAX_LOG_CHARS: usize = 300;
 /// Reading the clock on every operation would slow every script down.
 const CLOCK_EVERY_OPS: u64 = 256;
+/// Compiled scripts kept; edits in the panel would otherwise pile up.
+const MAX_CACHED_SCRIPTS: usize = 128;
 
 /// What a script may reach; the caller fills in only what the tool `uses`.
 pub struct Host {
+    pub uses: Vec<String>,
     pub apis: BTreeMap<String, web::Api>,
     pub home: Option<Arc<Home>>,
     pub schedule: Option<Arc<Schedule>>,
     pub tz: jiff::tz::TimeZone,
-    /// Volume and timers are only logged: trying a tool from the panel must
+    /// Speaker actions are only logged: trying a tool from the panel must
     /// not act on the speaker.
     pub dry_run: bool,
+    /// Settings of the built-in connections in `uses`.
+    pub connections: BTreeMap<String, Value>,
+    pub rss: Option<Arc<News>>,
+    /// Settings of the enabled skills, by id.
+    pub settings: BTreeMap<String, Value>,
+    pub local: Arc<Local>,
+    pub sound_port: Option<u16>,
+    /// Where maind keeps the volume it last set.
+    pub volume_data: PathBuf,
+    /// The package whose store the script reads and writes.
+    pub package: String,
+    /// A built-in tool: looser limits, errors as thrown, results uncut.
+    pub builtin: bool,
+}
+
+impl Default for Host {
+    fn default() -> Self {
+        Self {
+            uses: Vec::new(),
+            apis: BTreeMap::new(),
+            home: None,
+            schedule: None,
+            tz: jiff::tz::TimeZone::UTC,
+            dry_run: false,
+            connections: BTreeMap::new(),
+            rss: None,
+            settings: BTreeMap::new(),
+            local: Arc::default(),
+            sound_port: None,
+            volume_data: PathBuf::from(super::volume::QUASAR_DATA),
+            package: String::new(),
+            builtin: false,
+        }
+    }
 }
 
 pub struct Outcome {
@@ -65,7 +126,7 @@ pub fn compile_error(script: &str) -> Option<(String, Option<usize>)> {
             None,
         ));
     }
-    let err = engine().compile(script).err()?;
+    let err = engine(false).compile(script).err()?;
     Some((err.to_string(), err.position().line()))
 }
 
@@ -85,18 +146,71 @@ pub async fn run(host: Host, script: String, args: Value, limit: Duration) -> Ou
     }
 }
 
-fn engine() -> Engine {
+fn engine(builtin: bool) -> &'static Engine {
+    static ENGINES: OnceLock<[Engine; 2]> = OnceLock::new();
+    &ENGINES.get_or_init(|| [build(&USER), build(&BUILTIN)])[usize::from(builtin)]
+}
+
+fn build(limits: &Limits) -> Engine {
     let mut engine = Engine::new();
     engine
-        .set_max_operations(MAX_OPERATIONS)
+        .set_max_operations(limits.operations)
         .set_max_expr_depths(MAX_EXPR_DEPTH, MAX_FUNCTION_EXPR_DEPTH)
         .set_max_call_levels(MAX_CALL_LEVELS)
-        .set_max_string_size(MAX_STRING_BYTES)
-        .set_max_array_size(MAX_ARRAY_ITEMS)
-        .set_max_map_size(MAX_MAP_ITEMS)
+        .set_max_string_size(limits.strings)
+        .set_max_array_size(limits.arrays)
+        .set_max_map_size(limits.maps)
         .disable_symbol("eval");
-    engine.on_print(|_| {}).on_debug(|_, _, _| {});
+    engine.on_progress(|ops| {
+        let late = ops % CLOCK_EVERY_OPS == 0
+            && CTX.with(|c| {
+                c.borrow()
+                    .as_ref()
+                    .is_some_and(|c| Instant::now() >= c.deadline)
+            });
+        late.then(|| Dynamic::from("timed out"))
+    });
     engine
+        .on_print(|text| {
+            let _ = with_ctx(|c| {
+                c.log(text);
+                Ok(())
+            });
+        })
+        .on_debug(|_, _, _| {});
+    host::register(&mut engine);
+    engine
+}
+
+/// The compiled `script`, compiled once per engine.
+fn compiled(builtin: bool, script: &str) -> anyhow::Result<Arc<AST>> {
+    type Cache = Mutex<HashMap<(bool, String), Arc<AST>>>;
+    static CACHE: OnceLock<Cache> = OnceLock::new();
+    let cache = CACHE.get_or_init(Cache::default);
+    let key = (builtin, script.to_owned());
+    if let Some(ast) = cache
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&key)
+    {
+        return Ok(ast.clone());
+    }
+    let ast = Arc::new(
+        engine(builtin)
+            .compile(script)
+            .map_err(|e| anyhow::anyhow!("{e}"))?,
+    );
+    let mut cache = cache.lock().unwrap_or_else(PoisonError::into_inner);
+    if cache.len() >= MAX_CACHED_SCRIPTS {
+        cache.clear();
+    }
+    cache.insert(key, ast.clone());
+    Ok(ast)
+}
+
+thread_local! {
+    /// The run on this thread, for the host functions of the shared engines.
+    static CTX: RefCell<Option<Rc<Ctx>>> = const { RefCell::new(None) };
 }
 
 struct Ctx {
@@ -108,6 +222,13 @@ struct Ctx {
 }
 
 type Fail = Box<EvalAltResult>;
+
+fn with_ctx<T>(f: impl FnOnce(&Ctx) -> Result<T, Fail>) -> Result<T, Fail> {
+    let ctx = CTX
+        .with(|c| c.borrow().clone())
+        .ok_or_else(|| Fail::from("no script is running"))?;
+    f(&ctx)
+}
 
 impl Ctx {
     fn log(&self, text: &str) {
@@ -132,6 +253,14 @@ impl Ctx {
             Ok(Ok(value)) => Ok(value),
             Ok(Err(err)) => Err(format!("{err:#}").into()),
             Err(_) => Err("timed out".into()),
+        }
+    }
+
+    fn used(&self, id: &str) -> Result<(), Fail> {
+        if self.host.uses.iter().any(|u| u == id) {
+            Ok(())
+        } else {
+            Err(format!("connection {id} is not in the tool's uses").into())
         }
     }
 
@@ -164,6 +293,7 @@ fn execute(
     deadline: Instant,
     handle: Handle,
 ) -> (anyhow::Result<Value>, Vec<String>) {
+    let builtin = host.builtin;
     let ctx = Rc::new(Ctx {
         host,
         handle,
@@ -171,42 +301,41 @@ fn execute(
         logs: RefCell::new(Vec::new()),
         calls: Cell::new(0),
     });
-    let mut engine = engine();
-    engine.on_progress(move |ops| {
-        (ops % CLOCK_EVERY_OPS == 0 && Instant::now() >= deadline)
-            .then(|| Dynamic::from("timed out"))
-    });
-    register(&mut engine, &ctx);
-    let result = evaluate(&engine, script, args);
-    drop(engine);
+    CTX.with(|c| *c.borrow_mut() = Some(ctx.clone()));
+    let result = evaluate(builtin, script, args);
+    CTX.with(|c| c.borrow_mut().take());
     let logs = ctx.logs.take();
     (result, logs)
 }
 
-fn evaluate(engine: &Engine, script: &str, args: Value) -> anyhow::Result<Value> {
-    let ast = engine.compile(script).map_err(|e| anyhow::anyhow!("{e}"))?;
+fn evaluate(builtin: bool, script: &str, args: Value) -> anyhow::Result<Value> {
+    let ast = compiled(builtin, script)?;
     let mut scope = Scope::new();
     let args = rhai::serde::to_dynamic(args).map_err(|e| anyhow::anyhow!("args: {e}"))?;
     scope.push_constant("args", args);
-    let out = engine
+    let out = engine(builtin)
         .eval_ast_with_scope::<Dynamic>(&mut scope, &ast)
-        .map_err(|e| anyhow::anyhow!("{}", failure(&e)))?;
-    Ok(result(out))
+        .map_err(|e| anyhow::anyhow!("{}", failure(&e, builtin)))?;
+    Ok(result(out, !builtin))
 }
 
-fn failure(err: &EvalAltResult) -> String {
+fn failure(err: &EvalAltResult, builtin: bool) -> String {
     match err {
         EvalAltResult::ErrorTooManyOperations(_) => {
-            format!("the script ran more than {MAX_OPERATIONS} operations")
+            let limit = if builtin { &BUILTIN } else { &USER }.operations;
+            format!("the script ran more than {limit} operations")
         }
         EvalAltResult::ErrorTerminated(..) => "timed out".into(),
+        // What a built-in tool throws is meant for the model as it is.
+        EvalAltResult::ErrorInFunctionCall(_, _, inner, _) if builtin => failure(inner, builtin),
+        EvalAltResult::ErrorRuntime(thrown, _) if builtin => thrown.to_string(),
         other => other.to_string(),
     }
 }
 
 /// The script's value for the model: text as is, `()` as done, anything
-/// else as JSON, cut like the results of other tools.
-fn result(out: Dynamic) -> Value {
+/// else as JSON, cut like the results of other tools when `cut`.
+fn result(out: Dynamic, cut_long: bool) -> Value {
     let value = if out.is_unit() {
         json!({ "ok": true })
     } else if out.is_string() {
@@ -218,155 +347,11 @@ fn result(out: Dynamic) -> Value {
         Value::String(s) => s.clone(),
         other => other.to_string(),
     };
-    if shown.chars().count() > web::RESULT_MAX_CHARS {
+    if cut_long && shown.chars().count() > web::RESULT_MAX_CHARS {
         Value::String(format!("{}…", cut(&shown, web::RESULT_MAX_CHARS)))
     } else {
         value
     }
-}
-
-fn register(engine: &mut Engine, ctx: &Rc<Ctx>) {
-    let c = ctx.clone();
-    engine.on_print(move |text| c.log(text));
-    let c = ctx.clone();
-    engine.register_fn("log", move |text: &str| c.log(text));
-    let c = ctx.clone();
-    engine.register_fn("now", move || now(&c.host.tz));
-    let c = ctx.clone();
-    engine.register_fn(
-        "http",
-        move |id: &str, method: &str, path: &str, query: Map, body: Dynamic| {
-            http(&c, id, method, path, query, body)
-        },
-    );
-    let c = ctx.clone();
-    engine.register_fn("ha_state", move |entity: &str| -> Result<Dynamic, Fail> {
-        let home = c.home()?;
-        let state = c.block(home.state_value(entity))?;
-        to_dynamic(state)
-    });
-    let c = ctx.clone();
-    engine.register_fn(
-        "ha_call",
-        move |domain: &str, service: &str, target: Dynamic, data: Dynamic| {
-            ha_call(&c, domain, service, target, data)
-        },
-    );
-    let c = ctx.clone();
-    engine.register_fn("set_volume", move |level: i64| -> Result<Dynamic, Fail> {
-        let args = json!({ "level": level });
-        device(&c, "set_volume", &args, |s| {
-            volume::call(
-                s,
-                std::path::Path::new(volume::QUASAR_DATA),
-                "set_volume",
-                &args,
-            )
-        })
-    });
-    let c = ctx.clone();
-    engine.register_fn(
-        "set_timer",
-        move |seconds: i64, label: &str| -> Result<Dynamic, Fail> {
-            let args = json!({ "seconds": seconds, "title": label });
-            device(&c, "set_timer", &args, |s| {
-                timers::call(s, "set_timer", &args)
-            })
-        },
-    );
-}
-
-fn http(
-    ctx: &Ctx,
-    id: &str,
-    method: &str,
-    path: &str,
-    query: Map,
-    body: Dynamic,
-) -> Result<Dynamic, Fail> {
-    let api = ctx.api(id)?;
-    let query: Vec<(String, String)> = query
-        .into_iter()
-        .map(|(k, v)| (k.to_string(), v.to_string()))
-        .collect();
-    let body = if body.is_unit() {
-        None
-    } else {
-        Some(rhai::serde::from_dynamic::<Value>(&body)?)
-    };
-    let (status, body) = ctx.block(web::script_request(
-        api,
-        method,
-        path,
-        &query,
-        body,
-        MAX_HTTP_BYTES,
-    ))?;
-    let body = match body {
-        Value::String(text) if text.len() > MAX_STRING_BYTES => {
-            Value::String(cut(&text, MAX_STRING_BYTES / 4))
-        }
-        other => other,
-    };
-    to_dynamic(json!({ "status": status, "body": body }))
-}
-
-fn ha_call(
-    ctx: &Ctx,
-    domain: &str,
-    service: &str,
-    target: Dynamic,
-    data: Dynamic,
-) -> Result<Dynamic, Fail> {
-    let home = ctx.home()?;
-    let ids: Vec<String> = if target.is_string() {
-        vec![target.to_string()]
-    } else {
-        rhai::serde::from_dynamic(&target)
-            .map_err(|_| Fail::from("target is an entity id or a list of them"))?
-    };
-    let data: Option<serde_json::Map<String, Value>> = if data.is_unit() {
-        None
-    } else {
-        Some(rhai::serde::from_dynamic(&data).map_err(|_| Fail::from("data must be a map"))?)
-    };
-    let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
-    let out = ctx.block(home.call_service(domain, service, &ids, data.as_ref()))?;
-    to_dynamic(out)
-}
-
-fn device(
-    ctx: &Ctx,
-    name: &str,
-    args: &Value,
-    act: impl FnOnce(&Arc<Schedule>) -> anyhow::Result<Value>,
-) -> Result<Dynamic, Fail> {
-    let schedule = ctx.schedule()?;
-    if ctx.host.dry_run {
-        ctx.log(&format!("{name} {args}: not done in a test"));
-        return to_dynamic(json!({ "dry_run": true }));
-    }
-    let out = act(schedule).map_err(|e| Fail::from(format!("{e:#}")))?;
-    to_dynamic(out)
-}
-
-fn now(tz: &jiff::tz::TimeZone) -> Dynamic {
-    let now = jiff::Timestamp::now().to_zoned_datetime(tz.clone());
-    let mut map = Map::new();
-    map.insert("unix".into(), now.timestamp().as_second().into());
-    map.insert("date".into(), now.strftime("%Y-%m-%d").to_string().into());
-    map.insert("time".into(), now.strftime("%H:%M:%S").to_string().into());
-    map.insert("hour".into(), i64::from(now.hour()).into());
-    map.insert("minute".into(), i64::from(now.minute()).into());
-    map.insert(
-        "weekday".into(),
-        i64::from(now.weekday().to_monday_one_offset()).into(),
-    );
-    map.into()
-}
-
-fn to_dynamic(value: Value) -> Result<Dynamic, Fail> {
-    rhai::serde::to_dynamic(value)
 }
 
 fn cut(text: &str, max_chars: usize) -> String {

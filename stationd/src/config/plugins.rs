@@ -367,6 +367,9 @@ pub struct BuiltinConnection {
 pub struct BuiltinTool {
     pub name: &'static str,
     pub uses: &'static [&'static str],
+    /// The Rhai source of what the tool does; without one, Rust does it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub script: Option<&'static str>,
 }
 
 #[derive(Debug, Serialize)]
@@ -383,6 +386,19 @@ pub struct BuiltinSkill {
     pub settings: &'static [&'static str],
     /// Added to the system prompt while the skill is on.
     pub prompt: Option<&'static str>,
+}
+
+/// A built-in tool's script, compiled into the binary.
+macro_rules! script {
+    ($package:literal, $tool:literal) => {
+        Some(include_str!(concat!(
+            "../skills/builtin/",
+            $package,
+            "/",
+            $tool,
+            ".rhai"
+        )))
+    };
 }
 
 /// The speaker itself: always there, never in the config.
@@ -405,30 +421,37 @@ pub const BUILTIN: [BuiltinPlugin; 7] = [
             BuiltinTool {
                 name: "ha_find",
                 uses: &[HA],
+                script: None,
             },
             BuiltinTool {
                 name: "ha_state",
                 uses: &[HA],
+                script: None,
             },
             BuiltinTool {
                 name: "ha_call",
                 uses: &[HA],
+                script: None,
             },
             BuiltinTool {
                 name: "todo_list",
                 uses: &[HA],
+                script: None,
             },
             BuiltinTool {
                 name: "todo_add",
                 uses: &[HA],
+                script: None,
             },
             BuiltinTool {
                 name: "todo_remove",
                 uses: &[HA],
+                script: None,
             },
             BuiltinTool {
                 name: "find_phone",
                 uses: &[HA],
+                script: None,
             },
         ],
         skills: &[
@@ -524,6 +547,7 @@ pub const BUILTIN: [BuiltinPlugin; 7] = [
         tools: &[BuiltinTool {
             name: "get_weather",
             uses: &["open_meteo"],
+            script: None,
         }],
         skills: &[BuiltinSkill {
             id: "weather",
@@ -550,6 +574,7 @@ pub const BUILTIN: [BuiltinPlugin; 7] = [
         tools: &[BuiltinTool {
             name: "get_news",
             uses: &["rss"],
+            script: None,
         }],
         skills: &[BuiltinSkill {
             id: "news",
@@ -577,10 +602,12 @@ pub const BUILTIN: [BuiltinPlugin; 7] = [
             BuiltinTool {
                 name: "play_radio",
                 uses: &["radio", DEVICE],
+                script: None,
             },
             BuiltinTool {
                 name: "stop_radio",
                 uses: &["radio", DEVICE],
+                script: None,
             },
         ],
         skills: &[BuiltinSkill {
@@ -609,22 +636,27 @@ pub const BUILTIN: [BuiltinPlugin; 7] = [
             BuiltinTool {
                 name: "play_music",
                 uses: &["yt_resolver", DEVICE],
+                script: None,
             },
             BuiltinTool {
                 name: "pause_music",
                 uses: &["yt_resolver", DEVICE],
+                script: None,
             },
             BuiltinTool {
                 name: "resume_music",
                 uses: &["yt_resolver", DEVICE],
+                script: None,
             },
             BuiltinTool {
                 name: "stop_music",
                 uses: &["yt_resolver", DEVICE],
+                script: None,
             },
             BuiltinTool {
                 name: "now_playing",
                 uses: &["yt_resolver", DEVICE],
+                script: None,
             },
         ],
         skills: &[BuiltinSkill {
@@ -667,6 +699,7 @@ pub const BUILTIN: [BuiltinPlugin; 7] = [
         tools: &[BuiltinTool {
             name: "web_search",
             uses: &["tavily"],
+            script: None,
         }],
         skills: &[BuiltinSkill {
             id: "search",
@@ -701,54 +734,67 @@ pub const BUILTIN: [BuiltinPlugin; 7] = [
             BuiltinTool {
                 name: "set_timer",
                 uses: &[DEVICE],
+                script: script!("device", "set_timer"),
             },
             BuiltinTool {
                 name: "set_reminder",
                 uses: &[DEVICE],
+                script: script!("device", "set_reminder"),
             },
             BuiltinTool {
                 name: "list_timers",
                 uses: &[DEVICE],
+                script: script!("device", "list_timers"),
             },
             BuiltinTool {
                 name: "cancel_timer",
                 uses: &[DEVICE],
+                script: script!("device", "cancel_timer"),
             },
             BuiltinTool {
                 name: "set_volume",
                 uses: &[DEVICE],
+                script: script!("device", "set_volume"),
             },
             BuiltinTool {
                 name: "mute_sound",
                 uses: &[DEVICE],
+                script: script!("device", "mute_sound"),
             },
             BuiltinTool {
                 name: "get_volume",
                 uses: &[DEVICE],
+                script: script!("device", "get_volume"),
             },
             BuiltinTool {
                 name: "pause_timer",
                 uses: &[DEVICE],
+                script: script!("device", "pause_timer"),
             },
             BuiltinTool {
                 name: "resume_timer",
                 uses: &[DEVICE],
+                script: script!("device", "resume_timer"),
             },
             BuiltinTool {
                 name: "set_alarm",
                 uses: &[DEVICE],
+                script: script!("device", "set_alarm"),
             },
             BuiltinTool {
                 name: "play_sound",
                 uses: &[DEVICE],
+                script: None,
             },
             BuiltinTool {
                 name: "stop_sound",
                 uses: &[DEVICE],
+                script: None,
             },
             BuiltinTool {
                 name: "whisper_mode",
                 uses: &[DEVICE],
+                script: script!("device", "whisper_mode"),
             },
         ],
         skills: &[
@@ -860,6 +906,14 @@ pub const BUILTIN: [BuiltinPlugin; 7] = [
 
 fn builtin(id: &str) -> Option<&'static BuiltinPlugin> {
     BUILTIN.iter().find(|p| p.id == id)
+}
+
+/// The package and script of built-in tool `name`, when a script does it.
+pub fn builtin_script(name: &str) -> Option<(&'static str, &'static str)> {
+    BUILTIN.iter().find_map(|p| {
+        let tool = p.tools.iter().find(|t| t.name == name)?;
+        Some((p.id, tool.script?))
+    })
 }
 
 fn builtin_tool(name: &str) -> Option<&'static BuiltinTool> {

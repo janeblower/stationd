@@ -19,8 +19,8 @@ pub use plugins::{
     BUILTIN, Connection, DEVICE, HA, HTTP_MAX_BYTES, HTTP_METHODS, HaScriptTool,
     HomeAssistantConnection, HttpAuth, HttpConnection, HttpTool, Implementation, Offer,
     OpenMeteoConnection, Plan, Plugin, RHAI_MAX_SCRIPT_BYTES, RadioConnection, RhaiTool,
-    RssConnection, Settings, Skill, Tool, connection_key_file, fill, parse_manifest, split_mcp,
-    whole_placeholder,
+    RssConnection, Settings, Skill, Tool, builtin_script, connection_key_file, fill,
+    parse_manifest, split_mcp, whole_placeholder,
 };
 pub use speech::{
     AudioFormat, HaSpeech, HttpSpeech, HttpStt, HttpTts, OpenAiProvider, Provider, Stage, SttAudio,

@@ -562,6 +562,7 @@ mod tests {
         tts(&server, "", "", speech()).await;
         let b = with_whisper(&server);
         b.skills
+            .local
             .whisper
             .store(true, std::sync::atomic::Ordering::Relaxed);
         let faster = Style {

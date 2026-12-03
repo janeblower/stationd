@@ -399,16 +399,18 @@ impl Server {
             };
             return mcp_test(&client, &test.tool, &test.arguments).await;
         }
-        if let Some(t) = config
+        if let Some((package, t)) = config
             .plugins
-            .values()
-            .find_map(|p| p.tools.get(&test.tool))
+            .iter()
+            .find_map(|(id, p)| Some((id, p.tools.get(&test.tool)?)))
             && let Implementation::Rhai(spec) = &t.implementation
         {
             if !req.private() {
                 return rhai_refused(&test.tool);
             }
-            return self.test_rhai(&config, t, spec, test.arguments).await;
+            return self
+                .test_rhai(&config, package, t, spec, test.arguments)
+                .await;
         }
         let found = config
             .plugins
@@ -453,6 +455,7 @@ impl Server {
     async fn test_rhai(
         &self,
         config: &Config,
+        package: &str,
         tool: &crate::config::Tool,
         spec: &crate::config::RhaiTool,
         args: serde_json::Value,
@@ -465,7 +468,7 @@ impl Server {
                 )
             })
             .collect();
-        let host = self.brain.rhai_test_host(&tool.uses, &apis);
+        let host = self.brain.rhai_test_host(package, &tool.uses, &apis);
         let limit = Duration::from_millis(spec.timeout_ms.unwrap_or(config.tool_timeout_ms));
         let out = rhai_tool::run(host, spec.script.clone(), args, limit).await;
         let mut body = json!({ "logs": out.logs, "elapsed_ms": out.elapsed.as_millis() });

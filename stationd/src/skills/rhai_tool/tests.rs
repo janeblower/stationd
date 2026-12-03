@@ -1,18 +1,13 @@
 use super::*;
 use crate::config::{HomeAssistantConnection, HttpAuth, HttpConnection};
+use crate::schedule::Schedule;
 use wiremock::matchers::{body_json, header, method, path};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
 const SECRET: &str = "s3cret-token-42";
 
 fn host() -> Host {
-    Host {
-        apis: BTreeMap::new(),
-        home: None,
-        schedule: None,
-        tz: jiff::tz::TimeZone::UTC,
-        dry_run: false,
-    }
+    Host::default()
 }
 
 async fn run_ok(host: Host, script: &str, args: Value) -> Outcome {

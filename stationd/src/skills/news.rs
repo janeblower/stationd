@@ -67,6 +67,18 @@ impl News {
         {
             return Ok(news.clone());
         }
+        let (feeds, failures) = self.fetch_all().await;
+        if feeds.is_empty() {
+            bail!("no feed answered: {}", failures.join("; "));
+        }
+        let news = json!({ "feeds": feeds });
+        *cache = Some((Instant::now(), news.clone()));
+        Ok(news)
+    }
+
+    /// Every feed at once: the headlines of those that answered in time
+    /// and why the others did not.
+    pub async fn fetch_all(&self) -> (Vec<Value>, Vec<String>) {
         let fetched =
             futures_util::future::join_all(self.config.feeds.iter().map(|url| self.fetch(url)))
                 .await;
@@ -78,12 +90,7 @@ impl News {
                 Err(err) => failures.push(format!("{err:#}")),
             }
         }
-        if feeds.is_empty() {
-            bail!("no feed answered: {}", failures.join("; "));
-        }
-        let news = json!({ "feeds": feeds });
-        *cache = Some((Instant::now(), news.clone()));
-        Ok(news)
+        (feeds, failures)
     }
 
     async fn fetch(&self, url: &str) -> anyhow::Result<Value> {
