@@ -243,7 +243,7 @@ async fn keep_night(brain: Arc<Brain>, schedule: Arc<Schedule>) {
         let Some(night) = brain.night() else {
             continue;
         };
-        let data = Path::new(stationd::skills::volume::QUASAR_DATA);
+        let data = Path::new(stationd::device::QUASAR_DATA);
         match night.enforce(&schedule, data, jiff::Timestamp::now()) {
             Ok(Some(level)) => log(format_args!(
                 "night mode: volume {level} lowered to {}",

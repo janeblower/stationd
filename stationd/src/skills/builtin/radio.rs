@@ -1,6 +1,5 @@
 use super::*;
-use crate::config::RadioConnection;
-use crate::skills::radio;
+use crate::config::{Connection, RadioConnection};
 
 fn stations(default: Option<&str>) -> RadioConnection {
     RadioConnection {
@@ -18,7 +17,7 @@ fn stations(default: Option<&str>) -> RadioConnection {
 
 fn host(schedule: &Arc<Schedule>, radio: &RadioConnection) -> Host {
     Host {
-        connections: [("radio".to_owned(), radio::view(radio))].into(),
+        connections: [("radio".to_owned(), view(&Connection::Radio(radio.clone())))].into(),
         ..device(schedule)
     }
 }

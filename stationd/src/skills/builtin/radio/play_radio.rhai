@@ -8,13 +8,41 @@ fn norm(text) {
     out
 }
 
+// The station played when none is named: the chosen one, else the first
+// of the stock stations still listed, else the first by name.
+fn default_station(radio) {
+    let stations = radio.stations;
+    let preferred = [
+        radio["default"], "Радио Рекорд", "Рекорд Рок", "Максимум", "Русское радио", "DFM", "Шансон",
+    ];
+    for name in preferred {
+        if type_of(name) == "string" && name in stations {
+            return name;
+        }
+    }
+    let names = stations.keys();
+    if names.is_empty() { () } else { names[0] }
+}
+
+fn definition() {
+    let radio = connection("radio");
+    let station = default_station(radio) ?? "";
+    let named = #{ type: "string", enum: radio.stations.keys() };
+    let parameters = #{ type: "object", properties: #{ station: named }, required: [] };
+    #{
+        description: `Play an internet radio station on the speaker. Without a station, plays ${station}.`,
+        parameters: parameters,
+    }
+}
+
 let radio = connection("radio");
 let stations = radio.stations;
+let fallback = default_station(radio);
 let named = if type_of(args.station) == "string" { args.station } else { "" };
 let asked = norm(named);
 let station = ();
 if asked == "" {
-    station = radio["default"];
+    station = fallback;
 } else {
     for name in stations.keys() {
         if norm(name) == asked {

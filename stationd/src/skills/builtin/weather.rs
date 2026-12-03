@@ -1,6 +1,6 @@
 use super::*;
-use crate::config::{HttpConnection, OpenMeteoConnection};
-use crate::skills::{weather, web};
+use crate::config::{Connection, HttpConnection, OpenMeteoConnection};
+use crate::skills::web;
 use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -11,7 +11,7 @@ fn host(server: &MockServer) -> Host {
         latitude: 55.75,
         longitude: 37.62,
     };
-    let mut view = weather::view(&home);
+    let mut view = view(&Connection::OpenMeteo(home));
     view["forecast_url"] = json!(format!("{}/v1/forecast", server.uri()));
     view["geocoding_url"] = json!(format!("{}/v1/search", server.uri()));
     let conn = HttpConnection {

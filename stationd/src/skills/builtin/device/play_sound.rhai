@@ -8,6 +8,22 @@ fn norm(text) {
     out
 }
 
+// The sounds to pick from: the noises stationd makes, then the user's own.
+fn definition() {
+    let names = [];
+    for n in sound_noises() {
+        names.push(n.name);
+    }
+    let settings = skill_settings("sounds");
+    if type_of(settings) == "map" && type_of(settings.sounds) == "map" {
+        names += settings.sounds.keys();
+    }
+    let sound = #{ type: "string", enum: names };
+    let minutes = #{ type: "integer", description: "Stop after this many minutes, if said" };
+    let properties = #{ sound: sound, minutes: minutes };
+    #{ parameters: #{ type: "object", properties: properties, required: ["sound"] } }
+}
+
 let asked = norm(if type_of(args.sound) == "string" { args.sound } else { "" });
 let settings = skill_settings("sounds");
 let own = if type_of(settings) == "map" && type_of(settings.sounds) == "map" {

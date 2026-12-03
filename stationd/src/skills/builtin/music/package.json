@@ -1,0 +1,137 @@
+{
+  "id": "music",
+  "builtin": {
+    "order": 4,
+    "connection": {
+      "description": "Ваш сервис yt-resolver: находит трек и отдаёт ссылку на поток для                           плеера колонки. Ключ — токен сервиса.",
+      "id": "yt_resolver",
+      "title": "yt-resolver",
+      "type": "http",
+      "offered_when_down": true,
+      "check": "check.rhai"
+    }
+  },
+  "title": "Музыка",
+  "description": "Песни и исполнители с YouTube Music через ваш сервис yt-resolver.",
+  "tools": {
+    "play_music": {
+      "description": "Find a song, an artist or music for a mood on YouTube Music and play it on the speaker.",
+      "parameters": {
+        "properties": {
+          "query": {
+            "description": "Song and artist as the user said them; for a mood, a concrete search such as «спокойная фортепианная музыка»",
+            "type": "string"
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "type": "object"
+      },
+      "uses": [
+        "yt_resolver",
+        "device"
+      ],
+      "implementation": {
+        "kind": "rhai",
+        "script": "play_music.rhai",
+        "timeout_ms": 20000
+      },
+      "filler": "music"
+    },
+    "pause_music": {
+      "description": "Pause the music.",
+      "parameters": {
+        "properties": {},
+        "required": [],
+        "type": "object"
+      },
+      "uses": [
+        "yt_resolver",
+        "device"
+      ],
+      "implementation": {
+        "kind": "rhai",
+        "script": "pause_music.rhai",
+        "timeout_ms": 20000
+      },
+      "filler": "none"
+    },
+    "resume_music": {
+      "description": "Resume the music, also after the speaker's own pause or stop.",
+      "parameters": {
+        "properties": {},
+        "required": [],
+        "type": "object"
+      },
+      "uses": [
+        "yt_resolver",
+        "device"
+      ],
+      "implementation": {
+        "kind": "rhai",
+        "script": "resume_music.rhai",
+        "timeout_ms": 20000
+      },
+      "filler": "music"
+    },
+    "stop_music": {
+      "description": "Stop the music.",
+      "parameters": {
+        "properties": {},
+        "required": [],
+        "type": "object"
+      },
+      "uses": [
+        "yt_resolver",
+        "device"
+      ],
+      "implementation": {
+        "kind": "rhai",
+        "script": "stop_music.rhai",
+        "timeout_ms": 20000
+      },
+      "filler": "none"
+    },
+    "now_playing": {
+      "description": "The music started last: title, artist, and its state on the speaker:              playing, paused, stopped or unknown.",
+      "parameters": {
+        "properties": {},
+        "required": [],
+        "type": "object"
+      },
+      "uses": [
+        "yt_resolver",
+        "device"
+      ],
+      "implementation": {
+        "kind": "rhai",
+        "script": "now_playing.rhai",
+        "timeout_ms": 20000
+      },
+      "filler": "none"
+    }
+  },
+  "skills": {
+    "music": {
+      "title": "Музыка",
+      "description": "Включает песню, исполнителя или музыку под настроение, ставит на паузу,                           продолжает и называет, что играет.",
+      "examples": [
+        "Включи Битлз Yesterday",
+        "Включи что-нибудь спокойное",
+        "Поставь музыку на паузу",
+        "Продолжи музыку",
+        "Что сейчас играет?",
+        "Выключи музыку"
+      ],
+      "tools": [
+        "play_music",
+        "pause_music",
+        "resume_music",
+        "stop_music",
+        "now_playing"
+      ],
+      "prompt": "Музыка: пока ищется трек, колонка уже говорит «Включаю …», поэтому после                  play_music назови только трек и исполнителя. Если play_music вернул ошибку,                  скажи её коротко, например «Не нашла» или «Сервис музыки недоступен». Для настроения («что-нибудь спокойное»)                  подбери конкретный запрос."
+    }
+  }
+}

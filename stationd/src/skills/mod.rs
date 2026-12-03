@@ -1,9 +1,8 @@
-//! Tools the model may call while answering: weather, news, Home Assistant
-//! with its lists and phones, timers, alarms and reminders, radio, music,
-//! sleep sounds, volume, the `http` and `ha_script` tools of plugins, and the
-//! tools of MCP servers.
+//! Tools the model may call while answering: those of the built-in packages
+//! and of the user's, as Rhai scripts, the `http` and `ha_script` tools of
+//! plugins, web search, and the tools of MCP servers.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -16,7 +15,8 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 
 use crate::config::{
-    self, Connection, HaScriptTool, HttpTool, Implementation, Offer, Plan, Plugin, RhaiTool,
+    self, BUILTIN, Connection, HaScriptTool, HttpTool, Implementation, Offer, Plan, Plugin,
+    RhaiTool,
 };
 use crate::fillers::Category;
 use crate::journal::log;
@@ -26,34 +26,23 @@ use crate::schedule::Schedule;
 #[cfg(test)]
 mod builtin;
 mod home;
-mod lists;
 pub mod mcp;
-pub mod music;
-mod news;
 pub mod night;
-mod phone;
-mod radio;
 pub(crate) mod rhai_tool;
+mod rss;
 pub mod scripts;
 pub mod search;
 pub mod sounds;
-mod timers;
-pub mod volume;
-mod weather;
 pub mod web;
-pub mod whisper;
 
 use home::Home;
-use news::News;
-use weather::Weather;
+use rss::Rss;
 
 /// A dead host must not hold the other checks up for long.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 /// A single failure is often a DNS hiccup; withdrawing tools for a whole
 /// check interval over it costs more than a second look.
 const PROBE_RETRY: Duration = Duration::from_secs(2);
-/// A cold resolve takes ~5 s, well past the usual tool time.
-const MUSIC_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// A connection's state as last checked; `Unknown` counts as up, so tools
 /// are offered from the start.
@@ -69,20 +58,25 @@ pub struct Skills {
     timeout: Duration,
     plan: Plan,
     http: Client,
-    weather: Option<Weather>,
     home: Option<Arc<Home>>,
-    news: Option<Arc<News>>,
+    rss: Option<Arc<Rss>>,
     radio: Option<config::RadioConnection>,
     /// `http` connections by id.
     apis: BTreeMap<String, web::Api>,
     /// MCP servers by connection id.
     mcp: BTreeMap<String, Arc<mcp::Client>>,
-    /// `http`, `ha_script` and `rhai` tools by name.
+    /// Rhai, `http` and `ha_script` tools by name, the built-in ones among them.
     user_tools: BTreeMap<String, UserTool>,
     /// The filler of each user tool that has one.
     tool_fillers: BTreeMap<String, Category>,
-    /// Settings of the built-in connections scripts may read.
+    /// Every connection's settings, as scripts read them.
     views: BTreeMap<String, Value>,
+    /// Connections whose tools stay on offer while they are down.
+    kept_when_down: BTreeSet<String>,
+    /// The package and script that check a connection after its own check.
+    checks: BTreeMap<String, (String, String)>,
+    /// Tools whose `definition()` threw, with what it threw.
+    held: Mutex<BTreeMap<String, String>>,
     pub(crate) local: Arc<Local>,
     pub(crate) schedule: Option<Arc<Schedule>>,
     /// Where the sleep sounds are served on loopback.
@@ -122,6 +116,7 @@ enum UserKind {
         spec: RhaiTool,
         uses: Vec<String>,
         package: String,
+        builtin: bool,
     },
 }
 
@@ -135,11 +130,7 @@ impl Skills {
     ) -> Self {
         let plan = Plan::new(plugins);
         let connection = |plugin: &str, id: &str| plugins.get(plugin)?.connections.get(id);
-        let weather = match connection("weather", "open_meteo") {
-            Some(Connection::OpenMeteo(w)) => Some(Weather::new(http.clone(), w.clone())),
-            _ => None,
-        };
-        let home = match connection("home_assistant", "home_assistant") {
+        let home = match connection("home_assistant", config::HA) {
             Some(Connection::HomeAssistant(h)) => Some(Arc::new(Home::new(
                 http.clone(),
                 h.clone(),
@@ -147,8 +138,8 @@ impl Skills {
             ))),
             _ => None,
         };
-        let news = match connection("news", "rss") {
-            Some(Connection::Rss(n)) => Some(Arc::new(News::new(http.clone(), n.clone(), timeout))),
+        let rss = match connection("news", "rss") {
+            Some(Connection::Rss(n)) => Some(Arc::new(Rss::new(http.clone(), n.clone(), timeout))),
             _ => None,
         };
         let radio = match connection("radio", "radio") {
@@ -157,20 +148,8 @@ impl Skills {
         };
         let mut apis = BTreeMap::new();
         let mut views = BTreeMap::new();
-        if let Some(Connection::OpenMeteo(w)) = connection("weather", weather::CONNECTION) {
-            apis.insert(weather::CONNECTION.to_owned(), weather::api());
-            views.insert(weather::CONNECTION.to_owned(), weather::view(w));
-        }
-        if let Some(Connection::Radio(r)) = connection("radio", "radio") {
-            views.insert("radio".to_owned(), radio::view(r));
-        }
-        if let Some(Connection::Rss(r)) = connection("news", "rss") {
-            views.insert("rss".to_owned(), json!({ "feeds": r.feeds }));
-        }
         let mut mcp = BTreeMap::new();
-        let mut user_tools = BTreeMap::new();
-        let mut tool_fillers = BTreeMap::new();
-        for (package, p) in plugins {
+        for p in plugins.values() {
             for (id, c) in &p.connections {
                 let key_file = config::connection_key_file(config_dir, id);
                 match c {
@@ -181,9 +160,22 @@ impl Skills {
                         let api = web::Api::new(h.clone(), key_file);
                         mcp.insert(id.clone(), Arc::new(mcp::Client::new(id, api)));
                     }
+                    Connection::OpenMeteo(o) => {
+                        apis.insert(id.clone(), web::open_meteo(o));
+                    }
                     _ => {}
                 }
+                views.insert(id.clone(), view(c));
             }
+        }
+        let mut user_tools = BTreeMap::new();
+        let mut tool_fillers = BTreeMap::new();
+        let builtin = BUILTIN.iter().map(|b| (&b.id, &b.plugin, true));
+        let own = plugins
+            .iter()
+            .filter(|(id, _)| config::builtin_package(id).is_none())
+            .map(|(id, p)| (id, p, false));
+        for (package, p, builtin) in builtin.chain(own) {
             for (name, t) in &p.tools {
                 if let Some(category) = t.filler.or_else(|| slow_kind(t)) {
                     tool_fillers.insert(name.clone(), category);
@@ -198,6 +190,7 @@ impl Skills {
                         spec: spec.clone(),
                         uses: t.uses.clone(),
                         package: package.clone(),
+                        builtin,
                     },
                     _ => continue,
                 };
@@ -206,19 +199,33 @@ impl Skills {
                 user_tools.insert(name.clone(), UserTool { definition, kind });
             }
         }
+        let kept_when_down = BUILTIN
+            .iter()
+            .filter(|b| b.meta.connection.offered_when_down)
+            .map(|b| b.meta.connection.id.clone())
+            .collect();
+        let checks = BUILTIN
+            .iter()
+            .filter_map(|b| {
+                let script = b.meta.connection.check.clone()?;
+                Some((b.meta.connection.id.clone(), (b.id.clone(), script)))
+            })
+            .collect();
         Self {
             timeout,
             plan,
             http: http.clone(),
-            weather,
             home,
-            news,
+            rss,
             radio,
             apis,
             mcp,
             user_tools,
             tool_fillers,
             views,
+            kept_when_down,
+            checks,
+            held: Mutex::default(),
             local: Arc::default(),
             schedule: None,
             sound_port: None,
@@ -230,36 +237,10 @@ impl Skills {
         &self.plan
     }
 
-    /// Built-in tools that are kept back although their connections are up,
-    /// with the reason.
+    /// Tools that are kept back although their connections are up, with
+    /// the reason: what their `definition()` threw when last asked.
     pub fn unavailable(&self) -> BTreeMap<String, String> {
-        let mut out = BTreeMap::new();
-        if self.home.is_some() && self.phones().is_empty() {
-            let reason = match *lock(&self.local.phones) {
-                None => "список телефонов ещё не получен",
-                Some(_) => "в Home Assistant нет телефона с приложением (notify.mobile_app_*)",
-            };
-            out.insert("find_phone".to_owned(), reason.to_owned());
-        }
-        out
-    }
-
-    fn phones(&self) -> Vec<String> {
-        lock(&self.local.phones).clone().unwrap_or_default()
-    }
-
-    fn todo_default(&self) -> String {
-        self.plan
-            .enabled_settings("lists")
-            .and_then(|s| s.todo_entity.clone())
-            .unwrap_or_else(|| lists::DEFAULT_LIST.to_owned())
-    }
-
-    fn own_sounds(&self) -> BTreeMap<String, String> {
-        self.plan
-            .enabled_settings("sounds")
-            .map(|s| s.sounds.clone())
-            .unwrap_or_default()
+        lock(&self.held).clone()
     }
 
     /// Every configured connection's state.
@@ -280,7 +261,7 @@ impl Skills {
         match id {
             config::DEVICE if self.schedule.is_none() => down("no link to the speaker"),
             config::DEVICE => Health::Up,
-            "home_assistant" if !self.home.as_ref().is_some_and(|h| h.available()) => {
+            config::HA if !self.home.as_ref().is_some_and(|h| h.available()) => {
                 down("token file is missing or empty")
             }
             _ if self.apis.get(id).is_some_and(|a| !a.ready())
@@ -295,23 +276,32 @@ impl Skills {
         }
     }
 
-    /// Tools to offer now, by the name the model sees: those of enabled
-    /// skills whose connections are up.
-    /// An MCP tool is offered only while its server lists it.
-    fn offered(&self) -> BTreeMap<String, Offer> {
-        // Music stays on offer while its resolver is down, so the model gets
-        // the error to say instead of improvising without the tools; search
-        // has a fallback model.
+    fn is_down(&self, id: &str) -> bool {
+        matches!(self.state(id), Health::Down { .. })
+    }
+
+    /// Tools whose skills are enabled and connections up, by the name the
+    /// model sees, held ones among them. An MCP tool counts only while its
+    /// server lists it.
+    fn usable(&self) -> BTreeMap<String, Offer> {
+        // Search has a fallback model.
         let mut offered = self.plan.offered(|id| {
-            id == music::CONNECTION
+            self.kept_when_down.contains(id)
                 || (id == search::CONNECTION && self.online.is_some())
-                || !matches!(self.state(id), Health::Down { .. })
+                || !self.is_down(id)
         });
-        let unavailable = self.unavailable();
-        offered.retain(|_, o| match self.mcp_client(&o.tool) {
-            Some(client) => client.tool(&o.tool).is_some(),
-            None => !unavailable.contains_key(&o.tool),
+        offered.retain(|_, o| {
+            self.mcp_client(&o.tool)
+                .is_none_or(|client| client.tool(&o.tool).is_some())
         });
+        offered
+    }
+
+    /// Tools to offer now: the usable ones not held back.
+    fn offered(&self) -> BTreeMap<String, Offer> {
+        let mut offered = self.usable();
+        let held = lock(&self.held);
+        offered.retain(|_, o| !held.contains_key(&o.tool));
         offered
     }
 
@@ -333,9 +323,12 @@ impl Skills {
             .collect()
     }
 
-    /// The offered tools that `skills` list; all of them without a list.
-    fn offered_in(&self, skills: Option<&[String]>) -> BTreeMap<String, Offer> {
-        let mut offered = self.offered();
+    /// `offered` cut down to the tools that `skills` list; all without a list.
+    fn listed_in(
+        &self,
+        mut offered: BTreeMap<String, Offer>,
+        skills: Option<&[String]>,
+    ) -> BTreeMap<String, Offer> {
         if let Some(ids) = skills {
             let listed: Vec<&String> = self
                 .plan
@@ -347,6 +340,10 @@ impl Skills {
             offered.retain(|_, o| listed.contains(&&o.tool));
         }
         offered
+    }
+
+    fn offered_in(&self, skills: Option<&[String]>) -> BTreeMap<String, Offer> {
+        self.listed_in(self.offered(), skills)
     }
 
     /// Whether `skills` have a tool on offer now.
@@ -375,7 +372,8 @@ impl Skills {
     }
 
     /// Checks every connection that has a cheap check and remembers the
-    /// results, logging each change.
+    /// results, logging each change; then asks the tools for their
+    /// definitions again, so those held back are known.
     pub async fn check_connections(&self) {
         let probes = self.plan.connections.iter().map(|id| async move {
             let mut result = tokio::time::timeout(PROBE_TIMEOUT, self.probe(id)).await;
@@ -397,25 +395,29 @@ impl Skills {
         });
         let results = futures_util::future::join_all(probes).await;
         self.list_phones().await;
-        let mut health = lock(&self.local.health);
-        for (id, now) in results.into_iter().flatten() {
-            if health.get(&id) != Some(&now) {
-                match &now {
-                    Health::Down { error } => log(format_args!("connection {id}: down: {error}")),
-                    _ => log(format_args!("connection {id}: up")),
+        {
+            let mut health = lock(&self.local.health);
+            for (id, now) in results.into_iter().flatten() {
+                if health.get(&id) != Some(&now) {
+                    match &now {
+                        Health::Down { error } => {
+                            log(format_args!("connection {id}: down: {error}"));
+                        }
+                        _ => log(format_args!("connection {id}: up")),
+                    }
                 }
+                health.insert(id, now);
             }
-            health.insert(id, now);
         }
+        self.definitions().await;
     }
 
-    /// Lists the phones while the «Найди телефон» skill could use them.
+    /// Lists the phones Home Assistant's companion app can ring.
     async fn list_phones(&self) {
-        let Some(home) = &self.home else { return };
-        if self.plan.enabled_settings("phone").is_none() || !home.available() {
+        let Some(home) = self.home.as_ref().filter(|h| h.available()) else {
             return;
-        }
-        match tokio::time::timeout(PROBE_TIMEOUT, phone::phones(home)).await {
+        };
+        match tokio::time::timeout(PROBE_TIMEOUT, home.phones()).await {
             Ok(Ok(found)) => {
                 let mut phones = lock(&self.local.phones);
                 if phones.as_ref() != Some(&found) {
@@ -429,20 +431,29 @@ impl Skills {
     }
 
     async fn probe(&self, id: &str) -> Option<anyhow::Result<()>> {
-        Some(match id {
-            "home_assistant" => self.home.as_ref()?.probe().await,
-            "open_meteo" => self.weather.as_ref()?.probe().await,
-            "rss" => self.news.as_ref()?.probe().await,
+        let checked = match id {
+            config::HA => self.home.as_ref()?.probe().await,
+            "rss" => self.rss.as_ref()?.probe().await,
             "radio" => {
                 let radio = self.radio.as_ref()?;
                 let station = radio.default_station()?;
                 reachable(&self.http, radio.stations.get(station)?).await
             }
-            music::CONNECTION => music::probe(self.apis.get(id)?).await,
             _ => match self.mcp.get(id) {
                 Some(client) => client.refresh().await.map(drop),
                 None => web::probe(self.apis.get(id)?).await,
             },
+        };
+        Some(match (checked, self.checks.get(id)) {
+            (Ok(()), Some((package, script))) => {
+                let mut host = self.rhai_host(package, &[id.to_owned()], &self.apis, false);
+                host.builtin = true;
+                rhai_tool::run(host, script.clone(), json!({}), PROBE_TIMEOUT)
+                    .await
+                    .result
+                    .map(drop)
+            }
+            (checked, _) => checked,
         })
     }
 
@@ -493,7 +504,7 @@ impl Skills {
                 .filter(|(id, _)| used(id))
                 .map(|(id, v)| (id.clone(), v.clone()))
                 .collect(),
-            rss: self.news.clone().filter(|_| used("rss")),
+            rss: self.rss.clone().filter(|_| used("rss")),
             settings,
             local: self.local.clone(),
             sound_port: self.sound_port,
@@ -507,52 +518,39 @@ impl Skills {
         self.definitions_in(None).await
     }
 
-    /// Like [`Self::definitions`], only the tools that `skills` list.
+    /// Like [`Self::definitions`], only the tools that `skills` list. Asks
+    /// each usable tool for its definition, held ones too, and holds back
+    /// those whose `definition()` throws.
     pub async fn definitions_in(&self, skills: Option<&[String]>) -> Vec<Value> {
-        let offered = self.offered_in(skills);
-        let on_offer = |prefix: &str| offered.values().any(|o| o.tool.starts_with(prefix));
-        let mut tools: Vec<Value> = self.weather.iter().map(Weather::definition).collect();
-        if self.news.is_some() {
-            tools.push(News::definition());
+        let offered = self.listed_in(self.usable(), skills);
+        let on_offer: BTreeSet<&str> = offered.values().map(|o| o.tool.as_str()).collect();
+        let mut tools = Vec::new();
+        if on_offer.contains(search::TOOL) {
+            tools.push(search::definition());
         }
-        if self.schedule.is_some() {
-            tools.extend(timers::definitions());
-            tools.extend(volume::definitions());
-            tools.extend(self.radio.iter().flat_map(radio::definitions));
-            tools.extend(sounds::definitions(&self.own_sounds()));
-            tools.extend(music::definitions());
-            tools.push(whisper::definition());
-        }
-        if let Some(home) = &self.home {
-            if on_offer("todo_") {
-                let lists: Vec<(String, String)> =
-                    tokio::time::timeout(self.timeout, home.entities())
-                        .await
-                        .ok()
-                        .and_then(Result::ok)
-                        .map(|all| {
-                            all.iter()
-                                .filter(|e| e.id.starts_with("todo."))
-                                .map(|e| (e.id.clone(), e.name.clone()))
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                tools.extend(lists::definitions(&self.todo_default(), &lists));
-            }
-            tools.push(phone::definition(&self.phones()));
-        }
-        if let Some(home) = &self.home
-            && on_offer("ha_")
+        let asked = self
+            .user_tools
+            .iter()
+            .filter(|(name, _)| on_offer.contains(name.as_str()))
+            .map(|(name, t)| async move { (name, self.define(t).await) });
+        let defined = futures_util::future::join_all(asked).await;
         {
-            // Without the list the model still has ha_find.
-            let catalog = tokio::time::timeout(self.timeout, home.catalog())
-                .await
-                .ok()
-                .and_then(Result::ok);
-            tools.extend(home.definitions(catalog.as_deref()));
+            let mut held = lock(&self.held);
+            for (name, result) in defined {
+                match result {
+                    Ok(definition) => {
+                        held.remove(name);
+                        tools.push(definition);
+                    }
+                    Err(why) => {
+                        if held.get(name) != Some(&why) {
+                            log(format_args!("tool {name}: held back: {why}"));
+                        }
+                        held.insert(name.clone(), why);
+                    }
+                }
+            }
         }
-        tools.push(search::definition());
-        tools.extend(self.user_tools.values().map(|t| t.definition.clone()));
         for (id, client) in &self.mcp {
             let listed = client.tools().unwrap_or_default();
             tools.extend(listed.iter().map(|t| t.definition(id)));
@@ -566,6 +564,26 @@ impl Skills {
                     .map(|(name, o)| as_offered(d, name, o))
             })
             .collect()
+    }
+
+    /// The tool's definition, with what its script's `definition()` returns.
+    async fn define(&self, tool: &UserTool) -> Result<Value, String> {
+        let UserKind::Rhai {
+            spec,
+            uses,
+            package,
+            builtin,
+        } = &tool.kind
+        else {
+            return Ok(tool.definition.clone());
+        };
+        let mut host = self.rhai_host(package, uses, &self.apis, true);
+        host.builtin = *builtin;
+        match rhai_tool::define(host, spec.script.clone(), self.timeout).await {
+            None => Ok(tool.definition.clone()),
+            Some(Ok(own)) => defined(&tool.definition, &own),
+            Some(Err(err)) => Err(format!("{err:#}")),
+        }
     }
 
     /// Runs `call` and returns its result for the model. Failures come back
@@ -603,7 +621,6 @@ impl Skills {
         let limit = match self.user_tools.get(&offer.tool).map(|t| &t.kind) {
             Some(UserKind::Http { spec, .. }) => spec.timeout_ms.map(Duration::from_millis),
             Some(UserKind::Rhai { spec, .. }) => spec.timeout_ms.map(Duration::from_millis),
-            None if music::is_tool(&offer.tool) => Some(MUSIC_TIMEOUT),
             None if offer.tool == search::TOOL => Some(search::TIMEOUT),
             _ => None,
         };
@@ -635,25 +652,20 @@ impl Skills {
                 spec,
                 uses,
                 package,
+                builtin,
             }) => {
-                let host = self.rhai_host(package, uses, &self.apis, false);
+                let mut host = self.rhai_host(package, uses, &self.apis, false);
+                host.builtin = *builtin;
                 return script(name, host, spec.script.clone(), args, limit).await;
             }
             None => {}
-        }
-        if let (Some((package, tool)), Some(uses)) =
-            (config::builtin_script(name), self.plan.tools.get(name))
-        {
-            let mut host = self.rhai_host(package, uses, &self.apis, false);
-            host.builtin = true;
-            return script(name, host, tool.to_owned(), args, limit).await;
         }
         if name == search::TOOL {
             // A Tavily that fails its check would only delay the fallback.
             let tavily = self
                 .apis
                 .get(search::CONNECTION)
-                .filter(|_| !matches!(self.state(search::CONNECTION), Health::Down { .. }));
+                .filter(|_| !self.is_down(search::CONNECTION));
             return search::call(tavily, self.online.as_ref(), &self.http, args).await;
         }
         anyhow::bail!("no such tool: {name}")
@@ -669,22 +681,50 @@ impl Skills {
             Some(category) => *category,
             None if self.mcp_client(name).is_some() => Category::Action,
             None if name == search::TOOL => Category::Search,
-            None if matches!(name, "play_music" | "resume_music") => Category::Music,
             None => return None,
         };
-        // A resolver known to be down fails at once: nothing to wait for.
-        if music::is_tool(name) && self.music_down().is_some() {
+        // A tool kept on offer with its connection known to be down fails
+        // at once: nothing to wait for.
+        let uses = self.plan.tools.get(name).into_iter().flatten();
+        if uses
+            .filter(|id| self.kept_when_down.contains(*id))
+            .any(|id| self.is_down(id))
+        {
             return None;
         }
         (category != Category::None).then_some(category)
     }
+}
 
-    fn music_down(&self) -> Option<String> {
-        match self.state(music::CONNECTION) {
-            Health::Down { error } => Some(error),
-            _ => None,
-        }
+/// A connection's settings as scripts read them, without where its secret is.
+fn view(connection: &Connection) -> Value {
+    let mut view = serde_json::to_value(connection).unwrap_or_default();
+    if let Some(fields) = view.as_object_mut() {
+        fields.remove("token_file");
     }
+    view
+}
+
+/// `definition` with the description and parameters a script's
+/// `definition()` returned.
+fn defined(definition: &Value, own: &Value) -> Result<Value, String> {
+    let Some(own) = own.as_object() else {
+        return Err("definition() must return a map".into());
+    };
+    let mut out = definition.clone();
+    if let Some(description) = own.get("description") {
+        if !description.is_string() {
+            return Err("definition(): description must be a string".into());
+        }
+        out["function"]["description"] = description.clone();
+    }
+    if let Some(parameters) = own.get("parameters") {
+        if !parameters["properties"].is_object() {
+            return Err("definition(): parameters must be an object schema".into());
+        }
+        out["function"]["parameters"] = parameters.clone();
+    }
+    Ok(out)
 }
 
 /// Runs a script tool and journals what it logged.
@@ -878,17 +918,17 @@ mod tests {
         assert_eq!(
             names(&skills).await,
             [
-                "set_timer",
-                "set_reminder",
-                "set_alarm",
-                "list_timers",
                 "cancel_timer",
-                "pause_timer",
-                "resume_timer",
-                "set_volume",
-                "mute_sound",
                 "get_volume",
+                "list_timers",
+                "mute_sound",
+                "pause_timer",
                 "play_sound",
+                "resume_timer",
+                "set_alarm",
+                "set_reminder",
+                "set_timer",
+                "set_volume",
                 "stop_sound",
                 "whisper_mode"
             ]
@@ -922,9 +962,9 @@ mod tests {
         assert_eq!(
             names(&skills).await,
             [
-                "set_reminder",
-                "list_timers",
                 "cancel_timer",
+                "list_timers",
+                "set_reminder",
                 "whisper_mode"
             ]
         );
@@ -987,12 +1027,12 @@ mod tests {
         assert_eq!(
             names(&skills).await,
             [
-                "todo_list",
-                "todo_add",
-                "todo_remove",
+                "ha_call",
                 "ha_find",
                 "ha_state",
-                "ha_call"
+                "todo_add",
+                "todo_list",
+                "todo_remove"
             ]
         );
         let out = skills.run(&call("ha_find", "{not json")).await;
@@ -1185,7 +1225,7 @@ mod tests {
                 "auth": {"scheme": "Bearer"}, "health_path": "/healthz"}}}}),
             300,
         ));
-        let api = skills.apis.get_mut(music::CONNECTION).unwrap();
+        let api = skills.apis.get_mut("yt_resolver").unwrap();
         api.key_file = key.clone();
         let _rx = skills.schedule.as_ref().unwrap().subscribe();
         let defs = names(&skills).await;
@@ -1203,9 +1243,64 @@ mod tests {
         assert!(names(&skills).await.contains(&json!("play_music")));
         assert_eq!(skills.filler(&play), None, "no filler before an error");
         let out = skills.run(&play).await;
-        assert!(out.contains(music::UNAVAILABLE), "{out}");
+        assert!(out.contains("Сервис музыки недоступен"), "{out}");
         assert_eq!(server.received_requests().await.unwrap().len(), 1);
         std::fs::remove_file(key).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_music_package_checks_the_resolver_token() {
+        let server = MockServer::start().await;
+        Mock::given(path("/healthz"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        Mock::given(path("/resolve"))
+            .respond_with(ResponseTemplate::new(403))
+            .mount(&server)
+            .await;
+        let skills = skills(
+            json!({"music": {"connections": {"yt_resolver": {"type": "http",
+                "base_url": server.uri(), "allow_private": true, "health_path": "/healthz"}}}}),
+            1_000,
+        );
+        skills.check_connections().await;
+        assert_eq!(
+            skills.health()["yt_resolver"],
+            Health::Down {
+                error: "HTTP 403: the token was refused".into()
+            }
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_tool_whose_definition_throws_is_held_back_with_the_reason() {
+        let token = std::env::temp_dir().join(format!("stationd-ha-{}", uuid::Uuid::new_v4()));
+        std::fs::write(&token, "t").unwrap();
+        let skills = skills(
+            json!({"home_assistant": {"connections": {"home_assistant": {
+                "type": "home_assistant", "base_url": "http://127.0.0.1:9",
+                "token_file": token.display().to_string()}}}}),
+            1_000,
+        );
+        for (phones, reason) in [
+            (None, Some("список телефонов ещё не получен")),
+            (
+                Some(vec![]),
+                Some("в Home Assistant нет телефона с приложением (notify.mobile_app_*)"),
+            ),
+            (Some(vec!["mobile_app_pixel".to_owned()]), None),
+        ] {
+            *lock(&skills.local.phones) = phones;
+            let offered = names(&skills).await;
+            assert_eq!(offered.contains(&json!("find_phone")), reason.is_none());
+            assert_eq!(
+                skills.unavailable().get("find_phone").map(String::as_str),
+                reason
+            );
+            assert_eq!(skills.offers("find_phone"), reason.is_none());
+        }
+        std::fs::remove_file(token).unwrap();
     }
 
     #[tokio::test]
@@ -1250,7 +1345,11 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_builtin_script_copied_into_a_user_package_runs_there() {
-        let (_, script) = config::builtin_script("play_radio").unwrap();
+        let (_, tool) = config::builtin_tool("play_radio").unwrap();
+        let Implementation::Rhai(spec) = &tool.implementation else {
+            panic!("play_radio is a script");
+        };
+        let script = &spec.script;
         let plugins = json!({
             "radio": {"connections": {"radio": {"type": "radio", "stations": {"Джаз": "https://j/p.m3u8"}}}},
             "mine": {"title": "Моё",
@@ -1293,29 +1392,9 @@ mod tests {
             .await;
         let token = std::env::temp_dir().join(format!("stationd-ha-{}", uuid::Uuid::new_v4()));
         std::fs::write(&token, "t").unwrap();
-        let skills = with_schedule(skills(
-            json!({
-                "home_assistant": {"connections": {"home_assistant": {"type": "home_assistant",
-                    "base_url": server.uri(), "token_file": token.display().to_string()}},
-                    "skills": {"lists": {"settings": {"todo_entity": "todo.dela"}}}},
-                "weather": {"connections": {"open_meteo": {"type": "open_meteo",
-                    "name": "Москва", "latitude": 55.75, "longitude": 37.62}}},
-                "news": {"connections": {"rss": {"type": "rss", "feeds": ["http://127.0.0.1:9/"]}}},
-                "radio": {"connections": {"radio": {"type": "radio", "default": "Шансон",
-                    "stations": {"DFM": "https://d", "Шансон": "https://s"}}}},
-                "music": {"connections": {"yt_resolver": {"type": "http",
-                    "base_url": "http://127.0.0.1:9", "allow_private": true}}},
-                "device": {"skills": {"sounds": {"settings": {"sounds": {"Камин": "https://f"}}}}}
-            }),
-            3_000,
-        ));
+        let skills = with_schedule(skills(snapshot_config(&server.uri(), &token), 3_000));
         *lock(&skills.local.phones) = Some(vec!["mobile_app_pixel".into()]);
-        let got: BTreeMap<String, Value> = skills
-            .definitions()
-            .await
-            .into_iter()
-            .map(|d| (d["function"]["name"].as_str().unwrap().to_owned(), d))
-            .collect();
+        let got = by_name(skills.definitions().await, "");
         std::fs::remove_file(token).unwrap();
         let file =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("src/skills/builtin/definitions.json");
@@ -1331,6 +1410,72 @@ mod tests {
         for (name, d) in &want {
             assert_eq!(&got[name], d, "{name}");
         }
+    }
+
+    /// Definitions by tool name, without `prefix` on the names.
+    fn by_name(definitions: Vec<Value>, prefix: &str) -> BTreeMap<String, Value> {
+        definitions
+            .into_iter()
+            .filter_map(|mut d| {
+                let name = d["function"]["name"]
+                    .as_str()?
+                    .strip_prefix(prefix)?
+                    .to_owned();
+                d["function"]["name"] = json!(name);
+                Some((name, d))
+            })
+            .collect()
+    }
+
+    fn snapshot_config(ha: &str, token: &Path) -> Value {
+        json!({
+            "home_assistant": {"connections": {"home_assistant": {"type": "home_assistant",
+                "base_url": ha, "token_file": token.display().to_string()}},
+                "skills": {"lists": {"settings": {"todo_entity": "todo.dela"}}}},
+            "weather": {"connections": {"open_meteo": {"type": "open_meteo",
+                "name": "Москва", "latitude": 55.75, "longitude": 37.62}}},
+            "news": {"connections": {"rss": {"type": "rss", "feeds": ["http://127.0.0.1:9/"]}}},
+            "radio": {"connections": {"radio": {"type": "radio", "default": "Шансон",
+                "stations": {"DFM": "https://d", "Шансон": "https://s"}}}},
+            "music": {"connections": {"yt_resolver": {"type": "http",
+                "base_url": "http://127.0.0.1:9", "allow_private": true}}},
+            "device": {"skills": {"sounds": {"settings": {"sounds": {"Камин": "https://f"}}}}}
+        })
+    }
+
+    /// Every built-in package with a script, exported and imported as a
+    /// user package, is valid and offers the same tools.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn builtin_packages_copied_as_user_packages_define_the_same_tools() {
+        let server = MockServer::start().await;
+        Mock::given(path("/api/states"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {"entity_id": "light.kitchen", "state": "on",
+                 "attributes": {"friendly_name": "Свет на кухне"}},
+                {"entity_id": "todo.dela", "state": "0", "attributes": {"friendly_name": "Дела"}}
+            ])))
+            .mount(&server)
+            .await;
+        let token = std::env::temp_dir().join(format!("stationd-ha-{}", uuid::Uuid::new_v4()));
+        std::fs::write(&token, "t").unwrap();
+        let mut config = snapshot_config(&server.uri(), &token);
+        for b in BUILTIN.iter().filter(|b| b.id != "search") {
+            let (id, plugin) = builtin::copy(&b.id);
+            config[&id] = serde_json::to_value(plugin).unwrap();
+        }
+        let parsed: BTreeMap<String, Plugin> = serde_json::from_value(config.clone()).unwrap();
+        config::plugins_valid(&parsed).unwrap();
+        let skills = with_schedule(skills(config, 3_000));
+        *lock(&skills.local.phones) = Some(vec!["mobile_app_pixel".into()]);
+        let all = skills.definitions().await;
+        let copies = by_name(all.clone(), "my_");
+        let builtin: BTreeMap<String, Value> = by_name(all, "")
+            .into_iter()
+            .filter(|(name, _)| !name.starts_with("my_"))
+            .collect();
+        std::fs::remove_file(token).unwrap();
+        assert_eq!(copies.len(), 29);
+        assert_eq!(copies, builtin);
     }
 
     #[tokio::test(flavor = "multi_thread")]

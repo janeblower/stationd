@@ -7,8 +7,8 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::plugins::{
-    BUILTIN, Connection, HomeAssistantConnection, OpenMeteoConnection, Plugin, RadioConnection,
-    RssConnection, Skill,
+    Connection, HA, HomeAssistantConnection, OpenMeteoConnection, Plugin, RadioConnection,
+    RssConnection, Skill, builtin_package,
 };
 
 #[derive(Deserialize)]
@@ -102,15 +102,17 @@ pub(super) fn migrate(config: &mut Value) -> Result<(), String> {
 /// enabled skill covers go to "devices", so `ha_call` reaches the same ones.
 fn ha_skills(domains: &[String]) -> BTreeMap<String, Skill> {
     let has = |d: &&str| domains.iter().any(|x| x == d);
-    let ha = &BUILTIN[0];
+    let ha_skills = builtin_package(HA)
+        .into_iter()
+        .flat_map(|b| &b.plugin.skills);
     let mut skills = BTreeMap::new();
     let mut covered = BTreeSet::new();
-    for s in ha.skills.iter().filter(|s| s.id != "devices") {
-        let on = s.ha_domains.iter().all(has);
-        if on {
-            covered.extend(s.ha_domains.iter().copied());
+    for (id, s) in ha_skills.clone().filter(|(id, _)| *id != "devices") {
+        let domains = s.ha_domains.iter().flatten();
+        if domains.clone().all(|d| has(&d.as_str())) {
+            covered.extend(domains.map(String::as_str));
         } else {
-            skills.insert(s.id.to_owned(), Skill::switched(false));
+            skills.insert(id.clone(), Skill::switched(false));
         }
     }
     let rest: Vec<String> = domains
@@ -118,8 +120,8 @@ fn ha_skills(domains: &[String]) -> BTreeMap<String, Skill> {
         .filter(|d| !covered.contains(d.as_str()))
         .cloned()
         .collect();
-    let devices = ha.skills.iter().find(|s| s.id == "devices");
-    let default = devices.is_some_and(|s| s.ha_domains == rest.as_slice());
+    let devices = ha_skills.clone().find(|(id, _)| *id == "devices");
+    let default = devices.is_some_and(|(_, s)| s.ha_domains.as_ref() == Some(&rest));
     if rest.is_empty() {
         skills.insert("devices".into(), Skill::switched(false));
     } else if !default {

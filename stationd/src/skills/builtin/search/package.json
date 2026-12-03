@@ -1,0 +1,58 @@
+{
+  "id": "search",
+  "builtin": {
+    "order": 5,
+    "connection": {
+      "description": "Поисковый API Tavily: 1000 запросов в месяц бесплатно. Ключ — API key                           из кабинета tavily.com.",
+      "id": "tavily",
+      "title": "Tavily",
+      "type": "http"
+    },
+    "settings": {
+      "search": [
+        "fallback_provider",
+        "fallback_model"
+      ]
+    }
+  },
+  "title": "Поиск в интернете",
+  "description": "Свежие факты, новости, цены и результаты через Tavily.",
+  "tools": {
+    "web_search": {
+      "description": "Search the web for fresh facts: news, events, prices, results, anything after your knowledge cutoff.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string",
+            "description": "What to search for, in the user's language"
+          }
+        },
+        "required": [
+          "query"
+        ]
+      },
+      "uses": [
+        "tavily"
+      ],
+      "implementation": {
+        "kind": "builtin"
+      }
+    }
+  },
+  "skills": {
+    "search": {
+      "title": "Поиск в интернете",
+      "description": "Ищет в интернете то, чего модель не знает: новости, события, цены,                           результаты матчей. Если Tavily не ответил, спрашивает модель с поиском.",
+      "examples": [
+        "Кто выиграл вчерашний матч Спартака?",
+        "Сколько сейчас стоит биткоин?",
+        "Найди в интернете, когда выйдет новый iPhone"
+      ],
+      "tools": [
+        "web_search"
+      ],
+      "prompt": "Поиск: для свежих фактов вызывай web_search и отвечай по найденному коротко,                  одной-двумя фразами, без ссылок и списков."
+    }
+  }
+}

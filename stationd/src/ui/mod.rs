@@ -167,7 +167,7 @@ impl Server {
             }
             ("GET", "/api/catalog") => Response::json(
                 200,
-                &json!({ "plugins": BUILTIN, "router": crate::router::Router::default(),
+                &json!({ "plugins": *BUILTIN, "router": crate::router::Router::default(),
                           "router_backends": crate::router::default_backends() }),
             ),
             ("GET", "/api/connections") => Response::json(
@@ -551,8 +551,7 @@ impl Server {
         config.dir = self.config_dir();
         let taken: BTreeSet<String> = BUILTIN
             .iter()
-            .flat_map(|b| b.tools)
-            .map(|t| t.name.to_owned())
+            .flat_map(|b| b.plugin.tools.keys().cloned())
             .chain(
                 config
                     .plugins

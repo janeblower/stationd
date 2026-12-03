@@ -377,11 +377,14 @@ async fn catalog_lists_built_in_plugins_and_router_defaults() {
             "device"
         ]
     );
-    assert_eq!(body["plugins"][0]["skills"][0]["ha_domains"][0], "light");
     assert_eq!(
-        body["plugins"][3]["tools"][0]["uses"],
-        json!(["radio", "device"])
+        body["plugins"][0]["skills"]["light"]["ha_domains"][0],
+        "light"
     );
+    let radio = &body["plugins"][3]["tools"]["play_radio"];
+    assert_eq!(radio["uses"], json!(["radio", "device"]));
+    let script = radio["implementation"]["script"].as_str().unwrap();
+    assert!(script.contains("fn definition()"), "{script}");
     assert_eq!(body["router"]["routes"]["search"]["call"], "web_search");
     assert_eq!(body["router_backends"][1]["model"], "typesafe/jev");
 }

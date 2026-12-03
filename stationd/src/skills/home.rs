@@ -1,6 +1,6 @@
 //! Home Assistant over its REST and websocket APIs: the entities voice may
 //! see, their states, service calls with their safety checks, lists and
-//! notifications. The scripts in `builtin/home_assistant` use them.
+//! notifications, and the phones its companion app can ring.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -18,9 +18,6 @@ use super::scripts::{self, Found};
 use crate::config::{FORBIDDEN_HA_DOMAINS, HaScriptTool, HomeAssistantConnection};
 use crate::journal::log;
 
-/// Entities listed in the `ha_call` description; past this the list costs
-/// more prompt than the `ha_find` round it saves.
-const MAX_LISTED: usize = 60;
 /// Keys in service data that would retarget the call past `entity_id`.
 const TARGET_KEYS: [&str; 5] = ["entity_id", "area_id", "device_id", "floor_id", "label_id"];
 /// Entity categories live only in the entity registry, which neither the
@@ -86,56 +83,9 @@ impl Home {
         self.token().is_some()
     }
 
-    /// `catalog` lists controllable entities, so the model can usually call
-    /// a service without searching first.
-    pub fn definitions(&self, catalog: Option<&str>) -> [Value; 3] {
-        let function = |name: &str, description: String, parameters: Value| {
-            json!({"type": "function", "function": {
-                "name": name, "description": description, "parameters": parameters
-            }})
-        };
-        let entity = json!({"type": "string", "description": "e.g. light.kitchen"});
-        let catalog = catalog
-            .filter(|c| !c.is_empty())
-            .map(|c| format!("\nControllable entities (entity_id | name | area):\n{c}"))
-            .unwrap_or_default();
-        [
-            function(
-                "ha_find",
-                "Find smart home devices and sensors by room or name words and/or domain. \
-                 Returns entity_id | name | state | area."
-                    .into(),
-                json!({"type": "object", "properties": {
-                    "query": {"type": "string", "description": "Room or device words, Russian"},
-                    "domain": {"type": "string", "description": "e.g. light, switch, sensor"}
-                }}),
-            ),
-            function(
-                "ha_state",
-                "Full state and attributes of one entity.".into(),
-                json!({"type": "object", "properties": {"entity_id": entity},
-                       "required": ["entity_id"]}),
-            ),
-            function(
-                "ha_call",
-                format!(
-                    "Call a Home Assistant service, e.g. light turn_on with data \
-                     {{\"brightness_pct\": 50}}, climate set_temperature with \
-                     {{\"temperature\": 22}}. Put every target of one command into a \
-                     single call's entity_id list, e.g. all lights at once. Scenes and \
-                     scripts are the user's presets: run them with scene turn_on or \
-                     script turn_on. Allowed domains: {}.{catalog}",
-                    self.domains.join(", ")
-                ),
-                json!({"type": "object", "properties": {
-                    "domain": {"type": "string"},
-                    "service": {"type": "string", "description": "e.g. turn_on, turn_off, toggle"},
-                    "entity_id": {"type": "array", "items": {"type": "string"},
-                                  "description": "e.g. [\"light.kitchen\", \"light.hall\"]"},
-                    "data": {"type": "object", "description": "Extra service fields"}
-                }, "required": ["domain", "service", "entity_id"]}),
-            ),
-        ]
+    /// Domains whose services voice may call.
+    pub(crate) fn domains(&self) -> &[String] {
+        &self.domains
     }
 
     /// An entity's state and attributes as Home Assistant gives them.
@@ -223,22 +173,10 @@ impl Home {
         Ok(found)
     }
 
-    /// `entity_id | name | area` of every entity the model may control.
-    pub async fn catalog(&self) -> anyhow::Result<String> {
-        let entities = self.entities().await?;
-        let lines: Vec<String> = entities
-            .iter()
-            .filter(|e| {
-                self.check_callable(e.id.split('.').next().unwrap_or_default())
-                    .is_ok()
-            })
-            .take(MAX_LISTED)
-            .map(|e| match e.area.as_str() {
-                "" => format!("{} | {}", e.id, e.name),
-                area => format!("{} | {} | {area}", e.id, e.name),
-            })
-            .collect();
-        Ok(lines.join("\n"))
+    /// The `notify.mobile_app_*` services Home Assistant has now: the
+    /// phones its companion app can ring.
+    pub async fn phones(&self) -> anyhow::Result<Vec<String>> {
+        Ok(mobile_apps(&self.get("services").await?))
     }
 
     fn check_callable(&self, domain: &str) -> anyhow::Result<()> {
@@ -465,6 +403,19 @@ impl Home {
     }
 }
 
+fn mobile_apps(services: &Value) -> Vec<String> {
+    services
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|d| d["domain"] == "notify")
+        .filter_map(|d| d["services"].as_object())
+        .flat_map(|s| s.keys())
+        .filter(|name| name.starts_with("mobile_app_"))
+        .cloned()
+        .collect()
+}
+
 fn registry_url(base_url: &str) -> String {
     let base = base_url.trim_end_matches('/');
     let base = match base.split_once("://") {
@@ -541,15 +492,29 @@ mod tests {
     /// Runs the tools the way stationd does, as their scripts.
     trait Tools {
         async fn call(&self, name: &str, args: &Value) -> Result<Value, String>;
+        async fn define(&self, name: &str) -> Result<Value, String>;
     }
 
     impl Tools for Arc<Home> {
         async fn call(&self, name: &str, args: &Value) -> Result<Value, String> {
-            let host = crate::skills::rhai_tool::Host {
+            crate::skills::builtin::call(name, self.host(), args.clone()).await
+        }
+
+        async fn define(&self, name: &str) -> Result<Value, String> {
+            crate::skills::builtin::define(name, self.host()).await
+        }
+    }
+
+    trait Hosted {
+        fn host(&self) -> crate::skills::rhai_tool::Host;
+    }
+
+    impl Hosted for Arc<Home> {
+        fn host(&self) -> crate::skills::rhai_tool::Host {
+            crate::skills::rhai_tool::Host {
                 home: Some(self.clone()),
                 ..Default::default()
-            };
-            crate::skills::builtin::call(name, host, args.clone()).await
+            }
         }
     }
 
@@ -802,15 +767,15 @@ mod tests {
         let server = MockServer::start().await;
         mount_states(&server).await;
         let h = home(&server, Some("t0k")).await;
-        let catalog = h.catalog().await.unwrap();
-        assert_eq!(
-            catalog,
-            "light.bedroom | Люстра | Спальня\nlight.kitchen | Свет на кухне\nscript.movie | Кино"
-        );
-        let call = &h.definitions(Some(&catalog))[2]["function"]["description"];
+        let call = h.define("ha_call").await.unwrap();
+        let description = call["description"].as_str().unwrap();
         assert!(
-            call.as_str().unwrap().contains("script.movie | Кино"),
-            "{call}"
+            description.ends_with(
+                "Allowed domains: light, switch, script.\n\
+                 Controllable entities (entity_id | name | area):\n\
+                 light.bedroom | Люстра | Спальня\nlight.kitchen | Свет на кухне\nscript.movie | Кино"
+            ),
+            "{description}"
         );
     }
 
@@ -950,5 +915,15 @@ mod tests {
             .unwrap();
         let text = got.as_str().unwrap();
         assert!(text.contains("21.5") && text.len() <= 1_500);
+    }
+
+    #[test]
+    fn only_mobile_app_notify_services_count() {
+        let services = json!([
+            {"domain": "notify", "services": {"mobile_app_phone": {}, "persistent_notification": {}}},
+            {"domain": "light", "services": {"mobile_app_x": {}}}
+        ]);
+        assert_eq!(mobile_apps(&services), ["mobile_app_phone"]);
+        assert!(mobile_apps(&json!({})).is_empty());
     }
 }

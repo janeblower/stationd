@@ -1,16 +1,13 @@
-//! Sleep sounds: noise generated here and served to the speaker's own player
-//! over loopback. The script in `builtin/device` picks the sound, the user's
-//! own URLs among them, and sets the sleep timer.
+//! The noise generator and its stream server: noise made here and served
+//! to the speaker's own player over loopback, for sleep sounds.
 //!
 //! The player decodes WAV (gstreamer `decodebin`), so the noise needs no
 //! encoder and no downloaded audio.
 
-use std::collections::BTreeMap;
 use std::f32::consts::TAU;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, bail};
-use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -36,30 +33,6 @@ const MAX_HEAD_BYTES: usize = 4096;
 const HEAD_TIMEOUT: Duration = Duration::from_secs(5);
 /// A WAV header must state a length; this one lasts over 13 hours.
 const WAV_DATA_BYTES: u32 = 0x7FFF_0000;
-
-pub fn definitions(own: &BTreeMap<String, String>) -> Vec<Value> {
-    let names: Vec<&str> = NOISES
-        .iter()
-        .map(|(_, n)| *n)
-        .chain(own.keys().map(String::as_str))
-        .collect();
-    vec![
-        json!({"type": "function", "function": {
-            "name": "play_sound",
-            "description": "Play a sleep sound on the speaker until stopped, or for minutes \
-                            (a sleep timer). шум = белый шум.",
-            "parameters": {"type": "object", "properties": {
-                "sound": {"type": "string", "enum": names},
-                "minutes": {"type": "integer", "description": "Stop after this many minutes, if said"}
-            }, "required": ["sound"]}
-        }}),
-        json!({"type": "function", "function": {
-            "name": "stop_sound",
-            "description": "Stop the sleep sound now.",
-            "parameters": {"type": "object", "properties": {}, "required": []}
-        }}),
-    ]
-}
 
 /// Serves `/<noise>.wav` endlessly to whoever connects.
 pub async fn serve(listener: TcpListener) {

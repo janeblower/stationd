@@ -2,10 +2,12 @@
 //!
 //! A skill lists tools and a tool lists the connections it reaches. A tool is
 //! offered to the model only while an enabled skill lists it and every one of
-//! its connections is up. Built-in plugins keep their tools and skills in
-//! code; the config holds only their connection settings and skill switches.
+//! its connections is up. Built-in plugins are manifests shaped like a user
+//! package's, embedded from `src/skills/builtin`; the config holds only
+//! their connection settings and skill switches.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::LazyLock;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -344,583 +346,102 @@ fn default_ha_cache() -> u64 {
     30
 }
 
-#[derive(Debug, Serialize)]
+/// A package that comes with stationd: the manifest a user package would
+/// export, plus what only a built-in package has, under `builtin`.
+#[derive(Debug)]
 pub struct BuiltinPlugin {
-    pub id: &'static str,
-    pub title: &'static str,
-    pub description: &'static str,
+    pub id: String,
+    pub meta: BuiltinMeta,
+    pub plugin: Plugin,
+    /// The manifest as embedded, for the panel to show and copy.
+    manifest: Value,
+}
+
+impl Serialize for BuiltinPlugin {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        self.manifest.serialize(s)
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BuiltinMeta {
+    /// Where the package stands among the built-in ones.
+    pub order: u32,
+    /// The connection the package brings; the config holds its settings.
     pub connection: BuiltinConnection,
-    pub tools: &'static [BuiltinTool],
-    pub skills: &'static [BuiltinSkill],
+    /// The settings each skill takes, by skill.
+    #[serde(default)]
+    pub settings: BTreeMap<String, Vec<String>>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BuiltinConnection {
-    pub id: &'static str,
+    pub id: String,
     #[serde(rename = "type")]
-    pub kind: &'static str,
-    pub title: &'static str,
-    pub description: &'static str,
-}
-
-#[derive(Debug, Serialize)]
-pub struct BuiltinTool {
-    pub name: &'static str,
-    pub uses: &'static [&'static str],
-    /// The Rhai source of what the tool does; without one, Rust does it.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub script: Option<&'static str>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct BuiltinSkill {
-    pub id: &'static str,
-    pub title: &'static str,
-    pub description: &'static str,
-    pub examples: &'static [&'static str],
-    pub tools: &'static [&'static str],
-    pub ha_domains: &'static [&'static str],
-    /// Off until switched on: it changes how the speaker behaves unasked.
-    pub off_by_default: bool,
-    /// The [`Settings`] it takes.
-    pub settings: &'static [&'static str],
-    /// Added to the system prompt while the skill is on.
-    pub prompt: Option<&'static str>,
-}
-
-/// A built-in tool's script, compiled into the binary.
-macro_rules! script {
-    ($package:literal, $tool:literal) => {
-        Some(include_str!(concat!(
-            "../skills/builtin/",
-            $package,
-            "/",
-            $tool,
-            ".rhai"
-        )))
-    };
+    pub kind: String,
+    pub title: String,
+    pub description: String,
+    /// Its tools stay on offer while it is down, so the model can say why
+    /// they fail instead of improvising without them.
+    #[serde(default)]
+    pub offered_when_down: bool,
+    /// A Rhai script run after the connection's own check; what it throws
+    /// marks the connection down.
+    #[serde(default)]
+    pub check: Option<String>,
 }
 
 /// The speaker itself: always there, never in the config.
 pub const DEVICE: &str = "device";
 pub const HA: &str = "home_assistant";
-const HA_TOOLS: &[&str] = &["ha_find", "ha_state", "ha_call"];
 
-pub const BUILTIN: [BuiltinPlugin; 7] = [
-    BuiltinPlugin {
-        id: "home_assistant",
-        title: "Home Assistant",
-        description: "Умный дом: свет, розетки, сцены и другие устройства из Home Assistant.",
-        connection: BuiltinConnection {
-            id: HA,
-            kind: "home_assistant",
-            title: "Home Assistant",
-            description: "Ваш Home Assistant: адрес и долгоживущий токен доступа.",
-        },
-        tools: &[
-            BuiltinTool {
-                name: "ha_find",
-                uses: &[HA],
-                script: script!("home_assistant", "ha_find"),
-            },
-            BuiltinTool {
-                name: "ha_state",
-                uses: &[HA],
-                script: script!("home_assistant", "ha_state"),
-            },
-            BuiltinTool {
-                name: "ha_call",
-                uses: &[HA],
-                script: script!("home_assistant", "ha_call"),
-            },
-            BuiltinTool {
-                name: "todo_list",
-                uses: &[HA],
-                script: script!("home_assistant", "todo_list"),
-            },
-            BuiltinTool {
-                name: "todo_add",
-                uses: &[HA],
-                script: script!("home_assistant", "todo_add"),
-            },
-            BuiltinTool {
-                name: "todo_remove",
-                uses: &[HA],
-                script: script!("home_assistant", "todo_remove"),
-            },
-            BuiltinTool {
-                name: "find_phone",
-                uses: &[HA],
-                script: script!("home_assistant", "find_phone"),
-            },
-        ],
-        skills: &[
-            BuiltinSkill {
-                id: "light",
-                title: "Свет",
-                description: "Включает и выключает свет, меняет яркость и цвет.",
-                examples: &[
-                    "Включи свет в коридоре",
-                    "Поставь всем светильникам красный",
-                    "Сделай свет на кухне на 30 процентов",
-                ],
-                tools: HA_TOOLS,
-                ha_domains: &["light"],
-                off_by_default: false,
-                settings: &[],
-                prompt: None,
-            },
-            BuiltinSkill {
-                id: "switch",
-                title: "Розетки и выключатели",
-                description: "Включает и выключает умные розетки и реле.",
-                examples: &["Включи чайник", "Выключи розетку в спальне"],
-                tools: HA_TOOLS,
-                ha_domains: &["switch"],
-                off_by_default: false,
-                settings: &[],
-                prompt: None,
-            },
-            BuiltinSkill {
-                id: "scene",
-                title: "Сцены и скрипты",
-                description: "Запускает сцены и скрипты Home Assistant как готовые пресеты.",
-                examples: &["Включи сцену кино", "Запусти скрипт «ухожу»"],
-                tools: HA_TOOLS,
-                ha_domains: &["scene", "script"],
-                off_by_default: false,
-                settings: &[],
-                prompt: None,
-            },
-            BuiltinSkill {
-                id: "devices",
-                title: "Другие устройства",
-                description: "Шторы, климат, медиаплееры и вентиляторы; список доменов настраивается.",
-                examples: &[
-                    "Закрой шторы в спальне",
-                    "Поставь кондиционер на 22 градуса",
-                ],
-                tools: HA_TOOLS,
-                ha_domains: &["cover", "climate", "media_player", "fan"],
-                off_by_default: false,
-                settings: &[],
-                prompt: None,
-            },
-            BuiltinSkill {
-                id: "lists",
-                title: "Списки",
-                description: "Добавляет, читает и вычёркивает пункты списка покупок или другого                               списка дел Home Assistant (todo).",
-                examples: &[
-                    "Добавь молоко в список покупок",
-                    "Что в списке покупок?",
-                    "Удали хлеб из списка",
-                ],
-                tools: &["todo_list", "todo_add", "todo_remove"],
-                ha_domains: &[],
-                off_by_default: false,
-                settings: &["todo_entity"],
-                prompt: None,
-            },
-            BuiltinSkill {
-                id: "phone",
-                title: "Найди телефон",
-                description: "Звонит на телефон с приложением Home Assistant: критическое                               уведомление со звуком даже в беззвучном режиме.",
-                examples: &["Найди телефон", "Где мой телефон?"],
-                tools: &["find_phone"],
-                ha_domains: &[],
-                off_by_default: false,
-                settings: &[],
-                prompt: None,
-            },
-        ],
-    },
-    BuiltinPlugin {
-        id: "weather",
-        title: "Погода",
-        description: "Прогноз Open-Meteo без ключа.",
-        connection: BuiltinConnection {
-            id: "open_meteo",
-            kind: "open_meteo",
-            title: "Open-Meteo",
-            description: "Прогноз погоды без ключа. Здесь задаётся домашнее место.",
-        },
-        tools: &[BuiltinTool {
-            name: "get_weather",
-            uses: &["open_meteo"],
-            script: script!("weather", "get_weather"),
-        }],
-        skills: &[BuiltinSkill {
-            id: "weather",
-            title: "Погода",
-            description: "Текущая погода и прогноз до 7 дней, дома или в названном городе.",
-            examples: &["Какая погода?", "Погода в Москве на выходные"],
-            tools: &["get_weather"],
-            ha_domains: &[],
-            off_by_default: false,
-            settings: &[],
-            prompt: None,
-        }],
-    },
-    BuiltinPlugin {
-        id: "news",
-        title: "Новости",
-        description: "Свежие заголовки из лент RSS.",
-        connection: BuiltinConnection {
-            id: "rss",
-            kind: "rss",
-            title: "RSS",
-            description: "Ленты новостей, из которых модель пересказывает заголовки.",
-        },
-        tools: &[BuiltinTool {
-            name: "get_news",
-            uses: &["rss"],
-            script: script!("news", "get_news"),
-        }],
-        skills: &[BuiltinSkill {
-            id: "news",
-            title: "Новости",
-            description: "Пересказывает свежие заголовки из лент RSS.",
-            examples: &["Что нового?", "Расскажи новости"],
-            tools: &["get_news"],
-            ha_domains: &[],
-            off_by_default: false,
-            settings: &[],
-            prompt: None,
-        }],
-    },
-    BuiltinPlugin {
-        id: "radio",
-        title: "Радио",
-        description: "Интернет-радио на плеере колонки.",
-        connection: BuiltinConnection {
-            id: "radio",
-            kind: "radio",
-            title: "Радиостанции",
-            description: "Список интернет-радиостанций для плеера колонки.",
-        },
-        tools: &[
-            BuiltinTool {
-                name: "play_radio",
-                uses: &["radio", DEVICE],
-                script: script!("radio", "play_radio"),
-            },
-            BuiltinTool {
-                name: "stop_radio",
-                uses: &["radio", DEVICE],
-                script: script!("radio", "stop_radio"),
-            },
-        ],
-        skills: &[BuiltinSkill {
-            id: "radio",
-            title: "Радио",
-            description: "Включает интернет-радио на плеере колонки по названию станции.",
-            examples: &["Включи радио Максимум", "Включи радио", "Выключи радио"],
-            tools: &["play_radio", "stop_radio"],
-            ha_domains: &[],
-            off_by_default: false,
-            settings: &[],
-            prompt: None,
-        }],
-    },
-    BuiltinPlugin {
-        id: "music",
-        title: "Музыка",
-        description: "Песни и исполнители с YouTube Music через ваш сервис yt-resolver.",
-        connection: BuiltinConnection {
-            id: "yt_resolver",
-            kind: "http",
-            title: "yt-resolver",
-            description: "Ваш сервис yt-resolver: находит трек и отдаёт ссылку на поток для                           плеера колонки. Ключ — токен сервиса.",
-        },
-        tools: &[
-            BuiltinTool {
-                name: "play_music",
-                uses: &["yt_resolver", DEVICE],
-                script: script!("music", "play_music"),
-            },
-            BuiltinTool {
-                name: "pause_music",
-                uses: &["yt_resolver", DEVICE],
-                script: script!("music", "pause_music"),
-            },
-            BuiltinTool {
-                name: "resume_music",
-                uses: &["yt_resolver", DEVICE],
-                script: script!("music", "resume_music"),
-            },
-            BuiltinTool {
-                name: "stop_music",
-                uses: &["yt_resolver", DEVICE],
-                script: script!("music", "stop_music"),
-            },
-            BuiltinTool {
-                name: "now_playing",
-                uses: &["yt_resolver", DEVICE],
-                script: script!("music", "now_playing"),
-            },
-        ],
-        skills: &[BuiltinSkill {
-            id: "music",
-            title: "Музыка",
-            description: "Включает песню, исполнителя или музыку под настроение, ставит на паузу,                           продолжает и называет, что играет.",
-            examples: &[
-                "Включи Битлз Yesterday",
-                "Включи что-нибудь спокойное",
-                "Поставь музыку на паузу",
-                "Продолжи музыку",
-                "Что сейчас играет?",
-                "Выключи музыку",
-            ],
-            tools: &[
-                "play_music",
-                "pause_music",
-                "resume_music",
-                "stop_music",
-                "now_playing",
-            ],
-            ha_domains: &[],
-            off_by_default: false,
-            settings: &[],
-            prompt: Some(
-                "Музыка: пока ищется трек, колонка уже говорит «Включаю …», поэтому после                  play_music назови только трек и исполнителя. Если play_music вернул ошибку,                  скажи её коротко, например «Не нашла» или «Сервис музыки недоступен». Для настроения («что-нибудь спокойное»)                  подбери конкретный запрос.",
-            ),
-        }],
-    },
-    BuiltinPlugin {
-        id: "search",
-        title: "Поиск в интернете",
-        description: "Свежие факты, новости, цены и результаты через Tavily.",
-        connection: BuiltinConnection {
-            id: "tavily",
-            kind: "http",
-            title: "Tavily",
-            description: "Поисковый API Tavily: 1000 запросов в месяц бесплатно. Ключ — API key                           из кабинета tavily.com.",
-        },
-        tools: &[BuiltinTool {
-            name: "web_search",
-            uses: &["tavily"],
-            script: None,
-        }],
-        skills: &[BuiltinSkill {
-            id: "search",
-            title: "Поиск в интернете",
-            description: "Ищет в интернете то, чего модель не знает: новости, события, цены,                           результаты матчей. Если Tavily не ответил, спрашивает модель с поиском.",
-            examples: &[
-                "Кто выиграл вчерашний матч Спартака?",
-                "Сколько сейчас стоит биткоин?",
-                "Найди в интернете, когда выйдет новый iPhone",
-            ],
-            tools: &["web_search"],
-            ha_domains: &[],
-            off_by_default: false,
-            settings: &["fallback_provider", "fallback_model"],
-            prompt: Some(
-                "Поиск: для свежих фактов вызывай web_search и отвечай по найденному коротко,                  одной-двумя фразами, без ссылок и списков.",
-            ),
-        }],
-    },
-    BuiltinPlugin {
-        id: "device",
-        title: "Колонка",
-        description: "Таймеры, будильники, напоминания, громкость, звуки для сна и ночной \n                      режим самой колонки.",
-        connection: BuiltinConnection {
-            id: DEVICE,
-            kind: "device",
-            title: "Колонка",
-            description: "Сама колонка: stationd отправляет директивы в aliced — ставит таймеры, \
-                          меняет громкость, включает плеер.",
-        },
-        tools: &[
-            BuiltinTool {
-                name: "set_timer",
-                uses: &[DEVICE],
-                script: script!("device", "set_timer"),
-            },
-            BuiltinTool {
-                name: "set_reminder",
-                uses: &[DEVICE],
-                script: script!("device", "set_reminder"),
-            },
-            BuiltinTool {
-                name: "list_timers",
-                uses: &[DEVICE],
-                script: script!("device", "list_timers"),
-            },
-            BuiltinTool {
-                name: "cancel_timer",
-                uses: &[DEVICE],
-                script: script!("device", "cancel_timer"),
-            },
-            BuiltinTool {
-                name: "set_volume",
-                uses: &[DEVICE],
-                script: script!("device", "set_volume"),
-            },
-            BuiltinTool {
-                name: "mute_sound",
-                uses: &[DEVICE],
-                script: script!("device", "mute_sound"),
-            },
-            BuiltinTool {
-                name: "get_volume",
-                uses: &[DEVICE],
-                script: script!("device", "get_volume"),
-            },
-            BuiltinTool {
-                name: "pause_timer",
-                uses: &[DEVICE],
-                script: script!("device", "pause_timer"),
-            },
-            BuiltinTool {
-                name: "resume_timer",
-                uses: &[DEVICE],
-                script: script!("device", "resume_timer"),
-            },
-            BuiltinTool {
-                name: "set_alarm",
-                uses: &[DEVICE],
-                script: script!("device", "set_alarm"),
-            },
-            BuiltinTool {
-                name: "play_sound",
-                uses: &[DEVICE],
-                script: script!("device", "play_sound"),
-            },
-            BuiltinTool {
-                name: "stop_sound",
-                uses: &[DEVICE],
-                script: script!("device", "stop_sound"),
-            },
-            BuiltinTool {
-                name: "whisper_mode",
-                uses: &[DEVICE],
-                script: script!("device", "whisper_mode"),
-            },
-        ],
-        skills: &[
-            BuiltinSkill {
-                id: "timers",
-                title: "Таймеры",
-                description: "Ставит штатный таймер колонки до 24 часов; звенит сам, даже после \
-                              перезапуска stationd.",
-                examples: &[
-                    "Поставь таймер на 5 минут",
-                    "Какие у меня таймеры?",
-                    "Отмени таймер",
-                    "Поставь таймер на паузу",
-                ],
-                tools: &[
-                    "set_timer",
-                    "list_timers",
-                    "cancel_timer",
-                    "pause_timer",
-                    "resume_timer",
-                ],
-                ha_domains: &[],
-                off_by_default: false,
-                settings: &[],
-                prompt: None,
-            },
-            BuiltinSkill {
-                id: "reminders",
-                title: "Напоминания",
-                description: "В назначенное время колонка говорит «Напоминаю: …».",
-                examples: &[
-                    "Напомни через 2 минуты проверить чайник",
-                    "Напомни завтра в 9 позвонить маме",
-                ],
-                tools: &["set_reminder", "list_timers", "cancel_timer"],
-                ha_domains: &[],
-                off_by_default: false,
-                settings: &[],
-                prompt: None,
-            },
-            BuiltinSkill {
-                id: "volume",
-                title: "Громкость",
-                description: "Ставит уровень громкости, выключает и включает звук, называет \
-                              текущую громкость.",
-                examples: &["Громкость 5", "Выключи звук", "Какая громкость?"],
-                tools: &["set_volume", "mute_sound", "get_volume"],
-                ha_domains: &[],
-                off_by_default: false,
-                settings: &[],
-                prompt: None,
-            },
-            BuiltinSkill {
-                id: "alarms",
-                title: "Будильники",
-                description: "Ставит штатный будильник колонки: разовый или по дням недели.                               Звенит сам, без сети, и сам плавно прибавляет громкость.",
-                examples: &[
-                    "Разбуди меня в 7 утра",
-                    "Поставь будильник на 6:30 по будням",
-                    "Какие у меня будильники?",
-                    "Удали будильник на 7",
-                ],
-                tools: &["set_alarm", "list_timers", "cancel_timer"],
-                ha_domains: &[],
-                off_by_default: false,
-                settings: &[],
-                prompt: None,
-            },
-            BuiltinSkill {
-                id: "sounds",
-                title: "Звуки для сна",
-                description: "Шум дождя, моря, белый, розовый и коричневый шум, которые stationd                               генерирует сам, и свои ссылки; можно выключить через N минут.",
-                examples: &[
-                    "Включи шум дождя",
-                    "Включи белый шум на 30 минут",
-                    "Выключи звуки",
-                ],
-                tools: &["play_sound", "stop_sound", "list_timers", "cancel_timer"],
-                ha_domains: &[],
-                off_by_default: false,
-                settings: &["sounds"],
-                prompt: None,
-            },
-            BuiltinSkill {
-                id: "night",
-                title: "Ночной режим",
-                description: "В заданные часы не даёт громкости подняться выше потолка и говорит                               тише.",
-                examples: &[],
-                tools: &[],
-                ha_domains: &[],
-                off_by_default: true,
-                settings: &["start", "end", "max_level", "tts_percent"],
-                prompt: None,
-            },
-            BuiltinSkill {
-                id: "whisper",
-                title: "Шёпот",
-                description: "Отвечает шёпотом, пока режим не выключат. Шёпот пользователя                               распознаётся и сам, см. настройку «Голос пользователя».",
-                examples: &["Говори шёпотом", "Выключи шёпот"],
-                tools: &["whisper_mode"],
-                ha_domains: &[],
-                off_by_default: false,
-                settings: &[],
-                prompt: None,
-            },
-        ],
-    },
-];
+/// The manifests of `src/skills/builtin`, with their scripts put in by
+/// `build.rs`.
+const MANIFESTS: &[&str] = include!(concat!(env!("OUT_DIR"), "/builtin_packages.rs"));
 
-fn builtin(id: &str) -> Option<&'static BuiltinPlugin> {
-    BUILTIN.iter().find(|p| p.id == id)
-}
+pub static BUILTIN: LazyLock<Vec<BuiltinPlugin>> = LazyLock::new(|| {
+    let mut all: Vec<BuiltinPlugin> = MANIFESTS
+        .iter()
+        .filter_map(|text| match load_builtin(text) {
+            Ok(p) => Some(p),
+            Err(err) => {
+                crate::journal::log(format_args!("built-in package: {err}"));
+                None
+            }
+        })
+        .collect();
+    all.sort_by_key(|p| p.meta.order);
+    all
+});
 
-/// The package and script of built-in tool `name`, when a script does it.
-pub fn builtin_script(name: &str) -> Option<(&'static str, &'static str)> {
-    BUILTIN.iter().find_map(|p| {
-        let tool = p.tools.iter().find(|t| t.name == name)?;
-        Some((p.id, tool.script?))
+fn load_builtin(text: &str) -> Result<BuiltinPlugin, String> {
+    let manifest: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
+    let mut rest = manifest.clone();
+    let meta = rest
+        .as_object_mut()
+        .and_then(|m| m.remove("builtin"))
+        .ok_or("builtin is required")?;
+    let meta = serde_json::from_value(meta).map_err(|e| format!("builtin: {e}"))?;
+    let (id, plugin) = split_manifest(rest)?;
+    Ok(BuiltinPlugin {
+        id,
+        meta,
+        plugin,
+        manifest,
     })
 }
 
-fn builtin_tool(name: &str) -> Option<&'static BuiltinTool> {
+pub fn builtin_package(id: &str) -> Option<&'static BuiltinPlugin> {
+    BUILTIN.iter().find(|p| p.id == id)
+}
+
+/// Built-in tool `name` and the package it comes with.
+pub fn builtin_tool(name: &str) -> Option<(&'static BuiltinPlugin, &'static Tool)> {
     BUILTIN
         .iter()
-        .flat_map(|p| p.tools)
-        .find(|t| t.name == name)
+        .find_map(|p| Some((p, p.plugin.tools.get(name)?)))
 }
 
 /// What the runtime needs from the plugins: every skill with its effective
@@ -962,31 +483,29 @@ impl Plan {
             tools: BTreeMap::new(),
             connections: [DEVICE.to_owned()].into(),
         };
-        for b in &BUILTIN {
-            let config = plugins.get(b.id).unwrap_or(&none);
+        for b in BUILTIN.iter() {
+            let config = plugins.get(&b.id).unwrap_or(&none);
             plan.connections.extend(config.connections.keys().cloned());
-            for t in b.tools {
-                let uses = t.uses.iter().map(|c| (*c).to_owned()).collect();
-                plan.tools.insert(t.name.to_owned(), uses);
+            for (name, t) in &b.plugin.tools {
+                plan.tools.insert(name.clone(), t.uses.clone());
             }
-            for s in b.skills {
-                let own = config.skills.get(s.id);
+            for (id, s) in &b.plugin.skills {
+                let own = config.skills.get(id);
                 let domains = own.and_then(|o| o.ha_domains.clone());
                 plan.skills.push(PlannedSkill {
-                    id: s.id.to_owned(),
-                    enabled: own.map_or(!s.off_by_default, |o| o.enabled),
-                    tools: s.tools.iter().map(|t| (*t).to_owned()).collect(),
-                    ha_domains: domains
-                        .unwrap_or_else(|| s.ha_domains.iter().map(|d| (*d).to_owned()).collect()),
-                    prompt: s.prompt.map(str::to_owned),
-                    pinned: BTreeMap::new(),
+                    id: id.clone(),
+                    enabled: own.map_or(s.enabled, |o| o.enabled),
+                    tools: s.tools.clone(),
+                    ha_domains: domains.or_else(|| s.ha_domains.clone()).unwrap_or_default(),
+                    prompt: s.prompt.clone(),
+                    pinned: s.pinned.clone(),
                     settings: own.map(|o| o.settings.clone()).unwrap_or_default(),
                 });
             }
         }
         for p in plugins
             .iter()
-            .filter(|(id, _)| builtin(id).is_none())
+            .filter(|(id, _)| builtin_package(id).is_none())
             .map(|(_, p)| p)
         {
             plan.connections.extend(p.connections.keys().cloned());
@@ -1100,14 +619,14 @@ impl Plan {
 pub fn validate(plugins: &BTreeMap<String, Plugin>) -> Result<(), String> {
     let mut skills: BTreeSet<&str> = BUILTIN
         .iter()
-        .flat_map(|b| b.skills)
-        .map(|s| s.id)
+        .flat_map(|b| b.plugin.skills.keys())
+        .map(String::as_str)
         .collect();
     let mut known = Known::default();
     for (id, p) in plugins {
-        let user = builtin(id).is_none();
+        let user = builtin_package(id).is_none();
         for (cid, c) in &p.connections {
-            let builtin_id = cid == DEVICE || BUILTIN.iter().any(|b| b.connection.id == cid);
+            let builtin_id = cid == DEVICE || BUILTIN.iter().any(|b| b.meta.connection.id == *cid);
             if known.connections.insert(cid, c).is_some() || (user && builtin_id) {
                 return Err(format!("plugins.{id}: connection id {cid} is taken"));
             }
@@ -1119,7 +638,7 @@ pub fn validate(plugins: &BTreeMap<String, Plugin>) -> Result<(), String> {
         }
     }
     for (id, p) in plugins {
-        match builtin(id) {
+        match builtin_package(id) {
             Some(b) => validate_builtin(b, p),
             None => validate_user(id, p, &mut skills, &known),
         }
@@ -1140,7 +659,7 @@ fn validate_builtin(b: &BuiltinPlugin, p: &Plugin) -> Result<(), String> {
         return Err("a built-in package sets only connections and skills".into());
     }
     for (id, c) in &p.connections {
-        if *id != b.connection.id || c.kind() != b.connection.kind {
+        if *id != b.meta.connection.id || c.kind() != b.meta.connection.kind {
             return Err(format!(
                 "connection {id} ({}) does not belong here",
                 c.kind()
@@ -1149,7 +668,7 @@ fn validate_builtin(b: &BuiltinPlugin, p: &Plugin) -> Result<(), String> {
         validate_connection(c).map_err(|e| format!("connection {id}: {e}"))?;
     }
     for (id, s) in &p.skills {
-        let Some(known) = b.skills.iter().find(|k| k.id == id) else {
+        let Some(known) = b.plugin.skills.get(id) else {
             return Err(format!("unknown skill {id}"));
         };
         let own = Skill {
@@ -1161,16 +680,16 @@ fn validate_builtin(b: &BuiltinPlugin, p: &Plugin) -> Result<(), String> {
         if *s != own {
             return Err(format!("skill {id}: a built-in skill sets only enabled"));
         }
-        if let Some(name) = s
-            .settings
-            .names()
-            .into_iter()
-            .find(|n| !known.settings.contains(&n.as_str()))
-        {
+        if let Some(name) = s.settings.names().into_iter().find(|n| {
+            !b.meta
+                .settings
+                .get(id)
+                .is_some_and(|known| known.contains(n))
+        }) {
             return Err(format!("skill {id}: takes no setting {name}"));
         }
         check_settings(&s.settings).map_err(|e| format!("skill {id}: {e}"))?;
-        if s.ha_domains.is_some() && known.ha_domains.is_empty() {
+        if s.ha_domains.is_some() && known.ha_domains.is_none() {
             return Err(format!("skill {id}: takes no ha_domains"));
         }
         check_ha_domains(s).map_err(|e| format!("skill {id}: {e}"))?;
@@ -1574,15 +1093,20 @@ fn is_id(id: &str) -> bool {
 }
 
 /// A plugin manifest as exported: the plugin's fields plus its `id`.
-pub fn parse_manifest(mut manifest: Value) -> Result<(String, Plugin), String> {
-    let id = match manifest.as_object_mut().and_then(|m| m.remove("id")) {
-        Some(Value::String(id)) => id,
-        _ => return Err("manifest: id is required".into()),
-    };
-    if builtin(&id).is_some() {
+pub fn parse_manifest(manifest: Value) -> Result<(String, Plugin), String> {
+    let (id, plugin) = split_manifest(manifest).map_err(|e| format!("manifest: {e}"))?;
+    if builtin_package(&id).is_some() {
         return Err(format!("manifest: {id} is a built-in package"));
     }
-    let plugin = serde_json::from_value(manifest).map_err(|e| format!("manifest: {e}"))?;
+    Ok((id, plugin))
+}
+
+fn split_manifest(mut manifest: Value) -> Result<(String, Plugin), String> {
+    let id = match manifest.as_object_mut().and_then(|m| m.remove("id")) {
+        Some(Value::String(id)) => id,
+        _ => return Err("id is required".into()),
+    };
+    let plugin = serde_json::from_value(manifest).map_err(|e| e.to_string())?;
     Ok((id, plugin))
 }
 

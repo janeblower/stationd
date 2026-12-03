@@ -1,6 +1,19 @@
 // Rings the user's phone through the Home Assistant companion app: a
 // critical notification, which sounds even when the phone is silenced.
-let phones = ha_phones();
+// Held back until there is a phone to ring.
+fn definition() {
+    let phones = ha_phones();
+    if phones == () {
+        throw "список телефонов ещё не получен";
+    }
+    if phones.is_empty() {
+        throw "в Home Assistant нет телефона с приложением (notify.mobile_app_*)";
+    }
+    let phone = #{ type: "string", enum: phones };
+    #{ parameters: #{ type: "object", properties: #{ phone: phone }, required: [] } }
+}
+
+let phones = ha_phones() ?? [];
 let asked = if type_of(args.phone) == "string" { args.phone } else { "" };
 let phone = if asked == "" {
     if phones.len() != 1 {

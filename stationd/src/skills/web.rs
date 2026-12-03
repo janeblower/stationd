@@ -11,7 +11,7 @@ use reqwest::{Client, Method, StatusCode, Url, header};
 use serde::Serialize;
 use serde_json::{Map, Value};
 
-use crate::config::{HttpConnection, HttpTool, fill, whole_placeholder};
+use crate::config::{HttpConnection, HttpTool, OpenMeteoConnection, fill, whole_placeholder};
 use crate::providers::USER_AGENT;
 
 const DEFAULT_MAX_BYTES: u64 = 256 << 10;
@@ -377,6 +377,25 @@ pub async fn script_request(
         _ => Value::String(text),
     };
     Ok((status, value))
+}
+
+/// The keyless Open-Meteo API as a connection, checked with the smallest
+/// forecast for the home place.
+pub fn open_meteo(home: &OpenMeteoConnection) -> Api {
+    let conn = HttpConnection {
+        base_url: "https://api.open-meteo.com".into(),
+        auth: None,
+        allowed_hosts: vec![
+            "api.open-meteo.com".into(),
+            "geocoding-api.open-meteo.com".into(),
+        ],
+        health_path: Some(format!(
+            "/v1/forecast?latitude={}&longitude={}&current=temperature_2m",
+            home.latitude, home.longitude
+        )),
+        allow_private: false,
+    };
+    Api::new(conn, PathBuf::new())
 }
 
 /// Whether the connection answers: `health_path` must give 2xx, and without

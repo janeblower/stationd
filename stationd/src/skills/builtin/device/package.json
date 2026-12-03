@@ -1,0 +1,413 @@
+{
+  "id": "device",
+  "builtin": {
+    "order": 6,
+    "connection": {
+      "description": "Сама колонка: stationd отправляет директивы в aliced — ставит таймеры, меняет громкость, включает плеер.",
+      "id": "device",
+      "title": "Колонка",
+      "type": "device"
+    },
+    "settings": {
+      "sounds": [
+        "sounds"
+      ],
+      "night": [
+        "start",
+        "end",
+        "max_level",
+        "tts_percent"
+      ]
+    }
+  },
+  "title": "Колонка",
+  "description": "Таймеры, будильники, напоминания, громкость, звуки для сна и ночной \n                      режим самой колонки.",
+  "tools": {
+    "set_timer": {
+      "description": "Start a timer on the speaker; it rings when the time is up.",
+      "parameters": {
+        "properties": {
+          "seconds": {
+            "description": "Duration in seconds, up to 86400",
+            "type": "integer"
+          },
+          "title": {
+            "description": "What the timer is for, if said",
+            "type": "string"
+          }
+        },
+        "required": [
+          "seconds"
+        ],
+        "type": "object"
+      },
+      "uses": [
+        "device"
+      ],
+      "implementation": {
+        "kind": "rhai",
+        "script": "set_timer.rhai"
+      }
+    },
+    "set_reminder": {
+      "description": "Say a reminder aloud at a local date and time.",
+      "parameters": {
+        "properties": {
+          "at": {
+            "description": "Local time, YYYY-MM-DDTHH:MM",
+            "type": "string"
+          },
+          "text": {
+            "description": "What to remind about",
+            "type": "string"
+          }
+        },
+        "required": [
+          "at",
+          "text"
+        ],
+        "type": "object"
+      },
+      "uses": [
+        "device"
+      ],
+      "implementation": {
+        "kind": "rhai",
+        "script": "set_reminder.rhai"
+      }
+    },
+    "list_timers": {
+      "description": "List the running timers, alarms, pending reminders and the sleep timer.",
+      "parameters": {
+        "properties": {},
+        "required": [],
+        "type": "object"
+      },
+      "uses": [
+        "device"
+      ],
+      "implementation": {
+        "kind": "rhai",
+        "script": "list_timers.rhai"
+      }
+    },
+    "cancel_timer": {
+      "description": "Cancel a timer, alarm, reminder or sleep timer by its id from list_timers.",
+      "parameters": {
+        "properties": {
+          "id": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "type": "object"
+      },
+      "uses": [
+        "device"
+      ],
+      "implementation": {
+        "kind": "rhai",
+        "script": "cancel_timer.rhai"
+      }
+    },
+    "set_volume": {
+      "description": "Set the speaker volume, by level or by percent. минимум = level 1, максимум = level 10, на ноль = level 0, на половину = 50 percent. A level above 10 is refused: ask again. After it, answer with one or two words, like «Готово».",
+      "parameters": {
+        "properties": {
+          "level": {
+            "description": "0 to 10",
+            "type": "integer"
+          },
+          "percent": {
+            "description": "0 to 100, if said in percent",
+            "type": "integer"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "uses": [
+        "device"
+      ],
+      "implementation": {
+        "kind": "rhai",
+        "script": "set_volume.rhai"
+      }
+    },
+    "mute_sound": {
+      "description": "Mute (выключи звук) or unmute (включи звук) the speaker.",
+      "parameters": {
+        "properties": {
+          "muted": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "muted"
+        ],
+        "type": "object"
+      },
+      "uses": [
+        "device"
+      ],
+      "implementation": {
+        "kind": "rhai",
+        "script": "mute_sound.rhai"
+      }
+    },
+    "get_volume": {
+      "description": "The current speaker volume level 0–10 and whether it is muted.",
+      "parameters": {
+        "properties": {},
+        "required": [],
+        "type": "object"
+      },
+      "uses": [
+        "device"
+      ],
+      "implementation": {
+        "kind": "rhai",
+        "script": "get_volume.rhai"
+      }
+    },
+    "pause_timer": {
+      "description": "Pause a running timer by its id from list_timers.",
+      "parameters": {
+        "properties": {
+          "id": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "type": "object"
+      },
+      "uses": [
+        "device"
+      ],
+      "implementation": {
+        "kind": "rhai",
+        "script": "pause_timer.rhai"
+      }
+    },
+    "resume_timer": {
+      "description": "Resume a paused timer by its id from list_timers.",
+      "parameters": {
+        "properties": {
+          "id": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "type": "object"
+      },
+      "uses": [
+        "device"
+      ],
+      "implementation": {
+        "kind": "rhai",
+        "script": "resume_timer.rhai"
+      }
+    },
+    "set_alarm": {
+      "description": "Set an alarm on the speaker at a local time: once (the next such time, or on date), or every week on days. It rings by itself, even offline, and raises the volume step by step while ringing.",
+      "parameters": {
+        "properties": {
+          "date": {
+            "description": "YYYY-MM-DD, for a one-time alarm on another day",
+            "type": "string"
+          },
+          "days": {
+            "description": "Weekdays to repeat on, 1 = Monday … 7 = Sunday; по будням = [1,2,3,4,5]",
+            "items": {
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "time": {
+            "description": "Local time, HH:MM",
+            "type": "string"
+          },
+          "title": {
+            "description": "What the alarm is for, if said",
+            "type": "string"
+          }
+        },
+        "required": [
+          "time"
+        ],
+        "type": "object"
+      },
+      "uses": [
+        "device"
+      ],
+      "implementation": {
+        "kind": "rhai",
+        "script": "set_alarm.rhai"
+      }
+    },
+    "play_sound": {
+      "description": "Play a sleep sound on the speaker until stopped, or for minutes (a sleep timer). шум = белый шум.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "sound": {
+            "type": "string"
+          },
+          "minutes": {
+            "type": "integer",
+            "description": "Stop after this many minutes, if said"
+          }
+        },
+        "required": [
+          "sound"
+        ]
+      },
+      "uses": [
+        "device"
+      ],
+      "implementation": {
+        "kind": "rhai",
+        "script": "play_sound.rhai"
+      }
+    },
+    "stop_sound": {
+      "description": "Stop the sleep sound now.",
+      "parameters": {
+        "properties": {},
+        "required": [],
+        "type": "object"
+      },
+      "uses": [
+        "device"
+      ],
+      "implementation": {
+        "kind": "rhai",
+        "script": "stop_sound.rhai"
+      }
+    },
+    "whisper_mode": {
+      "description": "Turn whisper mode on (говори шёпотом) or off (выключи шёпот, говори нормально): all replies are whispered until it is turned off. After it, answer with a few words. For a one-off «скажи шёпотом …» pass                 once: true, which whispers only this reply and then answer the request.",
+      "parameters": {
+        "properties": {
+          "on": {
+            "type": "boolean"
+          },
+          "once": {
+            "description": "Only this reply",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "on"
+        ],
+        "type": "object"
+      },
+      "uses": [
+        "device"
+      ],
+      "implementation": {
+        "kind": "rhai",
+        "script": "whisper_mode.rhai"
+      }
+    }
+  },
+  "skills": {
+    "timers": {
+      "title": "Таймеры",
+      "description": "Ставит штатный таймер колонки до 24 часов; звенит сам, даже после перезапуска stationd.",
+      "examples": [
+        "Поставь таймер на 5 минут",
+        "Какие у меня таймеры?",
+        "Отмени таймер",
+        "Поставь таймер на паузу"
+      ],
+      "tools": [
+        "set_timer",
+        "list_timers",
+        "cancel_timer",
+        "pause_timer",
+        "resume_timer"
+      ]
+    },
+    "reminders": {
+      "title": "Напоминания",
+      "description": "В назначенное время колонка говорит «Напоминаю: …».",
+      "examples": [
+        "Напомни через 2 минуты проверить чайник",
+        "Напомни завтра в 9 позвонить маме"
+      ],
+      "tools": [
+        "set_reminder",
+        "list_timers",
+        "cancel_timer"
+      ]
+    },
+    "volume": {
+      "title": "Громкость",
+      "description": "Ставит уровень громкости, выключает и включает звук, называет текущую громкость.",
+      "examples": [
+        "Громкость 5",
+        "Выключи звук",
+        "Какая громкость?"
+      ],
+      "tools": [
+        "set_volume",
+        "mute_sound",
+        "get_volume"
+      ]
+    },
+    "alarms": {
+      "title": "Будильники",
+      "description": "Ставит штатный будильник колонки: разовый или по дням недели.                               Звенит сам, без сети, и сам плавно прибавляет громкость.",
+      "examples": [
+        "Разбуди меня в 7 утра",
+        "Поставь будильник на 6:30 по будням",
+        "Какие у меня будильники?",
+        "Удали будильник на 7"
+      ],
+      "tools": [
+        "set_alarm",
+        "list_timers",
+        "cancel_timer"
+      ]
+    },
+    "sounds": {
+      "title": "Звуки для сна",
+      "description": "Шум дождя, моря, белый, розовый и коричневый шум, которые stationd                               генерирует сам, и свои ссылки; можно выключить через N минут.",
+      "examples": [
+        "Включи шум дождя",
+        "Включи белый шум на 30 минут",
+        "Выключи звуки"
+      ],
+      "tools": [
+        "play_sound",
+        "stop_sound",
+        "list_timers",
+        "cancel_timer"
+      ]
+    },
+    "night": {
+      "title": "Ночной режим",
+      "description": "В заданные часы не даёт громкости подняться выше потолка и говорит                               тише.",
+      "enabled": false,
+      "tools": []
+    },
+    "whisper": {
+      "title": "Шёпот",
+      "description": "Отвечает шёпотом, пока режим не выключат. Шёпот пользователя                               распознаётся и сам, см. настройку «Голос пользователя».",
+      "examples": [
+        "Говори шёпотом",
+        "Выключи шёпот"
+      ],
+      "tools": [
+        "whisper_mode"
+      ]
+    }
+  }
+}

@@ -67,7 +67,7 @@ impl Night {
         if !self.active(local) || schedule.alarm_rang_within(now, ALARM_GRACE_S) {
             return Ok(None);
         }
-        let (level, _) = super::volume::level_now(data)?;
+        let (level, _) = crate::device::volume_now(data)?;
         if level <= self.max_level {
             return Ok(None);
         }

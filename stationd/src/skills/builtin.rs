@@ -1,5 +1,8 @@
-//! Tests of the built-in tools, each run as a script the way stationd runs
-//! it, with the same inputs, results and errors the Rust tools had.
+//! Tests of the built-in tools. Each runs the tool the way a user package
+//! made from it would: the built-in package exported, imported as a user
+//! package with its tools renamed, and the copy's script run with the
+//! limits of a user tool. The same scripts run as built-in tools in the
+//! tests of `Skills`.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -7,7 +10,8 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use super::rhai_tool::{self, Host};
-use crate::config::{self, BUILTIN};
+use super::view;
+use crate::config::{self, BUILTIN, Implementation, Plugin, Tool};
 use crate::schedule::Schedule;
 
 mod device;
@@ -17,19 +21,69 @@ mod news;
 mod radio;
 mod weather;
 
-/// Runs built-in tool `name` on `host`; the error is what the model reads.
-pub(super) async fn call(name: &str, mut host: Host, args: Value) -> Result<Value, String> {
-    let (package, script) = config::builtin_script(name).expect("a scripted tool");
-    let tool = BUILTIN
-        .iter()
-        .flat_map(|p| p.tools)
-        .find(|t| t.name == name)
-        .expect("a built-in tool");
-    host.uses = tool.uses.iter().map(|u| (*u).to_owned()).collect();
-    host.package = package.to_owned();
-    host.builtin = true;
-    let out = rhai_tool::run(host, script.to_owned(), args, Duration::from_secs(5)).await;
+/// Built-in package `id` exported and imported as user package `my_<id>`,
+/// its tools and skills renamed `my_<name>`.
+pub(super) fn copy(id: &str) -> (String, Plugin) {
+    let mine = |name: &str| format!("my_{name}");
+    let package = config::builtin_package(id).expect("a built-in package");
+    let mut manifest = serde_json::to_value(package).expect("a manifest");
+    let m = manifest.as_object_mut().expect("an object");
+    m.remove("builtin");
+    m.insert("id".into(), json!(mine(id)));
+    for key in ["tools", "skills"] {
+        if let Some(Value::Object(items)) = m.remove(key) {
+            let renamed = items.into_iter().map(|(k, v)| (mine(&k), v)).collect();
+            m.insert(key.into(), Value::Object(renamed));
+        }
+    }
+    for skill in m["skills"]
+        .as_object_mut()
+        .into_iter()
+        .flat_map(|s| s.values_mut())
+    {
+        for tool in skill["tools"].as_array_mut().into_iter().flatten() {
+            *tool = json!(mine(tool.as_str().unwrap_or_default()));
+        }
+    }
+    config::parse_manifest(manifest).expect("an importable manifest")
+}
+
+/// The copy of built-in tool `name` and the package it is in.
+fn copied(name: &str) -> (String, Tool, String) {
+    let (package, _) = config::builtin_tool(name).expect("a built-in tool");
+    let (id, plugin) = copy(&package.id);
+    let tool = plugin.tools[&format!("my_{name}")].clone();
+    let Implementation::Rhai(spec) = &tool.implementation else {
+        panic!("{name} is not a script");
+    };
+    let script = spec.script.clone();
+    (id, tool, script)
+}
+
+fn hosted(mut host: Host, package: String, tool: &Tool) -> Host {
+    host.uses = tool.uses.clone();
+    host.package = package;
+    host.builtin = false;
+    host
+}
+
+/// Runs the copy of built-in tool `name` on `host`; the error is what the
+/// model reads.
+pub(super) async fn call(name: &str, host: Host, args: Value) -> Result<Value, String> {
+    let (package, tool, script) = copied(name);
+    let host = hosted(host, package, &tool);
+    let out = rhai_tool::run(host, script, args, Duration::from_secs(5)).await;
     out.result.map_err(|e| format!("{e:#}"))
+}
+
+/// What the copy of built-in tool `name` defines itself as on `host`.
+pub(super) async fn define(name: &str, host: Host) -> Result<Value, String> {
+    let (package, tool, script) = copied(name);
+    let host = hosted(host, package, &tool);
+    match rhai_tool::define(host, script, Duration::from_secs(5)).await {
+        Some(out) => out.map_err(|e| format!("{e:#}")),
+        None => Err(format!("{name} has no definition()")),
+    }
 }
 
 fn schedule() -> Arc<Schedule> {
@@ -52,10 +106,28 @@ async fn script_errors_reach_the_model_as_thrown() {
 }
 
 #[test]
-fn every_builtin_script_compiles() {
-    for tool in BUILTIN.iter().flat_map(|p| p.tools) {
-        if let Some(script) = tool.script {
-            assert_eq!(rhai_tool::check(script), Ok(()), "{}", tool.name);
+fn every_builtin_package_loads_and_its_scripts_compile() {
+    let ids: Vec<&str> = BUILTIN.iter().map(|b| b.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        [
+            "home_assistant",
+            "weather",
+            "news",
+            "radio",
+            "music",
+            "search",
+            "device"
+        ]
+    );
+    for b in BUILTIN.iter() {
+        for (name, tool) in &b.plugin.tools {
+            if let Implementation::Rhai(spec) = &tool.implementation {
+                assert_eq!(rhai_tool::check(&spec.script), Ok(()), "{name}");
+            }
+        }
+        if let Some(check) = &b.meta.connection.check {
+            assert_eq!(rhai_tool::check(check), Ok(()), "{} check", b.id);
         }
     }
 }

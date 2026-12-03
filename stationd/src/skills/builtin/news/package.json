@@ -1,0 +1,44 @@
+{
+  "id": "news",
+  "builtin": {
+    "order": 2,
+    "connection": {
+      "description": "Ленты новостей, из которых модель пересказывает заголовки.",
+      "id": "rss",
+      "title": "RSS",
+      "type": "rss"
+    }
+  },
+  "title": "Новости",
+  "description": "Свежие заголовки из лент RSS.",
+  "tools": {
+    "get_news": {
+      "description": "Latest news headlines with short descriptions from Russian news agencies. Retell the few most important ones briefly.",
+      "parameters": {
+        "properties": {},
+        "type": "object"
+      },
+      "uses": [
+        "rss"
+      ],
+      "implementation": {
+        "kind": "rhai",
+        "script": "get_news.rhai"
+      },
+      "filler": "none"
+    }
+  },
+  "skills": {
+    "news": {
+      "title": "Новости",
+      "description": "Пересказывает свежие заголовки из лент RSS.",
+      "examples": [
+        "Что нового?",
+        "Расскажи новости"
+      ],
+      "tools": [
+        "get_news"
+      ]
+    }
+  }
+}

@@ -19,7 +19,7 @@ pub use plugins::{
     BUILTIN, Connection, DEVICE, HA, HTTP_MAX_BYTES, HTTP_METHODS, HaScriptTool,
     HomeAssistantConnection, HttpAuth, HttpConnection, HttpTool, Implementation, Offer,
     OpenMeteoConnection, Plan, Plugin, RHAI_MAX_SCRIPT_BYTES, RadioConnection, RhaiTool,
-    RssConnection, Settings, Skill, Tool, builtin_script, connection_key_file, fill,
+    RssConnection, Settings, Skill, Tool, builtin_package, builtin_tool, connection_key_file, fill,
     parse_manifest, split_mcp, validate as plugins_valid, whole_placeholder,
 };
 pub use speech::{

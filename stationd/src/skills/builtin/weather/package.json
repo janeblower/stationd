@@ -1,0 +1,53 @@
+{
+  "id": "weather",
+  "builtin": {
+    "order": 1,
+    "connection": {
+      "description": "Прогноз погоды без ключа. Здесь задаётся домашнее место.",
+      "id": "open_meteo",
+      "title": "Open-Meteo",
+      "type": "open_meteo"
+    }
+  },
+  "title": "Погода",
+  "description": "Прогноз Open-Meteo без ключа.",
+  "tools": {
+    "get_weather": {
+      "description": "Current weather and daily forecast (today first).",
+      "parameters": {
+        "properties": {
+          "city": {
+            "description": "City name, if not home",
+            "type": "string"
+          },
+          "days": {
+            "description": "Forecast days, 1-7, default 3",
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "uses": [
+        "open_meteo"
+      ],
+      "implementation": {
+        "kind": "rhai",
+        "script": "get_weather.rhai"
+      },
+      "filler": "none"
+    }
+  },
+  "skills": {
+    "weather": {
+      "title": "Погода",
+      "description": "Текущая погода и прогноз до 7 дней, дома или в названном городе.",
+      "examples": [
+        "Какая погода?",
+        "Погода в Москве на выходные"
+      ],
+      "tools": [
+        "get_weather"
+      ]
+    }
+  }
+}

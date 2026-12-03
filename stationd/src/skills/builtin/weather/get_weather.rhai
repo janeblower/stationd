@@ -1,6 +1,13 @@
 // Current weather and the daily forecast from Open-Meteo, at home or in a
 // named city, with units in the keys.
 
+// What the model reads: the home place is the one meant without a city.
+fn definition() {
+    #{
+        description: `Current weather and daily forecast (today first). Without city: ${connection("open_meteo").name}.`,
+    }
+}
+
 // WMO weather interpretation codes as Open-Meteo reports them.
 fn describe(code) {
     if type_of(code) != "i64" {
@@ -67,13 +74,16 @@ fn get(url, query) {
 }
 
 let api = connection("open_meteo");
+// The public API, unless the connection's settings name other addresses.
+let forecast_url = api.forecast_url ?? "https://api.open-meteo.com/v1/forecast";
+let geocoding_url = api.geocoding_url ?? "https://geocoding-api.open-meteo.com/v1/search";
 let city = if type_of(args.city) == "string" { args.city } else { "" };
 city.trim();
 let days = if type_of(args.days) == "i64" && args.days >= 0 { args.days } else { 3 };
 days = days.max(1).min(7);
 let place = #{ name: api.name, latitude: api.latitude, longitude: api.longitude };
 if city != "" && city.to_lower() != api.name.to_lower() {
-    let body = get(api.geocoding_url, #{ name: city, count: "1", language: "ru" });
+    let body = get(geocoding_url, #{ name: city, count: "1", language: "ru" });
     let results = field(body, "results");
     if type_of(results) != "array" || results.is_empty() {
         throw `city not found: ${city}`;
@@ -98,7 +108,7 @@ if city != "" && city.to_lower() != api.name.to_lower() {
     }
     place = #{ name: name, latitude: found.latitude, longitude: found.longitude };
 }
-let body = get(api.forecast_url, #{
+let body = get(forecast_url, #{
     latitude: number(place.latitude),
     longitude: number(place.longitude),
     current: "temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m,precipitation",

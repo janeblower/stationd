@@ -3,6 +3,10 @@
 //! tool `uses`, with auth added by stationd. The built-in tools are such
 //! scripts too, with looser size limits.
 //!
+//! A script may define `fn definition()`: the description and parameters
+//! it returns replace those of the tool's config, so they can follow the
+//! connections and settings; what it throws keeps the tool off offer.
+//!
 //! The engines and compiled scripts are kept for the life of the process.
 //! A script runs on a blocking thread; host functions find what it may
 //! reach in a thread-local and wait there for the async calls they make,
@@ -16,13 +20,13 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
-use rhai::{AST, Dynamic, Engine, EvalAltResult, Scope};
+use rhai::{AST, CallFnOptions, Dynamic, Engine, EvalAltResult, Scope};
 use serde_json::{Value, json};
 use tokio::runtime::Handle;
 
 use super::Local;
 use super::home::Home;
-use super::news::News;
+use super::rss::Rss;
 use super::web;
 use crate::config::RHAI_MAX_SCRIPT_BYTES;
 use crate::schedule::Schedule;
@@ -60,6 +64,7 @@ const MAX_LOG_CHARS: usize = 300;
 const CLOCK_EVERY_OPS: u64 = 256;
 /// Compiled scripts kept; edits in the panel would otherwise pile up.
 const MAX_CACHED_SCRIPTS: usize = 128;
+const DEFINITION: &str = "definition";
 
 /// What a script may reach; the caller fills in only what the tool `uses`.
 pub struct Host {
@@ -73,7 +78,7 @@ pub struct Host {
     pub dry_run: bool,
     /// Settings of the built-in connections in `uses`.
     pub connections: BTreeMap<String, Value>,
-    pub rss: Option<Arc<News>>,
+    pub rss: Option<Arc<Rss>>,
     /// Settings of the enabled skills, by id.
     pub settings: BTreeMap<String, Value>,
     pub local: Arc<Local>,
@@ -82,7 +87,7 @@ pub struct Host {
     pub volume_data: PathBuf,
     /// The package whose store the script reads and writes.
     pub package: String,
-    /// A built-in tool: looser limits, errors as thrown, results uncut.
+    /// A built-in tool: looser limits, results uncut.
     pub builtin: bool,
 }
 
@@ -100,7 +105,7 @@ impl Default for Host {
             settings: BTreeMap::new(),
             local: Arc::default(),
             sound_port: None,
-            volume_data: PathBuf::from(super::volume::QUASAR_DATA),
+            volume_data: PathBuf::from(crate::device::QUASAR_DATA),
             package: String::new(),
             builtin: false,
         }
@@ -132,11 +137,42 @@ pub fn compile_error(script: &str) -> Option<(String, Option<usize>)> {
 
 /// Runs `script` with `args` until it returns or `limit` runs out.
 pub async fn run(host: Host, script: String, args: Value, limit: Duration) -> Outcome {
+    start(host, limit, move |builtin| evaluate(builtin, &script, args)).await
+}
+
+/// What the script's `fn definition()` returns, if it has one.
+pub async fn define(host: Host, script: String, limit: Duration) -> Option<anyhow::Result<Value>> {
+    let builtin = host.builtin;
+    let ast = match compiled(builtin, &script) {
+        Ok(ast) => ast,
+        Err(err) => return Some(Err(err)),
+    };
+    if !ast
+        .iter_functions()
+        .any(|f| f.name == DEFINITION && f.params.is_empty())
+    {
+        return None;
+    }
+    let out = start(host, limit, move |builtin| {
+        let options = CallFnOptions::new().eval_ast(false);
+        let out = engine(builtin)
+            .call_fn_with_options::<Dynamic>(options, &mut Scope::new(), &ast, DEFINITION, ())
+            .map_err(|e| anyhow::anyhow!("{}", failure(&e, builtin)))?;
+        rhai::serde::from_dynamic::<Value>(&out).map_err(|e| anyhow::anyhow!("definition: {e}"))
+    })
+    .await;
+    Some(out.result)
+}
+
+async fn start(
+    host: Host,
+    limit: Duration,
+    body: impl FnOnce(bool) -> anyhow::Result<Value> + Send + 'static,
+) -> Outcome {
     let started = Instant::now();
     let handle = Handle::current();
     let deadline = started + limit;
-    let joined =
-        tokio::task::spawn_blocking(move || execute(host, &script, args, deadline, handle)).await;
+    let joined = tokio::task::spawn_blocking(move || execute(host, deadline, handle, body)).await;
     let (result, logs) =
         joined.unwrap_or_else(|e| (Err(anyhow::anyhow!("the script failed: {e}")), Vec::new()));
     Outcome {
@@ -288,10 +324,9 @@ impl Ctx {
 
 fn execute(
     host: Host,
-    script: &str,
-    args: Value,
     deadline: Instant,
     handle: Handle,
+    body: impl FnOnce(bool) -> anyhow::Result<Value>,
 ) -> (anyhow::Result<Value>, Vec<String>) {
     let builtin = host.builtin;
     let ctx = Rc::new(Ctx {
@@ -302,7 +337,7 @@ fn execute(
         calls: Cell::new(0),
     });
     CTX.with(|c| *c.borrow_mut() = Some(ctx.clone()));
-    let result = evaluate(builtin, script, args);
+    let result = body(builtin);
     CTX.with(|c| c.borrow_mut().take());
     let logs = ctx.logs.take();
     (result, logs)
@@ -326,9 +361,9 @@ fn failure(err: &EvalAltResult, builtin: bool) -> String {
             format!("the script ran more than {limit} operations")
         }
         EvalAltResult::ErrorTerminated(..) => "timed out".into(),
-        // What a built-in tool throws is meant for the model as it is.
-        EvalAltResult::ErrorInFunctionCall(_, _, inner, _) if builtin => failure(inner, builtin),
-        EvalAltResult::ErrorRuntime(thrown, _) if builtin => thrown.to_string(),
+        // What a script throws is meant for the model as it is.
+        EvalAltResult::ErrorInFunctionCall(_, _, inner, _) => failure(inner, builtin),
+        EvalAltResult::ErrorRuntime(thrown, _) => thrown.to_string(),
         other => other.to_string(),
     }
 }

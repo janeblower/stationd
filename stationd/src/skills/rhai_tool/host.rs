@@ -12,7 +12,7 @@ use crate::device::{
 };
 use crate::journal::log;
 use crate::schedule::{Entry, Schedule};
-use crate::skills::{Health, lock, sounds, volume, web};
+use crate::skills::{Health, lock, sounds, web};
 
 const MAX_HTTP_BYTES: u64 = 256 << 10;
 const MAX_VOLUME: i64 = 10;
@@ -194,10 +194,14 @@ fn home(engine: &mut Engine) {
     engine.register_fn("ha_phones", || {
         with_ctx(|c| {
             c.home()?;
-            to_dynamic(json!(
-                lock(&c.host.local.phones).clone().unwrap_or_default()
-            ))
+            match lock(&c.host.local.phones).clone() {
+                Some(phones) => to_dynamic(json!(phones)),
+                None => Ok(Dynamic::UNIT),
+            }
         })
+    });
+    engine.register_fn("ha_domains", || {
+        with_ctx(|c| to_dynamic(json!(c.home()?.domains())))
     });
     engine.register_fn("ha_notify", |service: &str, data: Dynamic| {
         with_ctx(|c| {
@@ -406,8 +410,8 @@ fn device(engine: &mut Engine) {
     engine.register_fn("volume_get", || {
         with_ctx(|c| {
             c.schedule()?;
-            let (level, muted) =
-                volume::level_now(&c.host.volume_data).map_err(|e| Fail::from(format!("{e:#}")))?;
+            let (level, muted) = crate::device::volume_now(&c.host.volume_data)
+                .map_err(|e| Fail::from(format!("{e:#}")))?;
             to_dynamic(json!({ "level": level, "muted": muted }))
         })
     });

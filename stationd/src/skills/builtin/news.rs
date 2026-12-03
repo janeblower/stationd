@@ -1,7 +1,7 @@
 use super::*;
 use crate::config::RssConnection;
 use crate::skills::Local;
-use crate::skills::news::News;
+use crate::skills::rss::Rss;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -20,7 +20,7 @@ fn host(server: &MockServer, feeds: &[&str], local: &Arc<Local>) -> Host {
         .iter()
         .map(|f| format!("{}{f}", server.uri()))
         .collect();
-    let news = News::new(
+    let news = Rss::new(
         reqwest::Client::new(),
         RssConnection { feeds },
         Duration::from_millis(600),

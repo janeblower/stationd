@@ -1,0 +1,69 @@
+{
+  "id": "radio",
+  "builtin": {
+    "order": 3,
+    "connection": {
+      "description": "Список интернет-радиостанций для плеера колонки.",
+      "id": "radio",
+      "title": "Радиостанции",
+      "type": "radio"
+    }
+  },
+  "title": "Радио",
+  "description": "Интернет-радио на плеере колонки.",
+  "tools": {
+    "play_radio": {
+      "description": "Play an internet radio station on the speaker.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "station": {
+            "type": "string"
+          }
+        },
+        "required": []
+      },
+      "uses": [
+        "radio",
+        "device"
+      ],
+      "implementation": {
+        "kind": "rhai",
+        "script": "play_radio.rhai"
+      },
+      "filler": "none"
+    },
+    "stop_radio": {
+      "description": "Stop the radio or other music playing on the speaker.",
+      "parameters": {
+        "properties": {},
+        "required": [],
+        "type": "object"
+      },
+      "uses": [
+        "radio",
+        "device"
+      ],
+      "implementation": {
+        "kind": "rhai",
+        "script": "stop_radio.rhai"
+      },
+      "filler": "none"
+    }
+  },
+  "skills": {
+    "radio": {
+      "title": "Радио",
+      "description": "Включает интернет-радио на плеере колонки по названию станции.",
+      "examples": [
+        "Включи радио Максимум",
+        "Включи радио",
+        "Выключи радио"
+      ],
+      "tools": [
+        "play_radio",
+        "stop_radio"
+      ]
+    }
+  }
+}

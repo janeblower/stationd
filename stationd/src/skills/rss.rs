@@ -1,6 +1,5 @@
-//! News headlines from RSS feeds, so the model can retell them without
-//! a web search. Parsing RSS stays here; the script in `builtin/news`
-//! caches and merges the feeds.
+//! RSS feeds: fetched together and parsed into headlines with short
+//! descriptions. Feeds outgrow what a script may hold, so parsing is here.
 
 use std::time::Duration;
 
@@ -13,13 +12,13 @@ use crate::config::RssConnection;
 const ITEMS_PER_FEED: usize = 8;
 const MAX_DESCRIPTION_CHARS: usize = 200;
 
-pub struct News {
+pub struct Rss {
     http: Client,
     config: RssConnection,
     feed_timeout: Duration,
 }
 
-impl News {
+impl Rss {
     /// `timeout` bounds the whole tool call; each feed gets less, so the
     /// feeds that did answer still make it into the result.
     pub fn new(http: Client, config: RssConnection, timeout: Duration) -> Self {
@@ -28,18 +27,6 @@ impl News {
             config,
             feed_timeout: timeout * 2 / 3,
         }
-    }
-
-    pub fn definition() -> Value {
-        json!({
-            "type": "function",
-            "function": {
-                "name": "get_news",
-                "description": "Latest news headlines with short descriptions from Russian \
-                                news agencies. Retell the few most important ones briefly.",
-                "parameters": {"type": "object", "properties": {}}
-            }
-        })
     }
 
     /// Whether any feed answers; only the status line is read.
