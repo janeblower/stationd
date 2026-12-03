@@ -12,8 +12,12 @@ export const [connKeys, setConnKeys] = createStore({});
 export const [newConnKeys, setNewConnKeys] = createStore({});
 // The config as last loaded; edits are measured against it.
 const [saved, setSaved] = createSignal({});
+// Of the config file the edits started from; a save from an older one is refused.
+let loadedRevision = "";
+export const revision = () => loadedRevision;
 
-export function loaded(config, keyState, connKeyState) {
+export function loaded(config, keyState, connKeyState, rev) {
+  loadedRevision = rev;
   setCfg(() => config);
   setSaved(structuredClone(config));
   setKeys(() => keyState);

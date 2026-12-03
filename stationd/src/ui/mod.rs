@@ -46,6 +46,8 @@ pub struct Server {
     brain: Arc<Brain>,
     /// Serializes logins so that failed ones are rate limited by their delay.
     login_gate: tokio::sync::Mutex<()>,
+    /// Makes the revision check and the write one step.
+    save_gate: std::sync::Mutex<()>,
     /// Of the TLS certificate, shown so a person can check it.
     pub fingerprint: Option<String>,
 }
@@ -60,6 +62,8 @@ struct Login {
 #[serde(deny_unknown_fields)]
 struct Save {
     config: Config,
+    /// Of the file the edited copy was loaded from, as `GET /api/config` gave it.
+    revision: String,
     /// New API keys by provider; providers left out keep their key file.
     #[serde(default)]
     keys: BTreeMap<String, String>,
@@ -125,6 +129,7 @@ impl Server {
             auth: Auth::new(password),
             brain,
             login_gate: tokio::sync::Mutex::new(()),
+            save_gate: std::sync::Mutex::new(()),
             fingerprint: None,
         }
     }
@@ -200,6 +205,9 @@ impl Server {
     }
 
     fn config_view(&self) -> Response {
+        // Read before loading: if the file changes in between, the older
+        // revision only makes the next save ask to reload.
+        let revision = self.revision();
         match Config::load(&self.config_path) {
             Ok(config) => {
                 let keys: BTreeMap<&str, bool> = config
@@ -215,7 +223,8 @@ impl Server {
                     .collect();
                 Response::json(
                     200,
-                    &json!({ "config": config, "keys": keys, "connection_keys": connection_keys }),
+                    &json!({ "config": config, "keys": keys, "connection_keys": connection_keys,
+                              "revision": revision }),
                 )
             }
             Err(err) => Response::error(500, &err.to_string()),
@@ -232,6 +241,16 @@ impl Server {
             if let Some(name) = changed_rhai_tool(old.as_ref(), &save.config) {
                 return rhai_refused(name);
             }
+        }
+        let _gate = self
+            .save_gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if save.revision != self.revision() {
+            return Response::error(
+                409,
+                "the config was changed after this copy was loaded; reload it",
+            );
         }
         match self.store(save) {
             Ok(()) => {
@@ -251,6 +270,7 @@ impl Server {
             mut config,
             keys,
             connection_keys,
+            ..
         } = save;
         config.dir = self.config_dir();
         config
@@ -337,6 +357,10 @@ impl Server {
         }
         write_atomic(&self.config_path, &text, false)
             .map_err(|e| failed(&self.config_path.display().to_string(), e))
+    }
+
+    fn revision(&self) -> String {
+        revision(&std::fs::read(&self.config_path).unwrap_or_default())
     }
 
     fn config_dir(&self) -> PathBuf {
@@ -843,7 +867,14 @@ fn write_atomic(path: &Path, data: &[u8], private: bool) -> std::io::Result<()> 
     std::fs::rename(&tmp, path)
 }
 
-/// 16-bit mono PCM as a WAV file, which every browser plays.
+/// Names a version of the config file; a missing file is the empty one.
+fn revision(text: &[u8]) -> String {
+    ring::digest::digest(&ring::digest::SHA256, text).as_ref()[..12]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
 fn now_s() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

@@ -61,8 +61,16 @@ impl Fixture {
     async fn saved(&self, body: serde_json::Value) -> Response {
         let cookie = self.session().await;
         self.server
-            .handle(&post("/api/config", body, Some(&cookie)))
+            .handle(&post("/api/config", self.current(body), Some(&cookie)))
             .await
+    }
+
+    /// `body` with the revision of the config on disk, unless it has one.
+    fn current(&self, mut body: serde_json::Value) -> serde_json::Value {
+        if body.get("revision").is_none() {
+            body["revision"] = revision(self.config_text().as_bytes()).into();
+        }
+        body
     }
 }
 
@@ -182,6 +190,42 @@ async fn config_shows_key_status_but_never_keys() {
     let body = body_json(&resp);
     assert_eq!(body["keys"]["openrouter"], true);
     assert_eq!(body["config"]["ui"]["listen"], "0.0.0.0:8080");
+}
+
+#[tokio::test]
+async fn a_save_from_a_stale_copy_is_refused() {
+    let f = Fixture::new();
+    let cookie = f.session().await;
+    let view = f
+        .server
+        .handle(&request("GET", "/api/config", Some(&cookie)))
+        .await;
+    let loaded = body_json(&view)["revision"].as_str().unwrap().to_owned();
+    assert_eq!(loaded, revision(f.config_text().as_bytes()));
+    let mut first = current_config(&f);
+    first["assistant"]["system_prompt"] = "из первой вкладки".into();
+    let resp = f
+        .saved(json!({ "config": first, "revision": loaded }))
+        .await;
+    assert_eq!(resp.status, 200);
+    let after_first = f.config_text();
+    let mut stale = current_config(&f);
+    stale["assistant"]["system_prompt"] = "из старой вкладки".into();
+    let resp = f
+        .saved(json!({ "config": stale, "revision": loaded }))
+        .await;
+    assert_eq!(resp.status, 409);
+    assert_eq!(f.config_text(), after_first);
+    let resp = f
+        .server
+        .handle(&post(
+            "/api/config",
+            json!({ "config": stale }),
+            Some(&cookie),
+        ))
+        .await;
+    assert_eq!(resp.status, 400, "a save must say which config it edits");
+    assert_eq!(f.config_text(), after_first);
 }
 
 #[tokio::test]
@@ -870,7 +914,11 @@ async fn rhai_tools_are_edited_only_over_tls_or_from_the_speaker() {
     let mut config = current_config(&f);
     config["plugins"] = rhai_plugin("args.a + 1");
     let save = |config: &serde_json::Value| {
-        post("/api/config", json!({ "config": config }), Some(&cookie))
+        post(
+            "/api/config",
+            f.current(json!({ "config": config })),
+            Some(&cookie),
+        )
     };
     let resp = f
         .server

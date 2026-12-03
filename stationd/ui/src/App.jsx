@@ -11,7 +11,7 @@ import { Settings } from "./settings.jsx";
 import { Skills } from "./skills.jsx";
 import { Tools } from "./tools.jsx";
 import { loadCatalog, loadHealth } from "./model.js";
-import { cfg, changedUnder, changes, loaded, newConnKeys, newKeys } from "./state.js";
+import { cfg, changedUnder, changes, loaded, newConnKeys, newKeys, revision } from "./state.js";
 
 const PAGES = {
   overview: "Обзор",
@@ -136,7 +136,7 @@ export function App() {
 
   const load = async () => {
     const [data] = await Promise.all([(await api("/api/config")).json(), loadCatalog(), loadHealth()]);
-    loaded(data.config, data.keys, data.connection_keys);
+    loaded(data.config, data.keys, data.connection_keys, data.revision);
     setGeneration((g) => g + 1);
     setPhase("ready");
   };
@@ -146,7 +146,18 @@ export function App() {
       say(null);
       setRestarting(true);
       try {
-        await api("/api/config", { config: snapshot(cfg), keys: snapshot(newKeys), connection_keys: snapshot(newConnKeys) });
+        try {
+          await api("/api/config", {
+            config: snapshot(cfg),
+            keys: snapshot(newKeys),
+            connection_keys: snapshot(newConnKeys),
+            revision: revision(),
+          });
+        } catch (e) {
+          if (e.status !== 409) throw e;
+          setConfirming(false);
+          return stale();
+        }
         setConfirming(false);
         say({ text: "Сохранено. stationd перезапускается, панель переподключится сама." });
         await waitForRestart();
@@ -156,6 +167,20 @@ export function App() {
         setRestarting(false);
       }
     });
+
+  // Another tab or a script saved since this copy was loaded; saving it would wipe that.
+  const stale = async () => {
+    const yes = await ask({
+      title: "Конфиг изменился после загрузки панели",
+      text:
+        `Его сохранили в другой вкладке или на колонке. Ваши правки (${changes().length}) не сохранены: ` +
+        "если сохранить их сейчас, чужие изменения пропадут. Загрузить свежий конфиг? Правки этой вкладки " +
+        "будут сброшены — чтобы перенести их, нажмите «Отмена», запишите их и загрузите конфиг кнопкой «Отменить правки».",
+      action: "Загрузить свежий",
+      safe: true,
+    });
+    if (yes) await load();
+  };
 
   const refreshHealth = () => guard(loadHealth);
 

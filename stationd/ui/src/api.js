@@ -26,7 +26,7 @@ export async function api(path, body) {
   if (resp.status === 401 && path !== "/api/login") throw new AuthError("Нужен вход");
   if (!resp.ok) {
     const err = await resp.json().catch(() => ({}));
-    throw new Error(err.error || `HTTP ${resp.status}`);
+    throw Object.assign(new Error(err.error || `HTTP ${resp.status}`), { status: resp.status });
   }
   return resp;
 }
