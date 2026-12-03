@@ -2,6 +2,8 @@ import { createSignal, For, Match, Show, Switch, onSettled, snapshot } from "sol
 import { AuthError, api, online } from "./api.js";
 import { Chains } from "./chains.jsx";
 import { Connections } from "./connections.jsx";
+import { ScriptImportHost } from "./create.jsx";
+import { AskHost, ask, message, say } from "./dialog.jsx";
 import { Log } from "./log.jsx";
 import { Overview } from "./overview.jsx";
 import { Providers } from "./providers.jsx";
@@ -86,7 +88,6 @@ const owned = (o) => (typeof o === "function" ? changes().filter(o) : changedUnd
 const count = (p) => (OWNS[p] ? owned(OWNS[p]).length : 0);
 const RESTART_POLL_MS = 1000;
 const RESTART_WAIT_MS = 30000;
-const TOAST_MS = 6000;
 
 const THEMES = ["system", "light", "dark"];
 const THEME_NAMES = { system: "как в системе", light: "светлая", dark: "тёмная" };
@@ -119,17 +120,10 @@ const pageFromHash = () => {
 export function App() {
   const [phase, setPhase] = createSignal("loading");
   const [page, setPage] = createSignal(pageFromHash());
-  const [message, setMessage] = createSignal(null);
   const [confirming, setConfirming] = createSignal(false);
   const [restarting, setRestarting] = createSignal(false);
-
-  let toastTimer;
-  const say = (m) => {
-    setMessage(m);
-    clearTimeout(toastTimer);
-    // An error stays until it is read and dismissed.
-    if (m && !m.bad) toastTimer = setTimeout(() => setMessage(null), TOAST_MS);
-  };
+  // Bumped on every load: pages remount, so no editor keeps text from the config before.
+  const [generation, setGeneration] = createSignal(0);
 
   const guard = async (fn) => {
     try {
@@ -143,6 +137,7 @@ export function App() {
   const load = async () => {
     const [data] = await Promise.all([(await api("/api/config")).json(), loadCatalog(), loadHealth()]);
     loaded(data.config, data.keys, data.connection_keys);
+    setGeneration((g) => g + 1);
     setPhase("ready");
   };
 
@@ -164,8 +159,13 @@ export function App() {
 
   const refreshHealth = () => guard(loadHealth);
 
-  const discard = () => {
-    if (confirm("Отменить все несохранённые правки?")) guard(load);
+  const discard = async () => {
+    const yes = await ask({
+      title: "Отменить все несохранённые правки?",
+      text: `Правок: ${changes().length}. Панель вернётся к конфигу, с которым работает stationd.`,
+      action: "Отменить правки",
+    });
+    if (yes) guard(load);
   };
 
   const logout = () =>
@@ -239,32 +239,36 @@ export function App() {
               </span>
             </header>
             <fieldset class={["body", { wide: page() === "chains" }]} disabled={restarting()}>
-              <Switch>
-                <Match when={page() === "overview"}>
-                  <Overview guard={guard} />
-                </Match>
-                <Match when={page() === "connections"}>
-                  <Connections refresh={refreshHealth} guard={guard} />
-                </Match>
-                <Match when={page() === "tools"}>
-                  <Tools guard={guard} refresh={loadHealth} />
-                </Match>
-                <Match when={page() === "skills"}>
-                  <Skills guard={guard} refresh={refreshHealth} />
-                </Match>
-                <Match when={page() === "chains"}>
-                  <Chains guard={guard} />
-                </Match>
-                <Match when={page() === "providers"}>
-                  <Providers guard={guard} />
-                </Match>
-                <Match when={page() === "settings"}>
-                  <Settings />
-                </Match>
-                <Match when={page() === "log"}>
-                  <Log />
-                </Match>
-              </Switch>
+              <Show when={generation()} keyed>
+                {() => (
+                  <Switch>
+                    <Match when={page() === "overview"}>
+                      <Overview guard={guard} />
+                    </Match>
+                    <Match when={page() === "connections"}>
+                      <Connections refresh={refreshHealth} guard={guard} />
+                    </Match>
+                    <Match when={page() === "tools"}>
+                      <Tools guard={guard} refresh={loadHealth} />
+                    </Match>
+                    <Match when={page() === "skills"}>
+                      <Skills guard={guard} refresh={refreshHealth} />
+                    </Match>
+                    <Match when={page() === "chains"}>
+                      <Chains guard={guard} />
+                    </Match>
+                    <Match when={page() === "providers"}>
+                      <Providers guard={guard} />
+                    </Match>
+                    <Match when={page() === "settings"}>
+                      <Settings />
+                    </Match>
+                    <Match when={page() === "log"}>
+                      <Log />
+                    </Match>
+                  </Switch>
+                )}
+              </Show>
               <Show when={changes().length && !restarting()}>
                 <div class="savebar" role="region" aria-label="Несохранённые правки">
                   <Show
@@ -305,6 +309,8 @@ export function App() {
           </main>
         </div>
         <MobileBar page={page()} onLogout={logout} />
+        <AskHost />
+        <ScriptImportHost guard={guard} />
         <Show when={message()}>
           <div class={["toast", { bad: message()?.bad }]} role={message()?.bad ? "alert" : "status"}>
             <span class="grow">{message()?.text}</span>

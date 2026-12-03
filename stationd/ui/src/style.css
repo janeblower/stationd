@@ -54,6 +54,8 @@ button.primary { background: var(--flow); border-color: var(--flow); color: var(
 button.ghost, button.link { background: none; border-color: transparent; color: var(--muted); }
 button.ghost:hover:not(:disabled), button.link:hover:not(:disabled) { color: var(--ink); border-color: var(--rule); }
 button.danger, button.ghost.danger:hover:not(:disabled) { color: var(--bad); }
+button.destructive { background: var(--bad); border-color: var(--bad); color: var(--surface); }
+button.destructive:hover:not(:disabled) { border-color: var(--ink); }
 button.small, button.icon { min-height: 26px; padding: 2px 9px; font-size: 12.5px; }
 button.add { width: 100%; border-style: dashed; color: var(--muted); }
 button.x { border: 0; background: none; color: var(--faint); padding: 0 6px; min-height: 0; font-size: 18px; line-height: 1; }
@@ -141,6 +143,7 @@ details > summary { cursor: pointer; font-weight: 600; }
 .group > summary .count { font-size: 11.5px; color: var(--faint); font-weight: 500; }
 .group > .pad { padding: 10px 16px 0; }
 .group > .pad:last-child { padding-bottom: 10px; }
+.group > div.pad { display: flex; flex-direction: column; gap: 10px; }
 .row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr); gap: 16px; padding: 12px 16px; border-top: 1px solid var(--rule); }
 .group > summary + .row, .group > summary + .pad + .row { border-top: 0; }
 .row.changed { box-shadow: inset 3px 0 var(--warn); }
@@ -173,11 +176,46 @@ details > summary { cursor: pointer; font-weight: 600; }
 .log > div:last-child { border-bottom: 0; }
 .log > p { padding: 0 16px; }
 
-/* Dialog */
-dialog { width: min(640px, calc(100vw - 24px)); max-height: calc(100vh - 24px); padding: 0; background: var(--surface); color: var(--ink); border: 1px solid var(--rule); border-radius: var(--r); box-shadow: var(--shadow); }
+/* Dialogs: a card above a dimmed page; the header stays while the body scrolls. */
+dialog { width: min(640px, calc(100vw - 24px)); max-height: calc(100dvh - 24px); padding: 0; background: var(--surface); color: var(--ink); border: 1px solid var(--rule); border-radius: var(--r); box-shadow: var(--shadow); overflow: auto; overscroll-behavior: contain; }
+dialog.wide { width: min(880px, calc(100vw - 24px)); }
+dialog.ask { width: min(440px, calc(100vw - 24px)); }
+dialog[open] { animation: rise 0.14s ease-out; }
+@keyframes rise { from { opacity: 0; transform: translateY(8px); } }
 dialog::backdrop { background: rgb(0 0 0 / 0.45); }
-dialog form { display: flex; flex-direction: column; gap: 12px; padding: 0 16px 16px; }
-dialog form > .bar:first-child { margin: 0 -16px; padding: 11px 16px; border-bottom: 1px solid var(--rule); }
+dialog > header { position: sticky; top: 0; z-index: 2; display: flex; align-items: center; gap: 10px; padding: 11px 16px; background: var(--surface); border-bottom: 1px solid var(--rule); }
+dialog > header h2 { flex: 1; min-width: 0; margin: 0; font-size: 15px; overflow-wrap: anywhere; }
+.mbody { display: flex; flex-direction: column; gap: 12px; padding: 14px 16px 16px; }
+.mbody p { margin: 0; }
+.mform { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.mform .bar.end, .mbody > .bar.end { margin-top: 4px; }
+button.back { align-self: flex-start; padding: 0; min-height: 0; color: var(--flow); }
+.picks { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 10px; }
+button.pick { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; padding: 12px 14px; min-height: 88px; text-align: left; white-space: normal; border-radius: var(--r); }
+button.pick b { font-size: 14px; }
+button.pick span { color: var(--muted); font-size: 12.5px; }
+button.pick em { font-style: normal; font-size: 12px; color: var(--warn); }
+.alert { margin: 0; padding: 8px 12px; border-radius: 6px; border-left: 4px solid; font-size: 12.5px; overflow-wrap: anywhere; }
+.alert.warn { background: var(--warn-bg); color: var(--warn); }
+.alert.bad { background: var(--bad-bg); color: var(--bad); }
+.alert.ok { background: var(--ok-bg); color: var(--ok); }
+.fh { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.picklist { max-height: min(320px, 45dvh); overflow: auto; border: 1px solid var(--rule); border-radius: 6px; }
+.picklist fieldset { margin: 0; padding: 4px 0 6px; border: 0; border-top: 1px solid var(--rule); min-width: 0; }
+.picklist fieldset:first-child { border-top: 0; }
+.picklist legend { float: left; width: 100%; padding: 6px 12px 2px; font-size: 12px; font-weight: 650; color: var(--muted); }
+.picklist .empty { padding: 10px 12px; }
+.pickrow { display: flex; align-items: flex-start; gap: 10px; padding: 6px 12px; cursor: pointer; clear: both; }
+.pickrow:hover { background: var(--sunk); }
+.pickrow .chips { gap: 4px; justify-content: flex-end; }
+.pickrow input, .prow .req input { width: 16px; height: 16px; min-height: 0; margin: 2px 0 0; padding: 0; flex: none; accent-color: var(--flow); }
+.items { display: flex; flex-direction: column; gap: 6px; }
+.item { display: flex; align-items: center; gap: 6px; }
+.prow { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 120px) auto auto; align-items: center; gap: 6px; padding-bottom: 6px; border-bottom: 1px dashed var(--rule); }
+.prow .d { grid-column: 1 / -1; }
+.prow .req { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--muted); white-space: nowrap; }
+button.add-item { align-self: flex-start; }
+[aria-invalid="true"] { border-color: var(--bad); }
 
 /* Save bar, toast, sign-in */
 .savebar { position: sticky; bottom: 12px; z-index: 7; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: auto; padding: 10px 16px; background: var(--surface); border: 1px solid var(--rule); border-radius: var(--r); box-shadow: var(--shadow); }
@@ -266,6 +304,9 @@ dialog form > .bar:first-child { margin: 0 -16px; padding: 11px 16px; border-bot
   .sheet a[aria-current="page"] { color: var(--flow); background: var(--flow-bg); }
   .sheet .prefs { padding: 8px 10px 2px; border-top: 1px solid var(--rule); }
   .backdrop { position: fixed; inset: 0; z-index: 20; }
+  .prow { grid-template-columns: minmax(0, 1fr) minmax(0, 110px) auto; }
+  .prow .req { grid-row: 2; grid-column: 1 / 3; }
+  .prow .d { grid-row: 3; }
 }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; scroll-behavior: auto !important; } }
 .tool > details { grid-column: 1 / -1; }

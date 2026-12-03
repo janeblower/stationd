@@ -1,5 +1,6 @@
-import { createSignal, createStore, For, Match, Repeat, Show, Switch, onSettled, snapshot } from "solid-js";
+import { createSignal, createStore, For, Match, Repeat, Show, Switch, snapshot } from "solid-js";
 import { api } from "./api.js";
+import { Modal, ask } from "./dialog.jsx";
 import { Area, Check, Num, Pick, Text } from "./fields.jsx";
 import { cfg, edit, providerNames, put, voiceNames } from "./state.js";
 import { ChainsGraph, GraphLegend, loadStatus } from "./chainsgraph.jsx";
@@ -158,7 +159,6 @@ function Chain(props) {
 }
 
 function RouteDialog(props) {
-  let dialog;
   const [draft, setDraft] = createStore(structuredClone(props.route));
   const [error, setError] = createSignal("");
   const items = () => cfg[props.list] ?? [];
@@ -166,9 +166,6 @@ function RouteDialog(props) {
   const next = props.index + 1;
   const [before, setBefore] = createSignal(isNew || next >= items().length ? "end" : String(next));
   const set = (k) => (v) => setDraft((d) => void put(d, k, v));
-  onSettled(() => {
-    dialog.showModal();
-  });
 
   const apply = (e) => {
     e.preventDefault();
@@ -185,26 +182,25 @@ function RouteDialog(props) {
       list.splice(Math.min(at, list.length), 0, route);
       props.onApply?.(s, isNew ? null : props.route, route);
     });
-    dialog.close();
+    props.onClose();
   };
-  const remove = () => {
-    if (!confirm(`Удалить «${props.title(props.route)}» из цепочки?`)) return;
+  const remove = async () => {
+    const yes = await ask({
+      title: `Удалить «${props.title(props.route)}» из цепочки?`,
+      text: "Маршрут уйдёт из цепочки после сохранения.",
+      action: "Удалить",
+    });
+    if (!yes) return;
     edit((s) => {
       s[props.list].splice(props.index, 1);
       props.onRemove?.(s, props.route);
     });
-    dialog.close();
+    props.onClose();
   };
 
   return (
-    <dialog ref={dialog} onClose={props.onClose}>
-      <form onSubmit={apply}>
-        <div class="bar">
-          <b class="grow">{isNew ? `Новый ${props.noun}` : props.title(props.route)}</b>
-          <button type="button" class="link" onClick={() => dialog.close()}>
-            Закрыть
-          </button>
-        </div>
+    <Modal title={isNew ? `Новый ${props.noun}` : props.title(props.route)} onClose={props.onClose}>
+      <form class="mform" onSubmit={apply}>
         <div class="grid">
           {props.children(draft, set)}
           <Pick
@@ -237,10 +233,13 @@ function RouteDialog(props) {
             </button>
           </Show>
           <span class="grow" />
+          <button type="button" onClick={props.onClose}>
+            Отмена
+          </button>
           <button class="primary">Готово</button>
         </div>
       </form>
-    </dialog>
+    </Modal>
   );
 }
 

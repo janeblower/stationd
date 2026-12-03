@@ -1,102 +1,51 @@
 import { createSignal, For, Show, snapshot } from "solid-js";
-import { api } from "./api.js";
-import { Area, Check, Json, Lines, Num, Pairs, Pick, Text } from "./fields.jsx";
-import { all, setMcpList } from "./model.js";
+import { AuthError, api } from "./api.js";
+import { ask } from "./dialog.jsx";
+import { Area, Check, Json, Lines, ListEditor, Num, Pairs, ParamsEditor, Pick, Text } from "./fields.jsx";
+import { CONNECTION_STATES, all, connectionState, connectionTitle, plugins, setMcpList } from "./model.js";
 import { cfg, connKeys, edit, getPath, newConnKeys, prune, put, setNewConnKeys, setPath } from "./state.js";
 
 const METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE"];
-const ID = /^[a-z0-9_]+$/;
 
 const at = (...parts) => ["plugins", ...parts].join(".");
 
-/** Asks for a new id; null when cancelled or malformed. */
-export function askId(what) {
-  const id = prompt(`${what} — латинские строчные буквы, цифры и _`)?.trim();
-  if (!id) return null;
-  if (!ID.test(id) || id.includes("__")) {
-    alert(`«${id}» не подходит: только a–z, 0–9 и одиночные _`);
-    return null;
-  }
-  return id;
-}
+/** Reads and writes fields under `base` in the config being edited. */
+export const cfgBind = (base) => ({
+  v: (...k) => getPath(cfg, [base, ...k].join(".")),
+  set: (...k) => (value) => edit((c) => setPath(c, [base, ...k].join("."), value)),
+  mut: (fn) => edit((c) => fn(getPath(c, base))),
+});
 
-const httpConnections = () => all(cfg, "connections").filter((c) => c.type === "http");
+/** The same over a dialog's draft store, before anything lands in the config. */
+export const storeBind = (store, setStore) => ({
+  v: (...k) => getPath(store, k.join(".")),
+  set: (...k) => (value) => setStore((d) => setPath(d, k.join("."), value)),
+  mut: (fn) => setStore(fn),
+});
 
-export function newPlugin() {
-  const id = askId("Id плагина");
-  if (!id) return;
-  if (cfg.plugins?.[id] || all(cfg, "skills").some((s) => s.plugin === id)) return alert(`Плагин ${id} уже есть`);
-  const title = prompt("Название плагина", id)?.trim();
-  if (!title) return;
-  edit((c) => setPath(c, at(id), { title }));
-}
+export const httpConnections = () => all(cfg, "connections").filter((c) => c.type === "http");
 
-export function addConnection(plugin, type = "http") {
-  const id = askId(type === "mcp" ? "Id MCP-сервера (станет началом имён его инструментов)" : "Id подключения");
-  if (!id) return;
-  if (all(cfg, "connections").some((c) => c.id === id)) return alert(`Подключение ${id} уже есть`);
-  edit((c) => setPath(c, at(plugin, "connections", id), { type, base_url: "https://" }));
-  location.hash = "#connections";
-}
-
-const RHAI_TEMPLATE = `// args — аргументы от модели. Что скрипт вернёт (строку или карту), получит модель.
+export const RHAI_TEMPLATE = `// args — аргументы от модели. Что скрипт вернёт (строку или карту), получит модель.
 let t = now();
 \`Сейчас \${t.time}\`
 `;
-
-export function addTool(plugin, kind = "http") {
-  if (kind === "rhai") return addRhaiTool(plugin);
-  const conns = httpConnections();
-  if (!conns.length) return alert("Сначала добавьте подключение HTTP: инструмент обращается только к нему.");
-  const name = askId("Имя инструмента");
-  if (!name) return;
-  if (all(cfg, "tools").some((t) => t.name === name)) return alert(`Инструмент ${name} уже есть`);
-  const own = conns.find((c) => c.plugin === plugin) ?? conns[0];
-  edit((c) =>
-    setPath(c, at(plugin, "tools", name), {
-      description: "",
-      uses: [own.id],
-      parameters: { type: "object", properties: {} },
-      implementation: { kind: "http", method: "GET", url: "/" },
-    }),
-  );
-  location.hash = "#tools";
-}
-
-function addRhaiTool(plugin) {
-  const name = askId("Имя инструмента");
-  if (!name) return;
-  if (all(cfg, "tools").some((t) => t.name === name)) return alert(`Инструмент ${name} уже есть`);
-  edit((c) =>
-    setPath(c, at(plugin, "tools", name), {
-      description: "",
-      parameters: { type: "object", properties: {} },
-      implementation: { kind: "rhai", script: RHAI_TEMPLATE },
-    }),
-  );
-  location.hash = "#tools";
-}
 
 /** Whether stationd lets this page change scripts: over HTTPS or from the speaker itself. */
 export const scriptsEditable = () =>
   location.protocol === "https:" || ["localhost", "127.0.0.1", "[::1]"].includes(location.hostname);
 
-export function addSkill(plugin) {
-  const id = askId("Id навыка");
-  if (!id) return;
-  if (all(cfg, "skills").some((s) => s.id === id)) return alert(`Навык ${id} уже есть`);
-  edit((c) => setPath(c, at(plugin, "skills", id), { title: id }));
-}
+export const NO_TLS =
+  "Панель открыта без HTTPS: stationd не сохранит новый или изменённый скрипт и не запустит проверку. Откройте " +
+  "панель по https:// или через ssh -L с колонки.";
 
 function SecretBadge(props) {
   const state = () => (newConnKeys[props.id] ? ["warn", "будет заменён"] : connKeys[props.id] ? ["ok", "задан"] : ["bad", "не задан"]);
   return <span class={["badge", state()[0]]}>секрет {state()[1]}</span>;
 }
 
-export function HttpConnectionEditor(props) {
-  const path = (k) => at(props.plugin, "connections", props.id, k);
-  const v = (k) => getPath(cfg, path(k));
-  const set = (k) => (value) => edit((c) => setPath(c, path(k), value));
+/** Fields of an `http` or `mcp` connection; `secret` is the write-only key typed here. */
+export function HttpConnectionFields(props) {
+  const { v, set } = props.bind;
   const host = () => {
     try {
       return new URL(v("base_url")).hostname;
@@ -104,23 +53,15 @@ export function HttpConnectionEditor(props) {
       return "";
     }
   };
-  const mcp = () => v("type") === "mcp";
-  const remove = () => {
-    if (!confirm(`Удалить подключение «${props.id}»? Его инструменты перестанут проходить проверку.`)) return;
-    setNewConnKeys((k) => void delete k[props.id]);
-    edit((c) => {
-      delete c.plugins[props.plugin].connections[props.id];
-      prune(c, at(props.plugin, "connections"));
-    });
-  };
   return (
-    <div class="pad">
+    <>
       <div class="grid">
         <Text
           class="wide"
-          label={mcp() ? "Адрес MCP-сервера" : "Базовый адрес"}
-          placeholder={mcp() ? "http://homeassistant.local:8123/api/mcp" : "https://api.example.com/v1"}
+          label={props.mcp ? "Адрес MCP-сервера" : "Базовый адрес"}
+          placeholder={props.mcp ? "http://homeassistant.local:8123/api/mcp" : "https://api.example.com/v1"}
           value={v("base_url")}
+          error={props.urlError}
           onValue={set("base_url")}
         />
         <Lines
@@ -130,7 +71,7 @@ export function HttpConnectionEditor(props) {
           value={v("allowed_hosts")}
           onValue={set("allowed_hosts")}
         />
-        <Show when={!mcp()}>
+        <Show when={!props.mcp}>
           <Text label="Путь проверки" placeholder="/health" value={v("health_path")} onValue={set("health_path")} />
         </Show>
         <Check
@@ -144,38 +85,70 @@ export function HttpConnectionEditor(props) {
           onValue={(on) => set("auth")(on ? { header: "Authorization", scheme: "Bearer" } : undefined)}
         />
         <Show when={v("auth")}>
-          <Text label="Заголовок" placeholder="Authorization" value={v("auth")?.header} onValue={set("auth.header")} />
-          <Text label="Схема" placeholder="Bearer" value={v("auth")?.scheme} onValue={set("auth.scheme")} />
+          <Text label="Заголовок" placeholder="Authorization" value={v("auth")?.header} onValue={set("auth", "header")} />
+          <Text label="Схема" placeholder="Bearer" value={v("auth")?.scheme} onValue={set("auth", "scheme")} />
           <Text
             type="password"
-            label="Новый секрет"
-            placeholder="не менять"
-            value={newConnKeys[props.id]}
-            onValue={(val) => setNewConnKeys((k) => void put(k, props.id, val.trim()))}
+            label={props.badge ? "Новый секрет" : "Секрет"}
+            placeholder={props.badge ? "не менять" : "токен или ключ"}
+            value={props.secret.value()}
+            onValue={(val) => props.secret.set(val.trim())}
           />
-          <div>
-            <SecretBadge id={props.id} />
-          </div>
+          <Show when={props.badge}>
+            <div>{props.badge}</div>
+          </Show>
         </Show>
       </div>
-      <Show when={mcp()}>
-        <p class="hint">
-          stationd говорит с сервером по MCP Streamable HTTP: сначала ревизией 2026-07-28, а со старым сервером — через
-          initialize и сессию. Подключение на связи, пока сервер отдаёт список инструментов; список обновляется раз в
-          минуту и по уведомлению сервера. Описания инструментов пишет сервер: модель получает их с пометкой, что это
-          слова внешнего сервера, не длиннее 600 знаков. Для Home Assistant: адрес …/api/mcp, авторизация Bearer,
-          секрет — долгоживущий токен. Хосты и домашняя сеть — как у HTTP-подключений; секрет хранится на колонке и
-          не попадает в экспорт.
+      <Show when={v("allow_private")}>
+        <p class="alert warn">
+          Инструменты этого подключения смогут обращаться к адресам домашней сети: роутеру, NAS, самой колонке.
+          Включайте, только если сервер — ваш и стоит дома.
         </p>
+      </Show>
+      <p class="hint">
+        {props.mcp
+          ? "stationd говорит с сервером по MCP Streamable HTTP: сначала ревизией 2026-07-28, а со старым сервером — через " +
+            "initialize и сессию. Подключение на связи, пока сервер отдаёт список инструментов; список обновляется раз в " +
+            "минуту и по уведомлению сервера. Описания инструментов пишет сервер: модель получает их с пометкой, что это " +
+            "слова внешнего сервера, не длиннее 600 знаков. Для Home Assistant: адрес …/api/mcp, авторизация Bearer, " +
+            "секрет — долгоживущий токен. Хосты и домашняя сеть — как у HTTP-подключений; секрет хранится на колонке и " +
+            "не попадает в экспорт."
+          : "Хосты — те, к которым инструменты могут обращаться; пусто — только хост базового адреса. Путь проверки должен " +
+            "отвечать 2xx; без него подключение на связи, если базовый адрес отвечает на HEAD без ошибки 5xx. Секрет " +
+            "хранится в файле на колонке, сюда не возвращается и не попадает в экспорт плагина; схема «Bearer» даёт " +
+            "заголовок «Bearer секрет», пустая схема — один секрет."}
+      </p>
+    </>
+  );
+}
+
+export function HttpConnectionEditor(props) {
+  const bind = cfgBind(at(props.plugin, "connections", props.id));
+  const mcp = () => bind.v("type") === "mcp";
+  const remove = async () => {
+    const yes = await ask({
+      title: `Удалить подключение «${props.id}»?`,
+      text: "Его инструменты перестанут проходить проверку. Удаление вступит в силу после сохранения.",
+      action: "Удалить",
+    });
+    if (!yes) return;
+    setNewConnKeys((k) => void delete k[props.id]);
+    edit((c) => {
+      delete c.plugins[props.plugin].connections[props.id];
+      prune(c, at(props.plugin, "connections"));
+    });
+  };
+  return (
+    <div class="pad">
+      <HttpConnectionFields
+        bind={bind}
+        mcp={mcp()}
+        secret={{ value: () => newConnKeys[props.id], set: (val) => setNewConnKeys((k) => void put(k, props.id, val)) }}
+        badge={<SecretBadge id={props.id} />}
+      />
+      <Show when={mcp()}>
         <McpList plugin={props.plugin} id={props.id} guard={props.guard} />
       </Show>
-      <p class="hint" hidden={mcp()}>
-        Хосты — те, к которым инструменты могут обращаться; пусто — только хост базового адреса. Путь проверки должен
-        отвечать 2xx; без него подключение на связи, если базовый адрес отвечает на HEAD без ошибки 5xx. Домашнюю сеть
-        (192.168.*, 10.*, localhost и подобные) разрешайте только для своего сервера. Секрет хранится в файле на
-        колонке, сюда не возвращается и не попадает в экспорт плагина; схема «Bearer» даёт заголовок «Bearer секрет»,
-        пустая схема — один секрет.
-      </p>
       <div class="bar end">
         <button class="ghost danger" onClick={remove}>
           Удалить подключение…
@@ -192,8 +165,9 @@ const PLACEHOLDER_HINT =
   "аргумент убирает пару запроса, заголовок или поле тела. Результат — JSON-указатель вроде /rates/{to}; без него " +
   "модель получает всё тело, обрезанное до 4000 знаков.";
 
-function removeTool(plugin, name) {
-  if (!confirm(`Удалить инструмент «${name}»? Навыки перестанут его предлагать.`)) return;
+async function removeTool(plugin, name) {
+  const yes = await ask({ title: `Удалить инструмент «${name}»?`, text: "Навыки перестанут его предлагать.", action: "Удалить" });
+  if (!yes) return;
   edit((c) => {
     delete c.plugins[plugin].tools[name];
     prune(c, at(plugin, "tools"));
@@ -272,11 +246,9 @@ const HOST_API =
   "ha_state(entity) → #{state, attributes}; ha_call(домен, сервис, entity или [entity], #{данные} или ()); " +
   "set_volume(0..10); set_timer(секунды, подпись); log(текст); now() → #{unix, date, time, hour, minute, weekday}.";
 
-/** A `rhai` tool: a script that reaches only the connections it uses. */
-export function RhaiToolEditor(props) {
-  const path = (...k) => at(props.plugin, "tools", props.name, ...k);
-  const v = (...k) => getPath(cfg, path(...k));
-  const set = (...k) => (value) => edit((c) => setPath(c, path(...k), value));
+/** Fields of a `rhai` tool: a script that reaches only the connections it uses. */
+export function RhaiToolFields(props) {
+  const { v, set } = props.bind;
   const [problem, setProblem] = createSignal(null);
   let timer;
   const compile = (script) => {
@@ -305,16 +277,19 @@ export function RhaiToolEditor(props) {
     set("uses")(on ? [...rest, id] : rest.length ? rest : undefined);
   };
   return (
-    <div class="pad">
+    <>
       <Show when={!scriptsEditable()}>
-        <p class="badge warn">
-          Панель открыта без HTTPS: stationd не сохранит новый или изменённый скрипт и не запустит проверку. Откройте
-          панель по https:// или через ssh -L с колонки.
-        </p>
+        <p class="alert warn">{NO_TLS}</p>
       </Show>
       <div class="grid">
-        <Area label="Описание для модели" rows={3} value={v("description")} onValue={set("description")} />
-        <Json class="wide" label="Параметры (JSON Schema)" rows={5} value={v("parameters")} onValue={set("parameters")} />
+        <Area
+          label="Описание для модели"
+          rows={3}
+          value={v("description")}
+          error={props.descriptionError}
+          onValue={set("description")}
+        />
+        <ParamsEditor value={v("parameters")} onValue={set("parameters")} />
         <Num
           label="Таймаут, мс"
           placeholder="как у всех инструментов"
@@ -341,6 +316,14 @@ export function RhaiToolEditor(props) {
         4096, карты до 1024 элементов, 32 вызова внешних функций; eval, модули и файлы недоступны. Секреты
         подключений скрипт не видит: stationd добавляет их сам.
       </p>
+    </>
+  );
+}
+
+export function RhaiToolEditor(props) {
+  return (
+    <div class="pad">
+      <RhaiToolFields bind={cfgBind(at(props.plugin, "tools", props.name))} />
       <TryOut plugin={props.plugin} name={props.name} guard={props.guard} rhai />
       <div class="bar end">
         <button class="ghost danger" onClick={() => removeTool(props.plugin, props.name)}>
@@ -351,31 +334,23 @@ export function RhaiToolEditor(props) {
   );
 }
 
-export function HttpToolEditor(props) {
-  const path = (...k) => at(props.plugin, "tools", props.name, ...k);
-  const v = (...k) => getPath(cfg, path(...k));
-  const set = (...k) => (value) => edit((c) => setPath(c, path(...k), value));
+/** Fields of an `http` tool: a request template to one http connection. */
+export function HttpToolFields(props) {
+  const { v, set } = props.bind;
   const impl = (k) => v("implementation", k);
   const setImpl = (k) => set("implementation", k);
-  const remove = () => removeTool(props.plugin, props.name);
   return (
-    <div class="pad">
+    <>
       <div class="grid">
         <Area
           label="Описание для модели"
           rows={3}
           placeholder="Что делает инструмент и когда его вызывать"
           value={v("description")}
+          error={props.descriptionError}
           onValue={set("description")}
         />
-        <Json
-          class="wide"
-          label="Параметры (JSON Schema)"
-          rows={6}
-          placeholder={'{"type": "object", "required": ["city"], "properties": {"city": {"type": "string", "description": "Город"}}}'}
-          value={v("parameters")}
-          onValue={set("parameters")}
-        />
+        <ParamsEditor value={v("parameters")} onValue={set("parameters")} />
         <Pick
           label="Подключение"
           options={httpConnections().map((c) => c.id)}
@@ -413,9 +388,17 @@ export function HttpToolEditor(props) {
         <Num label="Предел ответа, байт" placeholder="262144" value={impl("max_bytes")} onValue={setImpl("max_bytes")} />
       </div>
       <p class="hint">{PLACEHOLDER_HINT}</p>
+    </>
+  );
+}
+
+export function HttpToolEditor(props) {
+  return (
+    <div class="pad">
+      <HttpToolFields bind={cfgBind(at(props.plugin, "tools", props.name))} />
       <TryOut plugin={props.plugin} name={props.name} guard={props.guard} />
       <div class="bar end">
-        <button class="ghost danger" onClick={remove}>
+        <button class="ghost danger" onClick={() => removeTool(props.plugin, props.name)}>
           Удалить инструмент…
         </button>
       </div>
@@ -487,34 +470,37 @@ export function McpTryOut(props) {
   return <TryOut name={props.tool.name} params={props.tool.params} conn={props.tool.uses[0]} guard={props.guard} />;
 }
 
-function TryOut(props) {
+/** One real run of a tool; `config` (a function) stands for the edited config, as in a dialog. */
+export function TryOut(props) {
   const params = () =>
     props.params ?? Object.keys(getPath(cfg, at(props.plugin, "tools", props.name, "parameters", "properties")) ?? {});
   const [args, setArgs] = createSignal("");
   const [out, setOut] = createSignal(null);
   const [busy, setBusy] = createSignal(false);
-  const run = () =>
-    props.guard(async () => {
-      let parsed;
-      try {
-        parsed = JSON.parse(args().trim() || "{}");
-      } catch {
-        throw new Error("Тестовые аргументы — не JSON");
-      }
-      const conn = props.conn ?? getPath(cfg, at(props.plugin, "tools", props.name, "uses"))?.[0];
-      setBusy(true);
-      try {
-        const resp = await api("/api/tools/test", {
-          config: snapshot(cfg),
-          tool: props.name,
-          arguments: parsed,
-          key: newConnKeys[conn],
-        });
-        setOut(await resp.json());
-      } finally {
-        setBusy(false);
-      }
-    });
+  const run = async () => {
+    let parsed;
+    try {
+      parsed = JSON.parse(args().trim() || "{}");
+    } catch {
+      return setOut({ error: "Тестовые аргументы — не JSON" });
+    }
+    const conn = props.conn ?? getPath(cfg, at(props.plugin, "tools", props.name, "uses"))?.[0];
+    setBusy(true);
+    try {
+      const resp = await api("/api/tools/test", {
+        config: props.config?.() ?? snapshot(cfg),
+        tool: props.name,
+        arguments: parsed,
+        key: props.secret ?? newConnKeys[conn],
+      });
+      setOut(await resp.json());
+    } catch (e) {
+      if (e instanceof AuthError) props.guard(() => Promise.reject(e));
+      else setOut({ error: e.message });
+    } finally {
+      setBusy(false);
+    }
+  };
   const shown = (v) => (typeof v === "string" ? v : JSON.stringify(v, null, 2));
   return (
     <div class="tryout">
@@ -533,7 +519,7 @@ function TryOut(props) {
               ? "Инструмент вызывается на сервере по-настоящему, один раз, с правками из формы; секрет в выводе скрыт."
               : "Запрос уходит один раз с правками из формы, ещё не сохранёнными; секрет в выводе скрыт."}
         </span>
-        <button class="primary" disabled={busy()} onClick={run}>
+        <button type="button" class="primary" disabled={busy() || props.disabled} onClick={run}>
           {busy() ? "Проверяю…" : "Проверить"}
         </button>
       </div>
@@ -588,6 +574,78 @@ function TryOut(props) {
   );
 }
 
+const firstLine = (text) => (text ?? "").split("\n")[0];
+
+/** Tools to choose for a skill: a search, groups by plugin, and the connections each tool needs. */
+export function ToolPicker(props) {
+  const [query, setQuery] = createSignal("");
+  const fits = (t) => {
+    const q = query().trim().toLowerCase();
+    return !q || [t.name, t.title, t.description].some((x) => x?.toLowerCase().includes(q));
+  };
+  const groups = () =>
+    plugins(cfg)
+      .map((p) => ({
+        id: p.id,
+        title: p.title,
+        tools: p.tools.filter((t) => (!t.missing || props.value.includes(t.name)) && fits(t)),
+      }))
+      .filter((g) => g.tools.length);
+  return (
+    <div class="f wide">
+      <span>Инструменты · выбрано {props.value.length}</span>
+      <input
+        type="search"
+        placeholder="Найти по имени или описанию"
+        aria-label="Найти инструмент"
+        value={query()}
+        onInput={(e) => setQuery(e.currentTarget.value)}
+      />
+      <div class="picklist">
+        <For each={groups()} keyed={(g) => g.id} fallback={<p class="hint empty">Ничего не найдено.</p>}>
+          {(g) => (
+            <fieldset>
+              <legend>{g().title}</legend>
+              <For each={g().tools} keyed={(t) => t.name}>
+                {(t) => (
+                  <label class="pickrow">
+                    <input
+                      type="checkbox"
+                      checked={props.value.includes(t().name)}
+                      onChange={(e) => props.onToggle(t().name, e.currentTarget.checked)}
+                    />
+                    <span class="about grow">
+                      <code class="name">{t().name}</code>
+                      <Show when={t().title || t().description}>
+                        <span class="hint">{t().title || firstLine(t().description)}</span>
+                      </Show>
+                    </span>
+                    <span class="chips">
+                      <For each={t().uses}>
+                        {(c) => {
+                          const state = () => connectionState(cfg, c);
+                          return (
+                            <span
+                              class={["badge", { ok: state() === "up", bad: state() === "down", warn: state() === "off" }]}
+                              title={CONNECTION_STATES[state()]}
+                            >
+                              {connectionTitle(cfg, c)}
+                            </span>
+                          );
+                        }}
+                      </For>
+                    </span>
+                  </label>
+                )}
+              </For>
+            </fieldset>
+          )}
+        </For>
+      </div>
+    </div>
+  );
+}
+
 const tryJson = (raw) => {
   try {
     return JSON.parse(raw);
@@ -596,18 +654,18 @@ const tryJson = (raw) => {
   }
 };
 
-export function SkillEditor(props) {
-  const path = (...k) => at(props.plugin, "skills", props.id, ...k);
-  const v = (...k) => getPath(cfg, path(...k));
-  const set = (...k) => (value) => edit((c) => setPath(c, path(...k), value));
+/** Everything of a skill but its title and id. */
+export function SkillFields(props) {
+  const { v, set, mut } = props.bind;
   const chosen = () => v("tools") ?? [];
   const toggleTool = (name, on) =>
-    edit((c) => {
-      const tools = chosen().filter((t) => t !== name);
-      setPath(c, path("tools"), on ? [...tools, name] : tools.length ? tools : undefined);
-      if (!on) {
-        setPath(c, path("pinned", name), undefined);
-        prune(c, path("pinned"));
+    mut((s) => {
+      const tools = (s.tools ?? []).filter((t) => t !== name);
+      if (on) tools.push(name);
+      put(s, "tools", tools.length ? tools : undefined);
+      if (!on && s.pinned) {
+        delete s.pinned[name];
+        prune(s, "pinned");
       }
     });
   const toolInfo = (name) => all(cfg, "tools").find((t) => t.name === name);
@@ -619,24 +677,32 @@ export function SkillEditor(props) {
       Object.entries(v("pinned", tool) ?? {}).map(([k, val]) => [k, typeof val === "string" ? val : JSON.stringify(val)]),
     );
   const setPins = (tool) => (map) =>
-    edit((c) => {
+    mut((s) => {
       const typed = Object.entries(map ?? {}).map(([k, raw]) => [k, schemaType(tool, k) === "string" ? raw : tryJson(raw)]);
-      setPath(c, path("pinned", tool), typed.length ? Object.fromEntries(typed) : undefined);
-      prune(c, path("pinned"));
+      setPath(s, `pinned.${tool}`, typed.length ? Object.fromEntries(typed) : undefined);
+      prune(s, "pinned");
     });
-  const remove = () => {
-    if (!confirm(`Удалить навык «${v("title") ?? props.id}»?`)) return;
-    edit((c) => {
-      delete c.plugins[props.plugin].skills[props.id];
-      prune(c, at(props.plugin, "skills"));
-    });
-  };
   return (
-    <div>
+    <>
       <div class="grid">
-        <Text label="Название" value={v("title")} onValue={set("title")} />
         <Text class="wide" label="Описание" value={v("description")} onValue={set("description")} />
-        <Lines label="Примеры фраз" rows={2} value={v("examples")} onValue={set("examples")} />
+        <ListEditor
+          label="Примеры фраз"
+          add="Фраза"
+          placeholder="Почём доллар?"
+          value={v("examples")}
+          onValue={set("examples")}
+        />
+        <ToolPicker value={chosen()} onToggle={toggleTool} />
+        <Show when={chosen().includes("ha_call")}>
+          <Lines
+            label="Домены Home Assistant для ha_call"
+            rows={2}
+            placeholder="climate"
+            value={v("ha_domains")}
+            onValue={set("ha_domains")}
+          />
+        </Show>
         <Area
           label="Подсказка модели"
           rows={3}
@@ -645,12 +711,9 @@ export function SkillEditor(props) {
           onValue={set("prompt")}
         />
       </div>
-      <p class="hint">Инструменты навыка; без них навык — только подсказка модели.</p>
-      <div class="chips">
-        <For each={all(cfg, "tools").map((t) => t.name)}>
-          {(name) => <Check label={name} value={chosen().includes(name)} onValue={(on) => toggleTool(name, on)} />}
-        </For>
-      </div>
+      <Show when={!chosen().length}>
+        <p class="hint">Без инструментов навык — только подсказка модели.</p>
+      </Show>
       <For each={chosen()}>
         {(tool) => (
           <Pairs
@@ -668,6 +731,30 @@ export function SkillEditor(props) {
         нескольких включённых навыках по-разному, модель получает его отдельно для каждого навыка под именем
         «инструмент__навык».
       </p>
+    </>
+  );
+}
+
+export function SkillEditor(props) {
+  const bind = cfgBind(at(props.plugin, "skills", props.id));
+  const remove = async () => {
+    const yes = await ask({
+      title: `Удалить навык «${bind.v("title") ?? props.id}»?`,
+      text: "Удаление вступит в силу после сохранения.",
+      action: "Удалить",
+    });
+    if (!yes) return;
+    edit((c) => {
+      delete c.plugins[props.plugin].skills[props.id];
+      prune(c, at(props.plugin, "skills"));
+    });
+  };
+  return (
+    <div>
+      <div class="grid">
+        <Text label="Название" value={bind.v("title")} onValue={bind.set("title")} />
+      </div>
+      <SkillFields bind={bind} />
       <div class="bar end">
         <button class="ghost danger" onClick={remove}>
           Удалить навык…

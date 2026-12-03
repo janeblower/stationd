@@ -1,7 +1,11 @@
 import { createSignal, For, Show, snapshot } from "solid-js";
 import { api } from "./api.js";
+import { ConnectionDialog } from "./connections.jsx";
+import { PluginDialog, SkillDialog, loadScripts } from "./create.jsx";
+import { ask, say } from "./dialog.jsx";
 import { Check, Lines } from "./fields.jsx";
-import { CodeArea, SkillEditor, addConnection, addSkill, addTool, newPlugin } from "./plugedit.jsx";
+import { CodeArea, SkillEditor } from "./plugedit.jsx";
+import { ToolDialog } from "./tools.jsx";
 import {
   LOCAL_ABILITIES,
   SKILL_STATES,
@@ -34,14 +38,13 @@ function setDomains(s, domains) {
   });
 }
 
+const DIALOGS = { connection: ConnectionDialog, tool: ToolDialog, skill: SkillDialog, plugin: PluginDialog };
+
 export function Skills(props) {
   const [preview, setPreview] = createSignal(null);
-  const [scripts, setScripts] = createSignal(null);
+  // The creation dialog open on this page: {kind, plugin?}.
+  const [dialog, setDialog] = createSignal(null);
   const haConfigured = () => !!cfg.plugins?.home_assistant?.connections?.home_assistant;
-  const loadScripts = () =>
-    props.guard(async () => {
-      setScripts((await (await api("/api/ha/scripts")).json()).scripts);
-    });
   const groups = () => plugins(cfg).map((p) => p.id);
   return (
     <section>
@@ -51,19 +54,25 @@ export function Skills(props) {
           связи. Выключенный навык не тратит токены: модель не видит его инструментов.
         </p>
         <button onClick={props.refresh}>Обновить</button>
-        <button onClick={newPlugin}>Новый плагин…</button>
+        <button onClick={() => setDialog({ kind: "plugin" })}>Новый плагин</button>
         <ImportButton guard={props.guard} onPreview={setPreview} />
         <Show when={haConfigured()}>
-          <button onClick={loadScripts}>Импорт скриптов HA</button>
+          <button onClick={() => props.guard(loadScripts)}>Импорт скриптов HA</button>
         </Show>
+        <button class="primary" onClick={() => setDialog({ kind: "skill" })}>
+          Новый навык
+        </button>
       </div>
       <Show when={preview()}>
         <ImportPreview p={preview()} onClose={() => setPreview(null)} />
       </Show>
-      <Show when={scripts()}>
-        <ScriptImport scripts={scripts()} guard={props.guard} onClose={() => setScripts(null)} />
+      <Show when={dialog()} keyed>
+        {(d) => {
+          const Dialog = DIALOGS[d.kind];
+          return <Dialog plugin={d.plugin} guard={props.guard} onClose={() => setDialog(null)} />;
+        }}
       </Show>
-      <For each={groups()}>{(id) => <PluginGroup id={id} />}</For>
+      <For each={groups()}>{(id) => <PluginGroup id={id} onDialog={setDialog} />}</For>
 
       <h3>Работает на колонке без stationd</h3>
       <div class="card">
@@ -86,8 +95,13 @@ export function Skills(props) {
 function PluginGroup(props) {
   const p = () => plugins(cfg).find((x) => x.id === props.id);
   const skillIds = () => (p()?.skills ?? []).map((s) => s.id);
-  const remove = () => {
-    if (!confirm(`Удалить плагин «${p().title}»?`)) return;
+  const remove = async () => {
+    const yes = await ask({
+      title: `Удалить плагин «${p().title}»?`,
+      text: "Вместе с ним уйдут его подключения, инструменты и навыки. Удаление вступит в силу после сохранения.",
+      action: "Удалить",
+    });
+    if (!yes) return;
     edit((c) => {
       delete c.plugins[props.id];
       prune(c, "plugins");
@@ -104,19 +118,13 @@ function PluginGroup(props) {
           </Show>
         </h3>
         <Show when={!p().builtin}>
-          <button class="small" onClick={() => addConnection(props.id)}>
+          <button class="small" onClick={() => props.onDialog({ kind: "connection", plugin: props.id })}>
             + Подключение
           </button>
-          <button class="small" onClick={() => addConnection(props.id, "mcp")}>
-            + MCP-сервер
-          </button>
-          <button class="small" onClick={() => addTool(props.id)}>
+          <button class="small" onClick={() => props.onDialog({ kind: "tool", plugin: props.id })}>
             + Инструмент
           </button>
-          <button class="small" onClick={() => addTool(props.id, "rhai")}>
-            + Скрипт Rhai
-          </button>
-          <button class="small" onClick={() => addSkill(props.id)}>
+          <button class="small" onClick={() => props.onDialog({ kind: "skill", plugin: props.id })}>
             + Навык
           </button>
           <button onClick={() => exportPlugin(props.id)}>Экспорт</button>
@@ -240,72 +248,6 @@ function ImportButton(props) {
   );
 }
 
-function ScriptImport(props) {
-  const imported = () => new Set(all(cfg, "tools").filter((t) => t.kind === "ha_script").map((t) => t.script));
-  const [picked, setPicked] = createSignal(props.scripts.map((s) => s.id).filter((id) => imported().has(id)));
-  const [skill, setSkill] = createSignal(true);
-  const toggle = (id, on) => setPicked((p) => (on ? [...p, id] : p.filter((x) => x !== id)));
-  const params = (s) => Object.keys(s.parameters.properties ?? {});
-  const add = () =>
-    props.guard(async () => {
-      const resp = await api("/api/ha/scripts/import", { config: snapshot(cfg), scripts: picked(), skill: skill() });
-      const { id, plugin } = await resp.json();
-      edit((c) => {
-        c.plugins ??= {};
-        c.plugins[id] = plugin;
-      });
-      props.onClose();
-    });
-  return (
-    <div class="card">
-      <b>Скрипты Home Assistant</b>
-      <Show
-        when={props.scripts.length}
-        fallback={
-          <p class="hint">
-            В Home Assistant пока нет скриптов. Создайте скрипт с описанием (description) и полями (fields) — их
-            увидит модель.
-          </p>
-        }
-      >
-        <p class="hint">
-          Отмеченные скрипты станут инструментами плагина «Скрипты Home Assistant»: поля скрипта — параметрами,
-          описание — описанием для модели. Уже импортированные обновятся; описание, изменённое здесь, останется вашим.
-        </p>
-        <For each={props.scripts}>
-          {(s) => (
-            <div class="row">
-              <div class="about">
-                <Check label={s.title} value={picked().includes(s.id)} onValue={(on) => toggle(s.id, on)} />
-                <span class="hint">
-                  <code>script.{s.id}</code> — {s.description}
-                </span>
-                <span class="hint">Параметры: {params(s).join(", ") || "нет"}</span>
-              </div>
-              <Show when={imported().has(s.id)}>
-                <span class="badge ok">уже есть</span>
-              </Show>
-            </div>
-          )}
-        </For>
-        <Check label="Добавить в навык «Скрипты Home Assistant»" value={skill()} onValue={setSkill} />
-        <p class="hint">
-          Скрипт запускается, только если голосу открыт домен script: включён навык «Сцены и скрипты» или в навыке со
-          скриптом есть домен script (навык импорта добавляет его сам).
-        </p>
-      </Show>
-      <div class="bar end">
-        <button onClick={props.onClose}>{props.scripts.length ? "Отмена" : "Закрыть"}</button>
-        <Show when={props.scripts.length}>
-          <button class="primary" disabled={!picked().length} onClick={add}>
-            Добавить
-          </button>
-        </Show>
-      </div>
-    </div>
-  );
-}
-
 function ImportPreview(props) {
   const p = props.p;
   const list = (obj) => Object.keys(obj ?? {});
@@ -319,6 +261,7 @@ function ImportPreview(props) {
       c.plugins ??= {};
       c.plugins[p.id] = p.plugin;
     });
+    say({ text: `Плагин «${p.plugin.title}» добавлен. Он заработает после сохранения.` });
     props.onClose();
   };
   return (

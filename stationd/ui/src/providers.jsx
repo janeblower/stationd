@@ -1,5 +1,7 @@
 import { createSignal, For, Show } from "solid-js";
 import { api } from "./api.js";
+import { Actions } from "./create.jsx";
+import { Modal, ask, say } from "./dialog.jsx";
 import { Check, Text } from "./fields.jsx";
 import { cfg, edit, keys, newKeys, providerNames, put, setNewKeys } from "./state.js";
 
@@ -12,16 +14,8 @@ const usedIn = (name) =>
     .map(([st, n]) => `${STAGES[st]}: ${n}`);
 
 export function Providers(props) {
-  const [name, setName] = createSignal("");
+  const [adding, setAdding] = createSignal(false);
   const [balances, setBalances] = createSignal({});
-  const add = () => {
-    const n = name().trim();
-    if (!n || cfg.providers?.[n]) return;
-    edit((s) => {
-      s.providers[n] = { base_url: "https://openrouter.ai/api/v1", key_file: `keys/${n}` };
-    });
-    setName("");
-  };
   const checkBalances = () =>
     props.guard(async () => {
       const status = await (await api("/api/status")).json();
@@ -53,8 +47,13 @@ export function Providers(props) {
                   class="ghost danger"
                   disabled={used().length > 0}
                   title={used().length ? "Сначала уберите провайдера из цепочек" : ""}
-                  onClick={() => {
-                    if (!confirm(`Удалить провайдера «${n}»?`)) return;
+                  onClick={async () => {
+                    const yes = await ask({
+                      title: `Удалить провайдера «${n}»?`,
+                      text: "Файл ключа на колонке останется. Удаление вступит в силу после сохранения.",
+                      action: "Удалить",
+                    });
+                    if (!yes) return;
                     setNewKeys((k) => void delete k[n]);
                     edit((s) => void delete s.providers[n]);
                   }}
@@ -105,10 +104,55 @@ export function Providers(props) {
           );
         }}
       </For>
-      <div class="bar add">
-        <input placeholder="имя провайдера" value={name()} onInput={(e) => setName(e.currentTarget.value)} />
-        <button onClick={add}>Добавить провайдера</button>
-      </div>
+      <button class="add" onClick={() => setAdding(true)}>
+        + Добавить провайдера
+      </button>
+      <Show when={adding()}>
+        <ProviderDialog onClose={() => setAdding(false)} />
+      </Show>
     </section>
+  );
+}
+
+function ProviderDialog(props) {
+  const [name, setName] = createSignal("");
+  const [url, setUrl] = createSignal("https://openrouter.ai/api/v1");
+  const [key, setKey] = createSignal("");
+  const [balance, setBalance] = createSignal(false);
+  const [tried, setTried] = createSignal(false);
+  const nameError = () => {
+    const n = name().trim();
+    if (!n) return "Нужно имя.";
+    if (!/^[A-Za-z0-9_.-]+$/.test(n)) return "Имя — латиница, цифры, точка, дефис и _: из него получается имя файла ключа.";
+    return cfg.providers?.[n] ? `Провайдер «${n}» уже есть.` : "";
+  };
+  const urlError = () => (/^https?:\/\/[^/\s]+/.test(url().trim()) ? "" : "Нужен адрес вида https://сервер/v1");
+  const add = (e) => {
+    e.preventDefault();
+    setTried(true);
+    if (nameError() || urlError()) return;
+    const n = name().trim();
+    edit((s) => {
+      s.providers ??= {};
+      s.providers[n] = { base_url: url().trim(), key_file: `keys/${n}`, ...(balance() ? { balance_check: true } : {}) };
+    });
+    if (key().trim()) setNewKeys((k) => void put(k, n, key().trim()));
+    say({ text: `Провайдер «${n}» добавлен. Его можно выбрать в маршрутах цепочек.` });
+    props.onClose();
+  };
+  return (
+    <Modal title="Новый провайдер" onClose={props.onClose}>
+      <form class="mform" onSubmit={add}>
+        <p class="hint">Сервис с API, совместимым с OpenAI: распознавание, модели и голоса берутся у провайдеров.</p>
+        <div class="grid">
+          <Text label="Имя" placeholder="openrouter" value={name()} error={tried() && nameError()} onValue={setName} />
+          <Text class="wide" label="Адрес API" value={url()} error={tried() && urlError()} onValue={setUrl} />
+          <Text type="password" label="Ключ" placeholder="можно задать позже" value={key()} onValue={setKey} />
+          <Check label="Проверять баланс (OpenRouter /credits)" value={balance()} onValue={setBalance} />
+        </div>
+        <p class="hint">Ключ запишется в файл на колонке при сохранении и сюда не вернётся.</p>
+        <Actions onClose={props.onClose} />
+      </form>
+    </Modal>
   );
 }

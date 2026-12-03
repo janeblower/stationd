@@ -1,8 +1,12 @@
-import { For, Show } from "solid-js";
-import { CONNECTION_STATES, all, connectionState, health, skillsUsing, toolsUsing } from "./model.js";
-import { HttpConnectionEditor } from "./plugedit.jsx";
+import { createSignal, createStore, For, Show, snapshot } from "solid-js";
+import { api } from "./api.js";
+import { Actions, PluginChoice, createPluginChoice, focusFirst } from "./create.jsx";
+import { Modal, TitleId, checkPlugin, createNamed, idProblem, merged, say, useAction } from "./dialog.jsx";
+import { Lines, Num, Pairs, Text } from "./fields.jsx";
+import { CONNECTION_STATES, all, connectionState, health, setMcpList, skillsUsing, toolsUsing } from "./model.js";
+import { HttpConnectionEditor, HttpConnectionFields, storeBind } from "./plugedit.jsx";
 import { Row } from "./settings.jsx";
-import { cfg, getPath } from "./state.js";
+import { cfg, edit, getPath, put, setNewConnKeys, setPath } from "./state.js";
 
 const at = (plugin, id) => `plugins.${plugin}.connections.${id}`;
 const HA = at("home_assistant", "home_assistant");
@@ -70,6 +74,7 @@ const ROWS = {
 export function Connections(props) {
   // Ids, not objects: the objects are rebuilt on every edit, which would remount the editors.
   const ids = () => all(cfg, "connections").map((c) => c.id);
+  const [adding, setAdding] = createSignal(false);
   return (
     <section>
       <div class="bar">
@@ -79,8 +84,14 @@ export function Connections(props) {
           навыки помечаются на странице <a href="#skills">Навыки</a>.
         </p>
         <button onClick={props.refresh}>Обновить</button>
+        <button class="primary" onClick={() => setAdding(true)}>
+          Добавить подключение
+        </button>
       </div>
       <For each={ids()}>{(id) => <Connection id={id} guard={props.guard} />}</For>
+      <Show when={adding()}>
+        <ConnectionDialog guard={props.guard} onClose={() => setAdding(false)} />
+      </Show>
     </section>
   );
 }
@@ -135,5 +146,206 @@ function Connection(props) {
         <HttpConnectionEditor plugin={c().plugin} id={props.id} guard={props.guard} />
       </Show>
     </details>
+  );
+}
+
+const KINDS = [
+  { type: "http", title: "HTTP API", text: "Веб-сервис с JSON API: инструменты обращаются к нему запросами по шаблону." },
+  { type: "mcp", title: "MCP-сервер", text: "Сервер сам сообщает свои инструменты; их остаётся отметить и добавить в навык." },
+  { type: "home_assistant", title: "Home Assistant", text: "Умный дом: свет, выключатели, устройства, сцены и скрипты." },
+  { type: "open_meteo", title: "Погода Open-Meteo", text: "Прогноз без ключа для домашнего места и любого города." },
+  { type: "rss", title: "Новости RSS", text: "Ленты новостей для сводки «что нового»." },
+  { type: "radio", title: "Радио", text: "Интернет-радиостанции в формате HLS." },
+];
+// Built-in plugins own these; each exists at most once, at its fixed place.
+const builtinKind = (type) => !!ROWS[type];
+const configured = (type) => !!getPath(cfg, ROWS[type][0].path);
+
+/** «Добавить подключение»: a type, then its form. `plugin` fixes the user plugin. */
+export function ConnectionDialog(props) {
+  const [type, setType] = createSignal(null);
+  const kind = () => KINDS.find((k) => k.type === type());
+  return (
+    <Modal title={kind() ? `Новое подключение: ${kind().title}` : "Новое подключение"} class="wide" onClose={props.onClose}>
+      <Show when={type()} keyed fallback={<KindPicker plugin={props.plugin} onPick={setType} />}>
+        {(t) =>
+          builtinKind(t) ? (
+            <BuiltinForm type={t} onBack={() => setType(null)} onClose={props.onClose} />
+          ) : (
+            <UserForm type={t} plugin={props.plugin} guard={props.guard} onBack={() => setType(null)} onClose={props.onClose} />
+          )
+        }
+      </Show>
+    </Modal>
+  );
+}
+
+function KindPicker(props) {
+  let box;
+  focusFirst(() => box);
+  return (
+    <div class="picks" ref={box}>
+      <For each={KINDS.filter((k) => !props.plugin || !builtinKind(k.type))}>
+        {(k) => {
+          const done = () => builtinKind(k.type) && configured(k.type);
+          return (
+            <button type="button" class="pick" disabled={done()} onClick={() => props.onPick(k.type)}>
+              <b>{k.title}</b>
+              <span>{k.text}</span>
+              <Show when={done()}>
+                <em>уже настроено — меняется в его карточке</em>
+              </Show>
+            </button>
+          );
+        }}
+      </For>
+    </div>
+  );
+}
+
+function Back(props) {
+  return (
+    <button type="button" class="link back" onClick={props.onBack}>
+      ← Другой тип
+    </button>
+  );
+}
+
+const urlProblem = (url) => (/^https?:\/\/[^/\s]+/.test(url ?? "") ? "" : "Нужен адрес вида https://сервер/…");
+
+function UserForm(props) {
+  let box;
+  focusFirst(() => box);
+  const mcp = props.type === "mcp";
+  const [draft, setDraft] = createStore({ type: props.type, base_url: "" });
+  const bind = storeBind(draft, setDraft);
+  const [secret, setSecret] = createSignal("");
+  const name = createNamed();
+  const choice = createPluginChoice({ fixed: props.plugin, fallback: name.shown });
+  const [tried, setTried] = createSignal(false);
+  const [tools, setTools] = createSignal(null);
+  const act = useAction(props.guard);
+  const idError = () => idProblem(name.id(), all(cfg, "connections").map((c) => c.id));
+  const apply = (c) => {
+    choice.apply(c);
+    setPath(c, `plugins.${choice.id()}.connections.${name.id()}`, structuredClone(snapshot(draft)));
+  };
+  const invalid = () => idError() || urlProblem(draft.base_url) || choice.problem();
+  const probe = () => {
+    setTried(true);
+    if (invalid()) return;
+    act.run(async () => {
+      setTools(null);
+      const resp = await api("/api/mcp/tools", { config: merged(apply), connection: name.id(), key: secret() || undefined });
+      setTools((await resp.json()).tools);
+    });
+  };
+  const add = (e) => {
+    e.preventDefault();
+    setTried(true);
+    if (invalid()) return;
+    act.run(async () => {
+      await checkPlugin(apply, choice.id());
+      const id = name.id();
+      edit(apply);
+      if (secret()) setNewConnKeys((k) => void put(k, id, secret()));
+      if (tools()) setMcpList(id, tools());
+      say({ text: `Подключение «${id}» добавлено. stationd начнёт его проверять после сохранения.` });
+      props.onClose();
+    });
+  };
+  return (
+    <form class="mform" ref={box} onSubmit={add}>
+      <Back onBack={props.onBack} />
+      <div class="grid">
+        <TitleId named={name} placeholder={mcp ? "Home Assistant MCP" : "Курсы валют"} error={tried() && idError()} />
+        <PluginChoice choice={choice} showErrors={tried()} />
+      </div>
+      <HttpConnectionFields
+        bind={bind}
+        mcp={mcp}
+        secret={{ value: secret, set: setSecret }}
+        urlError={tried() && urlProblem(draft.base_url)}
+      />
+      <Show
+        when={mcp}
+        fallback={
+          <p class="hint">
+            Связь проверит stationd после сохранения: состояние появится в карточке подключения, а запросы инструментов
+            можно попробовать кнопкой «Проверить» уже в форме инструмента.
+          </p>
+        }
+      >
+        <div class="tryout">
+          <div class="bar">
+            <span class="hint grow">Проверить связь: stationd запросит у сервера список инструментов с этими настройками.</span>
+            <button type="button" disabled={act.busy()} onClick={probe}>
+              {act.busy() ? "Запрашиваю…" : "Проверить связь"}
+            </button>
+          </div>
+          <Show when={tools()}>
+            <p class="alert ok" role="status">
+              На связи. Инструментов: {tools().length}
+              {tools().length ? `: ${tools().map((t) => t.name).join(", ")}` : ""}.
+            </p>
+          </Show>
+        </div>
+      </Show>
+      <Actions error={act.error()} busy={act.busy()} onClose={props.onClose} />
+    </form>
+  );
+}
+
+function BuiltinForm(props) {
+  let box;
+  focusFirst(() => box);
+  const [section, ...rows] = ROWS[props.type];
+  const [draft, setDraft] = createStore(section.fresh());
+  const bind = storeBind(draft, setDraft);
+  const [tried, setTried] = createSignal(false);
+  const key = (r) => r.path.slice(section.path.length + 1);
+  const urlError = () => (props.type === "home_assistant" ? urlProblem(draft.base_url) : "");
+  const add = (e) => {
+    e.preventDefault();
+    setTried(true);
+    if (urlError()) return;
+    edit((c) => setPath(c, section.path, structuredClone(snapshot(draft))));
+    say({ text: "Подключение добавлено. stationd начнёт его проверять после сохранения." });
+    props.onClose();
+  };
+  const field = (r) => {
+    const common = {
+      label: r.label,
+      placeholder: r.placeholder,
+      get value() {
+        return bind.v(key(r));
+      },
+      onValue: bind.set(key(r)),
+    };
+    if (r.kind === "num") return <Num {...common} />;
+    if (r.kind === "lines") return <Lines {...common} class="wide" rows={3} />;
+    if (r.kind === "pairs") return <Pairs {...common} class="wide" rows={4} />;
+    return <Text {...common} error={key(r) === "base_url" && tried() && urlError()} />;
+  };
+  return (
+    <form class="mform" ref={box} onSubmit={add}>
+      <Back onBack={props.onBack} />
+      <Show when={section.help}>
+        <p class="hint">{section.help}</p>
+      </Show>
+      <div class="grid">
+        <For each={rows}>
+          {(r) => (
+            <div class={["fh", { wide: ["lines", "pairs"].includes(r.kind) }]}>
+              {field(r)}
+              <Show when={r.help}>
+                <span class="hint">{r.help}</span>
+              </Show>
+            </div>
+          )}
+        </For>
+      </div>
+      <Actions onClose={props.onClose} />
+    </form>
   );
 }
