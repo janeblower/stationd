@@ -171,6 +171,10 @@ impl Schedule {
             .map_or_else(|_| at.to_string(), |s| s.to_string())
     }
 
+    pub fn tz(&self) -> &TimeZone {
+        &self.tz
+    }
+
     /// Pushes `directives` to the connected aliced.
     pub(crate) fn send(&self, directives: Vec<Directive>) -> anyhow::Result<()> {
         self.push

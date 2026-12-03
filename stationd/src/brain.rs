@@ -165,6 +165,16 @@ impl Brain {
         self.skills.ha_scripts().await
     }
 
+    /// A sandbox host for trying a `rhai` tool from the panel: the speaker
+    /// is left alone.
+    pub(crate) fn rhai_test_host(
+        &self,
+        uses: &[String],
+        apis: &BTreeMap<String, crate::skills::web::Api>,
+    ) -> crate::skills::rhai_tool::Host {
+        self.skills.rhai_host(uses, apis, true)
+    }
+
     /// The tool definitions the model would be offered now.
     pub async fn tools(&self) -> Vec<serde_json::Value> {
         self.skills.definitions().await

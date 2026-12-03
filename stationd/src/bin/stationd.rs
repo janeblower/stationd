@@ -130,12 +130,22 @@ async fn start_ui(
     if password.is_empty() {
         bail!("{} is empty", settings.password_file);
     }
+    let dir = config_path.parent().unwrap_or(Path::new("."));
+    let tls = ui::tls::load(&settings.tls, dir, &settings.listen).context("tls")?;
     let listener = TcpListener::bind(&settings.listen)
         .await
         .with_context(|| format!("bind {}", settings.listen))?;
-    log(format_args!("ui on http://{}", settings.listen));
-    let server = Arc::new(ui::Server::new(config_path, password, brain));
-    tokio::spawn(ui::serve(listener, server, restart));
+    let mut server = ui::Server::new(config_path.clone(), password, brain);
+    match &tls {
+        Some(tls) => {
+            log(format_args!("ui on https://{}", settings.listen));
+            log(format_args!("ui certificate SHA-256 {}", tls.fingerprint));
+            server.fingerprint = Some(tls.fingerprint.clone());
+        }
+        None => log(format_args!("ui on http://{}", settings.listen)),
+    }
+    let acceptor = tls.map(|t| t.acceptor);
+    tokio::spawn(ui::serve(listener, Arc::new(server), restart, acceptor));
     Ok(())
 }
 

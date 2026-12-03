@@ -185,6 +185,17 @@ pub struct HaScriptTool {
     pub imported_description: Option<String>,
 }
 
+/// A Rhai script run in a sandbox; it reaches only the connections in its
+/// tool's `uses`, through the host functions stationd gives it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RhaiTool {
+    pub script: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+}
+
+pub const RHAI_MAX_SCRIPT_BYTES: usize = 32 << 10;
 pub const HTTP_METHODS: [&str; 5] = ["GET", "POST", "PUT", "PATCH", "DELETE"];
 pub const HTTP_MAX_TIMEOUT_MS: u64 = 30_000;
 pub const HTTP_MAX_BYTES: u64 = 4 << 20;
@@ -217,19 +228,7 @@ pub enum Implementation {
     Http(HttpTool),
     HaScript(HaScriptTool),
     Mcp(Spec),
-    Rhai(Spec),
-}
-
-impl Implementation {
-    fn kind(&self) -> &'static str {
-        match self {
-            Self::Builtin => "builtin",
-            Self::Http(_) => "http",
-            Self::HaScript(_) => "ha_script",
-            Self::Mcp(_) => "mcp",
-            Self::Rhai(_) => "rhai",
-        }
-    }
+    Rhai(RhaiTool),
 }
 
 /// A skill of a built-in plugin sets only `enabled` and, for Home Assistant
@@ -330,7 +329,7 @@ pub struct BuiltinSkill {
 
 /// The speaker itself: always there, never in the config.
 pub const DEVICE: &str = "device";
-const HA: &str = "home_assistant";
+pub const HA: &str = "home_assistant";
 const HA_TOOLS: &[&str] = &["ha_find", "ha_state", "ha_call"];
 
 pub const BUILTIN: [BuiltinPlugin; 5] = [
@@ -837,11 +836,11 @@ fn validate_user<'a>(
             }
             Implementation::Http(h) => validate_http_tool(t, h, known),
             Implementation::HaScript(s) => validate_script_tool(t, s),
+            Implementation::Rhai(r) => validate_rhai_tool(t, r, known),
             Implementation::Mcp(_) => Err(
                 "mcp tools come from their connection; list them in a skill as <connection>__<tool>"
                     .into(),
             ),
-            other => Err(format!("kind {} is not supported yet", other.kind())),
         }
         .map_err(|e| format!("tool {name}: {e}"))?;
     }
@@ -960,6 +959,34 @@ fn validate_script_tool(t: &Tool, s: &HaScriptTool) -> Result<(), String> {
         return Err("parameters must be an object schema with properties".into());
     }
     Ok(())
+}
+
+fn validate_rhai_tool(t: &Tool, r: &RhaiTool, known: &Known) -> Result<(), String> {
+    if t.description.trim().is_empty() {
+        return Err("description is required".into());
+    }
+    if !t.parameters["properties"].is_object() {
+        return Err("parameters must be an object schema with properties".into());
+    }
+    for (i, c) in t.uses.iter().enumerate() {
+        let reachable = c == HA
+            || c == DEVICE
+            || matches!(known.connections.get(c.as_str()), Some(Connection::Http(_)));
+        if !reachable {
+            return Err(format!(
+                "uses may name http connections, {HA} and {DEVICE}, not {c}"
+            ));
+        }
+        if t.uses[..i].contains(c) {
+            return Err(format!("uses names {c} twice"));
+        }
+    }
+    if r.timeout_ms
+        .is_some_and(|ms| ms == 0 || ms > HTTP_MAX_TIMEOUT_MS)
+    {
+        return Err(format!("timeout_ms must be 1..={HTTP_MAX_TIMEOUT_MS}"));
+    }
+    crate::skills::rhai_tool::check(&r.script)
 }
 
 fn collect_placeholders(text: &str, names: &mut Vec<String>) {
@@ -1336,8 +1363,23 @@ mod tests {
             ),
             (
                 json!({"x": {"title": "x", "tools": {"fetch": {"description": "d",
-                    "implementation": {"kind": "rhai", "script": "1"}}}}}),
-                "kind rhai is not supported yet",
+                    "implementation": {"kind": "rhai", "script": "let x = ;"}}}}}),
+                "line 1",
+            ),
+            (
+                json!({"x": {"title": "x", "tools": {"fetch": {"description": "d",
+                    "implementation": {"kind": "rhai", "script": "eval(\"1\")"}}}}}),
+                "eval",
+            ),
+            (
+                json!({"x": {"title": "x", "tools": {"fetch": {"description": "d",
+                    "uses": ["rss"], "implementation": {"kind": "rhai", "script": "1"}}}}}),
+                "not rss",
+            ),
+            (
+                json!({"x": {"title": "x", "tools": {"fetch": {"description": "d",
+                    "uses": ["device", "device"], "implementation": {"kind": "rhai", "script": "1"}}}}}),
+                "twice",
             ),
             (
                 json!({"x": {"title": "x", "tools": {"fetch": {"description": "d",

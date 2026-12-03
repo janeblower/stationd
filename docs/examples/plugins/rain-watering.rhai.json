@@ -1,0 +1,44 @@
+{
+  "id": "rain_watering",
+  "title": "Полив по дождю",
+  "description": "Советует, поливать ли сад: сколько дождя выпало за сутки и сколько обещают. Прогноз Open-Meteo, без ключа.",
+  "connections": {
+    "rain_forecast": {
+      "type": "http",
+      "base_url": "https://api.open-meteo.com",
+      "health_path": "/v1/forecast?latitude=0&longitude=0&hourly=precipitation&forecast_days=1"
+    }
+  },
+  "tools": {
+    "watering_advice": {
+      "description": "Сколько дождя выпало за последние сутки и сколько ожидается в ближайшие часы, и нужен ли полив. Вызывай, когда спрашивают, поливать ли сад, огород или газон.",
+      "uses": ["rain_forecast"],
+      "parameters": {
+        "type": "object",
+        "required": ["latitude", "longitude"],
+        "properties": {
+          "latitude": {"type": "number", "description": "Широта места"},
+          "longitude": {"type": "number", "description": "Долгота места"},
+          "hours": {"type": "integer", "description": "На сколько часов вперёд смотреть прогноз, по умолчанию 24"}
+        }
+      },
+      "implementation": {
+        "kind": "rhai",
+        "timeout_ms": 8000,
+        "script": "// Дождь за прошедшие сутки и в ближайшие часы по прогнозу Open-Meteo.\nlet hours = if args.hours == () { 24 } else { args.hours };\nif hours < 1 || hours > 48 { throw \"hours: от 1 до 48\"; }\nlet r = http(\"rain_forecast\", \"GET\", \"/v1/forecast\", #{\n    latitude: args.latitude,\n    longitude: args.longitude,\n    hourly: \"precipitation\",\n    past_days: 1,\n    forecast_days: 3,\n    timezone: \"auto\"\n}, ());\nif r.status != 200 { throw `прогноз недоступен: HTTP ${r.status}`; }\nlet times = r.body.hourly.time;\nlet rain = r.body.hourly.precipitation;\n\n// Час «сейчас» по часам колонки; время прогноза — местное для точки.\nlet t = now();\nlet hour = if t.hour < 10 { `0${t.hour}` } else { `${t.hour}` };\nlet current = `${t.date}T${hour}:00`;\nlet i = 0;\nwhile i < times.len() && times[i] < current { i += 1; }\nif i < 24 { throw \"в прогнозе нет прошедших суток\"; }\n\nlet past = 0.0;\nfor k in (i - 24)..i { if rain[k] != () { past += rain[k]; } }\nlet ahead = 0.0;\nlet end = if i + hours < times.len() { i + hours } else { times.len() };\nfor k in i..end { if rain[k] != () { ahead += rain[k]; } }\n\nlet advice = if past >= 5.0 { \"земля ещё влажная, поливать не нужно\" }\n    else if ahead >= 5.0 { \"скоро дождь, полив можно отложить\" }\n    else { \"дождя мало, полить стоит\" };\nlog(`past=${past} ahead=${ahead} hours=${hours}`);\n#{\n    rain_last_24h_mm: (past * 10.0).round() / 10.0,\n    rain_next_mm: (ahead * 10.0).round() / 10.0,\n    next_hours: hours,\n    advice: advice\n}\n"
+      }
+    }
+  },
+  "skills": {
+    "rain_watering": {
+      "title": "Полив по дождю",
+      "description": "Отвечает, нужен ли полив, по дождю за сутки и прогнозу.",
+      "examples": ["Поливать сегодня огород?", "Нужно ли поливать газон?"],
+      "tools": ["watering_advice"],
+      "prompt": "Отвечай про полив одной-двумя фразами: совет и сколько миллиметров дождя было и ожидается.",
+      "pinned": {
+        "watering_advice": {"latitude": 55.75, "longitude": 37.62}
+      }
+    }
+  }
+}

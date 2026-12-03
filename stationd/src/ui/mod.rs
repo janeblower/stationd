@@ -6,6 +6,7 @@
 
 mod auth;
 pub mod http;
+pub mod tls;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
@@ -15,13 +16,17 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
 use serde_json::json;
+use std::net::IpAddr;
+
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
+use tokio_rustls::TlsAcceptor;
 
 use crate::brain::Brain;
 use crate::config::{BUILTIN, Config, Connection, Implementation, TtsRoute};
 use crate::journal::{self, log};
-use crate::skills::{mcp, scripts, web};
+use crate::skills::{mcp, rhai_tool, scripts, web};
 use auth::{Auth, SESSION_TTL_S};
 use http::{HttpError, Request, Response, read_request, write_response};
 
@@ -40,6 +45,8 @@ pub struct Server {
     brain: Arc<Brain>,
     /// Serializes logins so that failed ones are rate limited by their delay.
     login_gate: tokio::sync::Mutex<()>,
+    /// Of the TLS certificate, shown so a person can check it.
+    pub fingerprint: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -117,6 +124,7 @@ impl Server {
             auth: Auth::new(password),
             brain,
             login_gate: tokio::sync::Mutex::new(()),
+            fingerprint: None,
         }
     }
 
@@ -134,7 +142,7 @@ impl Server {
         }
         match (method, path) {
             ("POST", "/api/login") => return self.login(req).await,
-            ("POST", "/api/logout") => return logged_out(),
+            ("POST", "/api/logout") => return logged_out(req),
             _ => {}
         }
         let session = req.cookie(COOKIE).unwrap_or_default();
@@ -159,6 +167,7 @@ impl Server {
             ("POST", "/api/mcp/tools") => self.mcp_tools(req).await,
             ("POST", "/api/plugins/check") => check_plugin(req),
             ("POST", "/api/tools/test") => self.test_tool(req).await,
+            ("POST", "/api/rhai/check") => rhai_check(req),
             ("GET", "/api/ha/scripts") => match self.brain.ha_scripts().await {
                 Ok(found) => Response::json(200, &json!({ "scripts": found })),
                 Err(err) => Response::error(502, &format!("{err:#}")),
@@ -181,7 +190,7 @@ impl Server {
         let token = self.auth.issue(now_s());
         Response::json(200, &json!({})).with_header(
             "Set-Cookie",
-            format!("{COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={SESSION_TTL_S}"),
+            cookie(req, &format!("{token}; Max-Age={SESSION_TTL_S}")),
         )
     }
 
@@ -211,6 +220,12 @@ impl Server {
             Ok(save) => save,
             Err(err) => return Response::error(400, &err.to_string()),
         };
+        if !req.private() {
+            let old = Config::load(&self.config_path).ok();
+            if let Some(name) = changed_rhai_tool(old.as_ref(), &save.config) {
+                return rhai_refused(name);
+            }
+        }
         match self.store(save) {
             Ok(()) => {
                 log(format_args!("ui: config saved, restarting"));
@@ -331,6 +346,17 @@ impl Server {
             };
             return mcp_test(&client, &test.tool, &test.arguments).await;
         }
+        if let Some(t) = config
+            .plugins
+            .values()
+            .find_map(|p| p.tools.get(&test.tool))
+            && let Implementation::Rhai(spec) = &t.implementation
+        {
+            if !req.private() {
+                return rhai_refused(&test.tool);
+            }
+            return self.test_rhai(&config, t, spec, test.arguments).await;
+        }
         let found = config
             .plugins
             .values()
@@ -367,6 +393,34 @@ impl Server {
             Err(err) => out["error"] = json!(format!("{err:#}")),
         }
         Response::json(200, &out)
+    }
+
+    /// Runs a `rhai` tool of the edited config once, with its logs and time;
+    /// volume and timers are only logged.
+    async fn test_rhai(
+        &self,
+        config: &Config,
+        tool: &crate::config::Tool,
+        spec: &crate::config::RhaiTool,
+        args: serde_json::Value,
+    ) -> Response {
+        let apis: BTreeMap<String, web::Api> = http_connections(config)
+            .map(|(id, h)| {
+                (
+                    id.to_owned(),
+                    web::Api::new(h.clone(), config.connection_key_file(id)),
+                )
+            })
+            .collect();
+        let host = self.brain.rhai_test_host(&tool.uses, &apis);
+        let limit = Duration::from_millis(spec.timeout_ms.unwrap_or(config.tool_timeout_ms));
+        let out = rhai_tool::run(host, spec.script.clone(), args, limit).await;
+        let mut body = json!({ "logs": out.logs, "elapsed_ms": out.elapsed.as_millis() });
+        match out.result {
+            Ok(result) => body["result"] = result,
+            Err(err) => body["error"] = json!(format!("{err:#}")),
+        }
+        Response::json(200, &body)
     }
 
     /// Lists an MCP server's tools now, with the edited connection.
@@ -507,6 +561,7 @@ impl Server {
                 "version": env!("CARGO_PKG_VERSION"),
                 "balances": balances,
                 "cooldowns": cooldowns,
+                "tls": self.fingerprint.as_ref().map(|f| json!({ "fingerprint": f })),
                 "log": journal::recent(),
             }),
         )
@@ -514,8 +569,14 @@ impl Server {
 }
 
 /// Serves the UI until the listener fails; `restart` is notified after a
-/// saved config has been reported to the browser.
-pub async fn serve(listener: TcpListener, server: Arc<Server>, restart: Arc<Notify>) {
+/// saved config has been reported to the browser. With `tls`, a plain HTTP
+/// request on the same port is redirected to HTTPS.
+pub async fn serve(
+    listener: TcpListener,
+    server: Arc<Server>,
+    restart: Arc<Notify>,
+    tls: Option<TlsAcceptor>,
+) {
     loop {
         let (stream, peer) = match listener.accept().await {
             Ok(accepted) => accepted,
@@ -527,8 +588,9 @@ pub async fn serve(listener: TcpListener, server: Arc<Server>, restart: Arc<Noti
         };
         let server = server.clone();
         let restart = restart.clone();
+        let tls = tls.clone();
         tokio::spawn(async move {
-            match connection(stream, &server).await {
+            match accept(stream, peer.ip(), &server, tls).await {
                 Ok(true) => restart.notify_one(),
                 Ok(false) | Err(HttpError::Closed) => {}
                 Err(err) => log(format_args!("ui: {peer}: {err}")),
@@ -537,22 +599,99 @@ pub async fn serve(listener: TcpListener, server: Arc<Server>, restart: Arc<Noti
     }
 }
 
-async fn connection(mut stream: TcpStream, server: &Server) -> Result<bool, HttpError> {
+/// A TLS handshake starts with this record type; plain HTTP never does.
+const TLS_HANDSHAKE: u8 = 0x16;
+
+async fn accept(
+    stream: TcpStream,
+    peer: IpAddr,
+    server: &Server,
+    tls: Option<TlsAcceptor>,
+) -> Result<bool, HttpError> {
+    let Some(tls) = tls else {
+        return connection(stream, peer, false, server).await;
+    };
+    let mut first = [0u8; 1];
+    match tokio::time::timeout(IO_TIMEOUT, stream.peek(&mut first)).await {
+        Ok(Ok(1)) => {}
+        Ok(Ok(_)) => return Err(HttpError::Closed),
+        Ok(Err(err)) => return Err(err.into()),
+        Err(_) => return Err(HttpError::Io(std::io::ErrorKind::TimedOut.into())),
+    }
+    if first[0] != TLS_HANDSHAKE {
+        return redirect(stream).await.map(|()| false);
+    }
+    let stream = tokio::time::timeout(IO_TIMEOUT, tls.accept(stream))
+        .await
+        .map_err(|_| HttpError::Io(std::io::ErrorKind::TimedOut.into()))??;
+    connection(stream, peer, true, server).await
+}
+
+/// Sends a plain HTTP request on the TLS port to the same place over HTTPS.
+async fn redirect(mut stream: TcpStream) -> Result<(), HttpError> {
+    let req = tokio::time::timeout(IO_TIMEOUT, read_request(&mut stream))
+        .await
+        .map_err(|_| HttpError::Io(std::io::ErrorKind::TimedOut.into()))??;
+    let host = req
+        .header("host")
+        .filter(|h| h.chars().all(|c| c.is_ascii_graphic()));
+    let resp = match host {
+        Some(host) => Response::new(301, "text/plain; charset=utf-8", "use https")
+            .with_header("Location", format!("https://{host}{}", req.path)),
+        None => Response::error(400, "use https"),
+    };
+    tokio::time::timeout(IO_TIMEOUT, write_response(&mut stream, &resp))
+        .await
+        .map_err(|_| HttpError::Io(std::io::ErrorKind::TimedOut.into()))??;
+    Ok(())
+}
+
+async fn connection(
+    mut stream: impl AsyncRead + AsyncWrite + Unpin,
+    peer: IpAddr,
+    tls: bool,
+    server: &Server,
+) -> Result<bool, HttpError> {
     let timed_out = || HttpError::Io(std::io::ErrorKind::TimedOut.into());
     let req = match tokio::time::timeout(IO_TIMEOUT, read_request(&mut stream)).await {
         Ok(req) => req,
         Err(_) => Err(timed_out()),
     };
     let resp = match req {
-        Ok(req) => server.handle(&req).await,
+        Ok(mut req) => {
+            req.tls = tls;
+            req.peer = Some(peer);
+            server.handle(&req).await
+        }
         Err(HttpError::TooLarge) => Response::error(413, "request too large"),
         Err(HttpError::Malformed(msg)) => Response::error(400, &msg),
         Err(err) => return Err(err),
     };
-    tokio::time::timeout(IO_TIMEOUT, write_response(&mut stream, &resp))
-        .await
-        .map_err(|_| timed_out())??;
+    tokio::time::timeout(IO_TIMEOUT, async {
+        write_response(&mut stream, &resp).await?;
+        stream.shutdown().await
+    })
+    .await
+    .map_err(|_| timed_out())??;
     Ok(resp.restart)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RhaiCheck {
+    script: String,
+}
+
+/// Compiles a script being edited, so the editor can mark the bad line.
+fn rhai_check(req: &Request) -> Response {
+    let check: RhaiCheck = match serde_json::from_slice(&req.body) {
+        Ok(check) => check,
+        Err(err) => return Response::error(400, &err.to_string()),
+    };
+    match rhai_tool::compile_error(&check.script) {
+        Some((error, line)) => Response::json(200, &json!({ "error": error, "line": line })),
+        None => Response::json(200, &json!({})),
+    }
 }
 
 /// Validates an imported plugin against the config being edited and returns
@@ -572,10 +711,45 @@ fn check_plugin(req: &Request) -> Response {
     }
 }
 
-fn logged_out() -> Response {
-    Response::json(200, &json!({})).with_header(
-        "Set-Cookie",
-        format!("{COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0"),
+fn logged_out(req: &Request) -> Response {
+    Response::json(200, &json!({})).with_header("Set-Cookie", cookie(req, "; Max-Age=0"))
+}
+
+/// `value` already carries its `Max-Age`; over TLS the browser is told
+/// never to send the cookie in the clear.
+fn cookie(req: &Request, value: &str) -> String {
+    let secure = if req.tls { "; Secure" } else { "" };
+    format!("{COOKIE}={value}; Path=/; HttpOnly; SameSite=Strict{secure}")
+}
+
+/// The first `rhai` tool that `new` adds or changes, compared with `old`.
+fn changed_rhai_tool<'a>(old: Option<&Config>, new: &'a Config) -> Option<&'a str> {
+    let tools = |c: &'a Config| {
+        c.plugins
+            .values()
+            .flat_map(|p| &p.tools)
+            .filter(|(_, t)| matches!(t.implementation, Implementation::Rhai(_)))
+    };
+    let before: BTreeMap<&str, &crate::config::Tool> = old
+        .map(|c| {
+            c.plugins
+                .values()
+                .flat_map(|p| &p.tools)
+                .map(|(n, t)| (n.as_str(), t))
+                .collect()
+        })
+        .unwrap_or_default();
+    tools(new)
+        .find(|(name, t)| before.get(name.as_str()) != Some(t))
+        .map(|(name, _)| name.as_str())
+}
+
+fn rhai_refused(name: &str) -> Response {
+    Response::error(
+        403,
+        &format!(
+            "rhai tool {name}: scripts can be added, changed or tried only over HTTPS              (ui.tls) or from the speaker itself, such as through ssh -L"
+        ),
     )
 }
 

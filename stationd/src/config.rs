@@ -15,10 +15,11 @@ mod legacy;
 mod plugins;
 
 pub use plugins::{
-    BUILTIN, Connection, DEVICE, HTTP_MAX_BYTES, HaScriptTool, HomeAssistantConnection, HttpAuth,
-    HttpConnection, HttpTool, Implementation, Offer, OpenMeteoConnection, Plan, Plugin,
-    RadioConnection, RssConnection, Skill, Tool, connection_key_file, fill, parse_manifest,
-    split_mcp, whole_placeholder,
+    BUILTIN, Connection, DEVICE, HA, HTTP_MAX_BYTES, HTTP_METHODS, HaScriptTool,
+    HomeAssistantConnection, HttpAuth, HttpConnection, HttpTool, Implementation, Offer,
+    OpenMeteoConnection, Plan, Plugin, RHAI_MAX_SCRIPT_BYTES, RadioConnection, RhaiTool,
+    RssConnection, Skill, Tool, connection_key_file, fill, parse_manifest, split_mcp,
+    whole_placeholder,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -88,6 +89,39 @@ pub struct Ui {
     pub listen: String,
     /// Holds the UI password; it should be readable by root only.
     pub password_file: String,
+    #[serde(default)]
+    pub tls: UiTls,
+}
+
+/// `auto` makes a self-signed certificate on first start and keeps it next
+/// to the config; it is the default, so the password never crosses the
+/// network in the clear unless `off` asks for that.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum UiTls {
+    Mode(TlsMode),
+    Files(TlsFiles),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TlsMode {
+    Off,
+    Auto,
+}
+
+/// A certificate chain and its private key, both PEM.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TlsFiles {
+    pub cert_file: String,
+    pub key_file: String,
+}
+
+impl Default for UiTls {
+    fn default() -> Self {
+        Self::Mode(TlsMode::Auto)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -560,6 +594,7 @@ mod tests {
         c.ui = Some(Ui {
             listen: c.listen.clone(),
             password_file: "pw".into(),
+            tls: UiTls::default(),
         });
         assert!(c.validate().unwrap_err().to_string().contains("ui:"));
     }

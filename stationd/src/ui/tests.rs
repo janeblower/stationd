@@ -97,7 +97,7 @@ fn request(method: &str, path: &str, cookie: Option<&str>) -> Request {
         method: method.into(),
         path: path.into(),
         headers,
-        body: Vec::new(),
+        ..Request::default()
     }
 }
 
@@ -375,7 +375,7 @@ async fn imported_plugins_are_checked_without_saving() {
         body_json(&resp)["error"]
             .as_str()
             .unwrap()
-            .contains("not supported yet")
+            .contains("missing field `script`")
     );
     assert_eq!(f.config_text(), before);
 }
@@ -810,5 +810,331 @@ async fn the_mcp_example_plugin_imports() {
     assert_eq!(
         body_json(&resp)["plugin"]["connections"]["ha_mcp"]["type"],
         "mcp"
+    );
+}
+
+fn rhai_plugin(script: &str) -> serde_json::Value {
+    json!({"calc": {"title": "Счёт", "tools": {"add_one": {
+        "description": "Прибавляет единицу",
+        "parameters": {"type": "object", "properties": {"a": {"type": "integer"}}},
+        "implementation": {"kind": "rhai", "script": script}}},
+        "skills": {"calc": {"title": "Счёт", "tools": ["add_one"]}}}})
+}
+
+fn from(mut req: Request, tls: bool, peer: &str) -> Request {
+    req.tls = tls;
+    req.peer = Some(peer.parse().unwrap());
+    req
+}
+
+fn set_cookie(resp: Response) -> String {
+    resp.headers
+        .into_iter()
+        .find(|(n, _)| *n == "Set-Cookie")
+        .unwrap()
+        .1
+}
+
+#[tokio::test]
+async fn the_cookie_is_secure_over_tls() {
+    let f = Fixture::new();
+    let login = post("/api/login", json!({ "password": PASSWORD }), None);
+    let plain = set_cookie(
+        f.server
+            .handle(&from(login.clone(), false, "10.0.0.2"))
+            .await,
+    );
+    assert!(!plain.contains("Secure"), "{plain}");
+    let secure = set_cookie(f.server.handle(&from(login, true, "10.0.0.2")).await);
+    assert!(secure.ends_with("; Secure"), "{secure}");
+    let logout = from(post("/api/logout", json!({}), None), true, "10.0.0.2");
+    let gone = set_cookie(f.server.handle(&logout).await);
+    assert!(
+        gone.contains("Max-Age=0") && gone.contains("Secure"),
+        "{gone}"
+    );
+}
+
+#[tokio::test]
+async fn rhai_tools_are_edited_only_over_tls_or_from_the_speaker() {
+    let f = Fixture::new();
+    let cookie = f.session().await;
+    let mut config = current_config(&f);
+    config["plugins"] = rhai_plugin("args.a + 1");
+    let save = |config: &serde_json::Value| {
+        post("/api/config", json!({ "config": config }), Some(&cookie))
+    };
+    let resp = f
+        .server
+        .handle(&from(save(&config), false, "192.168.1.5"))
+        .await;
+    assert_eq!(resp.status, 403);
+    assert!(
+        body_json(&resp)["error"]
+            .as_str()
+            .unwrap()
+            .contains("HTTPS")
+    );
+    assert!(!f.config_text().contains("add_one"));
+    for (tls, peer) in [
+        (true, "192.168.1.5"),
+        (false, "127.0.0.1"),
+        (false, "::ffff:127.0.0.1"),
+    ] {
+        let resp = f.server.handle(&from(save(&config), tls, peer)).await;
+        assert_eq!(resp.status, 200, "{tls} {peer}");
+    }
+    let mut other = current_config(&f);
+    other["assistant"]["system_prompt"] = "Коротко.".into();
+    let resp = f
+        .server
+        .handle(&from(save(&other), false, "192.168.1.5"))
+        .await;
+    assert_eq!(resp.status, 200, "an unchanged script may stay");
+    other["plugins"]["calc"]["tools"]["add_one"]["uses"] = json!(["device"]);
+    let resp = f
+        .server
+        .handle(&from(save(&other), false, "192.168.1.5"))
+        .await;
+    assert_eq!(
+        resp.status, 403,
+        "widening what a script reaches is an edit"
+    );
+    other["plugins"] = json!({});
+    let resp = f
+        .server
+        .handle(&from(save(&other), false, "192.168.1.5"))
+        .await;
+    assert_eq!(resp.status, 200, "removing a script is allowed");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rhai_tools_are_tried_with_logs_and_time() {
+    let f = Fixture::new();
+    let cookie = f.session().await;
+    let mut config = current_config(&f);
+    config["plugins"] = rhai_plugin(r#"log("a=" + args.a); args.a + 1"#);
+    let test = post(
+        "/api/tools/test",
+        json!({"config": config, "tool": "add_one", "arguments": {"a": 41}}),
+        Some(&cookie),
+    );
+    let resp = f
+        .server
+        .handle(&from(test.clone(), false, "192.168.1.5"))
+        .await;
+    assert_eq!(resp.status, 403);
+    let resp = f.server.handle(&from(test, true, "192.168.1.5")).await;
+    let out = body_json(&resp);
+    assert_eq!(out["result"], 42, "{out}");
+    assert_eq!(out["logs"], json!(["a=41"]));
+    assert!(out["elapsed_ms"].is_u64());
+    config["plugins"] = rhai_plugin("loop {}");
+    let test = post(
+        "/api/tools/test",
+        json!({"config": config, "tool": "add_one"}),
+        Some(&cookie),
+    );
+    let out = body_json(&f.server.handle(&from(test, true, "127.0.0.1")).await);
+    assert!(out["error"].is_string(), "{out}");
+    let mut bad = rhai_plugin("let = 1");
+    bad["calc"]["id"] = json!("calc");
+    let check = post(
+        "/api/plugins/check",
+        json!({"config": current_config(&f), "plugin": bad["calc"]}),
+        Some(&cookie),
+    );
+    let resp = f.server.handle(&check).await;
+    assert_eq!(resp.status, 400);
+    let err = body_json(&resp)["error"].as_str().unwrap().to_owned();
+    assert!(err.contains("line 1"), "{err}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn panel_serves_https_with_a_kept_self_signed_certificate() {
+    let f = Fixture::new();
+    let auto = crate::config::UiTls::default();
+    let tls = tls::load(&auto, &f.dir, "127.0.0.1:0").unwrap().unwrap();
+    let pem = std::fs::read(f.dir.join(tls::AUTO_CERT)).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for file in [tls::AUTO_CERT, tls::AUTO_KEY] {
+            let mode = std::fs::metadata(f.dir.join(file))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+    }
+    let again = tls::load(&auto, &f.dir, "127.0.0.1:0").unwrap().unwrap();
+    assert_eq!(again.fingerprint, tls.fingerprint);
+    assert_eq!(std::fs::read(f.dir.join(tls::AUTO_CERT)).unwrap(), pem);
+    assert_eq!(tls.fingerprint.len(), 32 * 3 - 1);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mut server = Server::new(f.dir.join("config.json"), PASSWORD, f.server.brain.clone());
+    server.fingerprint = Some(tls.fingerprint.clone());
+    let restart = Arc::new(Notify::new());
+    tokio::spawn(serve(
+        listener,
+        Arc::new(server),
+        restart,
+        Some(tls.acceptor),
+    ));
+
+    let client = reqwest::Client::builder()
+        .tls_certs_only([reqwest::Certificate::from_pem(&pem).unwrap()])
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let base = format!("https://127.0.0.1:{port}");
+    let page = client.get(format!("{base}/")).send().await.unwrap();
+    assert_eq!(page.status(), 200);
+    let login = client
+        .post(format!("{base}/api/login"))
+        .header("X-Stationd", "1")
+        .body(json!({ "password": PASSWORD }).to_string())
+        .send()
+        .await
+        .unwrap();
+    let cookie = login.headers()["set-cookie"].to_str().unwrap().to_owned();
+    assert!(cookie.contains("; Secure"), "{cookie}");
+    let session = cookie.split(';').next().unwrap();
+    let status: serde_json::Value = client
+        .get(format!("{base}/api/status"))
+        .header("Cookie", session)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status["tls"]["fingerprint"], json!(again.fingerprint));
+
+    let plain = client
+        .get(format!("http://127.0.0.1:{port}/api/status"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(plain.status(), 301);
+    assert_eq!(
+        plain.headers()["location"],
+        format!("https://127.0.0.1:{port}/api/status").as_str()
+    );
+    let stranger = reqwest::Client::builder()
+        .tls_certs_only([])
+        .build()
+        .unwrap()
+        .get(format!("{base}/"))
+        .send()
+        .await;
+    assert!(
+        stranger.is_err(),
+        "an unknown certificate must not be trusted"
+    );
+}
+
+#[test]
+fn tls_can_be_off_or_given_as_files() {
+    let ui = |v: serde_json::Value| serde_json::from_value::<crate::config::Ui>(v);
+    let off = ui(json!({"listen": "0.0.0.0:8080", "password_file": "pw", "tls": "off"})).unwrap();
+    assert!(
+        tls::load(&off.tls, Path::new("."), &off.listen)
+            .unwrap()
+            .is_none()
+    );
+    let files = ui(json!({"listen": "0.0.0.0:8080", "password_file": "pw",
+        "tls": {"cert_file": "/nope.crt", "key_file": "/nope.key"}}))
+    .unwrap();
+    let err = tls::load(&files.tls, Path::new("."), &files.listen)
+        .err()
+        .unwrap();
+    assert!(format!("{err:#}").contains("nope.crt"));
+    let absent = ui(json!({"listen": "0.0.0.0:8080", "password_file": "pw"})).unwrap();
+    assert_eq!(absent.tls, crate::config::UiTls::default());
+    assert!(ui(json!({"listen": "x", "password_file": "pw", "tls": "on"})).is_err());
+}
+
+#[tokio::test]
+async fn rhai_scripts_are_compiled_with_the_bad_line() {
+    let f = Fixture::new();
+    let cookie = f.session().await;
+    let check = |script: &str| {
+        post(
+            "/api/rhai/check",
+            json!({ "script": script }),
+            Some(&cookie),
+        )
+    };
+    let out = body_json(
+        &f.server
+            .handle(&check(
+                "let a = 1;
+let b = ;",
+            ))
+            .await,
+    );
+    assert_eq!(out["line"], 2, "{out}");
+    assert!(out["error"].is_string());
+    let out = body_json(&f.server.handle(&check("let a = 1; a")).await);
+    assert_eq!(out, json!({}));
+}
+
+const RAIN: &str = include_str!("../../../docs/examples/plugins/rain-watering.rhai.json");
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_rhai_example_imports_and_advises_from_the_forecast() {
+    use wiremock::matchers::{path, query_param};
+    let server = wiremock::MockServer::start().await;
+    let hour = jiff::Timestamp::now().as_second() / 3600 * 3600;
+    let times: Vec<String> = (-30..40)
+        .map(|h| {
+            jiff::Timestamp::from_second(hour + h * 3600)
+                .unwrap()
+                .strftime("%Y-%m-%dT%H:00")
+                .to_string()
+        })
+        .collect();
+    let rain: Vec<f64> = (-30..40).map(|h| if h < 0 { 0.5 } else { 0.0 }).collect();
+    wiremock::Mock::given(path("/v1/forecast"))
+        .and(query_param("latitude", "55.75"))
+        .and(query_param("past_days", "1"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200)
+                .set_body_json(json!({"hourly": {"time": times, "precipitation": rain}})),
+        )
+        .mount(&server)
+        .await;
+    let f = Fixture::new();
+    let cookie = f.session().await;
+    let manifest: serde_json::Value = serde_json::from_str(RAIN).unwrap();
+    let resp = f
+        .server
+        .handle(&post(
+            "/api/plugins/check",
+            json!({ "config": current_config(&f), "plugin": manifest }),
+            Some(&cookie),
+        ))
+        .await;
+    assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
+    let mut config = current_config(&f);
+    let mut plugin = body_json(&resp)["plugin"].clone();
+    plugin["connections"]["rain_forecast"]["base_url"] = json!(server.uri());
+    plugin["connections"]["rain_forecast"]["allow_private"] = json!(true);
+    config["plugins"]["rain_watering"] = plugin;
+    let test = post(
+        "/api/tools/test",
+        json!({"config": config, "tool": "watering_advice",
+               "arguments": {"latitude": 55.75, "longitude": 37.62}}),
+        Some(&cookie),
+    );
+    let out = body_json(&f.server.handle(&from(test, true, "10.0.0.2")).await);
+    assert_eq!(out["result"]["rain_last_24h_mm"], 12.0, "{out}");
+    assert_eq!(out["result"]["rain_next_mm"], 0.0, "{out}");
+    assert_eq!(
+        out["result"]["advice"],
+        "земля ещё влажная, поливать не нужно"
     );
 }

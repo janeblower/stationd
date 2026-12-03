@@ -14,7 +14,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::config::{
-    self, Connection, HaScriptTool, HttpTool, Implementation, Offer, Plan, Plugin,
+    self, Connection, HaScriptTool, HttpTool, Implementation, Offer, Plan, Plugin, RhaiTool,
 };
 use crate::journal::log;
 use crate::providers::ToolCall;
@@ -24,6 +24,7 @@ mod home;
 pub mod mcp;
 mod news;
 mod radio;
+pub(crate) mod rhai_tool;
 pub mod scripts;
 mod timers;
 mod volume;
@@ -55,14 +56,14 @@ pub struct Skills {
     plan: Plan,
     http: Client,
     weather: Option<Weather>,
-    home: Option<Home>,
+    home: Option<Arc<Home>>,
     news: Option<News>,
     radio: Option<config::RadioConnection>,
     /// `http` connections by id.
     apis: BTreeMap<String, web::Api>,
     /// MCP servers by connection id.
     mcp: BTreeMap<String, Arc<mcp::Client>>,
-    /// `http` and `ha_script` tools by name.
+    /// `http`, `ha_script` and `rhai` tools by name.
     user_tools: BTreeMap<String, UserTool>,
     health: Mutex<BTreeMap<String, Health>>,
     pub(crate) schedule: Option<Arc<Schedule>>,
@@ -76,6 +77,7 @@ struct UserTool {
 enum UserKind {
     Http { spec: HttpTool, connection: String },
     Script(HaScriptTool),
+    Rhai { spec: RhaiTool, uses: Vec<String> },
 }
 
 impl Skills {
@@ -93,9 +95,11 @@ impl Skills {
             _ => None,
         };
         let home = match connection("home_assistant", "home_assistant") {
-            Some(Connection::HomeAssistant(h)) => {
-                Some(Home::new(http.clone(), h.clone(), plan.ha_domains()))
-            }
+            Some(Connection::HomeAssistant(h)) => Some(Arc::new(Home::new(
+                http.clone(),
+                h.clone(),
+                plan.ha_domains(),
+            ))),
             _ => None,
         };
         let news = match connection("news", "rss") {
@@ -130,6 +134,10 @@ impl Skills {
                         connection: connection.clone(),
                     },
                     (Implementation::HaScript(spec), _) => UserKind::Script(spec.clone()),
+                    (Implementation::Rhai(spec), _) => UserKind::Rhai {
+                        spec: spec.clone(),
+                        uses: t.uses.clone(),
+                    },
                     _ => continue,
                 };
                 let definition = json!({"type": "function", "function": {
@@ -171,7 +179,7 @@ impl Skills {
         match id {
             config::DEVICE if self.schedule.is_none() => down("no link to the speaker"),
             config::DEVICE => Health::Up,
-            "home_assistant" if !self.home.as_ref().is_some_and(Home::available) => {
+            "home_assistant" if !self.home.as_ref().is_some_and(|h| h.available()) => {
                 down("token file is missing or empty")
             }
             _ if self.apis.get(id).is_some_and(|a| !a.ready())
@@ -290,6 +298,31 @@ impl Skills {
             .unwrap_or_else(|_| Err(anyhow::anyhow!("timed out")))
     }
 
+    /// What a `rhai` tool that `uses` these connections may reach; `apis`
+    /// may come from a config being edited.
+    pub fn rhai_host(
+        &self,
+        uses: &[String],
+        apis: &BTreeMap<String, web::Api>,
+        dry_run: bool,
+    ) -> rhai_tool::Host {
+        let used = |id: &str| uses.iter().any(|u| u == id);
+        rhai_tool::Host {
+            apis: apis
+                .iter()
+                .filter(|(id, _)| used(id))
+                .map(|(id, a)| (id.clone(), a.clone()))
+                .collect(),
+            home: self.home.clone().filter(|_| used(config::HA)),
+            schedule: self.schedule.clone().filter(|_| used(config::DEVICE)),
+            tz: self
+                .schedule
+                .as_ref()
+                .map_or(jiff::tz::TimeZone::UTC, |s| s.tz().clone()),
+            dry_run,
+        }
+    }
+
     /// The tools to offer the model now.
     pub async fn definitions(&self) -> Vec<Value> {
         let offered = self.offered();
@@ -353,15 +386,16 @@ impl Skills {
         }
         let limit = match self.user_tools.get(&offer.tool).map(|t| &t.kind) {
             Some(UserKind::Http { spec, .. }) => spec.timeout_ms.map(Duration::from_millis),
+            Some(UserKind::Rhai { spec, .. }) => spec.timeout_ms.map(Duration::from_millis),
             _ => None,
         };
         let limit = limit.unwrap_or(self.timeout);
-        tokio::time::timeout(limit, self.invoke(&offer.tool, &args))
+        tokio::time::timeout(limit, self.invoke(&offer.tool, &args, limit))
             .await
             .unwrap_or_else(|_| Err(anyhow::anyhow!("timed out")))
     }
 
-    async fn invoke(&self, name: &str, args: &Value) -> anyhow::Result<Value> {
+    async fn invoke(&self, name: &str, args: &Value, limit: Duration) -> anyhow::Result<Value> {
         if let Some(client) = self.mcp_client(name) {
             return client.call(name, args).await;
         }
@@ -378,6 +412,14 @@ impl Skills {
                 return home
                     .run_script(spec, args, self.plan.scripts_allowed())
                     .await;
+            }
+            Some(UserKind::Rhai { spec, uses }) => {
+                let host = self.rhai_host(uses, &self.apis, false);
+                let out = rhai_tool::run(host, spec.script.clone(), args.clone(), limit).await;
+                for line in &out.logs {
+                    log(format_args!("tool {name}: {line}"));
+                }
+                return out.result;
             }
             None => {}
         }
@@ -805,5 +847,27 @@ mod tests {
             Path::new(""),
         ));
         assert!(bare.prompts().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rhai_tools_run_and_are_offered_only_with_their_connections() {
+        let tool = |uses: Value| {
+            json!({"description": "d", "uses": uses,
+            "parameters": {"type": "object", "properties": {"n": {"type": "integer"}}},
+            "implementation": {"kind": "rhai", "script": "args.n * 2"}})
+        };
+        let skills = with_schedule(skills(
+            json!({"calc": {"title": "c",
+                "tools": {"double": tool(json!(["device"])), "lights": tool(json!(["home_assistant"]))},
+                "skills": {"calc": {"title": "c", "tools": ["double", "lights"],
+                    "pinned": {"double": {"n": 21}}}}}}),
+            3_000,
+        ));
+        let offered = names(&skills).await;
+        assert!(offered.contains(&json!("double")), "{offered:?}");
+        assert!(!offered.contains(&json!("lights")), "{offered:?}");
+        assert_eq!(skills.run(&call("double", "{}")).await, "42");
+        let out = skills.run(&call("lights", "{}")).await;
+        assert!(out.contains("no such tool"), "{out}");
     }
 }

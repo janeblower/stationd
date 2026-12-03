@@ -196,10 +196,7 @@ impl Home {
     }
 
     async fn state(&self, entity_id: &str) -> anyhow::Result<Value> {
-        check_entity_id(entity_id)?;
-        let state: Value = self
-            .request(self.http.get(self.url(&format!("states/{entity_id}"))))
-            .await?;
+        let state = self.state_value(entity_id).await?;
         let mut text = format!(
             "state: {}; attributes: {}",
             state.get("state").unwrap_or(&Value::Null),
@@ -215,7 +212,16 @@ impl Home {
         Ok(Value::String(text))
     }
 
-    async fn call_service(
+    /// An entity's state and attributes as Home Assistant gives them.
+    pub(crate) async fn state_value(&self, entity_id: &str) -> anyhow::Result<Value> {
+        check_entity_id(entity_id)?;
+        let state: Value = self
+            .request(self.http.get(self.url(&format!("states/{entity_id}"))))
+            .await?;
+        Ok(json!({"state": state.get("state"), "attributes": state.get("attributes")}))
+    }
+
+    pub(crate) async fn call_service(
         &self,
         domain: &str,
         service: &str,

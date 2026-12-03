@@ -12,13 +12,16 @@ jiff = { version = "1.1", default-features = false, features = ["std", "tzdb-bun
 ogg = "0.9.2"
 prost = "0.14.6"
 prost-types = "0.14.6"
+rcgen = { version = "0.14.10", default-features = false, features = ["ring", "pem"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json", "multipart", "http2"] }
+rhai = { version = "1.27.0", default-features = false, features = ["std", "no_module", "no_time", "no_custom_syntax", "only_i64", "serde"] }
 ring = "0.17.14"
 rustls = { version = "0.23.47", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "io-util", "fs", "sync", "time"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12", "logging"] }
 tokio-tungstenite = { version = "0.30.0", features = ["rustls-tls-webpki-roots"] }
 unsafe-libopus = "0.2.0"
 uuid = { version = "1.29.3", features = ["v4"] }

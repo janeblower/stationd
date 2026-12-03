@@ -309,6 +309,50 @@ fn extract(pointer: Option<&str>, body: &[u8], cut: bool, max: u64) -> anyhow::R
     })
 }
 
+/// A request a script makes: `path` under the connection's base URL, the
+/// same host, redirect, private network and size rules as `http` tools.
+/// The answer is JSON when it parses, text otherwise, and never shows the
+/// secret, even if the server echoes it back.
+pub async fn script_request(
+    api: &Api,
+    method: &str,
+    path: &str,
+    query: &[(String, String)],
+    body: Option<Value>,
+    max: u64,
+) -> anyhow::Result<(u16, Value)> {
+    let method = method.to_ascii_uppercase();
+    if !crate::config::HTTP_METHODS.contains(&method.as_str()) {
+        bail!(
+            "method must be one of {}",
+            crate::config::HTTP_METHODS.join(", ")
+        );
+    }
+    if body.is_some() && method == "GET" {
+        bail!("a GET request has no body");
+    }
+    if !path.starts_with('/') {
+        bail!("path must start with /");
+    }
+    let mut url = Url::parse(&under(&api.conn.base_url, path))?;
+    if !query.is_empty() {
+        url.query_pairs_mut().extend_pairs(query);
+    }
+    let method = Method::from_bytes(method.as_bytes())?;
+    let resp = open(api, method, url, &[], body).await?;
+    let status = resp.status().as_u16();
+    let (bytes, cut) = read_limited(resp, max).await?;
+    let mut text = String::from_utf8_lossy(&bytes).into_owned();
+    if let Some(secret) = api.secret()? {
+        text = text.replace(&secret, HIDDEN);
+    }
+    let value = match serde_json::from_str(&text) {
+        Ok(value) if !cut => value,
+        _ => Value::String(text),
+    };
+    Ok((status, value))
+}
+
 /// Whether the connection answers: `health_path` must give 2xx, and without
 /// it any answer to `HEAD base_url` below 500 will do.
 pub async fn probe(api: &Api) -> anyhow::Result<()> {

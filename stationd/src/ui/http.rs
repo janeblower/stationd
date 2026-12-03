@@ -25,9 +25,18 @@ pub struct Request {
     pub path: String,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+    /// Came over TLS.
+    pub tls: bool,
+    pub peer: Option<std::net::IpAddr>,
 }
 
 impl Request {
+    /// Whether nobody on the network could have read or changed it: it came
+    /// over TLS or from the speaker itself, as through `ssh -L`.
+    pub fn private(&self) -> bool {
+        self.tls || self.peer.is_some_and(|ip| ip.to_canonical().is_loopback())
+    }
+
     pub fn header(&self, name: &str) -> Option<&str> {
         self.headers
             .iter()
@@ -114,6 +123,8 @@ pub async fn read_request(r: &mut (impl AsyncRead + Unpin)) -> Result<Request, H
                 })
                 .collect(),
             body: Vec::new(),
+            tls: false,
+            peer: None,
         };
         let body_len = match req.header("content-length") {
             Some(v) => v
@@ -161,6 +172,7 @@ pub async fn write_response(
 fn reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
+        301 => "Moved Permanently",
         400 => "Bad Request",
         401 => "Unauthorized",
         403 => "Forbidden",
