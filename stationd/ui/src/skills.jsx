@@ -35,6 +35,12 @@ function setDomains(s, domains) {
 
 export function Skills(props) {
   const [preview, setPreview] = createSignal(null);
+  const [scripts, setScripts] = createSignal(null);
+  const haConfigured = () => !!cfg.plugins?.home_assistant?.connections?.home_assistant;
+  const loadScripts = () =>
+    props.guard(async () => {
+      setScripts((await (await api("/api/ha/scripts")).json()).scripts);
+    });
   const groups = () => plugins(cfg).map((p) => p.id);
   return (
     <section>
@@ -46,9 +52,15 @@ export function Skills(props) {
         <button onClick={props.refresh}>Обновить</button>
         <button onClick={newPlugin}>Новый плагин…</button>
         <ImportButton guard={props.guard} onPreview={setPreview} />
+        <Show when={haConfigured()}>
+          <button onClick={loadScripts}>Импорт скриптов HA</button>
+        </Show>
       </div>
       <Show when={preview()}>
         <ImportPreview p={preview()} onClose={() => setPreview(null)} />
+      </Show>
+      <Show when={scripts()}>
+        <ScriptImport scripts={scripts()} guard={props.guard} onClose={() => setScripts(null)} />
       </Show>
       <For each={groups()}>{(id) => <PluginGroup id={id} />}</For>
 
@@ -212,6 +224,72 @@ function ImportButton(props) {
       <input ref={input} type="file" accept=".json,application/json" hidden onChange={pick} />
       <button onClick={() => input.click()}>Импорт плагина…</button>
     </>
+  );
+}
+
+function ScriptImport(props) {
+  const imported = () => new Set(all(cfg, "tools").filter((t) => t.kind === "ha_script").map((t) => t.script));
+  const [picked, setPicked] = createSignal(props.scripts.map((s) => s.id).filter((id) => imported().has(id)));
+  const [skill, setSkill] = createSignal(true);
+  const toggle = (id, on) => setPicked((p) => (on ? [...p, id] : p.filter((x) => x !== id)));
+  const params = (s) => Object.keys(s.parameters.properties ?? {});
+  const add = () =>
+    props.guard(async () => {
+      const resp = await api("/api/ha/scripts/import", { config: snapshot(cfg), scripts: picked(), skill: skill() });
+      const { id, plugin } = await resp.json();
+      edit((c) => {
+        c.plugins ??= {};
+        c.plugins[id] = plugin;
+      });
+      props.onClose();
+    });
+  return (
+    <div class="card">
+      <b>Скрипты Home Assistant</b>
+      <Show
+        when={props.scripts.length}
+        fallback={
+          <p class="hint">
+            В Home Assistant пока нет скриптов. Создайте скрипт с описанием (description) и полями (fields) — их
+            увидит модель.
+          </p>
+        }
+      >
+        <p class="hint">
+          Отмеченные скрипты станут инструментами плагина «Скрипты Home Assistant»: поля скрипта — параметрами,
+          описание — описанием для модели. Уже импортированные обновятся; описание, изменённое здесь, останется вашим.
+        </p>
+        <For each={props.scripts}>
+          {(s) => (
+            <div class="row">
+              <div class="about">
+                <Check label={s.title} value={picked().includes(s.id)} onValue={(on) => toggle(s.id, on)} />
+                <span class="hint">
+                  <code>script.{s.id}</code> — {s.description}
+                </span>
+                <span class="hint">Параметры: {params(s).join(", ") || "нет"}</span>
+              </div>
+              <Show when={imported().has(s.id)}>
+                <span class="badge ok">уже есть</span>
+              </Show>
+            </div>
+          )}
+        </For>
+        <Check label="Добавить в навык «Скрипты Home Assistant»" value={skill()} onValue={setSkill} />
+        <p class="hint">
+          Скрипт запускается, только если голосу открыт домен script: включён навык «Сцены и скрипты» или в навыке со
+          скриптом есть домен script (навык импорта добавляет его сам).
+        </p>
+      </Show>
+      <div class="bar end">
+        <button onClick={props.onClose}>{props.scripts.length ? "Отмена" : "Закрыть"}</button>
+        <Show when={props.scripts.length}>
+          <button class="primary" disabled={!picked().length} onClick={add}>
+            Добавить
+          </button>
+        </Show>
+      </div>
+    </div>
   );
 }
 

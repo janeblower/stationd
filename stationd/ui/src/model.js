@@ -55,6 +55,7 @@ function userPlugin(id, p) {
       uses: t.uses ?? [],
       description: t.description,
       kind: t.implementation?.kind,
+      script: t.implementation?.script,
       params: Object.keys(t.parameters?.properties ?? {}),
       plugin: id,
     })),

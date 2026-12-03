@@ -148,25 +148,59 @@ const PLACEHOLDER_HINT =
   "аргумент убирает пару запроса, заголовок или поле тела. Результат — JSON-указатель вроде /rates/{to}; без него " +
   "модель получает всё тело, обрезанное до 4000 знаков.";
 
+function removeTool(plugin, name) {
+  if (!confirm(`Удалить инструмент «${name}»? Навыки перестанут его предлагать.`)) return;
+  edit((c) => {
+    delete c.plugins[plugin].tools[name];
+    prune(c, at(plugin, "tools"));
+    for (const p of Object.values(c.plugins ?? {}))
+      for (const s of Object.values(p.skills ?? {})) {
+        if (s.tools) s.tools = s.tools.filter((t) => t !== name);
+        if (s.pinned) delete s.pinned[name];
+        if (s.pinned && !Object.keys(s.pinned).length) delete s.pinned;
+      }
+  });
+}
+
+/** An `ha_script` tool: its parameters come from the script's fields in HA. */
+export function ScriptToolEditor(props) {
+  const path = (...k) => at(props.plugin, "tools", props.name, ...k);
+  const v = (...k) => getPath(cfg, path(...k));
+  const set = (...k) => (value) => edit((c) => setPath(c, path(...k), value));
+  return (
+    <div class="pad">
+      <div class="grid">
+        <Area label="Описание для модели" rows={3} value={v("description")} onValue={set("description")} />
+        <Json class="wide" label="Параметры (из полей скрипта)" rows={6} value={v("parameters")} onValue={set("parameters")} />
+        <Text label="Скрипт" value={`script.${v("implementation", "script")}`} readOnly onValue={() => {}} />
+        <Check
+          label="Ждать ответ скрипта"
+          value={!!v("implementation", "response")}
+          onValue={(on) => set("implementation", "response")(on || undefined)}
+        />
+      </div>
+      <p class="hint">
+        Без ответа скрипт запускается через script.turn_on и работает дальше сам, а модель сразу узнаёт, что он
+        запущен. С ответом stationd ждёт конца скрипта (не дольше таймаута инструмента) и отдаёт модели то, что скрипт
+        вернул через stop с response_variable. Повторный импорт обновит параметры, а описание — только если вы его не
+        меняли.
+      </p>
+      <div class="bar end">
+        <button class="ghost danger" onClick={() => removeTool(props.plugin, props.name)}>
+          Удалить инструмент…
+        </button>
+      </div>
+    </div>
+  );
+}
+
 export function HttpToolEditor(props) {
   const path = (...k) => at(props.plugin, "tools", props.name, ...k);
   const v = (...k) => getPath(cfg, path(...k));
   const set = (...k) => (value) => edit((c) => setPath(c, path(...k), value));
   const impl = (k) => v("implementation", k);
   const setImpl = (k) => set("implementation", k);
-  const remove = () => {
-    if (!confirm(`Удалить инструмент «${props.name}»? Навыки перестанут его предлагать.`)) return;
-    edit((c) => {
-      delete c.plugins[props.plugin].tools[props.name];
-      prune(c, at(props.plugin, "tools"));
-      for (const p of Object.values(c.plugins ?? {}))
-        for (const s of Object.values(p.skills ?? {})) {
-          if (s.tools) s.tools = s.tools.filter((t) => t !== props.name);
-          if (s.pinned) delete s.pinned[props.name];
-          if (s.pinned && !Object.keys(s.pinned).length) delete s.pinned;
-        }
-    });
-  };
+  const remove = () => removeTool(props.plugin, props.name);
   return (
     <div class="pad">
       <div class="grid">

@@ -1,7 +1,7 @@
 import { createSignal, For, Show, onSettled } from "solid-js";
 import { api } from "./api.js";
 import { StateBadge } from "./connections.jsx";
-import { HttpToolEditor } from "./plugedit.jsx";
+import { HttpToolEditor, ScriptToolEditor } from "./plugedit.jsx";
 import { all, blockers, connectionState, connectionTitle, health, skillsUsing } from "./model.js";
 import { cfg } from "./state.js";
 
@@ -93,6 +93,12 @@ function Tool(props) {
         <details class="wide">
           <summary>Изменить и проверить</summary>
           <HttpToolEditor plugin={tool().plugin} name={tool().name} guard={props.guard} />
+        </details>
+      </Show>
+      <Show when={tool()?.kind === "ha_script" && props.editor}>
+        <details class="wide">
+          <summary>Изменить</summary>
+          <ScriptToolEditor plugin={tool().plugin} name={tool().name} />
         </details>
       </Show>
     </div>
