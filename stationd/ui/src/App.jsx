@@ -21,6 +21,56 @@ const PAGES = {
   settings: "Настройки",
   log: "Журнал",
 };
+// The phone tab bar holds these; the rest open from «Ещё».
+const PHONE_TABS = ["overview", "chains", "connections", "skills"];
+const ICONS = {
+  overview: () => (
+    <>
+      <rect x="3" y="3" width="7" height="7" rx="1.5" />
+      <rect x="14" y="3" width="7" height="7" rx="1.5" />
+      <rect x="3" y="14" width="7" height="7" rx="1.5" />
+      <rect x="14" y="14" width="7" height="7" rx="1.5" />
+    </>
+  ),
+  connections: () => <path d="M9 7V3M15 7V3M6 7h12v4a6 6 0 0 1-12 0zM12 17v4" />,
+  tools: () => <path d="M14.5 6.5a4 4 0 0 0 5 5L12 19a2.1 2.1 0 0 1-3-3l7.5-7.5a4 4 0 0 0-5-5l2.5 2.5-1 2-2 1z" />,
+  skills: () => <path d="M12 3l2.2 5.3L20 9l-4.4 3.8L17 19l-5-3-5 3 1.4-6.2L4 9l5.8-.7z" />,
+  chains: () => (
+    <>
+      <circle cx="6" cy="6" r="2.5" />
+      <circle cx="6" cy="18" r="2.5" />
+      <circle cx="18" cy="12" r="2.5" />
+      <path d="M8.5 6h3a3 3 0 0 1 3 3M8.5 18h3a3 3 0 0 0 3-3" />
+    </>
+  ),
+  providers: () => <path d="M7 18a4 4 0 0 1-.6-8A6 6 0 0 1 18 9a4.5 4.5 0 0 1-.5 9z" />,
+  settings: () => (
+    <>
+      <circle cx="12" cy="12" r="3" />
+      <path d="M12 2v3M12 19v3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M2 12h3M19 12h3M4.9 19.1L7 17M17 7l2.1-2.1" />
+    </>
+  ),
+  log: () => <path d="M5 6h14M5 12h14M5 18h9" />,
+  more: () => (
+    <>
+      <circle cx="5" cy="12" r="1.3" />
+      <circle cx="12" cy="12" r="1.3" />
+      <circle cx="19" cy="12" r="1.3" />
+    </>
+  ),
+};
+const Icon = (props) => (
+  <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+    {ICONS[props.name]()}
+  </svg>
+);
+const Logo = () => (
+  <svg class="logo" viewBox="0 0 22 22" aria-hidden="true">
+    <circle cx="11" cy="11" r="9" />
+    <circle cx="11" cy="11" r="3.2" />
+  </svg>
+);
+
 const isConnection = (p) => /^plugins\.[^.]+\.connections(\.|$)/.test(p);
 // Config sections each page edits, for the per-page change count in the menu.
 const OWNS = {
@@ -31,8 +81,33 @@ const OWNS = {
   settings: ["assistant", "tool_timeout_ms", "timezone", "ui"],
 };
 const owned = (o) => (typeof o === "function" ? changes().filter(o) : changedUnder(o));
+const count = (p) => (OWNS[p] ? owned(OWNS[p]).length : 0);
 const RESTART_POLL_MS = 1000;
 const RESTART_WAIT_MS = 30000;
+const TOAST_MS = 6000;
+
+const THEMES = ["system", "light", "dark"];
+const THEME_NAMES = { system: "как в системе", light: "светлая", dark: "тёмная" };
+const THEME_KEY = "stationd-theme";
+const [theme, setTheme] = createSignal(
+  (() => {
+    try {
+      const t = localStorage.getItem(THEME_KEY);
+      return THEMES.includes(t) ? t : "system";
+    } catch {
+      return "system";
+    }
+  })(),
+);
+document.documentElement.dataset.theme = theme();
+function cycleTheme() {
+  const next = THEMES[(THEMES.indexOf(theme()) + 1) % THEMES.length];
+  setTheme(next);
+  document.documentElement.dataset.theme = next;
+  try {
+    localStorage.setItem(THEME_KEY, next);
+  } catch {}
+}
 
 const pageFromHash = () => {
   const h = location.hash.slice(1);
@@ -46,12 +121,20 @@ export function App() {
   const [confirming, setConfirming] = createSignal(false);
   const [restarting, setRestarting] = createSignal(false);
 
+  let toastTimer;
+  const say = (m) => {
+    setMessage(m);
+    clearTimeout(toastTimer);
+    // An error stays until it is read and dismissed.
+    if (m && !m.bad) toastTimer = setTimeout(() => setMessage(null), TOAST_MS);
+  };
+
   const guard = async (fn) => {
     try {
       await fn();
     } catch (e) {
       if (e instanceof AuthError) setPhase("login");
-      else setMessage({ bad: true, text: e.message });
+      else say({ bad: true, text: e.message });
     }
   };
 
@@ -63,15 +146,15 @@ export function App() {
 
   const save = () =>
     guard(async () => {
-      setMessage(null);
+      say(null);
       setRestarting(true);
       try {
         await api("/api/config", { config: snapshot(cfg), keys: snapshot(newKeys) });
         setConfirming(false);
-        setMessage({ text: "Сохранено. stationd перезапускается, панель переподключится сама." });
+        say({ text: "Сохранено. stationd перезапускается, панель переподключится сама." });
         await waitForRestart();
         await load();
-        setMessage({ text: "stationd снова на связи, сохранённые настройки действуют." });
+        say({ text: "stationd снова на связи, сохранённые настройки действуют." });
       } finally {
         setRestarting(false);
       }
@@ -104,6 +187,8 @@ export function App() {
     guard(load);
   });
 
+  const live = () => (restarting() ? ["wait", "Перезапуск…"] : online() ? ["on", "На связи"] : ["off", "Нет связи"]);
+
   return (
     <Switch>
       <Match when={phase() === "loading"}>
@@ -113,40 +198,45 @@ export function App() {
         <Login onDone={() => guard(load)} />
       </Match>
       <Match when={phase() === "ready"}>
-        <div class="shell">
+        <div class="app">
           <aside class="side">
             <a class="brand" href="#overview">
-              stationd
+              <Logo />
+              <b>stationd</b>
             </a>
-            <nav aria-label="Разделы">
+            <nav class="tabs" aria-label="Разделы">
               <For each={Object.keys(PAGES)}>
-                {(p) => {
-                  const count = () => (OWNS[p] ? owned(OWNS[p]).length : 0);
-                  return (
-                    <a href={`#${p}`} class={{ on: page() === p }} aria-current={page() === p ? "page" : undefined}>
-                      {PAGES[p]}
-                      <Show when={count()}>
-                        <span class="count" title="Несохранённые правки">
-                          {count()}
-                        </span>
-                      </Show>
-                    </a>
-                  );
-                }}
+                {(p) => (
+                  <a href={`#${p}`} aria-current={page() === p ? "page" : undefined}>
+                    <Icon name={p} />
+                    <span>{PAGES[p]}</span>
+                    <Show when={count(p)}>
+                      <span class="n" title="Несохранённые правки">
+                        {count(p)}
+                      </span>
+                    </Show>
+                  </a>
+                )}
               </For>
             </nav>
-            <button class="link logout" onClick={logout}>
-              Выйти
-            </button>
+            <div class="foot">
+              <span class={["live", live()[0]]} role="status">
+                <span class="dot" />
+                {live()[1]}
+              </span>
+              <Prefs onLogout={logout} />
+            </div>
           </aside>
           <main>
             <header class="top">
               <h1>{PAGES[page()]}</h1>
-              <span class={["conn", restarting() ? "wait" : online() ? "up" : "down"]}>
-                {restarting() ? "Перезапуск…" : online() ? "На связи" : "Нет связи"}
+              <span class="grow" />
+              <span class={["live", "narrow", live()[0]]}>
+                <span class="dot" />
+                {live()[1]}
               </span>
             </header>
-            <fieldset class="page" disabled={restarting()}>
+            <fieldset class={["body", { wide: page() === "chains" }]} disabled={restarting()}>
               <Switch>
                 <Match when={page() === "overview"}>
                   <Overview guard={guard} />
@@ -161,7 +251,7 @@ export function App() {
                   <Skills guard={guard} refresh={refreshHealth} />
                 </Match>
                 <Match when={page() === "chains"}>
-                  <Chains />
+                  <Chains guard={guard} />
                 </Match>
                 <Match when={page() === "providers"}>
                   <Providers guard={guard} />
@@ -173,51 +263,54 @@ export function App() {
                   <Log />
                 </Match>
               </Switch>
+              <Show when={changes().length && !restarting()}>
+                <div class="savebar" role="region" aria-label="Несохранённые правки">
+                  <Show
+                    when={confirming()}
+                    fallback={
+                      <>
+                        <span class="dot warn" />
+                        <b class="grow">Несохранённых правок: {changes().length}</b>
+                        <button class="ghost" onClick={discard}>
+                          Отменить правки
+                        </button>
+                        <button class="primary" onClick={() => setConfirming(true)}>
+                          Сохранить…
+                        </button>
+                      </>
+                    }
+                  >
+                    <div class="grow">
+                      <b>Сохранить и перезапустить stationd?</b>
+                      <p class="hint">
+                        Текущий разговор прервётся. Панель дождётся нового процесса и подключится к нему сама.
+                      </p>
+                      <details>
+                        <summary>Что изменится</summary>
+                        <ul class="paths">
+                          <For each={changes()}>{(p) => <li><code>{p}</code></li>}</For>
+                        </ul>
+                      </details>
+                    </div>
+                    <button onClick={() => setConfirming(false)}>Отмена</button>
+                    <button class="primary" onClick={save}>
+                      Сохранить и перезапустить
+                    </button>
+                  </Show>
+                </div>
+              </Show>
             </fieldset>
           </main>
         </div>
-        <div class="dock">
-          <Show when={message()}>
-            <p class={["note", { bad: message()?.bad }]} role="status" onClick={() => setMessage(null)}>
-              {message()?.text}
-            </p>
-          </Show>
-          <Show when={changes().length && !restarting()}>
-            <div class="savebar">
-              <Show
-                when={confirming()}
-                fallback={
-                  <>
-                    <b class="grow">Несохранённых правок: {changes().length}</b>
-                    <button class="ghost" onClick={discard}>
-                      Отменить правки
-                    </button>
-                    <button class="primary" onClick={() => setConfirming(true)}>
-                      Сохранить…
-                    </button>
-                  </>
-                }
-              >
-                <div class="grow">
-                  <b>Сохранить и перезапустить stationd?</b>
-                  <p class="hint">
-                    Текущий разговор прервётся. Панель дождётся нового процесса и подключится к нему сама.
-                  </p>
-                  <details>
-                    <summary>Что изменится</summary>
-                    <ul class="paths">
-                      <For each={changes()}>{(p) => <li><code>{p}</code></li>}</For>
-                    </ul>
-                  </details>
-                </div>
-                <button onClick={() => setConfirming(false)}>Отмена</button>
-                <button class="primary" onClick={save}>
-                  Сохранить и перезапустить
-                </button>
-              </Show>
-            </div>
-          </Show>
-        </div>
+        <MobileBar page={page()} onLogout={logout} />
+        <Show when={message()}>
+          <div class={["toast", { bad: message()?.bad }]} role={message()?.bad ? "alert" : "status"}>
+            <span class="grow">{message()?.text}</span>
+            <button class="x" aria-label="Закрыть" onClick={() => say(null)}>
+              ×
+            </button>
+          </div>
+        </Show>
       </Match>
     </Switch>
   );
@@ -236,6 +329,63 @@ export function App() {
     }
     throw new Error("stationd не поднялся за 30 с — проверьте лог на колонке");
   }
+}
+
+function Prefs(props) {
+  const label = () => `Тема: ${THEME_NAMES[theme()]}. Переключить тему`;
+  return (
+    <div class="prefs">
+      <button class="icon-btn" title={label()} aria-label={label()} onClick={cycleTheme}>
+        {theme() === "light" ? "☀" : theme() === "dark" ? "☾" : "◐"}
+      </button>
+      <button class="ghost" onClick={props.onLogout}>
+        Выйти
+      </button>
+    </div>
+  );
+}
+
+function MobileBar(props) {
+  const [open, setOpen] = createSignal(false);
+  const rest = Object.keys(PAGES).filter((p) => !PHONE_TABS.includes(p));
+  return (
+    <div class="mobile">
+      <Show when={open()}>
+        <div class="backdrop" onClick={() => setOpen(false)} />
+        <div class="sheet">
+          <For each={rest}>
+            {(p) => (
+              <a href={`#${p}`} aria-current={props.page === p ? "page" : undefined} onClick={() => setOpen(false)}>
+                <Icon name={p} />
+                {PAGES[p]}
+                <Show when={count(p)}>
+                  <span class="n">{count(p)}</span>
+                </Show>
+              </a>
+            )}
+          </For>
+          <Prefs onLogout={props.onLogout} />
+        </div>
+      </Show>
+      <nav class="tabbar" aria-label="Разделы">
+        <For each={PHONE_TABS}>
+          {(p) => (
+            <a href={`#${p}`} aria-current={props.page === p ? "page" : undefined} onClick={() => setOpen(false)}>
+              <Icon name={p} />
+              <span>{PAGES[p]}</span>
+              <Show when={count(p)}>
+                <span class="n">{count(p)}</span>
+              </Show>
+            </a>
+          )}
+        </For>
+        <button class={{ on: rest.includes(props.page) }} aria-expanded={String(open())} onClick={() => setOpen(!open())}>
+          <Icon name="more" />
+          <span>Ещё</span>
+        </button>
+      </nav>
+    </div>
+  );
 }
 
 function Login(props) {
@@ -257,22 +407,29 @@ function Login(props) {
     }
   };
   return (
-    <form class="login card" onSubmit={submit}>
-      <h1>stationd</h1>
-      <input
-        type="password"
-        placeholder="Пароль"
-        autocomplete="current-password"
-        value={password()}
-        onInput={(e) => setPassword(e.currentTarget.value)}
-      />
-      <button class="primary" disabled={busy()}>
-        Войти
-      </button>
-      <Show when={error()}>
-        <p class="bad">{error()}</p>
-      </Show>
-    </form>
+    <div class="login">
+      <form class="card" onSubmit={submit}>
+        <Logo />
+        <h1>Вход в stationd</h1>
+        <p class="hint">Пароль панели задан в файле на колонке.</p>
+        <input
+          type="password"
+          placeholder="Пароль"
+          aria-label="Пароль"
+          autocomplete="current-password"
+          value={password()}
+          onInput={(e) => setPassword(e.currentTarget.value)}
+        />
+        <button class="primary" disabled={busy()}>
+          Войти
+        </button>
+        <Show when={error()}>
+          <p class="bad" role="alert">
+            {error()}
+          </p>
+        </Show>
+      </form>
+    </div>
   );
 }
 

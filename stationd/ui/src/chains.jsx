@@ -2,6 +2,7 @@ import { createSignal, createStore, For, Match, Repeat, Show, Switch, onSettled,
 import { api } from "./api.js";
 import { Area, Check, Num, Pick, Text } from "./fields.jsx";
 import { cfg, edit, providerNames, put, voiceNames } from "./state.js";
+import { ChainsGraph, GraphLegend, loadStatus } from "./chainsgraph.jsx";
 
 const SAMPLE = "Привет! Я ваша колонка. Чем могу помочь?";
 const DAYS = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"];
@@ -17,9 +18,24 @@ const ms = (v, dflt) => `таймаут ${v ?? dflt} мс`;
 const routeTitle = (r) => `${r.provider || "?"} · ${r.model || "модель не задана"}`;
 const needRoute = (r) => (!r.provider ? "Выберите провайдера." : !r.model?.trim() ? "Укажите модель." : "");
 
-export function Chains() {
+// One route dialog at a time, opened from a list or from the graph.
+const [editing, setEditing] = createSignal(null);
+const openRoute = (list, index) => setEditing({ list, index, route: snapshot(cfg[list][index]) });
+
+export function Chains(props) {
   return (
     <section>
+      <div class="card flush">
+        <header>
+          <h2>Схема цепочек</h2>
+          <span class="grow" />
+          <button class="small" onClick={() => props.guard(loadStatus)}>
+            Обновить состояние
+          </button>
+        </header>
+        <ChainsGraph onOpen={openRoute} />
+        <GraphLegend />
+      </div>
       <p class="hint">
         В каждой цепочке сначала пробуется первый маршрут. Следующий — если предыдущий не ответил вовремя или
         ответил ошибкой. Правки собираются в общий список и применяются кнопкой «Сохранить» внизу.
@@ -114,7 +130,6 @@ export function Chains() {
  */
 function Chain(props) {
   const items = () => cfg[props.list] ?? [];
-  const [editing, setEditing] = createSignal(null);
   return (
     <>
       <ol class="chain">
@@ -127,15 +142,15 @@ function Chain(props) {
                 <span class="hint">{props.summary(r).filter(Boolean).join(" · ")}</span>
               </div>
               {props.extra?.(r)}
-              <button onClick={() => setEditing({ index: i(), route: snapshot(r) })}>Изменить</button>
+              <button class="small" onClick={() => openRoute(props.list, i())}>Изменить</button>
             </li>
           )}
         </For>
       </ol>
-      <button class="add" onClick={() => setEditing({ index: -1, route: props.fresh() })}>
+      <button class="add" onClick={() => setEditing({ list: props.list, index: -1, route: props.fresh() })}>
         + Добавить {props.noun}
       </button>
-      <Show when={editing()} keyed>
+      <Show when={editing()?.list === props.list && editing()} keyed>
         {(e) => <RouteDialog {...props} index={e.index} route={e.route} onClose={() => setEditing(null)} />}
       </Show>
     </>
