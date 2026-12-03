@@ -388,8 +388,13 @@ $SSH 'sh -s -- --archive /data/opt/tmp/stationd-0.1.0-aarch64.tar.gz' <install-s
 | `offline` | `false` | Работает без сети; только для показа в панели |
 | `pinned` | нет | Закреплённые параметры инструментов, `{"инструмент": {"параметр": значение}}`: модель их не видит, их подставляет `stationd`; см. [plugins.md](plugins.md#закреплённые-параметры) |
 
-У навыков встроенных пакетов задаются только `enabled` и, у навыков Home
-Assistant, `ha_domains`. В конфиг панель пишет только отличия от
+У навыков встроенных пакетов задаются только `enabled`, у навыков Home
+Assistant `ha_domains`, а у навыков с настройками — `settings`:
+`todo_entity` у «Списков» ([skills/lists.md](skills/lists.md)), `sounds` у
+«Звуков для сна» ([skills/sounds.md](skills/sounds.md)), `start`, `end`,
+`max_level`, `tts_percent` у «Ночного режима»
+([skills/night.md](skills/night.md)). Ночной режим выключен по
+умолчанию. В конфиг панель пишет только отличия от
 умолчаний.
 
 ### Старый формат

@@ -78,6 +78,8 @@ JSON-схема параметров. Модель решает сама, ког
 | `play_radio`, `stop_radio` | Радиостанции, Колонка |
 | `set_timer`, `set_reminder`, `list_timers`, `cancel_timer` | Колонка |
 | `set_volume`, `mute_sound`, `get_volume` | Колонка |
+| `todo_list`, `todo_add`, `todo_remove`, `find_phone` | Home Assistant |
+| `pause_timer`, `resume_timer`, `set_alarm`, `play_sound`, `stop_sound` | Колонка |
 | Свои инструменты `http` | Подключение из их `uses` |
 
 Полный справочник — [tools.md](tools.md). Список, который модель видит
@@ -92,14 +94,20 @@ JSON-схема параметров. Модель решает сама, ког
 | [Розетки и выключатели](skills/switches.md) | Home Assistant | `switch` | `ha_find`, `ha_state`, `ha_call` |
 | [Сцены и скрипты](skills/scenes.md) | Home Assistant | `scene` | `ha_find`, `ha_state`, `ha_call` |
 | Другие устройства | Home Assistant | `devices` | `ha_find`, `ha_state`, `ha_call` |
+| [Списки](skills/lists.md) | Home Assistant | `lists` | `todo_list`, `todo_add`, `todo_remove` |
+| [Найди телефон](skills/phone.md) | Home Assistant | `phone` | `find_phone` |
 | [Погода](skills/weather.md) | Погода | `weather` | `get_weather` |
 | [Новости](skills/news.md) | Новости | `news` | `get_news` |
 | [Радио](skills/radio.md) | Радио | `radio` | `play_radio`, `stop_radio` |
-| [Таймеры](skills/timers.md) | Колонка | `timers` | `set_timer`, `list_timers`, `cancel_timer` |
+| [Таймеры](skills/timers.md) | Колонка | `timers` | `set_timer`, `list_timers`, `cancel_timer`, `pause_timer`, `resume_timer` |
+| [Будильники](skills/alarms.md) | Колонка | `alarms` | `set_alarm`, `list_timers`, `cancel_timer` |
 | [Напоминания](skills/reminders.md) | Колонка | `reminders` | `set_reminder`, `list_timers`, `cancel_timer` |
 | [Громкость](skills/volume.md) | Колонка | `volume` | `set_volume`, `mute_sound`, `get_volume` |
+| [Звуки для сна](skills/sounds.md) | Колонка | `sounds` | `play_sound`, `stop_sound`, `list_timers`, `cancel_timer` |
+| [Ночной режим](skills/night.md) | Колонка | `night` | нет |
 
-Все навыки включены по умолчанию. Выключается навык так:
+Все навыки, кроме ночного режима, включены по умолчанию. Выключается
+навык так:
 `"plugins": {"device": {"skills": {"timers": {"enabled": false}}}}`, или
 выключателем в панели.
 
@@ -109,13 +117,20 @@ JSON-схема параметров. Модель решает сама, ког
 с этим подключением модели не предлагаются.
 
 Все навыки из таблицы работают через `stationd` и облачные LLM и синтез,
-поэтому без интернета не работают. Исключение — звонок уже поставленного
-таймера: его ведёт сама колонка.
+поэтому без интернета не работают. Исключения — звонок уже поставленных
+таймера и будильника (их ведёт сама колонка), играющий звук для сна и
+ночной режим.
 
 Особенности:
 
-- `list_timers` и `cancel_timer` предлагаются, пока включены таймеры
-  **или** напоминания.
+- `list_timers` и `cancel_timer` предлагаются, пока включён хоть один из
+  навыков: таймеры, напоминания, будильники, звуки для сна.
+- У некоторых встроенных навыков есть настройки (`settings`): список по
+  умолчанию у «Списков», свои ссылки у «Звуков для сна», окно и потолки у
+  «Ночного режима». Они правятся на карточке навыка в панели.
+- `find_phone` предлагается, только если в HA есть служба
+  `notify.mobile_app_*`; иначе панель показывает навык «не работает» с
+  причиной.
 - Навыки Home Assistant задают домены, которые может вызывать `ha_call`:
   Свет — `light`, Розетки — `switch`, Сцены и скрипты — `scene` и
   `script`, Другие устройства — по умолчанию `cover`, `climate`,
@@ -143,8 +158,8 @@ JSON-схема параметров. Модель решает сама, ког
 ## Пакеты
 
 Пакет — объект в `plugins` конфига. Встроенный пакет задаёт только
-`connections` и `skills` (`enabled`, а у навыков Home Assistant ещё
-`ha_domains`). Свой пакет может добавить подключения `http` и `mcp`, инструменты
+`connections` и `skills` (`enabled`, у навыков Home Assistant ещё
+`ha_domains`, у некоторых навыков `settings`). Свой пакет может добавить подключения `http` и `mcp`, инструменты
 `http`, инструменты `ha_script` (скрипты Home Assistant), инструменты `rhai`
 (скрипты в песочнице) и навыки из своих,
 встроенных и MCP-инструментов. Как его написать,
