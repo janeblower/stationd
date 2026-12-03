@@ -5,6 +5,7 @@ import { PluginDialog, SkillDialog, loadScripts } from "./create.jsx";
 import { ask, say } from "./dialog.jsx";
 import { Check, Lines, Num, Pairs, Pick, Text } from "./fields.jsx";
 import { CodeArea, SkillEditor } from "./plugedit.jsx";
+import { CopyPackageDialog, builtinExport, download } from "./packagecopy.jsx";
 import { ToolDialog } from "./tools.jsx";
 import {
   LOCAL_ABILITIES,
@@ -54,7 +55,7 @@ function setDomains(s, domains) {
   });
 }
 
-const DIALOGS = { connection: ConnectionDialog, tool: ToolDialog, skill: SkillDialog, plugin: PluginDialog };
+const DIALOGS = { connection: ConnectionDialog, tool: ToolDialog, skill: SkillDialog, plugin: PluginDialog, copy: CopyPackageDialog };
 
 export function Skills(props) {
   const [preview, setPreview] = createSignal(null);
@@ -66,8 +67,7 @@ export function Skills(props) {
     <section>
       <div class="bar">
         <p class="hint grow">
-          Что колонка умеет делать через stationd. Навык работает, когда он включён и подключения его инструментов на
-          связи. Выключенный навык не тратит токены: модель не видит его инструментов.
+          Навык работает, когда он включён и подключения его инструментов на связи. Выключенный навык не тратит токены.
         </p>
         <button onClick={props.refresh}>Обновить</button>
         <button onClick={() => setDialog({ kind: "plugin" })}>Новый пакет</button>
@@ -85,7 +85,7 @@ export function Skills(props) {
       <Show when={dialog()} keyed>
         {(d) => {
           const Dialog = DIALOGS[d.kind];
-          return <Dialog plugin={d.plugin} guard={props.guard} onClose={() => setDialog(null)} />;
+          return <Dialog plugin={d.plugin} id={d.id} guard={props.guard} onClose={() => setDialog(null)} />;
         }}
       </Show>
       <For each={groups()}>{(id) => <PluginGroup id={id} onDialog={setDialog} />}</For>
@@ -127,12 +127,19 @@ function PluginGroup(props) {
     <Show when={p()}>
       <div class="bar plugin">
         <h3 class="grow">
-          {p().title}
-          <Show when={!p().builtin}>
-            {" "}
-            <span class="badge">пакет {props.id}</span>
-          </Show>
+          {p().title}{" "}
+          <span class="badge" title={`Id пакета: ${props.id}`}>
+            {p().builtin ? "встроенный" : "свой"}
+          </span>
         </h3>
+        <Show when={p().builtin}>
+          <button class="small" onClick={() => download(`${props.id}.plugin.json`, builtinExport(props.id))}>
+            Экспорт
+          </button>
+          <button class="small" onClick={() => props.onDialog({ kind: "copy", id: props.id })}>
+            Создать копию
+          </button>
+        </Show>
         <Show when={!p().builtin}>
           <button class="small" onClick={() => props.onDialog({ kind: "connection", plugin: props.id })}>
             + Подключение
@@ -143,9 +150,11 @@ function PluginGroup(props) {
           <button class="small" onClick={() => props.onDialog({ kind: "skill", plugin: props.id })}>
             + Навык
           </button>
-          <button onClick={() => exportPlugin(props.id)}>Экспорт</button>
-          <button class="ghost" onClick={remove}>
-            Удалить
+          <button class="small" onClick={() => download(`${props.id}.plugin.json`, { id: props.id, ...snapshot(cfg.plugins[props.id]) })}>
+            Экспорт
+          </button>
+          <button class="small ghost danger" onClick={remove}>
+            Удалить…
           </button>
         </Show>
       </div>
@@ -190,7 +199,9 @@ function SkillCard(props) {
         <span class={["badge", { ok: state() === "ok", bad: state() === "broken", warn: state() === "degraded" }]}>
           {SKILL_STATES[state()]}
         </span>
-        <span class="badge">{s().offline ? "работает без сети" : "через stationd и облако"}</span>
+        <Show when={s().offline}>
+          <span class="badge">работает без сети</span>
+        </Show>
         <Show when={s().ha_domains.length && s().id !== "devices"}>
           <span class="badge">домены HA: {s().ha_domains.join(", ")}</span>
         </Show>
@@ -283,16 +294,6 @@ function SkillSettings(props) {
   );
 }
 
-function exportPlugin(id) {
-  const manifest = { id, ...snapshot(cfg.plugins[id]) };
-  const url = URL.createObjectURL(new Blob([JSON.stringify(manifest, null, 2)], { type: "application/json" }));
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = `${id}.plugin.json`;
-  a.click();
-  URL.revokeObjectURL(url);
-}
-
 function ImportButton(props) {
   let input;
   const pick = (e) => {
@@ -368,7 +369,7 @@ function ImportPreview(props) {
         задайте их на странице <a href="#connections">Подключения</a>.
       </p>
       <div class="bar end">
-        <button onClick={props.onClose}>Отмена</button>
+        <button onClick={props.onClose}>Отменить</button>
         <button class="primary" onClick={add}>
           Добавить
         </button>
