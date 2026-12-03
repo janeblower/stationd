@@ -7,14 +7,19 @@ export const [cfg, setCfg] = createStore({});
 export const [keys, setKeys] = createStore({});
 // Provider name -> a key typed in but not saved yet. Never read back from the server.
 export const [newKeys, setNewKeys] = createStore({});
+// The same two for the secrets of http connections, by connection id.
+export const [connKeys, setConnKeys] = createStore({});
+export const [newConnKeys, setNewConnKeys] = createStore({});
 // The config as last loaded; edits are measured against it.
 const [saved, setSaved] = createSignal({});
 
-export function loaded(config, keyState) {
+export function loaded(config, keyState, connKeyState) {
   setCfg(() => config);
   setSaved(structuredClone(config));
   setKeys(() => keyState);
   setNewKeys(() => ({}));
+  setConnKeys(() => connKeyState ?? {});
+  setNewConnKeys(() => ({}));
 }
 
 export const edit = setCfg;
@@ -68,6 +73,7 @@ export function changes() {
   const was = flatten(saved(), "", {});
   const paths = [...new Set([...Object.keys(now), ...Object.keys(was)])].filter((p) => now[p] !== was[p]);
   for (const n of Object.keys(newKeys)) paths.push(`providers.${n}.key`);
+  for (const id of Object.keys(newConnKeys)) paths.push(`connections.${id}.secret`);
   return paths.sort();
 }
 

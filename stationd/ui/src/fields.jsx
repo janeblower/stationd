@@ -98,8 +98,37 @@ export function Pairs(props) {
             return at < 0 ? [l.trim(), ""] : [l.slice(0, at).trim(), l.slice(at + 1).trim()];
           });
         const bad = pairs.find(([name, value]) => !name || !value);
-        setError(bad ? `Нужно «название = адрес»: ${bad.join(" = ")}` : "");
+        setError(bad ? `Нужно «${props.what ?? "название = адрес"}»: ${bad.join(" = ")}` : "");
         if (!bad) props.onValue(pairs.length ? Object.fromEntries(pairs) : undefined);
+      }}
+    />
+  );
+}
+
+/** JSON text, taken when the field loses focus and parses; empty means "not set". */
+export function Json(props) {
+  const [text, setText] = createSignal(() => (props.value === undefined ? "" : JSON.stringify(props.value, null, 2)));
+  const [error, setError] = createSignal("");
+  return (
+    <Area
+      class={props.class}
+      label={props.label}
+      rows={props.rows ?? 6}
+      placeholder={props.placeholder}
+      value={text()}
+      error={error()}
+      onValue={setText}
+      onCommit={(v) => {
+        if (!v.trim()) {
+          setError("");
+          return props.onValue(undefined);
+        }
+        try {
+          props.onValue(JSON.parse(v));
+          setError("");
+        } catch (e) {
+          setError(`Не JSON: ${e.message}`);
+        }
       }}
     />
   );

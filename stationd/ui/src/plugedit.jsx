@@ -1,0 +1,400 @@
+import { createSignal, For, Show, snapshot } from "solid-js";
+import { api } from "./api.js";
+import { Area, Check, Json, Lines, Num, Pairs, Pick, Text } from "./fields.jsx";
+import { all } from "./model.js";
+import { cfg, connKeys, edit, getPath, newConnKeys, prune, put, setNewConnKeys, setPath } from "./state.js";
+
+const METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE"];
+const ID = /^[a-z0-9_]+$/;
+
+const at = (...parts) => ["plugins", ...parts].join(".");
+
+/** Asks for a new id; null when cancelled or malformed. */
+export function askId(what) {
+  const id = prompt(`${what} — латинские строчные буквы, цифры и _`)?.trim();
+  if (!id) return null;
+  if (!ID.test(id) || id.includes("__")) {
+    alert(`«${id}» не подходит: только a–z, 0–9 и одиночные _`);
+    return null;
+  }
+  return id;
+}
+
+const httpConnections = () => all(cfg, "connections").filter((c) => c.type === "http");
+
+export function newPlugin() {
+  const id = askId("Id плагина");
+  if (!id) return;
+  if (cfg.plugins?.[id] || all(cfg, "skills").some((s) => s.plugin === id)) return alert(`Плагин ${id} уже есть`);
+  const title = prompt("Название плагина", id)?.trim();
+  if (!title) return;
+  edit((c) => setPath(c, at(id), { title }));
+}
+
+export function addConnection(plugin) {
+  const id = askId("Id подключения");
+  if (!id) return;
+  if (all(cfg, "connections").some((c) => c.id === id)) return alert(`Подключение ${id} уже есть`);
+  edit((c) => setPath(c, at(plugin, "connections", id), { type: "http", base_url: "https://" }));
+  location.hash = "#connections";
+}
+
+export function addTool(plugin) {
+  const conns = httpConnections();
+  if (!conns.length) return alert("Сначала добавьте подключение HTTP: инструмент обращается только к нему.");
+  const name = askId("Имя инструмента");
+  if (!name) return;
+  if (all(cfg, "tools").some((t) => t.name === name)) return alert(`Инструмент ${name} уже есть`);
+  const own = conns.find((c) => c.plugin === plugin) ?? conns[0];
+  edit((c) =>
+    setPath(c, at(plugin, "tools", name), {
+      description: "",
+      uses: [own.id],
+      parameters: { type: "object", properties: {} },
+      implementation: { kind: "http", method: "GET", url: "/" },
+    }),
+  );
+  location.hash = "#tools";
+}
+
+export function addSkill(plugin) {
+  const id = askId("Id навыка");
+  if (!id) return;
+  if (all(cfg, "skills").some((s) => s.id === id)) return alert(`Навык ${id} уже есть`);
+  edit((c) => setPath(c, at(plugin, "skills", id), { title: id }));
+}
+
+function SecretBadge(props) {
+  const state = () => (newConnKeys[props.id] ? ["warn", "будет заменён"] : connKeys[props.id] ? ["ok", "задан"] : ["bad", "не задан"]);
+  return <span class={["badge", state()[0]]}>секрет {state()[1]}</span>;
+}
+
+export function HttpConnectionEditor(props) {
+  const path = (k) => at(props.plugin, "connections", props.id, k);
+  const v = (k) => getPath(cfg, path(k));
+  const set = (k) => (value) => edit((c) => setPath(c, path(k), value));
+  const host = () => {
+    try {
+      return new URL(v("base_url")).hostname;
+    } catch {
+      return "";
+    }
+  };
+  const remove = () => {
+    if (!confirm(`Удалить подключение «${props.id}»? Его инструменты перестанут проходить проверку.`)) return;
+    setNewConnKeys((k) => void delete k[props.id]);
+    edit((c) => {
+      delete c.plugins[props.plugin].connections[props.id];
+      prune(c, at(props.plugin, "connections"));
+    });
+  };
+  return (
+    <div class="pad">
+      <div class="grid">
+        <Text class="wide" label="Базовый адрес" placeholder="https://api.example.com/v1" value={v("base_url")} onValue={set("base_url")} />
+        <Lines
+          label="Разрешённые хосты"
+          rows={2}
+          placeholder={host() || "api.example.com"}
+          value={v("allowed_hosts")}
+          onValue={set("allowed_hosts")}
+        />
+        <Text label="Путь проверки" placeholder="/health" value={v("health_path")} onValue={set("health_path")} />
+        <Check
+          label="Разрешить домашнюю сеть"
+          value={v("allow_private")}
+          onValue={(on) => set("allow_private")(on || undefined)}
+        />
+        <Check
+          label="Нужна авторизация"
+          value={!!v("auth")}
+          onValue={(on) => set("auth")(on ? { header: "Authorization", scheme: "Bearer" } : undefined)}
+        />
+        <Show when={v("auth")}>
+          <Text label="Заголовок" placeholder="Authorization" value={v("auth")?.header} onValue={set("auth.header")} />
+          <Text label="Схема" placeholder="Bearer" value={v("auth")?.scheme} onValue={set("auth.scheme")} />
+          <Text
+            type="password"
+            label="Новый секрет"
+            placeholder="не менять"
+            value={newConnKeys[props.id]}
+            onValue={(val) => setNewConnKeys((k) => void put(k, props.id, val.trim()))}
+          />
+          <div>
+            <SecretBadge id={props.id} />
+          </div>
+        </Show>
+      </div>
+      <p class="hint">
+        Хосты — те, к которым инструменты могут обращаться; пусто — только хост базового адреса. Путь проверки должен
+        отвечать 2xx; без него подключение на связи, если базовый адрес отвечает на HEAD без ошибки 5xx. Домашнюю сеть
+        (192.168.*, 10.*, localhost и подобные) разрешайте только для своего сервера. Секрет хранится в файле на
+        колонке, сюда не возвращается и не попадает в экспорт плагина; схема «Bearer» даёт заголовок «Bearer секрет»,
+        пустая схема — один секрет.
+      </p>
+      <div class="bar end">
+        <button class="ghost danger" onClick={remove}>
+          Удалить подключение…
+        </button>
+      </div>
+    </div>
+  );
+}
+
+const PLACEHOLDER_HINT =
+  "{параметр} в пути, запросе и заголовках заменяется значением аргумента; в пути и запросе оно кодируется для URL, " +
+  "так что «/» или «?» в аргументе не меняют адрес. В теле строка, состоящая ровно из \"{параметр}\", становится " +
+  "JSON-значением аргумента (число остаётся числом), а внутри текста — частью строки. Пустой необязательный " +
+  "аргумент убирает пару запроса, заголовок или поле тела. Результат — JSON-указатель вроде /rates/{to}; без него " +
+  "модель получает всё тело, обрезанное до 4000 знаков.";
+
+export function HttpToolEditor(props) {
+  const path = (...k) => at(props.plugin, "tools", props.name, ...k);
+  const v = (...k) => getPath(cfg, path(...k));
+  const set = (...k) => (value) => edit((c) => setPath(c, path(...k), value));
+  const impl = (k) => v("implementation", k);
+  const setImpl = (k) => set("implementation", k);
+  const remove = () => {
+    if (!confirm(`Удалить инструмент «${props.name}»? Навыки перестанут его предлагать.`)) return;
+    edit((c) => {
+      delete c.plugins[props.plugin].tools[props.name];
+      prune(c, at(props.plugin, "tools"));
+      for (const p of Object.values(c.plugins ?? {}))
+        for (const s of Object.values(p.skills ?? {})) {
+          if (s.tools) s.tools = s.tools.filter((t) => t !== props.name);
+          if (s.pinned) delete s.pinned[props.name];
+          if (s.pinned && !Object.keys(s.pinned).length) delete s.pinned;
+        }
+    });
+  };
+  return (
+    <div class="pad">
+      <div class="grid">
+        <Area
+          label="Описание для модели"
+          rows={3}
+          placeholder="Что делает инструмент и когда его вызывать"
+          value={v("description")}
+          onValue={set("description")}
+        />
+        <Json
+          class="wide"
+          label="Параметры (JSON Schema)"
+          rows={6}
+          placeholder={'{"type": "object", "required": ["city"], "properties": {"city": {"type": "string", "description": "Город"}}}'}
+          value={v("parameters")}
+          onValue={set("parameters")}
+        />
+        <Pick
+          label="Подключение"
+          options={httpConnections().map((c) => c.id)}
+          value={v("uses")?.[0]}
+          onValue={(id) => set("uses")([id])}
+        />
+        <Pick label="Метод" options={METHODS} value={impl("method") ?? "GET"} onValue={setImpl("method")} />
+        <Text label="Путь или адрес" placeholder="/v6/latest/{base}" value={impl("url")} onValue={setImpl("url")} />
+        <Pairs
+          label="Параметры запроса"
+          what="имя = значение"
+          rows={2}
+          placeholder="symbols = {to}"
+          value={impl("query")}
+          onValue={setImpl("query")}
+        />
+        <Pairs
+          label="Заголовки"
+          what="заголовок = значение"
+          rows={2}
+          placeholder="Accept-Language = ru"
+          value={impl("headers")}
+          onValue={setImpl("headers")}
+        />
+        <Json
+          class="wide"
+          label="Тело (JSON-шаблон)"
+          rows={3}
+          placeholder={'{"text": "{text}", "amount": "{amount}"}'}
+          value={impl("body")}
+          onValue={setImpl("body")}
+        />
+        <Text label="Результат (JSON-указатель)" placeholder="/rates/{to}" value={impl("result")} onValue={setImpl("result")} />
+        <Num label="Таймаут, мс" placeholder="как у всех инструментов" value={impl("timeout_ms")} onValue={setImpl("timeout_ms")} />
+        <Num label="Предел ответа, байт" placeholder="262144" value={impl("max_bytes")} onValue={setImpl("max_bytes")} />
+      </div>
+      <p class="hint">{PLACEHOLDER_HINT}</p>
+      <TryOut plugin={props.plugin} name={props.name} guard={props.guard} />
+      <div class="bar end">
+        <button class="ghost danger" onClick={remove}>
+          Удалить инструмент…
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function TryOut(props) {
+  const params = () => Object.keys(getPath(cfg, at(props.plugin, "tools", props.name, "parameters", "properties")) ?? {});
+  const [args, setArgs] = createSignal("");
+  const [out, setOut] = createSignal(null);
+  const [busy, setBusy] = createSignal(false);
+  const run = () =>
+    props.guard(async () => {
+      let parsed;
+      try {
+        parsed = JSON.parse(args().trim() || "{}");
+      } catch {
+        throw new Error("Тестовые аргументы — не JSON");
+      }
+      const conn = getPath(cfg, at(props.plugin, "tools", props.name, "uses"))?.[0];
+      setBusy(true);
+      try {
+        const resp = await api("/api/tools/test", {
+          config: snapshot(cfg),
+          tool: props.name,
+          arguments: parsed,
+          key: newConnKeys[conn],
+        });
+        setOut(await resp.json());
+      } finally {
+        setBusy(false);
+      }
+    });
+  const shown = (v) => (typeof v === "string" ? v : JSON.stringify(v, null, 2));
+  return (
+    <div class="tryout">
+      <Area
+        label="Тестовые аргументы (JSON)"
+        rows={2}
+        placeholder={JSON.stringify(Object.fromEntries(params().map((p) => [p, "…"])))}
+        value={args()}
+        onValue={setArgs}
+      />
+      <div class="bar">
+        <span class="hint grow">Запрос уходит один раз с правками из формы, ещё не сохранёнными; секрет в выводе скрыт.</span>
+        <button class="primary" disabled={busy()} onClick={run}>
+          {busy() ? "Проверяю…" : "Проверить"}
+        </button>
+      </div>
+      <Show when={out()}>
+        <dl class="facts" aria-live="polite">
+          <Show when={out().request}>
+            <div>
+              <dt>Запрос</dt>
+              <dd>
+                <pre class="raw">
+                  {[
+                    `${out().request.method} ${out().request.url}`,
+                    ...Object.entries(out().request.headers).map(([k, v]) => `${k}: ${v}`),
+                    ...(out().request.body === undefined ? [] : ["", shown(out().request.body)]),
+                  ].join("\n")}
+                </pre>
+              </dd>
+            </div>
+          </Show>
+          <Show when={out().status}>
+            <div>
+              <dt>Статус</dt>
+              <dd>{out().status}</dd>
+            </div>
+          </Show>
+          <div>
+            <dt>{out().error ? "Ошибка" : "Модель получит"}</dt>
+            <dd>
+              <Show when={out().error} fallback={<pre class="raw">{shown(out().result)}</pre>}>
+                <span class="bad">{out().error}</span>
+              </Show>
+            </dd>
+          </div>
+        </dl>
+      </Show>
+    </div>
+  );
+}
+
+const tryJson = (raw) => {
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return raw;
+  }
+};
+
+export function SkillEditor(props) {
+  const path = (...k) => at(props.plugin, "skills", props.id, ...k);
+  const v = (...k) => getPath(cfg, path(...k));
+  const set = (...k) => (value) => edit((c) => setPath(c, path(...k), value));
+  const chosen = () => v("tools") ?? [];
+  const toggleTool = (name, on) =>
+    edit((c) => {
+      const tools = chosen().filter((t) => t !== name);
+      setPath(c, path("tools"), on ? [...tools, name] : tools.length ? tools : undefined);
+      if (!on) {
+        setPath(c, path("pinned", name), undefined);
+        prune(c, path("pinned"));
+      }
+    });
+  const toolInfo = (name) => all(cfg, "tools").find((t) => t.name === name);
+  const schemaType = (tool, param) =>
+    getPath(cfg, at(toolInfo(tool)?.plugin ?? "", "tools", tool, "parameters", "properties", param, "type"));
+  const pins = (tool) =>
+    Object.fromEntries(
+      Object.entries(v("pinned", tool) ?? {}).map(([k, val]) => [k, typeof val === "string" ? val : JSON.stringify(val)]),
+    );
+  const setPins = (tool) => (map) =>
+    edit((c) => {
+      const typed = Object.entries(map ?? {}).map(([k, raw]) => [k, schemaType(tool, k) === "string" ? raw : tryJson(raw)]);
+      setPath(c, path("pinned", tool), typed.length ? Object.fromEntries(typed) : undefined);
+      prune(c, path("pinned"));
+    });
+  const remove = () => {
+    if (!confirm(`Удалить навык «${v("title") ?? props.id}»?`)) return;
+    edit((c) => {
+      delete c.plugins[props.plugin].skills[props.id];
+      prune(c, at(props.plugin, "skills"));
+    });
+  };
+  return (
+    <div>
+      <div class="grid">
+        <Text label="Название" value={v("title")} onValue={set("title")} />
+        <Text class="wide" label="Описание" value={v("description")} onValue={set("description")} />
+        <Lines label="Примеры фраз" rows={2} value={v("examples")} onValue={set("examples")} />
+        <Area
+          label="Подсказка модели"
+          rows={3}
+          placeholder="Добавляется в системный промпт, пока навык включён"
+          value={v("prompt")}
+          onValue={set("prompt")}
+        />
+      </div>
+      <p class="hint">Инструменты навыка; без них навык — только подсказка модели.</p>
+      <div class="chips">
+        <For each={all(cfg, "tools").map((t) => t.name)}>
+          {(name) => <Check label={name} value={chosen().includes(name)} onValue={(on) => toggleTool(name, on)} />}
+        </For>
+      </div>
+      <For each={chosen()}>
+        {(tool) => (
+          <Pairs
+            label={`Закреплённые параметры ${tool}`}
+            what="параметр = значение"
+            rows={2}
+            placeholder={(toolInfo(tool)?.params ?? []).map((p) => `${p} = …`).join("\n") || "параметр = значение"}
+            value={pins(tool)}
+            onValue={setPins(tool)}
+          />
+        )}
+      </For>
+      <p class="hint">
+        Закреплённый параметр модель не видит: stationd подставляет его сам. Если один инструмент закреплён в
+        нескольких включённых навыках по-разному, модель получает его отдельно для каждого навыка под именем
+        «инструмент__навык».
+      </p>
+      <div class="bar end">
+        <button class="ghost danger" onClick={remove}>
+          Удалить навык…
+        </button>
+      </div>
+    </div>
+  );
+}

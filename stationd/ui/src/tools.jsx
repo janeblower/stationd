@@ -1,6 +1,7 @@
 import { createSignal, For, Show, onSettled } from "solid-js";
 import { api } from "./api.js";
 import { StateBadge } from "./connections.jsx";
+import { HttpToolEditor } from "./plugedit.jsx";
 import { all, blockers, connectionState, connectionTitle, health, skillsUsing } from "./model.js";
 import { cfg } from "./state.js";
 
@@ -15,7 +16,8 @@ export function Tools(props) {
   onSettled(() => {
     refresh();
   });
-  const live = (name) => (offered() ?? []).find((t) => t.name === name);
+  const base = (name) => all(cfg, "tools").find((t) => t.name === name || name.startsWith(`${t.name}__`))?.name ?? name;
+  const live = (name) => (offered() ?? []).find((t) => t.name === name || t.name.startsWith(`${name}__`));
   const names = () => all(cfg, "tools").map((t) => t.name);
   const missing = () => names().filter((n) => !live(n));
 
@@ -30,11 +32,11 @@ export function Tools(props) {
         <button onClick={refresh}>Обновить</button>
       </div>
       <Show when={offered()} fallback={<p class="hint">Загрузка…</p>}>
-        <For each={offered()}>{(t) => <Tool name={t.name} description={t.description} />}</For>
+        <For each={offered()}>{(t) => <Tool name={t.name} description={t.description} guard={props.guard} editor={live(base(t.name))?.name === t.name} />}</For>
         <Show when={missing().length}>
           <h3>Сейчас не предлагаются</h3>
           <p class="hint">Ни один включённый навык их не использует, либо подключение не настроено или недоступно.</p>
-          <For each={missing()}>{(n) => <Tool name={n} off />}</For>
+          <For each={missing()}>{(n) => <Tool name={n} off guard={props.guard} editor />}</For>
         </Show>
       </Show>
     </section>
@@ -42,11 +44,12 @@ export function Tools(props) {
 }
 
 function Tool(props) {
-  const tool = () => all(cfg, "tools").find((t) => t.name === props.name);
-  const skills = () => skillsUsing(cfg, props.name);
+  // An offered name may be derived, `tool__skill`, for a tool a skill pins.
+  const tool = () => all(cfg, "tools").find((t) => t.name === props.name || props.name.startsWith(`${t.name}__`));
+  const skills = () => skillsUsing(cfg, tool()?.name ?? props.name);
   const why = () => {
     if (!props.off) return "";
-    const blocked = blockers(cfg, props.name);
+    const blocked = blockers(cfg, tool()?.name ?? props.name);
     if (blocked.length) return `подключение: ${blocked.map((c) => connectionTitle(cfg, c)).join(", ")}`;
     return skills().some((s) => s.enabled) ? "" : "навык выключен";
   };
@@ -86,6 +89,12 @@ function Tool(props) {
           </For>
         </span>
       </div>
+      <Show when={tool()?.kind === "http" && props.editor}>
+        <details class="wide">
+          <summary>Изменить и проверить</summary>
+          <HttpToolEditor plugin={tool().plugin} name={tool().name} guard={props.guard} />
+        </details>
+      </Show>
     </div>
   );
 }

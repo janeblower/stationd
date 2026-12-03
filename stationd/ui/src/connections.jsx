@@ -1,5 +1,6 @@
 import { For, Show } from "solid-js";
 import { CONNECTION_STATES, all, connectionState, health, skillsUsing, toolsUsing } from "./model.js";
+import { HttpConnectionEditor } from "./plugedit.jsx";
 import { Row } from "./settings.jsx";
 import { cfg, getPath } from "./state.js";
 
@@ -107,7 +108,9 @@ function Connection(props) {
         {c().title}
         <StateBadge state={state()} error={health()[props.id]?.error} />
       </summary>
-      <p class="hint pad">{c().description}</p>
+      <Show when={c().description}>
+        <p class="hint pad">{c().description}</p>
+      </Show>
       <Show when={state() === "down"}>
         <p class="bad pad">Ошибка проверки: {health()[props.id]?.error}</p>
       </Show>
@@ -128,6 +131,9 @@ function Connection(props) {
         </Show>
       </p>
       <For each={rows()}>{(s) => <Row s={s} />}</For>
+      <Show when={c().type === "http" && c().plugin}>
+        <HttpConnectionEditor plugin={c().plugin} id={props.id} />
+      </Show>
     </details>
   );
 }

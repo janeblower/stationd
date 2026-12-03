@@ -46,6 +46,7 @@ function userPlugin(id, p) {
       id: cid,
       type: c.type,
       title: cid,
+      description: c.base_url ? `${p.title ?? id}: ${c.base_url}` : "",
       plugin: id,
       configured: true,
     })),
@@ -53,6 +54,8 @@ function userPlugin(id, p) {
       name,
       uses: t.uses ?? [],
       description: t.description,
+      kind: t.implementation?.kind,
+      params: Object.keys(t.parameters?.properties ?? {}),
       plugin: id,
     })),
     skills: Object.entries(p.skills ?? {}).map(([sid, s]) => ({

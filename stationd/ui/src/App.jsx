@@ -9,7 +9,7 @@ import { Settings } from "./settings.jsx";
 import { Skills } from "./skills.jsx";
 import { Tools } from "./tools.jsx";
 import { loadCatalog, loadHealth } from "./model.js";
-import { cfg, changedUnder, changes, loaded, newKeys } from "./state.js";
+import { cfg, changedUnder, changes, loaded, newConnKeys, newKeys } from "./state.js";
 
 const PAGES = {
   overview: "Обзор",
@@ -71,11 +71,13 @@ const Logo = () => (
   </svg>
 );
 
-const isConnection = (p) => /^plugins\.[^.]+\.connections(\.|$)/.test(p);
+const isConnection = (p) => /^plugins\.[^.]+\.connections(\.|$)/.test(p) || p.startsWith("connections.");
+const isTool = (p) => /^plugins\.[^.]+\.tools(\.|$)/.test(p);
 // Config sections each page edits, for the per-page change count in the menu.
 const OWNS = {
-  connections: (p) => isConnection(p),
-  skills: (p) => (p === "plugins" || p.startsWith("plugins.")) && !isConnection(p),
+  connections: isConnection,
+  tools: isTool,
+  skills: (p) => (p === "plugins" || p.startsWith("plugins.")) && !isConnection(p) && !isTool(p),
   chains: ["stt", "llm", "tts", "voice_policy", "local_asr"],
   providers: ["providers"],
   settings: ["assistant", "tool_timeout_ms", "timezone", "ui"],
@@ -140,7 +142,7 @@ export function App() {
 
   const load = async () => {
     const [data] = await Promise.all([(await api("/api/config")).json(), loadCatalog(), loadHealth()]);
-    loaded(data.config, data.keys);
+    loaded(data.config, data.keys, data.connection_keys);
     setPhase("ready");
   };
 
@@ -149,7 +151,7 @@ export function App() {
       say(null);
       setRestarting(true);
       try {
-        await api("/api/config", { config: snapshot(cfg), keys: snapshot(newKeys) });
+        await api("/api/config", { config: snapshot(cfg), keys: snapshot(newKeys), connection_keys: snapshot(newConnKeys) });
         setConfirming(false);
         say({ text: "Сохранено. stationd перезапускается, панель переподключится сама." });
         await waitForRestart();

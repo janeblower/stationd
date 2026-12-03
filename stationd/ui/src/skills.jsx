@@ -1,6 +1,7 @@
 import { createSignal, For, Show, snapshot } from "solid-js";
 import { api } from "./api.js";
 import { Check, Lines } from "./fields.jsx";
+import { SkillEditor, addConnection, addSkill, addTool, newPlugin } from "./plugedit.jsx";
 import {
   LOCAL_ABILITIES,
   SKILL_STATES,
@@ -43,6 +44,7 @@ export function Skills(props) {
           связи. Выключенный навык не тратит токены: модель не видит его инструментов.
         </p>
         <button onClick={props.refresh}>Обновить</button>
+        <button onClick={newPlugin}>Новый плагин…</button>
         <ImportButton guard={props.guard} onPreview={setPreview} />
       </div>
       <Show when={preview()}>
@@ -89,6 +91,15 @@ function PluginGroup(props) {
           </Show>
         </h3>
         <Show when={!p().builtin}>
+          <button class="small" onClick={() => addConnection(props.id)}>
+            + Подключение
+          </button>
+          <button class="small" onClick={() => addTool(props.id)}>
+            + Инструмент
+          </button>
+          <button class="small" onClick={() => addSkill(props.id)}>
+            + Навык
+          </button>
           <button onClick={() => exportPlugin(props.id)}>Экспорт</button>
           <button class="ghost" onClick={remove}>
             Удалить
@@ -151,6 +162,12 @@ function SkillCard(props) {
           )}
         </For>
       </p>
+      <Show when={!s().builtin}>
+        <details>
+          <summary>Изменить</summary>
+          <SkillEditor plugin={s().plugin} id={props.id} />
+        </details>
+      </Show>
       <Show when={s().builtin && s().id === "devices"}>
         <Lines
           label="Домены Home Assistant"
@@ -201,6 +218,9 @@ function ImportButton(props) {
 function ImportPreview(props) {
   const p = props.p;
   const list = (obj) => Object.keys(obj ?? {});
+  const conns = Object.entries(p.plugin.connections ?? {}).map(
+    ([id, c]) => `${id} (${c.base_url}${c.allow_private ? ", домашняя сеть" : ""}${c.auth ? ", нужен секрет" : ""})`,
+  );
   const skills = Object.entries(p.plugin.skills ?? {}).map(([id, s]) => `${s.title} (${id}: ${(s.tools ?? []).join(", ") || "только инструкция"})`);
   const add = () => {
     edit((c) => {
@@ -216,6 +236,10 @@ function ImportPreview(props) {
       </b>
       <dl class="facts">
         <div>
+          <dt>Подключения</dt>
+          <dd>{conns.join("; ") || "—"}</dd>
+        </div>
+        <div>
           <dt>Навыки</dt>
           <dd>{skills.join("; ") || "—"}</dd>
         </div>
@@ -223,12 +247,11 @@ function ImportPreview(props) {
           <dt>Инструменты</dt>
           <dd>{list(p.plugin.tools).join(", ") || "—"}</dd>
         </div>
-        <div>
-          <dt>Подключения</dt>
-          <dd>{list(p.plugin.connections).join(", ") || "—"}</dd>
-        </div>
       </dl>
-      <p class="hint">Плагин проверен stationd. Он попадёт в конфиг после «Сохранить».</p>
+      <p class="hint">
+        Плагин проверен stationd. Он попадёт в конфиг после «Сохранить». Секреты подключений в плагин не входят:
+        задайте их на странице <a href="#connections">Подключения</a>.
+      </p>
       <div class="bar end">
         <button onClick={props.onClose}>Отмена</button>
         <button class="primary" onClick={add}>
