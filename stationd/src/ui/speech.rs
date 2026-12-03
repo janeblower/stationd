@@ -106,7 +106,11 @@ impl Server {
         match stage {
             CheckStage::Stt => {
                 let route = stt_route(&config, &provider);
-                match self.brain.hear(&config, &route, speech::TEST_CLIP).await {
+                match self
+                    .brain
+                    .hear(&config, &route, speech::TEST_CLIP, None)
+                    .await
+                {
                     Ok(text) => Response::json(
                         200,
                         &json!({

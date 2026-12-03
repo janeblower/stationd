@@ -147,12 +147,14 @@ pub struct Completion {
 /// 50 tokens each, and a cut leaves the last one's JSON unfinished.
 const TOOL_ROUND_MAX_TOKENS: u32 = 1_024;
 
-/// Transcribes one Ogg/Opus utterance.
+/// Transcribes one Ogg/Opus utterance; `prompt` is what was probably said,
+/// to bias the recognition.
 pub async fn transcribe(
     http: &Client,
     ep: Endpoint<'_>,
     route: &SttRoute,
     ogg: Vec<u8>,
+    prompt: Option<&str>,
 ) -> Result<String, ProviderError> {
     let file = Part::bytes(ogg)
         .file_name("utterance.ogg")
@@ -164,6 +166,10 @@ pub async fn transcribe(
         .part("file", file);
     let form = match &route.language {
         Some(lang) => form.text("language", lang.clone()),
+        None => form,
+    };
+    let form = match prompt {
+        Some(prompt) => form.text("prompt", prompt.to_owned()),
         None => form,
     };
     let req = ep.post(http, "audio/transcriptions", route.timeout_ms);
@@ -720,10 +726,42 @@ mod tests {
             base_url: &base,
             key: &k,
         };
-        let text = transcribe(&client(), ep, &stt(), b"OggS-bytes".to_vec())
+        let text = transcribe(&client(), ep, &stt(), b"OggS-bytes".to_vec(), None)
             .await
             .unwrap();
         assert_eq!(text, "Сколько времени?");
+    }
+
+    #[tokio::test]
+    async fn transcribe_sends_the_hint_as_prompt_only_when_given() {
+        let server = MockServer::start().await;
+        Mock::given(path("/v1/audio/transcriptions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"text": "да"})))
+            .mount(&server)
+            .await;
+        let k = key();
+        let base = format!("{}/v1", server.uri());
+        let ep = || Endpoint {
+            base_url: &base,
+            key: &k,
+        };
+        let hint = Some("включи кино группа крови");
+        transcribe(&client(), ep(), &stt(), vec![1], hint)
+            .await
+            .unwrap();
+        transcribe(&client(), ep(), &stt(), vec![1], None)
+            .await
+            .unwrap();
+        let bodies: Vec<String> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| String::from_utf8_lossy(&r.body).into_owned())
+            .collect();
+        assert!(bodies[0].contains("name=\"prompt\""), "{}", bodies[0]);
+        assert!(bodies[0].contains("включи кино группа крови"));
+        assert!(!bodies[1].contains("name=\"prompt\""), "{}", bodies[1]);
     }
 
     #[tokio::test]
@@ -1103,7 +1141,7 @@ mod tests {
             base_url: &base,
             key: &k,
         };
-        let err = transcribe(&client(), ep, &stt(), vec![1])
+        let err = transcribe(&client(), ep, &stt(), vec![1], None)
             .await
             .unwrap_err();
         assert_eq!(
@@ -1170,7 +1208,7 @@ mod tests {
             base_url: &base,
             key: &k,
         };
-        let err = transcribe(&client(), ep, &stt(), vec![1])
+        let err = transcribe(&client(), ep, &stt(), vec![1], None)
             .await
             .unwrap_err();
         assert_eq!(err, ProviderError::NoCredits);

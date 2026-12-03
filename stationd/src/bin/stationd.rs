@@ -611,6 +611,7 @@ async fn hear(
     id: &str,
     audio: &[u8],
 ) -> Result<Success<String>, ChainError> {
+    let mut hint = None;
     if let Some(Local {
         asr,
         settings,
@@ -627,14 +628,17 @@ async fn hear(
                     failures: Vec::new(),
                 });
             }
-            Some(h) => log(format_args!(
-                "{id}: local phrase [{}] score {:?} not used",
-                h.text, h.score
-            )),
+            Some(h) => {
+                log(format_args!(
+                    "{id}: local phrase [{}] score {:?} not used",
+                    h.text, h.score
+                ));
+                hint = Some(h.text);
+            }
             None => log(format_args!("{id}: no local phrase")),
         }
     }
-    brain.transcribe(audio).await
+    brain.transcribe(audio, hint.as_deref()).await
 }
 
 /// Speaks the answer sentence by sentence while the model is still writing it.

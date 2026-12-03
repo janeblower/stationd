@@ -160,10 +160,16 @@ impl Brain {
         }
     }
 
-    pub async fn transcribe(&self, ogg: &[u8]) -> Result<Success<String>, ChainError> {
+    /// Recognizes `ogg` along the STT chain; `hint` is the offline
+    /// recognizer's untrusted phrase, given to the engines that take a prompt.
+    pub async fn transcribe(
+        &self,
+        ogg: &[u8],
+        hint: Option<&str>,
+    ) -> Result<Success<String>, ChainError> {
         let label = |r: &SttRoute| format!("stt {}/{}", r.provider, r.model);
         fallback::run(&self.config.stt, label, &self.cooldowns, |route| {
-            self.hear(&self.config, route, ogg)
+            self.hear(&self.config, route, ogg, hint)
         })
         .await
     }
@@ -683,11 +689,12 @@ impl Brain {
         config: &Config,
         route: &SttRoute,
         ogg: &[u8],
+        hint: Option<&str>,
     ) -> Result<String, ProviderError> {
         match config.providers.get(&route.provider) {
             Some(Provider::Openai(_)) | None => {
                 let ep = self.paid_endpoint(&route.provider, &route.model)?;
-                providers::transcribe(&self.http, ep, route, ogg.to_vec()).await
+                providers::transcribe(&self.http, ep, route, ogg.to_vec(), hint).await
             }
             Some(engine) => speech::transcribe(self.engines(config), engine, route, ogg).await,
         }
@@ -1427,7 +1434,7 @@ mod tests {
             .await;
         let b = brain(&server);
 
-        let heard = b.transcribe(b"ogg").await.unwrap();
+        let heard = b.transcribe(b"ogg", None).await.unwrap();
         assert_eq!(heard.value, "Привет");
         let (said, answer) = think(&b, &heard.value).await;
         let answer = answer.unwrap();
@@ -1489,7 +1496,7 @@ mod tests {
         assert_eq!(balances.len(), 1, "only providers with balance_check");
         assert_eq!(balances[0].1, Ok(0.0));
 
-        let err = b.transcribe(b"ogg").await.unwrap_err();
+        let err = b.transcribe(b"ogg", None).await.unwrap_err();
         assert_eq!(err.0[0].error, ProviderError::NoCredits);
         assert_eq!(Phrase::for_failure(&err), Phrase::NoBalance);
         assert!(b.voice("free model still works").await.is_ok());
@@ -1606,7 +1613,7 @@ mod tests {
         cfg.validate().unwrap();
         let b = brain_with(cfg);
 
-        let heard = b.transcribe(crate::speech::TEST_CLIP).await.unwrap();
+        let heard = b.transcribe(crate::speech::TEST_CLIP, None).await.unwrap();
         assert!(heard.value.ends_with("samples"), "{}", heard.value);
         assert_eq!(heard.route, "stt wy/");
         assert_eq!(heard.failures[0].route, "stt dead/");
