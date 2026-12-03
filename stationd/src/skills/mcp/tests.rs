@@ -473,3 +473,10 @@ async fn a_list_changed_notification_brings_a_new_list() {
     }
     panic!("the list was not fetched again: {:?}", c.tools());
 }
+
+#[test]
+fn server_error_messages_are_cut_to_one_line() {
+    let err = rpc_error(&json!({"code": -1, "message": format!("a\nb{}", "x".repeat(5000))}));
+    let text = err.to_string();
+    assert!(text.len() < 1000 && !text.contains('\n'), "{}", text.len());
+}

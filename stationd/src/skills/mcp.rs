@@ -541,7 +541,10 @@ async fn read_answer(mut resp: reqwest::Response, id: u64) -> anyhow::Result<Ans
 }
 
 fn rpc_error(error: &Value) -> anyhow::Error {
-    let message = error["message"].as_str().unwrap_or("no message");
+    let message = clean(
+        error["message"].as_str().unwrap_or("no message"),
+        DESCRIPTION_CHARS,
+    );
     anyhow!("MCP error {}: {message}", error["code"])
 }
 
