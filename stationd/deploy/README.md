@@ -1,51 +1,93 @@
-# stationd autostart
+# Загрузочные скрипты
 
-`S96stationd` takes Quasar Bridge's boot slot. It runs stationd under a
-respawn loop (backoff up to 60 s), copy-truncates `stationd.log` into
-`stationd.log.1` once it passes 1 MB (checked at each start and every 10 min),
-and starts Bridge instead if stationd is missing or does not listen on
-127.0.0.1:8443 within 15 s.
+| Файл | Куда ставится | Что делает |
+|---|---|---|
+| `install.sh` | Запускается на компьютере | Ставит оба скрипта, список сетей, переключает chrony, убирает Bridge из автозапуска |
+| `S96stationd` | `/etc/init.d/S96stationd` | Автозапуск `stationd` вместо Quasar Bridge |
+| `S71netblock` | `/etc/init.d/S71netblock` | Сетевая блокировка Яндекса |
+| `yandex-nets` | `/data/opt/netblock/yandex-nets` | Сети AS13238 для блокировки |
 
-Install from the host (Bridge's hook is kept as `/etc/init.d/quasar-bridge`):
+Полная установка — [docs/setup.md](../../docs/setup.md), блокировка —
+[docs/device.md](../../docs/device.md#сетевая-блокировка-яндекса),
+эксплуатация — [docs/operations.md](../../docs/operations.md).
 
-    sh stationd/deploy/install.sh -p 2222 -i station_ed25519 root@SPEAKER
+## install.sh
 
-On the speaker:
+```sh
+sh stationd/deploy/install.sh -p 2222 -i station_ed25519 root@192.168.x.x
+```
 
-    /etc/init.d/S96stationd start|stop|restart|status
-    /etc/init.d/S96stationd bridge     # switch to Bridge; persists across reboots
-    /etc/init.d/S96stationd stationd   # switch back to stationd
+Аргументы передаются `ssh` как есть. Скрипт:
 
-# Yandex network block
+- кладёт `yandex-nets` в `/data/opt/netblock/`;
+- ставит `S71netblock` и `S96stationd` в `/etc/init.d/` (временно
+  монтируя корневую ФС на запись);
+- меняет в `/etc/chrony.conf` `ntp.yantp.net` на `ru.pool.ntp.org`;
+- переименовывает `/etc/init.d/S96quasar-bridge` в
+  `/etc/init.d/quasar-bridge`: Bridge больше не стартует сам, но
+  `S96stationd` может запустить его как запасной.
 
-`S71netblock` runs before the Yandex daemons start and cuts the speaker off
-from Yandex, so it cannot report home, fetch updates or take cloud commands:
+Повторный запуск безопасен.
 
-- iptables and ip6tables REJECT output to the AS13238 prefixes in
-  `yandex-nets` (installed to `/data/opt/netblock/`), IPv6 included;
-- unbound answers NXDOMAIN for Yandex zones and forwards only to the DHCP
-  (router) servers instead of Yandex DNS. It rewrites `/data/unbound.conf.head`
-  and keeps the original as `/data/unbound.conf.head.yandex`;
-- `scbh.yandex.net` resolves to 127.0.0.1, where inetd answers 204: maind's
-  InternetWatcher bounces Wi-Fi, and may reboot the speaker, while its
-  `generate_204` check fails;
-- inbound TCP 1961 (the Yandex app's local control) is refused except on
-  loopback.
+## S96stationd
 
-`install.sh` also switches chrony from `ntp.yantp.net` to `ru.pool.ntp.org`.
-LAN, loopback, providers, Home Assistant, RSS and radio are not touched.
+Запускает `stationd` из `/data/opt/stationd` в цикле с перезапуском: после
+падения пауза 1 с, удваивается до 60 с, сбрасывается после минуты работы.
+Журнал больше 1 МБ копируется в `stationd.log.1` и обнуляется; проверка
+при каждом запуске и раз в 10 мин. Если бинарника или конфига нет или
+за 15 с никто не слушает `127.0.0.1:8443`, запускается Quasar Bridge.
 
-    /etc/init.d/S71netblock start|stop|status
+```sh
+/etc/init.d/S96stationd start|stop|restart|status
+/etc/init.d/S96stationd bridge     # перейти на Bridge, сохраняется после перезагрузки
+/etc/init.d/S96stationd stationd   # вернуться на stationd
+```
 
-To refresh `yandex-nets`, take the prefixes announced by AS13238 from
-`https://stat.ripe.net/data/announced-prefixes/data.json?resource=AS13238`.
+Режим Bridge хранится в `/data/opt/stationd/mode`, PID надзирателя — в
+`/tmp/stationd-supervisor.pid`.
 
-Undo: `/etc/init.d/S71netblock stop`, then remove `/etc/init.d/S71netblock`
-and put `pool ntp.yantp.net iburst` back into `/etc/chrony.conf` (rootfs rw).
+## S71netblock
 
-# Uninstall
+Запускается до демонов Яндекса (`S97quasar`).
 
-Uninstall stationd (Bridge boots as before):
+```sh
+/etc/init.d/S71netblock start|stop|status
+```
 
-    mount -o remount,rw / && mv /etc/init.d/quasar-bridge /etc/init.d/S96quasar-bridge \
-      && rm /etc/init.d/S96stationd; sync; mount -o remount,ro /
+- `iptables`/`ip6tables`: цепочка `netblock` из `OUTPUT` с REJECT на сети
+  из `yandex-nets`; REJECT входящих на TCP 1961 не с loopback.
+- `unbound`: NXDOMAIN для зон Яндекса, пересылка только DNS-серверам
+  роутера, `scbh.yandex.net` → 127.0.0.1. Переписывает
+  `/data/unbound.conf.head`, оригинал — `/data/unbound.conf.head.yandex`.
+- `inetd` на 127.0.0.1:80 отвечает 204 на проверку интернета maind.
+
+`stop` снимает правила, возвращает заголовок `unbound` и останавливает
+`inetd` (все процессы `inetd`, не только свой; сейчас других нет).
+
+Обновить `yandex-nets`: взять префиксы AS13238 из
+`https://stat.ripe.net/data/announced-prefixes/data.json?resource=AS13238`,
+затем повторить `install.sh` и `S71netblock start`.
+
+## Удаление
+
+Снять блокировку насовсем:
+
+```sh
+/etc/init.d/S71netblock stop
+mount -o remount,rw /
+rm /etc/init.d/S71netblock
+sed -i 's/^pool ru\.pool\.ntp\.org /pool ntp.yantp.net /' /etc/chrony.conf
+sync; mount -o remount,ro /
+/etc/init.d/S49chrony restart
+```
+
+Удалить `stationd` (Bridge снова стартует при загрузке):
+
+```sh
+/etc/init.d/S96stationd stop
+mount -o remount,rw / && mv /etc/init.d/quasar-bridge /etc/init.d/S96quasar-bridge \
+  && rm /etc/init.d/S96stationd; sync; mount -o remount,ro /
+```
+
+Bridge без облака Яндекса не отвечает, поэтому снимите блокировку раньше
+или вместе с удалением `stationd`.
