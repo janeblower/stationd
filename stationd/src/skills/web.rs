@@ -399,7 +399,7 @@ pub fn open_meteo(home: &OpenMeteoConnection) -> Api {
 }
 
 /// Whether the connection answers: `health_path` must give 2xx, and without
-/// it any answer to `HEAD base_url` below 500 will do.
+/// it any answer to `HEAD base_url` below 500 will do; 429 passes either way.
 pub async fn probe(api: &Api) -> anyhow::Result<()> {
     let path = api.conn.health_path.as_deref();
     let url = Url::parse(&path.map_or_else(
@@ -435,7 +435,11 @@ pub async fn probe(api: &Api) -> anyhow::Result<()> {
     };
     let prepared = prepare(api, &tool, &Map::new())?;
     let (status, _, _) = send(api, prepared, 1).await?;
-    let fine = if path.is_some() {
+    // A limit on the probe itself says nothing about the real requests, and
+    // treating it as down makes the retry spend even more of that limit.
+    let fine = if status == StatusCode::TOO_MANY_REQUESTS {
+        true
+    } else if path.is_some() {
         status.is_success()
     } else {
         !status.is_server_error()
