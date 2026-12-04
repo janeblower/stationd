@@ -1,53 +1,34 @@
 import { createSignal, For, Match, Show, Switch, onSettled, snapshot } from "solid-js";
 import { AuthError, api, online } from "./api.js";
-import { Chains } from "./chains.jsx";
 import { Connections } from "./connections.jsx";
 import { ScriptImportHost } from "./create.jsx";
 import { AskHost, ask, message, say } from "./dialog.jsx";
-import { Log } from "./log.jsx";
+import { all, connectionState, loadCatalog, loadHealth } from "./model.js";
+import { GROUPS, PAGES, isAlias, parseHash, route, setRoute } from "./nav.js";
 import { Overview } from "./overview.jsx";
+import { Path } from "./path.jsx";
 import { Providers } from "./providers.jsx";
-import { Router } from "./router.jsx";
 import { Settings } from "./settings.jsx";
 import { Skills } from "./skills.jsx";
-import { Tools } from "./tools.jsx";
-import { loadCatalog, loadHealth } from "./model.js";
+import { Talks } from "./talks.jsx";
 import { cfg, changedUnder, changes, loaded, newConnKeys, newKeys, revision } from "./state.js";
+import { THEME_NAMES, cycleTheme, theme } from "./theme.js";
 
-const PAGES = {
-  overview: "Обзор",
-  connections: "Подключения",
-  tools: "Инструменты",
-  skills: "Навыки",
-  chains: "Цепочки",
-  router: "Маршруты",
-  providers: "Провайдеры",
-  settings: "Настройки",
-  log: "Журнал",
-};
 // The phone tab bar holds these; the rest open from «Ещё».
-const PHONE_TABS = ["overview", "chains", "connections", "skills"];
+const PHONE_TABS = ["overview", "talks", "path", "skills"];
 const ICONS = {
-  overview: () => (
+  overview: () => <path d="M3 12h4l3-8 4 16 3-8h4" />,
+  talks: () => <path d="M5 6h14M5 12h14M5 18h9" />,
+  path: () => (
     <>
-      <rect x="3" y="3" width="7" height="7" rx="1.5" />
-      <rect x="14" y="3" width="7" height="7" rx="1.5" />
-      <rect x="3" y="14" width="7" height="7" rx="1.5" />
-      <rect x="14" y="14" width="7" height="7" rx="1.5" />
+      <circle cx="5" cy="12" r="2" />
+      <circle cx="12" cy="12" r="2" />
+      <circle cx="19" cy="12" r="2" />
+      <path d="M7 12h3M14 12h3" />
     </>
   ),
-  connections: () => <path d="M9 7V3M15 7V3M6 7h12v4a6 6 0 0 1-12 0zM12 17v4" />,
-  tools: () => <path d="M14.5 6.5a4 4 0 0 0 5 5L12 19a2.1 2.1 0 0 1-3-3l7.5-7.5a4 4 0 0 0-5-5l2.5 2.5-1 2-2 1z" />,
   skills: () => <path d="M12 3l2.2 5.3L20 9l-4.4 3.8L17 19l-5-3-5 3 1.4-6.2L4 9l5.8-.7z" />,
-  chains: () => (
-    <>
-      <circle cx="6" cy="6" r="2.5" />
-      <circle cx="6" cy="18" r="2.5" />
-      <circle cx="18" cy="12" r="2.5" />
-      <path d="M8.5 6h3a3 3 0 0 1 3 3M8.5 18h3a3 3 0 0 0 3-3" />
-    </>
-  ),
-  router: () => <path d="M4 12h6l4-6h6M14 18h6M10 12l4 6M17 3l3 3-3 3M17 15l3 3-3 3" />,
+  connections: () => <path d="M9 7V3M15 7V3M6 7h12v4a6 6 0 0 1-12 0zM12 17v4" />,
   providers: () => <path d="M7 18a4 4 0 0 1-.6-8A6 6 0 0 1 18 9a4.5 4.5 0 0 1-.5 9z" />,
   settings: () => (
     <>
@@ -55,7 +36,6 @@ const ICONS = {
       <path d="M12 2v3M12 19v3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M2 12h3M19 12h3M4.9 19.1L7 17M17 7l2.1-2.1" />
     </>
   ),
-  log: () => <path d="M5 6h14M5 12h14M5 18h9" />,
   more: () => (
     <>
       <circle cx="5" cy="12" r="1.3" />
@@ -63,8 +43,21 @@ const ICONS = {
       <circle cx="19" cy="12" r="1.3" />
     </>
   ),
+  system: () => (
+    <>
+      <circle cx="12" cy="12" r="8" />
+      <path d="M12 4v16a8 8 0 0 0 0-16z" fill="currentColor" />
+    </>
+  ),
+  light: () => (
+    <>
+      <circle cx="12" cy="12" r="4" />
+      <path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4" />
+    </>
+  ),
+  dark: () => <path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z" />,
 };
-const Icon = (props) => (
+export const Icon = (props) => (
   <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
     {ICONS[props.name]()}
   </svg>
@@ -77,53 +70,32 @@ const Logo = () => (
 );
 
 const isConnection = (p) => /^plugins\.[^.]+\.connections(\.|$)/.test(p) || p.startsWith("connections.");
-const isTool = (p) => /^plugins\.[^.]+\.tools(\.|$)/.test(p);
 // Config sections each page edits, for the per-page change count in the menu.
 const OWNS = {
+  path: ["stt", "llm", "tts", "voice_policy", "local_asr", "router"],
+  skills: (p) => (p === "plugins" || p.startsWith("plugins.")) && !isConnection(p),
   connections: isConnection,
-  tools: isTool,
-  skills: (p) => (p === "plugins" || p.startsWith("plugins.")) && !isConnection(p) && !isTool(p),
-  chains: ["stt", "llm", "tts", "voice_policy", "local_asr"],
-  router: ["router"],
   providers: ["providers"],
   settings: ["assistant", "tool_timeout_ms", "timezone", "ui"],
 };
 const owned = (o) => (typeof o === "function" ? changes().filter(o) : changedUnder(o));
 const count = (p) => (OWNS[p] ? owned(OWNS[p]).length : 0);
+const anyDown = () => all(cfg, "connections").some((c) => connectionState(cfg, c.id) === "down");
 const RESTART_POLL_MS = 1000;
 const RESTART_WAIT_MS = 30000;
 
-const THEMES = ["system", "light", "dark"];
-const THEME_NAMES = { system: "как в системе", light: "светлая", dark: "тёмная" };
-const THEME_KEY = "stationd-theme";
-const [theme, setTheme] = createSignal(
-  (() => {
-    try {
-      const t = localStorage.getItem(THEME_KEY);
-      return THEMES.includes(t) ? t : "system";
-    } catch {
-      return "system";
-    }
-  })(),
-);
-document.documentElement.dataset.theme = theme();
-function cycleTheme() {
-  const next = THEMES[(THEMES.indexOf(theme()) + 1) % THEMES.length];
-  setTheme(next);
-  document.documentElement.dataset.theme = next;
-  try {
-    localStorage.setItem(THEME_KEY, next);
-  } catch {}
+function Mark(props) {
+  return (
+    <Show when={count(props.page)} fallback={props.page === "connections" && anyDown() ? <span class="dot bad" title="Есть недоступные" /> : null}>
+      <span class="n" title="Несохранённые правки">
+        {count(props.page)}
+      </span>
+    </Show>
+  );
 }
-
-const pageFromHash = () => {
-  const h = location.hash.slice(1);
-  return Object.hasOwn(PAGES, h) ? h : "overview";
-};
 
 export function App() {
   const [phase, setPhase] = createSignal("loading");
-  const [page, setPage] = createSignal(pageFromHash());
   const [confirming, setConfirming] = createSignal(false);
   const [restarting, setRestarting] = createSignal(false);
   // Bumped on every load: pages remount, so no editor keeps text from the config before.
@@ -204,11 +176,16 @@ export function App() {
     });
 
   const showPage = () => {
-    // A set signal reads back its old value until the next flush, so the title uses the new page directly.
-    const next = pageFromHash();
-    setPage(next);
-    document.title = `${PAGES[next]} · stationd`;
-    window.scrollTo(0, 0);
+    if (isAlias(location.hash)) {
+      location.replace(`#${parseHash(location.hash).page}${parseHash(location.hash).rest.map((p) => `/${p}`).join("")}`);
+      return;
+    }
+    // A set signal reads back its old value until the next flush, so the title uses the new route directly.
+    const next = parseHash(location.hash);
+    const pageChanged = next.page !== route().page;
+    setRoute(next);
+    document.title = `${PAGES[next.page]} · stationd`;
+    if (pageChanged) window.scrollTo(0, 0);
   };
 
   onSettled(() => {
@@ -221,6 +198,7 @@ export function App() {
   });
 
   const live = () => (restarting() ? ["wait", "Перезапуск…"] : online() ? ["on", "На связи"] : ["off", "Нет связи"]);
+  const page = () => route().page;
 
   return (
     <Switch>
@@ -235,20 +213,23 @@ export function App() {
           <aside class="side">
             <a class="brand" href="#overview">
               <Logo />
-              <b>stationd</b>
+              stationd
             </a>
             <nav class="tabs" aria-label="Разделы">
-              <For each={Object.keys(PAGES)}>
-                {(p) => (
-                  <a href={`#${p}`} aria-current={page() === p ? "page" : undefined}>
-                    <Icon name={p} />
-                    <span>{PAGES[p]}</span>
-                    <Show when={count(p)}>
-                      <span class="n" title="Несохранённые правки">
-                        {count(p)}
-                      </span>
-                    </Show>
-                  </a>
+              <For each={GROUPS}>
+                {([group, pages]) => (
+                  <>
+                    <span class="navgroup">{group}</span>
+                    <For each={pages}>
+                      {(p) => (
+                        <a href={`#${p}`} aria-current={page() === p ? "page" : undefined}>
+                          <Icon name={p} />
+                          <span>{PAGES[p]}</span>
+                          <Mark page={p} />
+                        </a>
+                      )}
+                    </For>
+                  </>
                 )}
               </For>
             </nav>
@@ -262,43 +243,36 @@ export function App() {
           </aside>
           <main>
             <header class="top">
-              <h1>{PAGES[page()]}</h1>
-              <span class="grow" />
-              <span class={["live", "narrow", live()[0]]}>
+              <b class="grow" style={{ "font-size": "20px" }}>{PAGES[page()]}</b>
+              <span class={["live", live()[0]]}>
                 <span class="dot" />
                 {live()[1]}
               </span>
             </header>
-            <fieldset class={["body", { wide: page() === "chains" }]} disabled={restarting()}>
+            <fieldset class="body" disabled={restarting()}>
               <Show when={generation()} keyed>
                 {() => (
                   <Switch>
                     <Match when={page() === "overview"}>
                       <Overview guard={guard} />
                     </Match>
-                    <Match when={page() === "connections"}>
-                      <Connections refresh={refreshHealth} guard={guard} />
+                    <Match when={page() === "talks"}>
+                      <Talks guard={guard} />
                     </Match>
-                    <Match when={page() === "tools"}>
-                      <Tools guard={guard} refresh={loadHealth} />
+                    <Match when={page() === "path"}>
+                      <Path guard={guard} />
                     </Match>
                     <Match when={page() === "skills"}>
                       <Skills guard={guard} refresh={refreshHealth} />
                     </Match>
-                    <Match when={page() === "chains"}>
-                      <Chains guard={guard} />
-                    </Match>
-                    <Match when={page() === "router"}>
-                      <Router />
+                    <Match when={page() === "connections"}>
+                      <Connections refresh={refreshHealth} guard={guard} />
                     </Match>
                     <Match when={page() === "providers"}>
                       <Providers guard={guard} />
                     </Match>
                     <Match when={page() === "settings"}>
                       <Settings />
-                    </Match>
-                    <Match when={page() === "log"}>
-                      <Log />
                     </Match>
                   </Switch>
                 )}
@@ -310,9 +284,9 @@ export function App() {
                     fallback={
                       <>
                         <span class="dot warn" />
-                        <b class="grow">Несохранённых правок: {changes().length}</b>
+                        <b class="grow">Правок: {changes().length}</b>
                         <button class="ghost" onClick={discard}>
-                          Отменить правки
+                          Отменить
                         </button>
                         <button class="primary" onClick={() => setConfirming(true)}>
                           Сохранить…
@@ -322,9 +296,7 @@ export function App() {
                   >
                     <div class="grow">
                       <b>Сохранить и перезапустить stationd?</b>
-                      <p class="hint">
-                        Текущий разговор прервётся. Панель дождётся нового процесса и подключится к нему сама.
-                      </p>
+                      <p class="hint">Текущий разговор прервётся, панель переподключится сама.</p>
                       <details>
                         <summary>Что изменится</summary>
                         <ul class="paths">
@@ -332,7 +304,7 @@ export function App() {
                         </ul>
                       </details>
                     </div>
-                    <button onClick={() => setConfirming(false)}>Отменить</button>
+                    <button onClick={() => setConfirming(false)}>Назад</button>
                     <button class="primary" onClick={save}>
                       Сохранить и перезапустить
                     </button>
@@ -374,15 +346,13 @@ export function App() {
 }
 
 function Prefs(props) {
-  const label = () => `Тема: ${THEME_NAMES[theme()]}. Переключить тему`;
+  const label = () => `Тема: ${THEME_NAMES[theme()].toLowerCase()}. Переключить`;
   return (
     <div class="prefs">
       <button class="icon-btn" title={label()} aria-label={label()} onClick={cycleTheme}>
-        {theme() === "light" ? "☀" : theme() === "dark" ? "☾" : "◐"}
+        <Icon name={theme()} />
       </button>
-      <button class="ghost" onClick={props.onLogout}>
-        Выйти
-      </button>
+      <button onClick={props.onLogout}>Выйти</button>
     </div>
   );
 }
@@ -399,10 +369,8 @@ function MobileBar(props) {
             {(p) => (
               <a href={`#${p}`} aria-current={props.page === p ? "page" : undefined} onClick={() => setOpen(false)}>
                 <Icon name={p} />
-                {PAGES[p]}
-                <Show when={count(p)}>
-                  <span class="n">{count(p)}</span>
-                </Show>
+                <span class="grow">{PAGES[p]}</span>
+                <Mark page={p} />
               </a>
             )}
           </For>
@@ -415,9 +383,7 @@ function MobileBar(props) {
             <a href={`#${p}`} aria-current={props.page === p ? "page" : undefined} onClick={() => setOpen(false)}>
               <Icon name={p} />
               <span>{PAGES[p]}</span>
-              <Show when={count(p)}>
-                <span class="n">{count(p)}</span>
-              </Show>
+              <Mark page={p} />
             </a>
           )}
         </For>
@@ -452,8 +418,8 @@ function Login(props) {
     <div class="login">
       <form class="card" onSubmit={submit}>
         <Logo />
-        <h1>Вход в stationd</h1>
-        <p class="hint">Пароль панели задан в файле на колонке.</p>
+        <h1>stationd</h1>
+        <p class="hint">Пароль задан в файле на колонке.</p>
         <input
           type="password"
           placeholder="Пароль"
