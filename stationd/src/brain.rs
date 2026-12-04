@@ -293,7 +293,9 @@ impl Brain {
         }
         // A whisper is not interrupted by a filler in the normal voice.
         let mouth = Mouth::new(sentences, self.whispering(style));
-        let route = decision.and_then(|d| self.router()?.routes.get(&d.route));
+        let route = decision
+            .filter(|d| !d.fallback)
+            .and_then(|d| self.router()?.routes.get(&d.route));
         if let Some(category) = route.and_then(|r| r.filler) {
             mouth.fill(self, category);
         }
@@ -319,10 +321,11 @@ impl Brain {
         mouth: &Mouth<'_>,
         used: &Mutex<Vec<String>>,
     ) -> Result<(Success<Thought>, Vec<ChatMessage>), ChainError> {
-        // A route whose skills offer nothing now gets every tool.
+        // A route whose skills offer nothing now gets every tool; one
+        // listing no skills gets none.
         let skills = route
             .and_then(|r| r.skills.as_deref())
-            .filter(|s| self.skills.offers_any(s));
+            .filter(|s| s.is_empty() || self.skills.offers_any(s));
         let (found, mut steps) = match route.and_then(|r| r.call.as_deref()) {
             Some(tool) => self.prefetch(tool, user, used).await,
             None => (None, Vec::new()),
@@ -482,6 +485,7 @@ impl Brain {
                 took: started.elapsed(),
                 rule: rule.tool.is_some().then(|| rule.clone()),
                 tokens: None,
+                fallback: false,
             });
         }
         let backends = router.ordered(|p| self.free_low(p));
@@ -538,6 +542,7 @@ impl Brain {
                         took,
                         rule: None,
                         tokens: None,
+                        fallback: false,
                     },
                 };
                 Decision { tokens, ..decision }

@@ -52,7 +52,8 @@ pub struct Backend {
 pub struct Route {
     /// What the decision model is told the route is for.
     pub description: String,
-    /// Skills whose tools the model is offered; without it, every tool.
+    /// Skills whose tools the model is offered; without it, every tool,
+    /// and an empty list, none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skills: Option<Vec<String>>,
     /// A tool run with the user's words as `query` before the model, which
@@ -185,7 +186,7 @@ fn default_routes() -> BTreeMap<String, Route> {
             CHAT,
             route(
                 "общие вопросы, объяснения, разговор, шутки, знания без интернета",
-                None,
+                Some(&[]),
             ),
         ),
     ]
@@ -409,6 +410,8 @@ pub struct Decision {
     pub rule: Option<Rule>,
     /// Tokens the decision model spent, when the provider says.
     pub tokens: Option<crate::providers::Usage>,
+    /// Nothing decided: the request goes to chat with every tool.
+    pub fallback: bool,
 }
 
 impl Decision {
@@ -420,6 +423,7 @@ impl Decision {
             took,
             rule: None,
             tokens: None,
+            fallback: true,
         }
     }
 }

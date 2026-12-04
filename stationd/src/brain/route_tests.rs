@@ -37,7 +37,7 @@ fn routes() -> serde_json::Value {
     json!({"routes": {
         "news": {"description": "новости", "skills": ["news"]},
         "lookup": {"description": "поиск", "skills": ["news"], "call": "get_news", "filler": "search"},
-        "chat": {"description": "разговор"}
+        "chat": {"description": "разговор", "skills": []}
     }, "rules": [
         {"pattern": "^прочитай новости$", "route": "news", "tool": "get_news", "say": "Вот новости."},
         {"pattern": "^новости", "route": "news"}
@@ -130,6 +130,26 @@ async fn a_decided_route_narrows_the_tools() {
     let body = &llm_bodies(&server).await[0];
     assert!(
         body.contains("get_news") && !body.contains("get_weather"),
+        "{body}"
+    );
+}
+
+#[tokio::test]
+async fn a_decided_route_without_skills_gets_no_tools() {
+    let server = MockServer::start().await;
+    Mock::given(path("/decide"))
+        .respond_with(decided("chat", 0.95))
+        .mount(&server)
+        .await;
+    Mock::given(path("/free/chat/completions"))
+        .respond_with(completion("Ответ."))
+        .mount(&server)
+        .await;
+    let b = routed(&server, routes());
+    think_routed(&b, "а если бы я был медведем").await;
+    let body = &llm_bodies(&server).await[0];
+    assert!(
+        !body.contains("\"tools\"") && !body.contains("get_news"),
         "{body}"
     );
 }
