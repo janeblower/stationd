@@ -2,7 +2,7 @@
 .tname { font: 600 13.5px var(--mono); background: none; padding: 0; color: inherit; }
 a .tname { color: var(--flow); }
 .h1code { font: inherit; font-family: var(--mono); background: none; padding: 0; font-size: 24px; }
-.about-text { margin: 0; font: inherit; color: var(--ink-2); white-space: pre-wrap; }
+.about-text { margin: 0; font: inherit; color: var(--ink-2); white-space: normal; }
 a.off { color: var(--muted); }
 
 /* «+ Добавить» menu */
@@ -18,15 +18,15 @@ a.off { color: var(--muted); }
 .card.flush > header.pkg { flex-wrap: wrap; }
 .card.flush > header.pkg h2 { flex: 1 1 200px; display: flex; align-items: center; gap: 8px; }
 .pkg-about { padding: 0 18px 10px; }
-.srow .check { flex: none; }
+.skrow .check { flex: none; }
 .sname { font-weight: 600; color: inherit; }
-.srow.off .sname { color: var(--muted); }
-.srow .count { white-space: nowrap; }
+.skrow.off .sname { color: var(--muted); }
+.skrow .count { white-space: nowrap; }
 .local > summary { font-size: 13px; color: var(--muted); font-weight: 400; }
 .local > .facts, .local > .hint { margin-top: 10px; }
 
 /* Editor pages */
-.split { display: grid; grid-template-columns: minmax(280px, 380px) minmax(0, 1fr); gap: 20px; align-items: start; }
+.split { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 20px; align-items: start; }
 .split.tool { grid-template-columns: minmax(0, 1fr) minmax(300px, 380px); }
 .col { display: flex; flex-direction: column; gap: 20px; min-width: 0; }
 .split h2 { font-size: 15px; }

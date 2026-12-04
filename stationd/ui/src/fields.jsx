@@ -54,6 +54,7 @@ export function Area(props) {
     <label class={["f", "wide", props.class]}>
       <span>{props.label}</span>
       <textarea
+        class={{ mono: props.mono }}
         rows={props.rows ?? 3}
         value={props.value ?? ""}
         placeholder={props.placeholder ?? ""}
@@ -72,6 +73,7 @@ export function Lines(props) {
   const [text, setText] = createSignal(() => (props.value ?? []).join("\n"));
   return (
     <Area
+      mono
       class={props.class}
       label={props.label}
       rows={props.rows ?? 4}
@@ -96,6 +98,7 @@ export function Pairs(props) {
   const [error, setError] = createSignal("");
   return (
     <Area
+      mono
       class={props.class}
       label={props.label}
       rows={props.rows ?? 4}
@@ -125,6 +128,7 @@ export function Json(props) {
   const [error, setError] = createSignal("");
   return (
     <Area
+      mono
       class={props.class}
       label={props.label}
       rows={props.rows ?? 6}

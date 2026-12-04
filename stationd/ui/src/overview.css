@@ -15,11 +15,13 @@
 .step.other { --stage: var(--faint); }
 
 .alerts { display: flex; flex-direction: column; gap: 8px; }
-.alerts .alert { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; padding: 12px 16px; border-radius: 10px; color: var(--ink); }
+.alerts .alert { display: flex; align-items: flex-start; gap: 12px; padding: 12px 16px; border-radius: 10px; color: var(--ink); }
 .alerts .alert > .icon { color: var(--warn); }
 .alerts .alert.bad > .icon, .alerts .alert.bad a { color: var(--bad); }
 .alerts .alert.warn a { color: var(--warn); }
-.alerts .alert > .grow { min-width: 220px; }
+.alerts .alert > .grow { min-width: 0; }
+.alerts .alert > .icon { margin-top: 1px; }
+.alerts .alert > a { flex: none; white-space: nowrap; }
 .alerts .alert b { font-weight: 600; }
 .alerts .alert .small { color: var(--ink-2); }
 .alerts .alert a { font-weight: 500; }
@@ -61,10 +63,10 @@ a.phrase-row:hover { background: var(--sunk); text-decoration: none; }
 .gauge.warn .gauge-head b { color: var(--warn); }
 .gauge.warn .gauge-bar > span { background: var(--warn-dot); }
 
-.conns { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 20px; font-size: 14px; }
-.conns li { display: flex; align-items: center; gap: 8px; min-width: 0; }
-.conns li.bad { color: var(--bad); font-weight: 500; }
-.conns li.off { color: var(--muted); }
+.ov-conns { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 20px; font-size: 14px; }
+.ov-conns li { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.ov-conns li.bad { color: var(--bad); font-weight: 500; }
+.ov-conns li.off { color: var(--muted); }
 .skills-line { padding-top: 12px; border-top: 1px solid var(--rule-soft); color: inherit; font-size: 14px; }
 .skills-line b { font-weight: 600; }
 
@@ -126,5 +128,5 @@ a.phrase-row:hover { background: var(--sunk); text-decoration: none; }
   .step { grid-template-columns: 56px 28px minmax(0, 1fr); column-gap: 10px; }
 }
 @media (max-width: 480px) {
-  .conns { grid-template-columns: minmax(0, 1fr); }
+  .ov-conns { grid-template-columns: minmax(0, 1fr); }
 }

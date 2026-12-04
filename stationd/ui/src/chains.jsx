@@ -9,6 +9,9 @@ const DAYS = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"];
 // Fields the server requires: clearing one keeps it present, so the row shows its problem instead of the save failing.
 const REQUIRED = { model: "", pcm_rate: 0 };
 
+// Some providers name a voice by a long hex id: unreadable in a row summary, it stays in the voice field.
+const VOICE_ID = /^[0-9a-f]{16,}$/i;
+
 export const POLICY_MODES = {
   "": "по порядку списка",
   fixed: "один голос",
@@ -138,7 +141,7 @@ function Queue(props) {
             return (
               <li class={{ open: isOpen() }}>
                 <div class="li">
-                  <span class={["num", { first: i() === 0 }]}>{i() + 1}</span>
+                  <span class={["qnum", { first: i() === 0 }]}>{i() + 1}</span>
                   <div class="grow ell">
                     <b>{main()}</b>
                     <Show when={sub()}>
@@ -248,7 +251,7 @@ export function Voices() {
         heading="Голоса по очереди"
         note="если голос не ответил, звучит следующий"
         fresh={() => ({ name: freeVoiceName(), provider: providerNames("tts")[0] ?? "", model: "", voice: "", pcm_rate: 24000 })}
-        title={(r) => [r.name, [r.provider, r.model, r.voice].filter(Boolean).join(" · ")]}
+        title={(r) => [r.name, [r.provider, r.model, VOICE_ID.test(r.voice ?? "") ? "" : r.voice].filter(Boolean).join(" · ")]}
         label={(r) => `tts ${r.name}`}
         meta={(r) => [`ждать ${seconds(r.timeout_ms, 4000)}`]}
         check={checkVoice}

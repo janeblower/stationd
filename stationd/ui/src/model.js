@@ -154,6 +154,26 @@ export const CONNECTION_STATES = {
   down: "недоступно",
 };
 
+// stationd's health errors in the panel's words; an unknown one stays as stationd wrote it.
+const HEALTH_ERRORS = [
+  [/secret is not set|key file is missing|key is not set/i, () => "ключ не задан"],
+  [/token file is missing|token is not set/i, () => "токен не задан"],
+  [/is in a private network/i, () => "адрес в домашней сети, это не разрешено"],
+  [/timed out|timeout/i, () => "не отвечает"],
+  [/HTTP (?:401|403)\b/, () => "ключ не подходит"],
+  [/HTTP 429\b/, () => "лимит запросов (429)"],
+  [/HTTP (5\d\d)\b/, (m) => `сервер с ошибкой (${m[1]})`],
+  [/HTTP (\d{3})\b/, (m) => `ошибка HTTP ${m[1]}`],
+  [/dns|resolve|connection refused|error sending request/i, () => "нет связи"],
+];
+export function healthError(e) {
+  for (const [re, say] of HEALTH_ERRORS) {
+    const m = e?.match(re);
+    if (m) return say(m);
+  }
+  return e ?? "";
+}
+
 /** "off" until configured, then what the running stationd last found. */
 export function connectionState(c, id) {
   const conn = all(c, "connections").find((x) => x.id === id);

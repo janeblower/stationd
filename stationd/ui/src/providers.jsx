@@ -24,7 +24,15 @@ const usedIn = (name) =>
     .map((u) => ({ ...u, spare: u.at > 0 }));
 
 const money = (v) => (typeof v === "number" ? `$${v.toFixed(2)}` : "—");
-const address = (p) => p?.base_url ?? p?.address ?? p?.url ?? p?.connection ?? "";
+// The host says which service it is; the full address is in the fields.
+const address = (p) => {
+  const a = p?.base_url ?? p?.address ?? p?.url ?? p?.connection ?? "";
+  try {
+    return new URL(a).host || a;
+  } catch {
+    return a;
+  }
+};
 
 /** A setter for `path` under `obj`; `keep` stores an empty string instead of removing it. */
 const setter = (write) => (path, keep) => (v) =>
@@ -98,10 +106,10 @@ export function Providers(props) {
 function Stages(props) {
   return (
     <Show when={usedIn(props.name).length} fallback={<span class="hint">нигде не используется</span>}>
-      <div class="stages">
+      <div class="stage-chips">
         <For each={usedIn(props.name)}>
           {(u) => (
-            <span class={["stage", u.color]}>
+            <span class={["stage-chip", u.color]}>
               <span class="dot" />
               {u.label}
               {u.spare ? ", запасной" : ""}

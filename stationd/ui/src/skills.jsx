@@ -250,7 +250,7 @@ function SkillRow(props) {
   const count = () => (s().tools ?? []).length;
   return (
     <Show when={s()}>
-      <div class={["li", "srow", { off: !s().enabled }]}>
+      <div class={["li", "skrow", { off: !s().enabled }]}>
         <label class="check">
           <input
             type="checkbox"

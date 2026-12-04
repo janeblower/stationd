@@ -4,7 +4,7 @@ import { api } from "./api.js";
 import { Actions, PluginChoice, createPluginChoice, focusFirst } from "./create.jsx";
 import { Modal, TitleId, ask, checkPlugin, createNamed, idProblem, merged, say, useAction } from "./dialog.jsx";
 import { Lines, Num, Pairs, Text } from "./fields.jsx";
-import { CONNECTION_STATES, all, connectionState, health, setMcpList, skillsUsing, toolsUsing } from "./model.js";
+import { CONNECTION_STATES, all, connectionState, health, healthError, setMcpList, skillsUsing, toolsUsing } from "./model.js";
 import { HttpConnectionEditor, HttpConnectionFields, storeBind } from "./plugedit.jsx";
 import { href, route } from "./nav.js";
 import { Row } from "./settings.jsx";
@@ -104,12 +104,6 @@ const ROWS = {
   device: [{ path: "listen", readOnly: true, label: "Адрес для aliced", help: "Сюда подключается голосовой клиент колонки; через это соединение stationd отправляет ей директивы." }],
 };
 
-// The commonest health errors, said in the panel's language; the rest stay as stationd wrote them.
-const HEALTH_ERRORS = [
-  [/secret is not set/, "не задан секрет — введите его в поле «Новый секрет»"],
-  [/is in a private network/, "адрес в домашней сети, а подключению это не разрешено"],
-];
-const healthError = (e) => HEALTH_ERRORS.find(([re]) => re.test(e ?? ""))?.[1] ?? e;
 
 /** The settings a built-in http connection starts from, or undefined. */
 export const builtinConnectionDefaults = (id) => ROWS[id]?.[0]?.fresh?.();
@@ -162,9 +156,9 @@ export function Connections(props) {
             <thead>
               <tr>
                 <th scope="col">Название</th>
-                <th scope="col">Вид</th>
+                <th scope="col" class="wide-only">Вид</th>
                 <th scope="col">Состояние</th>
-                <th scope="col">Что даёт</th>
+                <th scope="col" class="wide-only">Что даёт</th>
               </tr>
             </thead>
             <tbody>
@@ -194,14 +188,14 @@ function ConnectionRow(props) {
           {c().title}
         </a>
       </td>
-      <td class="hint">{TYPE_NAMES[c().type] ?? c().type}</td>
+      <td class="hint wide-only">{TYPE_NAMES[c().type] ?? c().type}</td>
       <td>
         <span class={["state", { bad: state() === "down", off: state() === "off" }]} title={error() ?? ""}>
           <span class={["dot", DOTS[state()]]} />
           <span class="ell why">{state() === "down" && error() ? error() : CONNECTION_STATES[state()]}</span>
         </span>
       </td>
-      <td class="hint">{gives(props.id)}</td>
+      <td class="hint wide-only">{gives(props.id)}</td>
     </tr>
   );
 }
@@ -263,11 +257,8 @@ function Connection(props) {
         <Match when={state() === "down"}>
           <div class="alert bad">
             <b>{skills().length ? "Навыки с ним не работают" : "Недоступно"}</b>
-            <div class="why">
+            <div class="why" title={raw()}>
               {healthError(raw())}
-              <Show when={healthError(raw()) !== raw()}>
-                <span class="hint"> · {raw()}</span>
-              </Show>
             </div>
           </div>
         </Match>

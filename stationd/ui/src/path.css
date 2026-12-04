@@ -27,8 +27,8 @@
 .queue > li.empty { margin: 12px 18px; border-top: 1px solid var(--bad-line); }
 .queue .li, .rrow .li { border-top: 0; padding-block: 8px; min-height: 52px; }
 .queue .meta { white-space: nowrap; }
-.num { display: grid; place-items: center; flex: none; width: 22px; height: 22px; box-sizing: border-box; border: 1.5px solid var(--c); border-radius: 50%; color: var(--c); font-size: 13px; font-weight: 600; }
-.num.first { background: var(--c); color: var(--surface); }
+.qnum { display: grid; place-items: center; flex: none; width: 22px; height: 22px; box-sizing: border-box; border: 1.5px solid var(--c); border-radius: 50%; color: var(--c); font-size: 13px; font-weight: 600; }
+.qnum.first { background: var(--c); color: var(--surface); }
 .qbody { padding: 4px 18px 18px 54px; }
 .rrow .qbody { display: flex; flex-direction: column; gap: 12px; padding-left: 18px; }
 .qacts { align-self: end; }

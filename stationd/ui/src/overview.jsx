@@ -3,7 +3,7 @@ import "./overview.css";
 import { api } from "./api.js";
 import { POLICY_MODES } from "./chains.jsx";
 import { ProviderLimits, freeLow } from "./limits.jsx";
-import { CONNECTION_STATES, all, connectionState, health, loadHealth, skillState, toolsUsing } from "./model.js";
+import { CONNECTION_STATES, all, connectionState, health, healthError, loadHealth, skillState, toolsUsing } from "./model.js";
 import { href } from "./nav.js";
 import { cfg } from "./state.js";
 import { STAGES, localTime, parseLog, plural, seconds } from "./talklog.js";
@@ -69,22 +69,31 @@ export function Overview(props) {
       if (connectionState(cfg, c.id) !== "down") continue;
       const tools = toolsUsing(cfg, c.id).map((t) => t.name);
       const hit = skills().filter((s) => s.enabled && s.tools.some((t) => tools.includes(t))).map((s) => s.title);
-      const why = health()[c.id]?.error;
+      const why = healthError(health()[c.id]?.error);
       out.push({
         level: "bad",
-        title: hit.length ? `Не работает: ${hit.join(", ")}` : `${c.title}: нет связи`,
-        detail: hit.length ? [c.title, why].filter(Boolean).join(" · ") : why,
+        title: !hit.length
+          ? `${c.title}: нет связи`
+          : hit.length === 1
+            ? `Не работает «${hit[0]}»`
+            : `Не работают ${hit.length} ${plural(hit.length, "навык", "навыка", "навыков")}`,
+        detail: [c.title, why].filter(Boolean).join(" · "),
+        hint: hit.length > 1 ? hit.join(", ") : "",
         href: href("connections", c.id),
         link: "Подключение",
       });
     }
-    for (const c of cooling()) {
-      const list = c.route.split(" ")[0];
-      const primary = chain(list)[0] && LABELS[list]?.(chain(list)[0]) === c.route;
+    const byList = {};
+    for (const c of cooling()) (byList[c.route.split(" ")[0]] ??= []).push(c);
+    for (const [list, paused] of Object.entries(byList)) {
+      const names = paused.map((c) => c.route.slice(list.length + 1).split("/").at(-1));
+      const primary = paused.some((c) => chain(list)[0] && LABELS[list]?.(chain(list)[0]) === c.route);
       out.push({
         level: "warn",
-        title: `${CHAIN_STAGE[list] ?? "Маршрут"}: ${primary ? "основной" : "запасной"} на паузе после ошибки`,
-        detail: `${c.route.slice(list.length + 1)} · ещё ${c.left} с`,
+        title: `${CHAIN_STAGE[list] ?? "Маршрут"}: ${
+          paused.length > 1 ? `${paused.length} на паузе` : primary ? "основной на паузе" : "запасной на паузе"
+        }${primary && paused.length > 1 ? ", включая основной" : ""}`,
+        detail: `${names.join(", ")} · ещё до ${Math.max(...paused.map((c) => c.left))} с`,
         href: href("path", { router: "route", stt: "hear", llm: "model", tts: "voice" }[list]),
         link: "Путь фразы",
       });
@@ -161,7 +170,7 @@ export function Overview(props) {
                   <path d="M12 3l9.5 17h-19zM12 10v4M12 17.5v.01" />
                 </svg>
                 <div class="grow">
-                  <b>{a.title}</b> <span class="small">{a.detail}</span>
+                  <b title={a.hint || undefined}>{a.title}</b> <span class="small">{a.detail}</span>
                 </div>
                 <a href={a.href}>{a.link}</a>
               </div>
@@ -254,7 +263,7 @@ export function Overview(props) {
               <a href={href("connections")}>Все</a>
             </div>
             <Show when={connections().length} fallback={<p class="hint">Подключений нет.</p>}>
-              <ul class="conns">
+              <ul class="ov-conns">
                 <For each={connections()}>
                   {(c) => {
                     const state = () => connectionState(cfg, c.id);
