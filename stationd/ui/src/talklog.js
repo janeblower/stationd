@@ -25,7 +25,41 @@ function split(raw) {
 
 const routeName = (r, stage) => r.replace(new RegExp(`^${stage} `), "");
 const failedRoutes = (after) => (after ? `не ответили: ${after}` : "");
+export const ROUTE_TITLES = { home: "Умный дом", music: "Музыка", search: "Поиск", device: "Колонка", weather: "Погода", chat: "Разговор", news: "Новости" };
+const routeTitle = (n) => ROUTE_TITLES[n] ?? n;
 const join = (...parts) => parts.filter(Boolean).join(" · ");
+// stationd prints the score as a Rust Option: `Some(-5.12677)` or `None`.
+const score = (s) => {
+  const n = Number(/^Some\((.*)\)$/.exec(s)?.[1] ?? s);
+  return Number.isFinite(n) ? n.toFixed(2).replace(".", ",") : "";
+};
+const RESULT_MAX = 160;
+const clip = (s) => (s.length > RESULT_MAX ? `${s.slice(0, RESULT_MAX).trimEnd()}…` : s);
+// A tool result is JSON; its readable part is an answer or text field when there is one.
+function readable(result) {
+  try {
+    const v = JSON.parse(result);
+    if (typeof v === "string") return clip(v);
+    const text = v?.answer ?? v?.text ?? v?.result;
+    if (typeof text === "string") return clip(text);
+    if (v?.ok === true) return "готово";
+  } catch {
+    // stationd cuts long results mid-JSON; the answer text is still readable up to the cut.
+    const text = /"(?:answer|text|result)":\s*"((?:[^"\\]|\\.)*)/.exec(result)?.[1];
+    if (text) return clip(text.replace(/\\(.)/g, "$1"));
+  }
+  return clip(result);
+}
+function args(json) {
+  try {
+    const v = JSON.parse(json);
+    return Object.values(v)
+      .filter((x) => typeof x === "string" || typeof x === "number")
+      .join(", ");
+  } catch {
+    return "";
+  }
+}
 
 // One parser per event that shows in the step line; the rest stays in the raw lines only.
 const EVENTS = [
@@ -33,9 +67,9 @@ const EVENTS = [
     c.hear = +ms;
     c.text = text;
     const local = /^local asr, score (.+)$/.exec(route);
-    return { stage: "hear", title: local ? "офлайн" : routeName(route, "stt"), sub: join(local && `оценка ${local[1]}`, c.notes.splice(0).join(", "), failedRoutes(after)) };
+    return { stage: "hear", title: local ? "офлайн" : routeName(route, "stt"), sub: join(local && `оценка ${score(local[1])}`, c.notes.splice(0).join(", "), failedRoutes(after)) };
   }],
-  [/^local phrase \[(.*)\] score (.*) not used$/, (c, [, , score]) => void c.notes.push(`офлайн не уверена (${score})`)],
+  [/^local phrase \[(.*)\] score (.*) not used$/, (c, [, , s]) => void c.notes.push(score(s) ? `офлайн не уверена (${score(s)})` : "офлайн не уверена")],
   [/^no local phrase$/, (c) => void c.notes.push("офлайн не услышала")],
   [/^stt failed: (.*)$/, (c, [, why]) => fail(c, "hear", "Не расслышала", why)],
   [/^dropped silently \((.*?)\): (.*)$/, (c, [, why, text]) => {
@@ -51,12 +85,18 @@ const EVENTS = [
   [/^route (\S+) by (.+?)(?: ([\d.]+))? in (\d+) ms$/, (c, [, name, by, sure, ms]) => {
     c.route = +ms;
     c.routeName = name;
-    return { stage: "route", title: name, sub: join(by, sure && `уверенность ${sure}`) };
+    return { stage: "route", title: routeTitle(name), sub: join(by.replace(/^router (?:.*\/)?/, "выбрала ").replace(/^rule/, "по правилу"), sure && `уверенность ${sure.replace(".", ",")}`) };
   }],
   [/^llm first sentence after (\d+) ms$/, (c, [, ms]) => void (c.firstSentence = +ms)],
+  [/^tool ([^\s{]+)(\{.*?\})? (\d+) ms(?: \(([^)]*)\))?: (.*)$/, (c, [, name, json, ms, via, result]) => ({
+    stage: "tool",
+    title: name,
+    sub: join(json && args(json), +ms < 1000 ? `${ms} мс` : seconds(+ms), via),
+    quote: readable(result),
+  })],
   [/^tool (.*)$/, (c, [, call]) => {
     const name = /^[^\s{]+/.exec(call)?.[0] ?? call;
-    return { stage: "tool", title: name, sub: call.slice(name.length).trim() };
+    return { stage: "tool", title: name, sub: clip(call.slice(name.length).trim()) };
   }],
   [/^llm (\d+) ms via (.+?)(?: after \[(.*)\])?: (.*)$/, (c, [, ms, route, after, reply]) => {
     c.llm = +ms;
@@ -70,6 +110,8 @@ const EVENTS = [
   [/^llm broke off: (.*)$/, (c, [, why]) => fail(c, "model", "Модель оборвала ответ", why)],
   [/^llm failed: (.*)$/, (c, [, why]) => fail(c, "model", "Модель не ответила", why)],
   [/^tts (\d+) (\d+) ms via (.+?)(?: after \[(.*)\])?: (\d+) bytes$/, (c, [, , , route, after]) => {
+    const filler = /^(?:tts )?filler (.+)$/.exec(route);
+    if (filler) return { stage: "voice", title: "Фраза-заполнитель", sub: filler[1] };
     if (c.voiceStep) {
       c.voiceStep.count++;
       if (after) c.voiceStep.sub = join(c.voiceStep.sub, failedRoutes(after));
@@ -176,7 +218,7 @@ export function localTime(stamp) {
 
 /** The short outcome a list shows: why it failed, or which way it went and how long it took. */
 export const outcome = (c) =>
-  c.failed ?? join(c.outcome ?? c.routeName ?? (c.model ? "модель" : ""), c.total != null && seconds(c.total));
+  c.failed ?? join(c.outcome ?? (c.routeName && routeTitle(c.routeName)) ?? (c.model ? "модель" : ""), c.total != null && seconds(c.total));
 
 export const plural = (n, one, few, many) => {
   const d = n % 10, h = n % 100;

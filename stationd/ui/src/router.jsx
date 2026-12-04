@@ -5,8 +5,9 @@ import { Check, Num, Pick, Text } from "./fields.jsx";
 import { FILLER_CATEGORIES, FILLER_LABELS } from "./fillers.jsx";
 import { all, routerDefaults } from "./model.js";
 import { cfg, edit, kindOf, put } from "./state.js";
+import { ROUTE_TITLES } from "./talklog.js";
 
-export const ROUTE_TITLES = { home: "Умный дом", music: "Музыка", search: "Поиск", device: "Колонка", weather: "Погода", chat: "Разговор" };
+export { ROUTE_TITLES };
 const routeTitle = (n) => ROUTE_TITLES[n] ?? n;
 
 // Providers whose decision endpoint stationd knows or that set one.
