@@ -332,10 +332,13 @@ async fn ask(config_path: &Path, phrases: &[String]) -> anyhow::Result<()> {
         if let Some(d) = &decision {
             let sure = d.confidence.map(|c| format!(" {c:.2}")).unwrap_or_default();
             println!(
-                "[{phrase}] route {} by {}{sure} in {} ms",
+                "[{phrase}] route {} by {}{sure} in {} ms{}",
                 d.route,
                 d.by,
-                d.took.as_millis()
+                d.took.as_millis(),
+                d.tokens
+                    .map(|t| format!(", tokens {} in, {} out", t.prompt, t.completion))
+                    .unwrap_or_default()
             );
         }
         let (tx, mut rx) = mpsc::unbounded_channel();
@@ -678,6 +681,12 @@ async fn answer(
                 "{id}: route {} by {}{sure} in {ms} ms",
                 d.route, d.by
             ));
+            if let Some(t) = d.tokens {
+                log(format_args!(
+                    "{id}: route tokens {} in, {} out",
+                    t.prompt, t.completion
+                ));
+            }
         }
         let thought = brain
             .think_as(text, decision.as_ref(), style, &said_tx)

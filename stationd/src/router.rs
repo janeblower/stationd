@@ -407,6 +407,8 @@ pub struct Decision {
     pub took: Duration,
     /// A rule that answers without the model.
     pub rule: Option<Rule>,
+    /// Tokens the decision model spent, when the provider says.
+    pub tokens: Option<crate::providers::Usage>,
 }
 
 impl Decision {
@@ -417,6 +419,7 @@ impl Decision {
             confidence: None,
             took,
             rule: None,
+            tokens: None,
         }
     }
 }

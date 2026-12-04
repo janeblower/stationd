@@ -481,6 +481,7 @@ impl Brain {
                 confidence: None,
                 took: started.elapsed(),
                 rule: rule.tool.is_some().then(|| rule.clone()),
+                tokens: None,
             });
         }
         let backends = router.ordered(|p| self.free_low(p));
@@ -517,25 +518,30 @@ impl Brain {
         Some(match decided {
             Err(_) => Decision::chat("timeout", took),
             Ok(Err(err)) => Decision::chat(format!("failed: {err}"), took),
-            Ok(Ok(s)) => match s.value {
-                Answer::Refusal => Decision::chat(format!("{} refused", s.route), took),
-                Answer::Choice { route, confidence }
-                    if confidence < router.min_confidence
-                        || !router.routes.contains_key(&route) =>
-                {
-                    Decision {
-                        confidence: Some(confidence),
-                        ..Decision::chat(format!("{}: {route} not taken", s.route), took)
+            Ok(Ok(s)) => {
+                let (answer, tokens) = s.value;
+                let decision = match answer {
+                    Answer::Refusal => Decision::chat(format!("{} refused", s.route), took),
+                    Answer::Choice { route, confidence }
+                        if confidence < router.min_confidence
+                            || !router.routes.contains_key(&route) =>
+                    {
+                        Decision {
+                            confidence: Some(confidence),
+                            ..Decision::chat(format!("{}: {route} not taken", s.route), took)
+                        }
                     }
-                }
-                Answer::Choice { route, confidence } => Decision {
-                    route,
-                    by: s.route,
-                    confidence: Some(confidence),
-                    took,
-                    rule: None,
-                },
-            },
+                    Answer::Choice { route, confidence } => Decision {
+                        route,
+                        by: s.route,
+                        confidence: Some(confidence),
+                        took,
+                        rule: None,
+                        tokens: None,
+                    },
+                };
+                Decision { tokens, ..decision }
+            }
         })
     }
 

@@ -599,7 +599,7 @@ pub async fn decide(
     state: &str,
     criteria: &serde_json::Map<String, Value>,
     timeout: Duration,
-) -> Result<crate::router::Answer, ProviderError> {
+) -> Result<(crate::router::Answer, Option<Usage>), ProviderError> {
     use crate::router::Answer;
     let body = json!({
         "model": model,
@@ -616,17 +616,21 @@ pub async fn decide(
         .timeout(timeout)
         .json(&body);
     let body = json_body(send(req).await?).await?;
+    let usage = usage_of(&body).or_else(|| transcription_usage(&body));
     let answer = body
         .pointer("/answers/route")
         .ok_or_else(|| ProviderError::BadResponse("no route in the decision".into()))?;
     if answer["type"] == "refusal" {
-        return Ok(Answer::Refusal);
+        return Ok((Answer::Refusal, usage));
     }
     match (answer["choice"].as_str(), answer["confidence"].as_f64()) {
-        (Some(route), Some(confidence)) => Ok(Answer::Choice {
-            route: route.to_owned(),
-            confidence,
-        }),
+        (Some(route), Some(confidence)) => Ok((
+            Answer::Choice {
+                route: route.to_owned(),
+                confidence,
+            },
+            usage,
+        )),
         _ => Err(ProviderError::BadResponse(format!(
             "unexpected decision: {}",
             answer
@@ -1488,7 +1492,8 @@ mod tests {
             .respond_with(
                 ResponseTemplate::new(200).set_body_json(json!({"answers": {"route":
                 {"type": "choice", "choice": "home", "confidence": 0.93,
-                 "probabilities": {"home": 0.93}}}})),
+                 "probabilities": {"home": 0.93}}},
+                 "usage": {"prompt_tokens": 310, "completion_tokens": 2}})),
             )
             .up_to_n_times(1)
             .mount(&server)
@@ -1516,12 +1521,18 @@ mod tests {
         };
         assert_eq!(
             ask().await.unwrap(),
-            Answer::Choice {
-                route: "home".into(),
-                confidence: 0.93
-            }
+            (
+                Answer::Choice {
+                    route: "home".into(),
+                    confidence: 0.93
+                },
+                Some(Usage {
+                    prompt: 310,
+                    completion: 2
+                })
+            )
         );
-        assert_eq!(ask().await.unwrap(), Answer::Refusal);
+        assert_eq!(ask().await.unwrap(), (Answer::Refusal, None));
     }
 
     #[tokio::test]
