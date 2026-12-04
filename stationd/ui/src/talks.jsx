@@ -213,6 +213,9 @@ function Detail(props) {
                   <Show when={s.quote}>
                     <div class="hint quote">«{s.quote}»</div>
                   </Show>
+                  <Show when={s.alt}>
+                    <div class="hint alt">{s.alt}</div>
+                  </Show>
                 </div>
               </li>
             )}

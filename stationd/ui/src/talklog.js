@@ -67,9 +67,18 @@ const EVENTS = [
     c.hear = +ms;
     c.text = text;
     const local = /^local asr, score (.+)$/.exec(route);
-    return { stage: "hear", title: local ? "офлайн" : routeName(route, "stt"), sub: join(local && `оценка ${score(local[1])}`, c.notes.splice(0).join(", "), failedRoutes(after)) };
+    const off = c.offline;
+    return {
+      stage: "hear",
+      title: local ? "офлайн" : routeName(route, "stt"),
+      sub: join(local && `оценка ${score(local[1])}`, c.notes.splice(0).join(", "), failedRoutes(after)),
+      // An unsure offline guess next to what the cloud heard shows how far off it was.
+      quote: off ? text : undefined,
+      alt: off ? join(`офлайн: «${off.text}»`, off.score && `оценка ${off.score}`) : undefined,
+    };
   }],
-  [/^local phrase \[(.*)\] score (.*) not used$/, (c, [, , s]) => void c.notes.push(score(s) ? `офлайн не уверена (${score(s)})` : "офлайн не уверена")],
+  [/^local phrase \[(.*)\] score (.*) not used$/, (c, [, text, s]) => void (c.offline = { text, score: score(s) })],
+  [/^stt tokens (\d+) in, (\d+) out$/, (c, [, input, output]) => void (c.sttTokens = +input + +output)],
   [/^no local phrase$/, (c) => void c.notes.push("офлайн не услышала")],
   [/^stt failed: (.*)$/, (c, [, why]) => fail(c, "hear", "Не расслышала", why)],
   [/^dropped silently \((.*?)\): (.*)$/, (c, [, why, text]) => {
@@ -172,7 +181,11 @@ function conversation(id, entries) {
   }
   // The voice step ends with the last sentence spoken, which is when the answer is heard in full.
   if (c.voiceStep && spokeAt != null) c.voiceStep.at = spokeAt;
+  const hear = c.steps.find((s) => s.stage === "hear" && !s.bad);
+  if (hear && c.sttTokens) hear.sub = join(hear.sub, tokens(c.sttTokens));
   const model = c.steps.findLast((s) => s.stage === "model");
+  // Speech APIs report no tokens; what they bill by and what is known is the text spoken.
+  if (c.voiceStep && model?.quote) c.voiceStep.sub = join(c.voiceStep.sub, `${model.quote.length} симв`);
   if (model && c.tokens) {
     model.sub = join(model.sub, tokens(c.tokens.input + c.tokens.output));
     model.hint = `вход ${c.tokens.input} · ответ ${c.tokens.output} ток`;
@@ -183,6 +196,8 @@ function conversation(id, entries) {
   delete c.notes;
   delete c.voiceStep;
   delete c.tokens;
+  delete c.sttTokens;
+  delete c.offline;
   return c;
 }
 

@@ -130,3 +130,4 @@ a.phrase-row:hover { background: var(--sunk); text-decoration: none; }
 @media (max-width: 480px) {
   .ov-conns { grid-template-columns: minmax(0, 1fr); }
 }
+.step .alt { margin-top: 2px; font-size: 13.5px; color: var(--warn); overflow-wrap: anywhere; }
