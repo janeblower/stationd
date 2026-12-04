@@ -1,0 +1,186 @@
+import { cfg } from "./state.js";
+
+// stationd stamps lines with UTC time (jiff Timestamp), `HH:MM:SS.mmm <id>: <event>`.
+const STAMP = /^(\d\d):(\d\d):(\d\d)\.(\d{3}) (.*)$/;
+const DAY_MS = 86_400_000;
+// Events that only a request logs; a head like "ui" or "fillers" never has one of these after it.
+const PHRASE_EVENT =
+  /^(player |stt |local phrase |no local phrase|dropped silently|noisy and unsure|route |llm |tool |tts |first audio|cancelled$|done in |saying |voice|utterance |\S+ phrase failed)/;
+const PEER = /:\d+$/;
+
+/** A log line split into its stamp, its head (a request id, a peer, "balance x"…) and the rest. */
+function split(raw) {
+  const m = STAMP.exec(raw);
+  if (!m) return null;
+  const [, h, mi, s, ms, msg] = m;
+  const at = msg.indexOf(": ");
+  return {
+    raw,
+    stamp: `${h}:${mi}:${s}`,
+    ms: ((+h * 60 + +mi) * 60 + +s) * 1000 + +ms,
+    head: at > 0 ? msg.slice(0, at) : "",
+    body: at > 0 ? msg.slice(at + 2) : msg,
+  };
+}
+
+const routeName = (r, stage) => r.replace(new RegExp(`^${stage} `), "");
+const failedRoutes = (after) => (after ? `не ответили: ${after}` : "");
+const join = (...parts) => parts.filter(Boolean).join(" · ");
+
+// One parser per event that shows in the step line; the rest stays in the raw lines only.
+const EVENTS = [
+  [/^stt (\d+) ms via (.+?)(?: after \[(.*)\])?: (.*)$/, (c, [, ms, route, after, text]) => {
+    c.hear = +ms;
+    c.text = text;
+    const local = /^local asr, score (.+)$/.exec(route);
+    return { stage: "hear", title: local ? "офлайн" : routeName(route, "stt"), sub: join(local && `оценка ${local[1]}`, c.notes.splice(0).join(", "), failedRoutes(after)) };
+  }],
+  [/^local phrase \[(.*)\] score (.*) not used$/, (c, [, , score]) => void c.notes.push(`офлайн не уверена (${score})`)],
+  [/^no local phrase$/, (c) => void c.notes.push("офлайн не услышала")],
+  [/^stt failed: (.*)$/, (c, [, why]) => fail(c, "hear", "Не расслышала", why)],
+  [/^dropped silently \((.*?)\): (.*)$/, (c, [, why, text]) => {
+    c.text = text;
+    c.outcome = "отброшена";
+    return { stage: "hear", title: "Отброшена", sub: why };
+  }],
+  [/^noisy and unsure of \[(.*)\], asking again$/, (c, [, text]) => {
+    c.text = text;
+    c.outcome = "переспросила";
+    return { stage: "voice", title: "Переспросила", sub: "шумно, фраза неуверенная" };
+  }],
+  [/^route (\S+) by (.+?)(?: ([\d.]+))? in (\d+) ms$/, (c, [, name, by, sure, ms]) => {
+    c.route = +ms;
+    c.routeName = name;
+    return { stage: "route", title: name, sub: join(by, sure && `уверенность ${sure}`) };
+  }],
+  [/^llm first sentence after (\d+) ms$/, (c, [, ms]) => void (c.firstSentence = +ms)],
+  [/^tool (.*)$/, (c, [, call]) => {
+    const name = /^[^\s{]+/.exec(call)?.[0] ?? call;
+    return { stage: "tool", title: name, sub: call.slice(name.length).trim() };
+  }],
+  [/^llm (\d+) ms via (.+?)(?: after \[(.*)\])?: (.*)$/, (c, [, ms, route, after, reply]) => {
+    c.llm = +ms;
+    return {
+      stage: "model",
+      title: routeName(route, "llm"),
+      sub: join(c.firstSentence != null && `первое предложение через ${seconds(c.firstSentence)}`, failedRoutes(after)),
+      quote: reply,
+    };
+  }],
+  [/^llm broke off: (.*)$/, (c, [, why]) => fail(c, "model", "Модель оборвала ответ", why)],
+  [/^llm failed: (.*)$/, (c, [, why]) => fail(c, "model", "Модель не ответила", why)],
+  [/^tts (\d+) (\d+) ms via (.+?)(?: after \[(.*)\])?: (\d+) bytes$/, (c, [, , , route, after]) => {
+    if (c.voiceStep) {
+      c.voiceStep.count++;
+      if (after) c.voiceStep.sub = join(c.voiceStep.sub, failedRoutes(after));
+      return;
+    }
+    c.voiceStep = { stage: "voice", title: routeName(route, "tts"), sub: failedRoutes(after), count: 1 };
+    return c.voiceStep;
+  }],
+  [/^first audio after (\d+) ms$/, (c, [, ms]) => void (c.firstAudio = +ms)],
+  [/^tts failed: (.*)$/, (c, [, why]) => fail(c, "voice", "Ответ не озвучен", why)],
+  [/^tts stopped after (\d+) sentences: (.*)$/, (c, [, n, why]) => fail(c, "voice", "Голос оборвался", join(`сказано предложений: ${n}`, why))],
+  [/^(\S+) phrase failed: (.*)$/, (c, [, , why]) => fail(c, "voice", "Фраза об ошибке не сыграна", why)],
+  [/^cancelled$/, (c) => {
+    c.outcome = "отменена";
+    return { stage: "other", title: "Отменена", sub: "пришла новая фраза или колонка прервала запрос" };
+  }],
+  [/^done in (\d+) ms$/, (c, [, ms]) => void (c.total = +ms)],
+  [/^saying (.*)$/, (c, [, text]) => {
+    c.text = text;
+    c.outcome = "напоминание";
+    return { stage: "voice", title: "Напоминание" };
+  }],
+];
+
+function fail(c, stage, title, why) {
+  c.failed ??= title;
+  return { stage, title, sub: why, bad: true };
+}
+
+function conversation(id, entries) {
+  const t0 = entries[0].ms;
+  const c = { id, stamp: entries[0].stamp, lines: [], steps: [], notes: [], text: "", failed: null, total: null };
+  for (const e of entries) {
+    c.lines.push(...e.lines);
+    for (const [re, take] of EVENTS) {
+      const m = re.exec(e.body);
+      if (!m) continue;
+      const step = take(c, m);
+      if (step) c.steps.push(Object.assign(step, { at: (e.ms - t0 + DAY_MS) % DAY_MS }));
+      break;
+    }
+  }
+  c.model = c.llm != null;
+  c.stages = stages(c);
+  delete c.notes;
+  delete c.voiceStep;
+  return c;
+}
+
+// Wall-clock phases that add up to the whole request: the router runs inside the model's time,
+// and speech overlaps the model, so «голос» is what is left after the model.
+function stages(c) {
+  const out = [];
+  if (c.hear != null) out.push(["hear", c.hear]);
+  if (c.route != null) out.push(["route", c.route]);
+  if (c.llm != null) out.push(["model", Math.max(0, c.llm - (c.route ?? 0))]);
+  if (c.total != null && c.hear != null) {
+    const rest = c.total - c.hear - (c.llm ?? c.route ?? 0);
+    if (rest > 0) out.push(["voice", rest]);
+  }
+  return out;
+}
+
+/**
+ * Splits log lines into conversations (one per request id, newest first) and
+ * the lines that belong to none: startup, balances, connections.
+ */
+export function parseLog(lines) {
+  const entries = [];
+  for (const raw of lines) {
+    const e = split(raw);
+    // A message that spans lines continues the entry before it.
+    if (!e && entries.length) entries.at(-1).lines.push(raw);
+    else entries.push(e ? { ...e, lines: [raw] } : { raw, head: "", body: raw, lines: [raw] });
+  }
+  const groups = new Map();
+  for (const e of entries) {
+    if (!e.head || /\s/.test(e.head) || PEER.test(e.head)) continue;
+    if (!groups.has(e.head)) groups.set(e.head, []);
+    groups.get(e.head).push(e);
+  }
+  const ids = new Set([...groups].filter(([, es]) => es.some((e) => e.ms != null && PHRASE_EVENT.test(e.body))).map(([id]) => id));
+  const talks = [...ids].map((id) => conversation(id, groups.get(id))).reverse();
+  const system = entries.filter((e) => !ids.has(e.head)).flatMap((e) => e.lines);
+  return { talks, system };
+}
+
+export const seconds = (ms) => `${(ms / 1000).toLocaleString("ru-RU", { minimumFractionDigits: 1, maximumFractionDigits: 1 })} с`;
+export const offset = (ms) => `+${(ms / 1000).toLocaleString("ru-RU", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} с`;
+
+/** A log stamp (UTC) as the speaker's local HH:MM. */
+export function localTime(stamp) {
+  const [h, m, s] = stamp.split(":").map(Number);
+  const d = new Date();
+  d.setUTCHours(h, m, s, 0);
+  if (d - Date.now() > 60_000) d.setTime(d - DAY_MS);
+  const opts = { hour: "2-digit", minute: "2-digit" };
+  try {
+    return d.toLocaleTimeString("ru-RU", { ...opts, timeZone: cfg.timezone || undefined });
+  } catch {
+    return d.toLocaleTimeString("ru-RU", opts);
+  }
+}
+
+/** The short outcome a list shows: why it failed, or which way it went and how long it took. */
+export const outcome = (c) =>
+  c.failed ?? join(c.outcome ?? c.routeName ?? (c.model ? "модель" : ""), c.total != null && seconds(c.total));
+
+export const plural = (n, one, few, many) => {
+  const d = n % 10, h = n % 100;
+  return d === 1 && h !== 11 ? one : d >= 2 && d <= 4 && (h < 12 || h > 14) ? few : many;
+};
+
+export const STAGES = { hear: "Слух", route: "Маршрут", model: "Модель", tool: "Инструмент", voice: "Голос", other: "Запрос" };
