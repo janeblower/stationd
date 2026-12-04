@@ -111,10 +111,10 @@ impl Server {
                     .hear(&config, &route, speech::TEST_CLIP, None)
                     .await
                 {
-                    Ok(text) => Response::json(
+                    Ok(heard) => Response::json(
                         200,
                         &json!({
-                            "text": text,
+                            "text": heard.text,
                             "expected": speech::TEST_CLIP_TEXT,
                             "ms": started.elapsed().as_millis(),
                         }),

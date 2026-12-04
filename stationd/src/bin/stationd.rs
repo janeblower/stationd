@@ -21,7 +21,7 @@ use stationd::fallback::{Attempt, ChainError, Success};
 use stationd::journal::log;
 use stationd::local_asr::{self, LocalAsr};
 use stationd::proto::Directive;
-use stationd::providers::http_client;
+use stationd::providers::{Transcript, http_client};
 use stationd::schedule::Schedule;
 use stationd::session::{Effect, Outbound, Reply, Session, UuidIds, VoiceRequest};
 use stationd::ui;
@@ -525,8 +525,14 @@ async fn handle(
     let verdict = verdict.unwrap_or_default();
     let (text, trusted) = match &heard {
         Ok(ok) => {
-            log_stage(&id, "stt", started.elapsed(), ok, &ok.value);
-            (ok.value.clone(), ok.route.starts_with(LOCAL_ROUTE))
+            log_stage(&id, "stt", started.elapsed(), ok, &ok.value.text);
+            if let Some(t) = ok.value.usage {
+                log(format_args!(
+                    "{id}: stt tokens {} in, {} out",
+                    t.prompt, t.completion
+                ));
+            }
+            (ok.value.text.clone(), ok.route.starts_with(LOCAL_ROUTE))
         }
         Err(err) => {
             log(format_args!("{id}: stt failed: {err}"));
@@ -621,7 +627,7 @@ async fn hear(
     local: Option<&Local>,
     id: &str,
     audio: &[u8],
-) -> Result<Success<String>, ChainError> {
+) -> Result<Success<Transcript>, ChainError> {
     let mut hint = None;
     if let Some(Local {
         asr,
@@ -634,7 +640,7 @@ async fn hear(
             Some(h) if local_asr::accepts(&h, settings, commands) => {
                 let score = h.score.map_or("?".into(), |s| format!("{s:.3}"));
                 return Ok(Success {
-                    value: h.text,
+                    value: h.text.into(),
                     route: format!("{LOCAL_ROUTE}, score {score}"),
                     failures: Vec::new(),
                 });

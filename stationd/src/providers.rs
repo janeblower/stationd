@@ -177,13 +177,26 @@ const TOOL_ROUND_MAX_TOKENS: u32 = 1_024;
 
 /// Transcribes one Ogg/Opus utterance; `prompt` is what was probably said,
 /// to bias the recognition.
+/// What recognition heard, and the tokens it spent when the provider says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Transcript {
+    pub text: String,
+    pub usage: Option<Usage>,
+}
+
+impl From<String> for Transcript {
+    fn from(text: String) -> Self {
+        Transcript { text, usage: None }
+    }
+}
+
 pub async fn transcribe(
     http: &Client,
     ep: Endpoint<'_>,
     route: &SttRoute,
     ogg: Vec<u8>,
     prompt: Option<&str>,
-) -> Result<String, ProviderError> {
+) -> Result<Transcript, ProviderError> {
     let file = Part::bytes(ogg)
         .file_name("utterance.ogg")
         .mime_str("audio/ogg")
@@ -202,10 +215,28 @@ pub async fn transcribe(
     };
     let req = ep.post(http, "audio/transcriptions", route.timeout_ms);
     let body = json_body(send(req.multipart(form)).await?).await?;
-    body.get("text")
+    let text = body
+        .get("text")
         .and_then(Value::as_str)
         .map(|t| t.trim().to_owned())
-        .ok_or_else(|| ProviderError::BadResponse("no text in transcription".into()))
+        .ok_or_else(|| ProviderError::BadResponse("no text in transcription".into()))?;
+    Ok(Transcript {
+        text,
+        usage: transcription_usage(&body),
+    })
+}
+
+/// Token-billed models report `input_tokens`/`output_tokens`; Whisper reports
+/// seconds, which are not tokens and are left out.
+fn transcription_usage(body: &Value) -> Option<Usage> {
+    let usage = body.get("usage")?;
+    let count = |k: &str| usage.get(k).and_then(Value::as_u64);
+    Some(Usage {
+        prompt: count("input_tokens").or_else(|| count("prompt_tokens"))?,
+        completion: count("output_tokens")
+            .or_else(|| count("completion_tokens"))
+            .unwrap_or(0),
+    })
 }
 
 /// Streams the assistant's reply to `messages`, handing each piece of text to
@@ -819,9 +850,10 @@ mod tests {
             .and(header("authorization", "Bearer sk-test"))
             .and(body_string_contains("openai/gpt-4o-mini-transcribe"))
             .and(body_string_contains("OggS-bytes"))
-            .respond_with(
-                ResponseTemplate::new(200).set_body_json(json!({"text": " Сколько времени? "})),
-            )
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "text": " Сколько времени? ",
+                "usage": {"type": "tokens", "input_tokens": 41, "output_tokens": 6}
+            })))
             .expect(1)
             .mount(&server)
             .await;
@@ -831,10 +863,17 @@ mod tests {
             base_url: &base,
             key: &k,
         };
-        let text = transcribe(&client(), ep, &stt(), b"OggS-bytes".to_vec(), None)
+        let heard = transcribe(&client(), ep, &stt(), b"OggS-bytes".to_vec(), None)
             .await
             .unwrap();
-        assert_eq!(text, "Сколько времени?");
+        assert_eq!(heard.text, "Сколько времени?");
+        assert_eq!(
+            heard.usage,
+            Some(Usage {
+                prompt: 41,
+                completion: 6
+            })
+        );
     }
 
     #[tokio::test]

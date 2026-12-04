@@ -168,7 +168,7 @@ impl Brain {
         &self,
         ogg: &[u8],
         hint: Option<&str>,
-    ) -> Result<Success<String>, ChainError> {
+    ) -> Result<Success<providers::Transcript>, ChainError> {
         let label = |r: &SttRoute| format!("stt {}/{}", r.provider, r.model);
         fallback::run(&self.config.stt, label, &self.cooldowns, |route| {
             self.hear(&self.config, route, ogg, hint)
@@ -707,13 +707,15 @@ impl Brain {
         route: &SttRoute,
         ogg: &[u8],
         hint: Option<&str>,
-    ) -> Result<String, ProviderError> {
+    ) -> Result<providers::Transcript, ProviderError> {
         match config.providers.get(&route.provider) {
             Some(Provider::Openai(_)) | None => {
                 let ep = self.paid_endpoint(&route.provider, &route.model)?;
                 providers::transcribe(&self.http, ep, route, ogg.to_vec(), hint).await
             }
-            Some(engine) => speech::transcribe(self.engines(config), engine, route, ogg).await,
+            Some(engine) => speech::transcribe(self.engines(config), engine, route, ogg)
+                .await
+                .map(Into::into),
         }
     }
 
@@ -1464,8 +1466,8 @@ mod tests {
         let b = brain(&server);
 
         let heard = b.transcribe(b"ogg", None).await.unwrap();
-        assert_eq!(heard.value, "Привет");
-        let (said, answer) = think(&b, &heard.value).await;
+        assert_eq!(heard.value.text, "Привет");
+        let (said, answer) = think(&b, &heard.value.text).await;
         let answer = answer.unwrap();
         assert_eq!(said, ["Здравствуй!"]);
         assert_eq!(answer.value.text, "Здравствуй!");
@@ -1644,7 +1646,11 @@ mod tests {
         let b = brain_with(cfg);
 
         let heard = b.transcribe(crate::speech::TEST_CLIP, None).await.unwrap();
-        assert!(heard.value.ends_with("samples"), "{}", heard.value);
+        assert!(
+            heard.value.text.ends_with("samples"),
+            "{}",
+            heard.value.text
+        );
         assert_eq!(heard.route, "stt wy/");
         assert_eq!(heard.failures[0].route, "stt dead/");
         let voiced = b.voice("Привет").await.unwrap();
