@@ -1,9 +1,11 @@
 import { Show } from "solid-js";
 import { cfg } from "./state.js";
+import "./overview.css";
 
 // Below this share of free requests left, the router puts free decision models last.
 export const FREE_LOW = 0.1;
-const money = (v) => (typeof v === "number" ? `$${v.toFixed(2)}` : "—");
+const money = (v) =>
+  typeof v === "number" ? `$${v.toLocaleString("ru-RU", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}` : "—";
 const date = (iso) => (iso ? new Date(iso).toLocaleDateString("ru-RU") : "");
 const zoned = (d, opts) => {
   try {
@@ -34,12 +36,12 @@ function utcMidnightHere() {
 function Meter(props) {
   const share = () => (props.max > 0 ? Math.min(1, Math.max(0, props.value / props.max)) : 0);
   return (
-    <div class="limit" title={props.title}>
-      <div class="bar">
+    <div class={["gauge", { warn: props.warn }]} title={props.title}>
+      <div class="gauge-head">
         <span class="grow">{props.label}</span>
-        <b class={{ warn: props.warn }}>{props.text}</b>
+        <b>{props.text}</b>
       </div>
-      <div class={["meter", { warn: props.warn }]} role="meter" aria-label={props.label} aria-valuemin="0" aria-valuemax={props.max} aria-valuenow={props.value}>
+      <div class="gauge-bar" role="meter" aria-label={props.label} aria-valuemin="0" aria-valuemax={props.max} aria-valuenow={props.value}>
         <span style={{ width: `${share() * 100}%` }} />
       </div>
       <Show when={props.note}>
@@ -57,7 +59,7 @@ function Window(props) {
       value={w().used}
       max={w().cap}
       warn={w().exceeded || (w().cap > 0 && 1 - w().used / w().cap < FREE_LOW)}
-      text={`${money(w().used)} / ${money(w().cap)}`}
+      text={`${money(w().used)} из ${money(w().cap)}`}
       note={w().resetAt > 0 && resetAt(w().resetAt)}
       title="Потрачено в долларах; окно открывается с первого запроса"
     />
@@ -70,9 +72,9 @@ export function Limits(props) {
   const free = () => l()?.free_model_daily_requests;
   return (
     <Show when={l()}>
-      <div class="limits">
+      <div class="gauges">
         <Show when={l().five_hour}>
-          <Window label="5 часов" window={l().five_hour} />
+          <Window label="5 ч" window={l().five_hour} />
         </Show>
         <Show when={l().weekly}>
           <Window label="Неделя" window={l().weekly} />
@@ -83,12 +85,12 @@ export function Limits(props) {
             value={free().used}
             max={free().limit}
             warn={freeLow(l())}
-            text={`${free().used} / ${free().limit}`}
+            text={`${free().used} из ${free().limit}`}
             note={resetAt(utcMidnightHere())}
             title="Бесплатные запросы за сутки, счётчик обнуляется в 00:00 UTC"
           />
         </Show>
-        <Show when={freeLow(l())}>
+        <Show when={!props.quiet && freeLow(l())}>
           <p class="alert warn">Бесплатных запросов меньше 10%: маршрутизатор сначала спрашивает платные модели.</p>
         </Show>
         <Show when={typeof l().limit === "number"}>
@@ -97,7 +99,7 @@ export function Limits(props) {
             value={l().limit - (l().limit_remaining ?? l().limit)}
             max={l().limit}
             warn={l().limit_remaining / l().limit < FREE_LOW}
-            text={`${money(l().limit - (l().limit_remaining ?? l().limit))} / ${money(l().limit)}`}
+            text={`${money(l().limit - (l().limit_remaining ?? l().limit))} из ${money(l().limit)}`}
             note={l().resets_at && `сброс ${date(l().resets_at)}`}
             title={`Бюджет ключа в долларах. Потрачено: за день ${money(l().usage_daily)}, за неделю ${money(l().usage_weekly)}, за месяц ${money(l().usage_monthly)}`}
           />
@@ -111,21 +113,21 @@ export function Limits(props) {
 export function ProviderLimits(props) {
   const b = () => props.balance;
   return (
-    <div class="provider-limits">
-      <div class="bar">
-        <b>{b().provider}</b>
+    <div class="purse">
+      <div>
+        <div class="hint">{b().provider}</div>
         {b().error ? (
-          <span class="bad" title={b().error}>
+          <div class="bad" title={b().error}>
             баланс не узнать
-          </span>
+          </div>
         ) : (
-          <span>{money(b().balance)}</span>
+          <div class="sum">{money(b().balance)}</div>
         )}
         <Show when={b().limits?.period_end}>
-          <span class="hint end">до {date(b().limits.period_end)}</span>
+          <div class="hint small">до {date(b().limits.period_end)}</div>
         </Show>
       </div>
-      <Limits limits={b().limits} />
+      <Limits limits={b().limits} quiet={props.quiet} />
     </div>
   );
 }
