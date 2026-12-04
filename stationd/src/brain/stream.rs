@@ -99,7 +99,7 @@ impl Brain {
                     audio,
                     voiced: Some(Success {
                         value: Duration::ZERO,
-                        route: format!("filler {}", voice.name),
+                        route: format!("filler {} «{first}»", voice.name),
                         failures: Vec::new(),
                     }),
                 });
@@ -481,7 +481,10 @@ mod tests {
 
         let (pieces, result) = speak(&b, &["Секунду.", S1, S2]).await;
         result.unwrap();
-        assert_eq!(routes(&pieces), ["filler main", "tts main", "tts main"]);
+        assert_eq!(
+            routes(&pieces),
+            ["filler main «Секунду.»", "tts main", "tts main"]
+        );
         assert_one_ogg_stream(&pieces);
         let bodies = bodies(&server).await;
         assert_eq!(bodies.len(), 2, "no synthesis for the filler");
@@ -500,7 +503,7 @@ mod tests {
         b.fillers.put("main", "Секунду.", filler);
         let (pieces, result) = speak(&b, &["Секунду.", S1]).await;
         assert!(result.is_err());
-        assert_eq!(routes(&pieces), ["filler main"]);
+        assert_eq!(routes(&pieces), ["filler main «Секунду.»"]);
         assert_one_ogg_stream(&pieces);
     }
 
