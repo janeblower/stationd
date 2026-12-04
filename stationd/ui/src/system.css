@@ -1,0 +1,64 @@
+/* Подключения, Провайдеры, Настройки. */
+
+/* Setting rows: label and hint on the left, the control on the right; stacked when the box is narrow. */
+.srows { container-type: inline-size; }
+.srow { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.6fr); align-items: center; gap: 8px 16px; padding: 14px 18px; border-top: 1px solid var(--rule-soft); }
+.card.srows > header { padding-bottom: 6px; }
+.srow > .about { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; min-width: 0; }
+.srow > .about b { font-weight: 500; }
+.srow:has(textarea) { align-items: start; }
+.srow .short input { max-width: 140px; }
+.srow .ro { overflow-wrap: anywhere; }
+.srow code.fp { font-size: 12px; line-height: 1.6; word-break: break-all; }
+@container (max-width: 560px) {
+  .srow { grid-template-columns: minmax(0, 1fr); }
+}
+
+.close { display: inline-grid; place-items: center; width: 32px; height: 32px; flex: none; border-radius: var(--r-s); color: var(--muted); }
+.close:hover { background: var(--sunk); color: var(--ink); }
+
+/* Подключения: the table, and the selected one's panel beside it. */
+.conns { display: grid; grid-template-columns: minmax(0, 1fr); gap: 20px; align-items: start; }
+.conns.open { grid-template-columns: minmax(0, 1fr) minmax(320px, 420px); }
+.conns tbody tr { cursor: pointer; }
+.conns tbody tr:hover:not(.sel) td { background: var(--sunk); }
+.conns a.name { color: inherit; font-weight: 600; }
+.conns .state .why { max-width: 240px; }
+.cdetail { padding: 20px; gap: 14px; }
+.cdetail h2 { font-size: 19px; }
+.cdetail .top-row { align-items: flex-start; flex-wrap: nowrap; }
+.cdetail .alert b { font-weight: 600; }
+.cdetail .alert .why { margin-top: 2px; font-size: 13px; }
+.cdetail .srows { margin: 0 -20px; }
+.cdetail .srow { padding: 12px 20px; }
+.cdetail .srows + * { margin-top: 2px; }
+@media (max-width: 1100px) {
+  .conns.open { grid-template-columns: minmax(0, 1fr); }
+  .conns.open > .list { display: none; }
+}
+
+/* Провайдеры: a card each; the selected one opens across the row. */
+.pgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 20px; align-items: start; }
+.pcard { gap: 10px; color: inherit; text-decoration: none; transition: border-color 0.15s; }
+a.pcard:hover { text-decoration: none; border-color: var(--line); background: var(--block); }
+.pname { font-size: 16px; font-weight: 600; }
+.money { font-size: 20px; font-weight: 700; }
+.money.big { font-size: 26px; }
+.money .hint { font-weight: 400; }
+.pcard .state, .pedit .state { white-space: normal; }
+.stages { display: flex; flex-wrap: wrap; gap: 6px; }
+.stage { display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px; border-radius: 999px; font-size: 13px; }
+.stage .dot { width: 7px; height: 7px; }
+.stage.hear { background: var(--hear-bg); color: var(--hear); } .stage.hear .dot { background: var(--hear); }
+.stage.route { background: var(--route-bg); color: var(--route); } .stage.route .dot { background: var(--route); }
+.stage.model { background: var(--model-bg); color: var(--model); } .stage.model .dot { background: var(--model); }
+.stage.voice { background: var(--voice-bg); color: var(--voice); } .stage.voice .dot { background: var(--voice); }
+.pedit { grid-column: 1 / -1; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.3fr); gap: 24px; padding: 20px; }
+.pedit h2 { font-size: 19px; }
+.pside { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+.pfields { min-width: 0; border-left: 1px solid var(--rule-soft); padding-left: 24px; }
+.pfields > .grid { grid-template-columns: minmax(0, 1fr); }
+@media (max-width: 860px) {
+  .pedit { grid-template-columns: minmax(0, 1fr); }
+  .pfields { border-left: 0; padding-left: 0; border-top: 1px solid var(--rule-soft); padding-top: 16px; }
+}

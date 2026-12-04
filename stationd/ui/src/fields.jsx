@@ -150,9 +150,10 @@ export function Json(props) {
 
 export function Check(props) {
   return (
-    <label class="check">
+    <label class={["check", props.class]}>
       <input
         type="checkbox"
+        role="switch"
         checked={!!props.value}
         disabled={props.disabled}
         onChange={(e) => props.onValue(e.currentTarget.checked)}

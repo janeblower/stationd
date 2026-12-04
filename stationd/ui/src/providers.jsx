@@ -1,19 +1,30 @@
-import { createSignal, createStore, For, Show, snapshot } from "solid-js";
+import { createSignal, createStore, For, Show, onSettled, snapshot } from "solid-js";
+import "./system.css";
 import { api } from "./api.js";
 import { Actions } from "./create.jsx";
 import { Modal, ask, say } from "./dialog.jsx";
 import { Check, Pick, Text } from "./fields.jsx";
 import { Limits } from "./limits.jsx";
+import { href, route } from "./nav.js";
 import { CheckProvider, freshProvider, KIND_HINTS, KINDS, KindFields, providerProblem, withProvider } from "./speechkinds.jsx";
 import { cfg, edit, keys, kindOf, newKeys, providerNames, put, setNewKeys, setPath } from "./state.js";
 
-const STAGES = { stt: "распознавание", llm: "модели", tts: "голоса" };
+const STAGES = [
+  ["stt", "Слух", "hear"],
+  ["router", "Маршрут", "route"],
+  ["llm", "Модель", "model"],
+  ["tts", "Голос", "voice"],
+];
+const routesOf = (stage) => (stage === "router" ? (cfg.router?.backends ?? []) : (cfg[stage] ?? []));
 
+/** Stages whose routes name provider `name`; `spare` when only a fallback route does. */
 const usedIn = (name) =>
-  Object.keys(STAGES)
-    .map((st) => [st, (cfg[st] ?? []).filter((r) => r.provider === name).length])
-    .filter(([, n]) => n)
-    .map(([st, n]) => `${STAGES[st]}: ${n}`);
+  STAGES.map(([stage, label, color]) => ({ label, color, at: routesOf(stage).findIndex((r) => r.provider === name) }))
+    .filter((u) => u.at >= 0)
+    .map((u) => ({ ...u, spare: u.at > 0 }));
+
+const money = (v) => (typeof v === "number" ? `$${v.toFixed(2)}` : "—");
+const address = (p) => p?.base_url ?? p?.address ?? p?.url ?? p?.connection ?? "";
 
 /** A setter for `path` under `obj`; `keep` stores an empty string instead of removing it. */
 const setter = (write) => (path, keep) => (v) =>
@@ -27,127 +38,231 @@ const setter = (write) => (path, keep) => (v) =>
 export function Providers(props) {
   const [adding, setAdding] = createSignal(false);
   const [balances, setBalances] = createSignal({});
-  const [health, setHealth] = createSignal({});
+  const [speech, setSpeech] = createSignal({});
+  const [busy, setBusy] = createSignal(false);
+  const loadBalances = async () => {
+    const status = await (await api("/api/status")).json();
+    setBalances(Object.fromEntries((status.balances ?? []).map((b) => [b.provider, b])));
+  };
+  onSettled(() => {
+    props.guard(loadBalances);
+  });
   const check = () =>
     props.guard(async () => {
-      const [status, speech] = await Promise.all([
-        api("/api/status").then((r) => r.json()),
-        api("/api/speech/health", { config: snapshot(cfg) }).then((r) => r.json()),
-      ]);
-      setBalances(Object.fromEntries(status.balances.map((b) => [b.provider, b])));
-      setHealth(speech.providers);
+      setBusy(true);
+      try {
+        const [, health] = await Promise.all([
+          loadBalances(),
+          api("/api/speech/health", { config: snapshot(cfg) }).then((r) => r.json()),
+        ]);
+        setSpeech(health.providers);
+      } finally {
+        setBusy(false);
+      }
     });
+  const selected = () => (providerNames().includes(route().rest[0]) ? route().rest[0] : null);
 
   return (
     <section>
-      <div class="bar">
-        <p class="hint grow">Ключи хранятся в файлах на колонке и сюда не возвращаются.</p>
-        <button onClick={check}>Проверить связь и балансы</button>
+      <div class="head">
+        <h1>Провайдеры</h1>
+        <button disabled={busy()} onClick={check}>
+          {busy() ? "Проверяю…" : "Проверить связь и балансы"}
+        </button>
+        <button class="primary" onClick={() => setAdding(true)}>
+          + Добавить
+        </button>
       </div>
-      <For each={providerNames()}>
-        {(n) => {
-          const used = () => usedIn(n);
-          const p = () => cfg.providers[n];
-          const balance = () => balances()[n];
-          const state = () => health()[n];
-          const set = setter((f) => edit((s) => f(s.providers[n])));
-          return (
-            <div class="card">
-              <div class="bar">
-                <b>{n}</b>
-                <span class="badge">{KINDS[kindOf(p())] ?? kindOf(p())}</span>
-                <Show when={kindOf(p()) === "openai"}>
-                  <span class={["badge", keys[n] || newKeys[n] ? "ok" : "bad"]}>
-                    {newKeys[n] ? "ключ будет заменён" : keys[n] ? "ключ задан" : "нет ключа"}
-                  </span>
-                </Show>
-                <span class="hint grow">{used().length ? `в цепочках: ${used().join(", ")}` : "не используется"}</span>
-                <button
-                  class="small ghost danger"
-                  disabled={used().length > 0}
-                  title={used().length ? "Сначала уберите провайдера из цепочек" : ""}
-                  onClick={async () => {
-                    const yes = await ask({
-                      title: `Удалить провайдера «${n}»?`,
-                      text: "Файл ключа на колонке останется. Удаление вступит в силу после сохранения.",
-                      action: "Удалить",
-                    });
-                    if (!yes) return;
-                    setNewKeys((k) => void delete k[n]);
-                    edit((s) => void delete s.providers[n]);
-                  }}
-                >
-                  Удалить…
-                </button>
-              </div>
-              <dl class="facts">
-                <Show when={balance()}>
-                  <div>
-                    <dt>Баланс</dt>
-                    <dd>
-                      {balance().error ? (
-                        <span class="bad" title={balance().error}>
-                          не удалось узнать
-                        </span>
-                      ) : (
-                        `$${balance().balance.toFixed(2)}`
-                      )}
-                    </dd>
-                  </div>
-                </Show>
-                <Show when={balance()?.limits?.period_end}>
-                  <div>
-                    <dt>Подписка</dt>
-                    <dd>до {new Date(balance().limits.period_end).toLocaleDateString("ru-RU")}</dd>
-                  </div>
-                </Show>
-                <Show when={balance()?.limits}>
-                  <div class="wide">
-                    <Limits limits={balance().limits} />
-                  </div>
-                </Show>
-                <Show when={state()}>
-                  <div>
-                    <dt>Связь</dt>
-                    <dd class={state().ok ? "ok" : "bad"}>{state().ok ? state().detail : state().error}</dd>
-                  </div>
-                </Show>
-              </dl>
-              <div class="grid">
-                <KindFields value={p()} set={set} error={providerProblem(p())} />
-                <Show when={kindOf(p()) === "openai"}>
-                  <Text label="Файл ключа" value={p()?.key_file} onValue={set("key_file")} />
-                  <Text
-                    type="password"
-                    label="Новый ключ"
-                    placeholder="не менять"
-                    value={newKeys[n]}
-                    onValue={(v) => setNewKeys((k) => void put(k, n, v.trim()))}
-                  />
-                  <Text
-                    label="Путь решений маршрутизатора"
-                    placeholder="известен для OpenRouter и CommandCode"
-                    value={p()?.decisions_path}
-                    onValue={set("decisions_path")}
-                  />
-                  <Check
-                    label="Держать соединение открытым"
-                    value={p()?.keep_warm !== false}
-                    onValue={(on) => edit((s) => put(s.providers[n], "keep_warm", on ? undefined : false))}
-                  />
-                </Show>
-                <CheckProvider name={n} config={() => snapshot(cfg)} />
-              </div>
-            </div>
-          );
-        }}
-      </For>
-      <button class="add" onClick={() => setAdding(true)}>
-        + Добавить провайдера
-      </button>
+      <Show when={!providerNames().length}>
+        <p class="card hint">Провайдеров нет.</p>
+      </Show>
+      <div class="pgrid">
+        <For each={providerNames()}>
+          {(n) => {
+            const info = { name: n, balance: () => balances()[n], health: () => speech()[n] };
+            return (
+              <Show when={selected() === n} fallback={<ProviderCard {...info} />}>
+                <ProviderEditor {...info} />
+              </Show>
+            );
+          }}
+        </For>
+      </div>
       <Show when={adding()}>
         <ProviderDialog onClose={() => setAdding(false)} />
       </Show>
+    </section>
+  );
+}
+
+function Stages(props) {
+  return (
+    <Show when={usedIn(props.name).length} fallback={<span class="hint">нигде не используется</span>}>
+      <div class="stages">
+        <For each={usedIn(props.name)}>
+          {(u) => (
+            <span class={["stage", u.color]}>
+              <span class="dot" />
+              {u.label}
+              {u.spare ? ", запасной" : ""}
+            </span>
+          )}
+        </For>
+      </div>
+    </Show>
+  );
+}
+
+function Balance(props) {
+  const b = () => props.balance();
+  const p = () => cfg.providers[props.name];
+  return (
+    <Show
+      when={b()}
+      fallback={
+        <Show when={kindOf(p()) === "openai" && !p()?.balance_check}>
+          <span class="hint">баланс не проверяется</span>
+        </Show>
+      }
+    >
+      <div class={["money", { big: props.big }]}>
+        <Show when={!b().error} fallback={<span class="bad" title={b().error}>баланс не узнать</span>}>
+          {money(b().balance)}
+        </Show>
+        <Show when={b().limits?.period_end}>
+          <span class="hint"> до {new Date(b().limits.period_end).toLocaleDateString("ru-RU")}</span>
+        </Show>
+      </div>
+      <Limits limits={b().limits} />
+    </Show>
+  );
+}
+
+function Health(props) {
+  const h = () => props.health();
+  return (
+    <Show when={h()}>
+      <span class={["state", { bad: !h().ok }]}>
+        <span class={["dot", h().ok ? "ok" : "bad"]} />
+        <span class="why">{h().ok ? h().detail || "на связи" : h().error}</span>
+      </span>
+    </Show>
+  );
+}
+
+function ProviderCard(props) {
+  const p = () => cfg.providers[props.name];
+  return (
+    <a class="card pcard" href={href("providers", props.name)}>
+      <div>
+        <b class="pname">{props.name}</b>
+        <div class="hint ell">
+          {KINDS[kindOf(p())] ?? kindOf(p())}
+          {address(p()) ? ` · ${address(p())}` : ""}
+        </div>
+      </div>
+      <Balance name={props.name} balance={props.balance} />
+      <Health health={props.health} />
+      <Stages name={props.name} />
+    </a>
+  );
+}
+
+function ProviderEditor(props) {
+  const n = props.name;
+  const p = () => cfg.providers[n];
+  const openai = () => kindOf(p()) === "openai";
+  const used = () => usedIn(n).length > 0;
+  const set = setter((f) => edit((s) => f(s.providers[n])));
+  const [replacing, setReplacing] = createSignal(false);
+  let keyBox;
+  const replace = () => {
+    setReplacing(true);
+    queueMicrotask(() => keyBox?.querySelector("input")?.focus());
+  };
+  const remove = async () => {
+    const yes = await ask({
+      title: `Удалить провайдера «${n}»?`,
+      text: "Файл ключа на колонке останется. Удаление вступит в силу после сохранения.",
+      action: "Удалить",
+    });
+    if (!yes) return;
+    setNewKeys((k) => void delete k[n]);
+    edit((s) => void delete s.providers[n]);
+  };
+  return (
+    <section class="card pedit" aria-labelledby="prov-h">
+      <div class="pside">
+        <div class="bar">
+          <div class="grow">
+            <h2 id="prov-h">{n}</h2>
+            <div class="hint">{KINDS[kindOf(p())] ?? kindOf(p())}</div>
+          </div>
+          <a class="close" href={href("providers")} aria-label="Закрыть">
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M6 6l12 12M18 6L6 18" />
+            </svg>
+          </a>
+        </div>
+        <Balance name={n} balance={props.balance} big />
+        <Health health={props.health} />
+        <Stages name={n} />
+      </div>
+      <div class="pfields">
+        <div class="grid">
+          <KindFields value={p()} set={set} error={providerProblem(p())} />
+          <Show when={openai()}>
+            <Text class="wide" label="Файл ключа" value={p()?.key_file} onValue={set("key_file")} />
+            <Show
+              when={replacing() || newKeys[n]}
+              fallback={
+                <div class="f wide">
+                  <span>Ключ</span>
+                  <div class="bar">
+                    <span class={["badge", keys[n] ? "ok" : "bad"]}>{keys[n] ? "задан" : "нет ключа"}</span>
+                    <button type="button" class="small" onClick={replace}>
+                      {keys[n] ? "Заменить" : "Задать"}
+                    </button>
+                  </div>
+                </div>
+              }
+            >
+              <div class="f wide" ref={keyBox}>
+                <Text
+                  type="password"
+                  label="Новый ключ"
+                  placeholder="не менять"
+                  value={newKeys[n]}
+                  onValue={(v) => setNewKeys((k) => void put(k, n, v.trim()))}
+                />
+                <span class="hint">Запишется в файл на колонке при сохранении и сюда не вернётся.</span>
+              </div>
+            </Show>
+            <Text
+              class="wide"
+              label="Путь решений маршрутизатора"
+              placeholder="известен для OpenRouter и CommandCode"
+              value={p()?.decisions_path}
+              onValue={set("decisions_path")}
+            />
+            <Check
+              class="wide"
+              label="Держать соединение открытым"
+              value={p()?.keep_warm !== false}
+              onValue={(on) => edit((s) => put(s.providers[n], "keep_warm", on ? undefined : false))}
+            />
+          </Show>
+          <CheckProvider name={n} config={() => snapshot(cfg)} />
+        </div>
+        <div class="bar end">
+          <Show when={used()}>
+            <span class="hint grow">Чтобы удалить, уберите его из Пути фразы.</span>
+          </Show>
+          <button class="ghost danger" disabled={used()} onClick={remove}>
+            Удалить…
+          </button>
+        </div>
+      </div>
     </section>
   );
 }
@@ -184,7 +299,7 @@ function ProviderDialog(props) {
       s.providers[n] = provider();
     });
     if (kind() === "openai" && key().trim()) setNewKeys((k) => void put(k, n, key().trim()));
-    say({ text: `Провайдер «${n}» добавлен. Его можно выбрать в маршрутах цепочек.` });
+    say({ text: `Провайдер «${n}» добавлен. Его можно выбрать в Пути фразы.` });
     props.onClose();
   };
   return (

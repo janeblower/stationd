@@ -1,12 +1,14 @@
-import { createSignal, createStore, For, Show, snapshot } from "solid-js";
+import { createSignal, createStore, For, Match, Show, Switch, snapshot } from "solid-js";
+import "./system.css";
 import { api } from "./api.js";
 import { Actions, PluginChoice, createPluginChoice, focusFirst } from "./create.jsx";
-import { Modal, TitleId, checkPlugin, createNamed, idProblem, merged, say, useAction } from "./dialog.jsx";
+import { Modal, TitleId, ask, checkPlugin, createNamed, idProblem, merged, say, useAction } from "./dialog.jsx";
 import { Lines, Num, Pairs, Text } from "./fields.jsx";
 import { CONNECTION_STATES, all, connectionState, health, setMcpList, skillsUsing, toolsUsing } from "./model.js";
 import { HttpConnectionEditor, HttpConnectionFields, storeBind } from "./plugedit.jsx";
+import { href, route } from "./nav.js";
 import { Row } from "./settings.jsx";
-import { cfg, edit, getPath, put, setNewConnKeys, setPath } from "./state.js";
+import { cfg, edit, getPath, prune, put, setNewConnKeys, setPath } from "./state.js";
 
 const at = (plugin, id) => `plugins.${plugin}.connections.${id}`;
 const HA = at("home_assistant", "home_assistant");
@@ -112,27 +114,95 @@ const healthError = (e) => HEALTH_ERRORS.find(([re]) => re.test(e ?? ""))?.[1] ?
 /** The settings a built-in http connection starts from, or undefined. */
 export const builtinConnectionDefaults = (id) => ROWS[id]?.[0]?.fresh?.();
 
+const TYPE_NAMES = {
+  http: "HTTP API",
+  mcp: "MCP",
+  home_assistant: "Home Assistant",
+  open_meteo: "Open-Meteo",
+  rss: "RSS",
+  radio: "Радио",
+  device: "устройство",
+};
+const DOTS = { up: "ok", down: "bad", off: "off", unknown: "" };
+
+const plural = (n, one, few, many) => {
+  const d = n % 10;
+  const h = n % 100;
+  return `${n} ${d === 1 && h !== 11 ? one : d >= 2 && d <= 4 && (h < 12 || h > 14) ? few : many}`;
+};
+const toolsOf = (id) => toolsUsing(cfg, id);
+const skillsOf = (id) => [...new Set(toolsOf(id).flatMap((t) => skillsUsing(cfg, t.name).map((s) => s.title)))];
+
+function gives(id) {
+  const tools = toolsOf(id).filter((t) => !t.missing);
+  const skills = skillsOf(id);
+  const parts = [];
+  if (tools.length) parts.push(plural(tools.length, "инструмент", "инструмента", "инструментов"));
+  if (skills.length) parts.push(plural(skills.length, "навык", "навыка", "навыков"));
+  return parts.join(" · ") || "—";
+}
+
 export function Connections(props) {
   // Ids, not objects: the objects are rebuilt on every edit, which would remount the editors.
   const ids = () => all(cfg, "connections").map((c) => c.id);
+  const selected = () => (ids().includes(route().rest[0]) ? route().rest[0] : null);
   const [adding, setAdding] = createSignal(false);
   return (
     <section>
-      <div class="bar">
-        <p class="hint grow">
-          Состояние проверяется раз в минуту, новое подключение — после сохранения. Пока подключение недоступно, его
-          инструменты не предлагаются модели.
-        </p>
-        <button onClick={props.refresh}>Обновить</button>
+      <div class="head">
+        <h1>Подключения</h1>
+        <button onClick={props.refresh}>Проверить все</button>
         <button class="primary" onClick={() => setAdding(true)}>
-          Добавить подключение
+          + Добавить
         </button>
       </div>
-      <For each={ids()}>{(id) => <Connection id={id} guard={props.guard} />}</For>
+      <div class={["conns", { open: !!selected() }]}>
+        <div class="card flush scroll list">
+          <table class="t">
+            <thead>
+              <tr>
+                <th scope="col">Название</th>
+                <th scope="col">Вид</th>
+                <th scope="col">Состояние</th>
+                <th scope="col">Что даёт</th>
+              </tr>
+            </thead>
+            <tbody>
+              <For each={ids()}>{(id) => <ConnectionRow id={id} selected={selected() === id} />}</For>
+            </tbody>
+          </table>
+        </div>
+        <Show when={selected()} keyed>
+          {(id) => <Connection id={id} guard={props.guard} refresh={props.refresh} />}
+        </Show>
+      </div>
       <Show when={adding()}>
         <ConnectionDialog guard={props.guard} onClose={() => setAdding(false)} />
       </Show>
     </section>
+  );
+}
+
+function ConnectionRow(props) {
+  const c = () => all(cfg, "connections").find((x) => x.id === props.id) ?? {};
+  const state = () => connectionState(cfg, props.id);
+  const error = () => healthError(health()[props.id]?.error);
+  return (
+    <tr class={{ sel: props.selected, bad: props.selected && state() === "down" }} onClick={() => (location.hash = href("connections", props.id))}>
+      <td>
+        <a class="name" href={href("connections", props.id)} aria-current={props.selected ? "true" : undefined}>
+          {c().title}
+        </a>
+      </td>
+      <td class="hint">{TYPE_NAMES[c().type] ?? c().type}</td>
+      <td>
+        <span class={["state", { bad: state() === "down", off: state() === "off" }]} title={error() ?? ""}>
+          <span class={["dot", DOTS[state()]]} />
+          <span class="ell why">{state() === "down" && error() ? error() : CONNECTION_STATES[state()]}</span>
+        </span>
+      </td>
+      <td class="hint">{gives(props.id)}</td>
+    </tr>
   );
 }
 
@@ -149,43 +219,116 @@ export function StateBadge(props) {
 
 function Connection(props) {
   const c = () => all(cfg, "connections").find((x) => x.id === props.id) ?? {};
-  const rows = () => (ROWS[props.id] ?? []).filter((s) => !s.when || getPath(cfg, s.when));
+  const section = () => (ROWS[props.id]?.[0]?.kind === "section" ? ROWS[props.id][0] : null);
+  const rows = () => (ROWS[props.id] ?? []).filter((s) => s.kind !== "section" && (!s.when || getPath(cfg, s.when)));
   const state = () => connectionState(cfg, props.id);
-  const tools = () => toolsUsing(cfg, props.id);
-  const skills = () => [...new Set(tools().flatMap((t) => skillsUsing(cfg, t.name).map((s) => s.title)))];
+  const raw = () => health()[props.id]?.error;
+  const skills = () => skillsOf(props.id);
+  const httpEditor = () => ["http", "mcp"].includes(c().type) && c().plugin && getPath(cfg, at(c().plugin, props.id));
+  const needs = () => (skills().length ? ` · нужен ${skills().length > 1 ? "навыкам" : "навыку"} ${skills().map((s) => `«${s}»`).join(", ")}` : "");
+  const remove = async () => {
+    const yes = await ask({
+      title: `Удалить подключение «${c().title}»?`,
+      text: "Его инструменты перестанут работать. Удаление вступит в силу после сохранения.",
+      action: "Удалить",
+    });
+    if (!yes) return;
+    edit((cf) => {
+      setPath(cf, section().path, undefined);
+      prune(cf, section().path);
+    });
+  };
   return (
-    <details class="group" open>
-      <summary>
-        {c().title}
-        <StateBadge state={state()} error={health()[props.id]?.error} />
-      </summary>
-      <Show when={c().description}>
-        <p class="hint pad">{c().description}</p>
-      </Show>
-      <Show when={state() === "down"}>
-        <p class="bad pad">Ошибка проверки: {healthError(health()[props.id]?.error)}</p>
-      </Show>
-      <p class="hint pad">
-        Инструменты:{" "}
-        <a href="#tools">
-          <For each={tools()}>
-            {(t, i) => (
-              <>
-                {i() ? ", " : ""}
-                <code>{t.name}</code>
-              </>
-            )}
-          </For>
-        </a>
-        <Show when={skills().length}>
-          {" "}· Навыки: <a href="#skills">{skills().join(", ")}</a>
+    <section class="card cdetail" aria-labelledby="conn-h">
+      <div class="bar top-row">
+        <div class="grow">
+          <h2 id="conn-h">{c().title}</h2>
+          <p class="hint">
+            {TYPE_NAMES[c().type] ?? c().type}
+            {needs()}
+          </p>
+        </div>
+        <Show when={state() !== "off"}>
+          <button class="small" onClick={props.refresh}>
+            Проверить
+          </button>
         </Show>
-      </p>
-      <For each={rows()}>{(s) => <Row s={s} />}</For>
-      <Show when={["http", "mcp"].includes(c().type) && c().plugin && getPath(cfg, at(c().plugin, props.id))}>
+        <a class="close" href={href("connections")} aria-label="Закрыть">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M6 6l12 12M18 6L6 18" />
+          </svg>
+        </a>
+      </div>
+      <Switch>
+        <Match when={state() === "down"}>
+          <div class="alert bad">
+            <b>{skills().length ? "Навыки с ним не работают" : "Недоступно"}</b>
+            <div class="why">
+              {healthError(raw())}
+              <Show when={healthError(raw()) !== raw()}>
+                <span class="hint"> · {raw()}</span>
+              </Show>
+            </div>
+          </div>
+        </Match>
+        <Match when={state() === "off"}>
+          <div class="alert warn">
+            <b>Не настроено</b>
+            <Show when={skills().length}>
+              <div class="why">Без него не работают: {skills().join(", ")}</div>
+            </Show>
+          </div>
+        </Match>
+        <Match when={state() === "unknown"}>
+          <p class="hint">Ещё не проверено: stationd проверит его в течение минуты после сохранения.</p>
+        </Match>
+      </Switch>
+      <Show when={c().description}>
+        <p class="hint">{c().description}</p>
+      </Show>
+      <Show when={section()?.help}>
+        <p class="hint">{section().help}</p>
+      </Show>
+      <Show when={toolsOf(props.id).length}>
+        <p class="hint">
+          Инструменты:{" "}
+          <a href={href("skills", "tools")}>
+            <For each={toolsOf(props.id)}>
+              {(t, i) => (
+                <>
+                  {i() ? ", " : ""}
+                  <code>{t.name}</code>
+                </>
+              )}
+            </For>
+          </a>
+        </p>
+      </Show>
+      <Show when={rows().length}>
+        <div class="srows">
+          <For each={rows()}>{(s) => <Row s={s} />}</For>
+        </div>
+      </Show>
+      <Show when={httpEditor()}>
         <HttpConnectionEditor plugin={c().plugin} id={props.id} guard={props.guard} />
       </Show>
-    </details>
+      <Show when={section() && !httpEditor()}>
+        <div class="bar end">
+          <Show
+            when={state() !== "off"}
+            fallback={
+              <button class="primary" onClick={() => edit((cf) => setPath(cf, section().path, section().fresh()))}>
+                Включить
+              </button>
+            }
+          >
+            <button class="ghost danger" onClick={remove}>
+              Удалить подключение…
+            </button>
+          </Show>
+        </div>
+      </Show>
+    </section>
   );
 }
 
@@ -233,7 +376,7 @@ function KindPicker(props) {
               <b>{k.title}</b>
               <span>{k.text}</span>
               <Show when={done()}>
-                <em>уже настроено — меняется в его карточке</em>
+                <em>уже настроено</em>
               </Show>
             </button>
           );
