@@ -95,7 +95,7 @@ const EVENTS = [
   [/^route (\S+) by (.+?)(?: ([\d.]+))? in (\d+) ms$/, (c, [, name, by, sure, ms]) => {
     c.route = +ms;
     c.routeName = name;
-    return { stage: "route", title: routeTitle(name), sub: join(by.replace(/^router (?:.*\/)?/, "выбрала ").replace(/^rule/, "по правилу"), sure && `уверенность ${sure.replace(".", ",")}`) };
+    return { stage: "route", title: routeTitle(name), sub: join(by.replace(/^router (?:.*\/)?/, "выбрала ").replace(/^rule/, "по правилу"), sure && `${Math.round(+sure * 100)}%`) };
   }],
   [/^llm first sentence after (\d+) ms$/, (c, [, ms]) => void (c.firstSentence = +ms)],
   [/^llm tokens (\d+) in, (\d+) out$/, (c, [, input, output]) => void (c.tokens = { input: +input, output: +output })],
