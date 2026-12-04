@@ -7,7 +7,7 @@ import { ask, say } from "./dialog.jsx";
 import { Check, Lines, Num, Pairs, Pick, Text } from "./fields.jsx";
 import { CodeArea, SkillAbout, SkillTools, cfgBind, toolState } from "./plugedit.jsx";
 import { CopyPackageDialog, builtinExport, download } from "./packagecopy.jsx";
-import { Seg, ToolDialog, ToolList, ToolPage, plural, NotFound } from "./tools.jsx";
+import { Seg, ToolDialog, ToolList, ToolPage, hideBuiltin, plural, NotFound } from "./tools.jsx";
 import { LOCAL_ABILITIES, SKILL_STATES, all, blockers, plugins, skillState } from "./model.js";
 import { href, route } from "./nav.js";
 import { cfg, edit, getPath, providerNames, prune, savedConfig, setPath } from "./state.js";
@@ -115,16 +115,23 @@ function SkillList(props) {
       <Show when={preview()}>
         <ImportPreview p={preview()} onClose={() => setPreview(null)} />
       </Show>
-      <div class="card flush">
-        <header>
-          <h2>Встроенные</h2>
-        </header>
-        <For each={builtinIds()} fallback={<p class="empty">Ничего не найдено.</p>}>
-          {(id) => <SkillRow id={id} />}
-        </For>
-      </div>
+      <Show when={!hideBuiltin()}>
+        <div class="card flush">
+          <header>
+            <h2>Встроенные</h2>
+          </header>
+          <For each={builtinIds()} fallback={<p class="empty">Ничего не найдено.</p>}>
+            {(id) => <SkillRow id={id} />}
+          </For>
+        </div>
+      </Show>
       <For each={userIds()}>{(id) => <UserPackage id={id} ids={ids} />}</For>
-      <LocalAbilities />
+      <Show when={hideBuiltin() && !userIds().length}>
+        <p class="card hint">Своих навыков пока нет: «+ Добавить» → навык или пакет.</p>
+      </Show>
+      <Show when={!hideBuiltin()}>
+        <LocalAbilities />
+      </Show>
     </section>
   );
 }

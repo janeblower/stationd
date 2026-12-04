@@ -53,3 +53,4 @@ a.off { color: var(--muted); }
   .h1code { font-size: 20px; }
   .usedin .grow { display: none; }
 }
+.seg-row { display: flex; align-items: center; flex-wrap: wrap; gap: 12px 20px; }

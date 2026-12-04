@@ -3,7 +3,7 @@ import { createSignal, createStore, For, Show, onSettled, snapshot } from "solid
 import { api } from "./api.js";
 import { Actions, PluginChoice, createPluginChoice, focusFirst, loadScripts } from "./create.jsx";
 import { ErrorText, Modal, TitleId, checkPlugin, createNamed, idProblem, merged, say, useAction } from "./dialog.jsx";
-import { More, Pick, Text } from "./fields.jsx";
+import { Check, More, Pick, Text } from "./fields.jsx";
 import {
   FillerPick,
   HttpToolFields,
@@ -34,18 +34,40 @@ export const plural = (n, one, few, many) => {
   return d === 1 && h !== 11 ? one : d >= 2 && d <= 4 && (h < 12 || h > 14) ? few : many;
 };
 
-/** «Навыки | Инструменты» above both lists. */
+const HIDE_KEY = "stationd-hide-builtin";
+const [hideBuiltin, setHideBuiltinSignal] = createSignal(
+  (() => {
+    try {
+      return localStorage.getItem(HIDE_KEY) === "1";
+    } catch {
+      return false;
+    }
+  })(),
+);
+/** Whether both lists show only the user's own skills and tools; kept between visits. */
+export { hideBuiltin };
+function setHideBuiltin(on) {
+  setHideBuiltinSignal(on);
+  try {
+    localStorage.setItem(HIDE_KEY, on ? "1" : "0");
+  } catch {}
+}
+
+/** «Навыки | Инструменты» above both lists, with the switch that hides built-in ones. */
 export function Seg() {
   const tools = () => route().rest[0] === "tools";
   return (
-    <nav class="seg" aria-label="Навыки и инструменты">
-      <a href={href("skills")} aria-current={tools() ? undefined : "page"}>
-        Навыки
-      </a>
-      <a href={href("skills", "tools")} aria-current={tools() ? "page" : undefined}>
-        Инструменты
-      </a>
-    </nav>
+    <div class="seg-row">
+      <nav class="seg" aria-label="Навыки и инструменты">
+        <a href={href("skills")} aria-current={tools() ? undefined : "page"}>
+          Навыки
+        </a>
+        <a href={href("skills", "tools")} aria-current={tools() ? "page" : undefined}>
+          Инструменты
+        </a>
+      </nav>
+      <Check label="Скрыть встроенные" value={hideBuiltin()} onValue={setHideBuiltin} />
+    </div>
   );
 }
 
@@ -72,7 +94,7 @@ export function ToolList(props) {
   };
   const names = (used) =>
     all(cfg, "tools")
-      .filter((t) => inUse(t.name) === used && fits(t))
+      .filter((t) => inUse(t.name) === used && fits(t) && !(hideBuiltin() && t.builtin))
       .map((t) => t.name);
   return (
     <section>
@@ -104,7 +126,11 @@ export function ToolList(props) {
               fallback={
                 <tr>
                   <td colspan="4" class="hint">
-                    {query() ? "Ничего не найдено." : "Ни один включённый навык не даёт модели инструментов."}
+                    {query()
+                      ? "Ничего не найдено."
+                      : hideBuiltin()
+                        ? "Своих инструментов во включённых навыках нет."
+                        : "Ни один включённый навык не даёт модели инструментов."}
                   </td>
                 </tr>
               }
