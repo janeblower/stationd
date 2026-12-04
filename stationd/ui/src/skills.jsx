@@ -1,26 +1,19 @@
-import { createSignal, For, Show, snapshot } from "solid-js";
+import "./skills.css";
+import { createSignal, For, Match, Show, Switch, onCleanup, onSettled, snapshot } from "solid-js";
 import { api } from "./api.js";
 import { ConnectionDialog } from "./connections.jsx";
 import { PluginDialog, SkillDialog, loadScripts } from "./create.jsx";
 import { ask, say } from "./dialog.jsx";
 import { Check, Lines, Num, Pairs, Pick, Text } from "./fields.jsx";
-import { CodeArea, SkillEditor } from "./plugedit.jsx";
+import { CodeArea, SkillAbout, SkillTools, cfgBind, toolState } from "./plugedit.jsx";
 import { CopyPackageDialog, builtinExport, download } from "./packagecopy.jsx";
-import { ToolDialog } from "./tools.jsx";
-import {
-  LOCAL_ABILITIES,
-  SKILL_STATES,
-  all,
-  blockers,
-  connectionTitle,
-  missing,
-  plugins,
-  skillState,
-} from "./model.js";
+import { Seg, ToolDialog, ToolList, ToolPage, plural, NotFound } from "./tools.jsx";
+import { LOCAL_ABILITIES, SKILL_STATES, all, blockers, plugins, skillState } from "./model.js";
+import { href, route } from "./nav.js";
 import { cfg, edit, getPath, providerNames, prune, savedConfig, setPath } from "./state.js";
 
 const skillPath = (s) => `plugins.${s.plugin}.skills.${s.id}`;
-const findSkill = (c, id) => all(c, "skills").find((s) => s.id === id);
+const findSkill = (id, c = cfg) => all(c, "skills").find((s) => s.id === id);
 
 // A built-in skill is written only while it differs from its default, so
 // switching it back leaves no trace in the config. A skill that is off by
@@ -55,247 +48,96 @@ function setDomains(s, domains) {
   });
 }
 
+/** Why an enabled skill's tools cannot all run, one line per cause. */
+const skillProblems = (s) => [
+  ...new Set(
+    (s.tools ?? []).flatMap((n) => {
+      const st = toolState(n);
+      if (st.dot === "ok") return [];
+      return [blockers(cfg, n).length ? st.text : `${n}: ${st.text}`];
+    }),
+  ),
+];
+
+const toOverview = () => {
+  if (route().rest.length) location.hash = href("skills");
+};
+
 const DIALOGS = { connection: ConnectionDialog, tool: ToolDialog, skill: SkillDialog, plugin: PluginDialog, copy: CopyPackageDialog };
+// The creation dialog open on this section: {kind, plugin?, id?}.
+const [dialog, setDialog] = createSignal(null);
 
 export function Skills(props) {
-  const [preview, setPreview] = createSignal(null);
-  // The creation dialog open on this page: {kind, plugin?}.
-  const [dialog, setDialog] = createSignal(null);
-  const haConfigured = () => !!cfg.plugins?.home_assistant?.connections?.home_assistant;
-  const groups = () => plugins(cfg).map((p) => p.id);
+  const view = () => route().rest;
+  onCleanup(() => setDialog(null));
   return (
-    <section>
-      <div class="bar">
-        <p class="hint grow">
-          Навык работает, когда он включён и подключения его инструментов на связи. Выключенный навык не тратит токены.
-        </p>
-        <button onClick={props.refresh}>Обновить</button>
-        <button onClick={() => setDialog({ kind: "plugin" })}>Новый пакет</button>
-        <ImportButton guard={props.guard} onPreview={setPreview} />
-        <Show when={haConfigured()}>
-          <button onClick={() => props.guard(loadScripts)}>Импорт скриптов HA</button>
-        </Show>
-        <button class="primary" onClick={() => setDialog({ kind: "skill" })}>
-          Новый навык
-        </button>
-      </div>
-      <Show when={preview()}>
-        <ImportPreview p={preview()} onClose={() => setPreview(null)} />
-      </Show>
+    <>
+      <Switch fallback={<SkillList guard={props.guard} refresh={props.refresh} />}>
+        <Match when={view()[0] === "tools"}>
+          <ToolList guard={props.guard} refresh={props.refresh} />
+        </Match>
+        <Match when={view()[0] === "skill" && view()} keyed>
+          {(v) => <SkillPage plugin={v[1]} id={v[2]} guard={props.guard} />}
+        </Match>
+        <Match when={view()[0] === "tool" && view()} keyed>
+          {(v) => <ToolPage plugin={v[1]} name={v[2]} guard={props.guard} />}
+        </Match>
+      </Switch>
       <Show when={dialog()} keyed>
         {(d) => {
           const Dialog = DIALOGS[d.kind];
           return <Dialog plugin={d.plugin} id={d.id} guard={props.guard} onClose={() => setDialog(null)} />;
         }}
       </Show>
-      <For each={groups()}>{(id) => <PluginGroup id={id} onDialog={setDialog} />}</For>
+    </>
+  );
+}
 
-      <h3>Работает на колонке без stationd</h3>
-      <div class="card">
-        <p class="hint">Эти команды колонка разбирает и выполняет сама, даже без сети. Здесь их не настроить.</p>
-        <dl class="facts">
-          <For each={LOCAL_ABILITIES}>
-            {([name, examples]) => (
-              <div>
-                <dt>{name}</dt>
-                <dd>{examples}</dd>
-              </div>
-            )}
-          </For>
-        </dl>
+function SkillList(props) {
+  const [preview, setPreview] = createSignal(null);
+  const [query, setQuery] = createSignal("");
+  const fits = (s) => {
+    const q = query().trim().toLowerCase();
+    return !q || [s.title, s.description, s.id, ...(s.examples ?? [])].some((x) => x?.toLowerCase().includes(q));
+  };
+  const ids = (list) => list.filter(fits).map((s) => s.id);
+  const builtinIds = () => ids(plugins(cfg).filter((p) => p.builtin).flatMap((p) => p.skills));
+  const userIds = () => plugins(cfg).filter((p) => !p.builtin).map((p) => p.id);
+  return (
+    <section>
+      <div class="head">
+        <h1>Навыки</h1>
+        <input type="search" placeholder="Поиск" aria-label="Поиск навыков" value={query()} onInput={(e) => setQuery(e.currentTarget.value)} />
+        <button onClick={props.refresh}>Обновить</button>
+        <AddMenu guard={props.guard} onPreview={setPreview} />
       </div>
+      <Seg />
+      <Show when={preview()}>
+        <ImportPreview p={preview()} onClose={() => setPreview(null)} />
+      </Show>
+      <div class="card flush">
+        <header>
+          <h2>Встроенные</h2>
+        </header>
+        <For each={builtinIds()} fallback={<p class="empty">Ничего не найдено.</p>}>
+          {(id) => <SkillRow id={id} />}
+        </For>
+      </div>
+      <For each={userIds()}>{(id) => <UserPackage id={id} ids={ids} />}</For>
+      <LocalAbilities />
     </section>
   );
 }
 
-function PluginGroup(props) {
-  const p = () => plugins(cfg).find((x) => x.id === props.id);
-  const skillIds = () => (p()?.skills ?? []).map((s) => s.id);
-  const remove = async () => {
-    const yes = await ask({
-      title: `Удалить пакет «${p().title}»?`,
-      text: "Вместе с ним уйдут его подключения, инструменты и навыки. Удаление вступит в силу после сохранения.",
-      action: "Удалить",
-    });
-    if (!yes) return;
-    edit((c) => {
-      delete c.plugins[props.id];
-      prune(c, "plugins");
-    });
-  };
-  return (
-    <Show when={p()}>
-      <div class="bar plugin">
-        <h3 class="grow">
-          {p().title}{" "}
-          <span class="badge" title={`Id пакета: ${props.id}`}>
-            {p().builtin ? "встроенный" : "свой"}
-          </span>
-        </h3>
-        <Show when={p().builtin}>
-          <button class="small" onClick={() => download(`${props.id}.plugin.json`, builtinExport(props.id))}>
-            Экспорт
-          </button>
-          <button class="small" onClick={() => props.onDialog({ kind: "copy", id: props.id })}>
-            Создать копию
-          </button>
-        </Show>
-        <Show when={!p().builtin}>
-          <button class="small" onClick={() => props.onDialog({ kind: "connection", plugin: props.id })}>
-            + Подключение
-          </button>
-          <button class="small" onClick={() => props.onDialog({ kind: "tool", plugin: props.id })}>
-            + Инструмент
-          </button>
-          <button class="small" onClick={() => props.onDialog({ kind: "skill", plugin: props.id })}>
-            + Навык
-          </button>
-          <button class="small" onClick={() => download(`${props.id}.plugin.json`, { id: props.id, ...snapshot(cfg.plugins[props.id]) })}>
-            Экспорт
-          </button>
-          <button class="small ghost danger" onClick={remove}>
-            Удалить…
-          </button>
-        </Show>
-      </div>
-      <Show when={p().description}>
-        <p class="hint">{p().description}</p>
-      </Show>
-      <div class="skills">
-        <For each={skillIds()}>{(id) => <SkillCard id={id} />}</For>
-      </div>
-    </Show>
-  );
-}
-
-function SkillCard(props) {
-  const s = () => findSkill(cfg, props.id);
-  const state = () => skillState(cfg, s());
-  const changed = () => JSON.stringify(s()) !== JSON.stringify(findSkill(savedConfig(), props.id));
-  const blocked = () => [...new Set(s().tools.flatMap((t) => blockers(cfg, t)))];
-  const absent = () => s().tools.filter((t) => missing(cfg, t));
-  return (
-    <article class={["card", "skill", { changed: changed(), off: state() !== "ok" }]}>
-      <div class="bar">
-        <b class="grow">{s().title}</b>
-        <Check label={s().enabled ? "Включён" : "Выключен"} value={s().enabled} onValue={(v) => toggle(s(), v)} />
-      </div>
-      <p>{s().description}</p>
-      <Show when={s().enabled && blocked().length}>
-        <p class="bad">
-          {state() === "broken" ? "Не работает" : "Работает частично"}: подключение «{blocked().map((c) => connectionTitle(cfg, c)).join("», «")}» не
-          настроено или недоступно — <a href="#connections">проверить</a>.
-        </p>
-      </Show>
-      <Show when={s().enabled && absent().length}>
-        <p class="bad">
-          Не предлагаются: {absent().map((t) => `${t} — ${missing(cfg, t)}`).join("; ")}.
-        </p>
-      </Show>
-      <ul class="examples">
-        <For each={s().examples}>{(e) => <li>«{e}»</li>}</For>
-      </ul>
-      <div class="chips">
-        <span class={["badge", { ok: state() === "ok", bad: state() === "broken", warn: state() === "degraded" }]}>
-          {SKILL_STATES[state()]}
-        </span>
-        <Show when={s().offline}>
-          <span class="badge">работает без сети</span>
-        </Show>
-        <Show when={s().ha_domains.length && s().id !== "devices"}>
-          <span class="badge">домены HA: {s().ha_domains.join(", ")}</span>
-        </Show>
-        <Show when={changed()}>
-          <span class="badge warn">изменено</span>
-        </Show>
-      </div>
-      <p class="hint">
-        Инструменты:{" "}
-        <For each={s().tools}>
-          {(t, i) => (
-            <>
-              {i() ? ", " : ""}
-              <a href="#tools" class={{ bad: s().enabled && (blockers(cfg, t).length || missing(cfg, t)) }}>
-                <code>{t}</code>
-              </a>
-            </>
-          )}
-        </For>
-      </p>
-      <Show when={!s().builtin}>
-        <details>
-          <summary>Изменить</summary>
-          <SkillEditor plugin={s().plugin} id={props.id} />
-        </details>
-      </Show>
-      <Show when={s().builtin && s().builtin_settings?.length}>
-        <SkillSettings s={s()} />
-      </Show>
-      <Show when={s().builtin && s().id === "devices"}>
-        <Lines
-          label="Домены Home Assistant"
-          rows={3}
-          value={getPath(cfg, `${skillPath(s())}.ha_domains`) ?? s().ha_domains}
-          onValue={(v) => setDomains(s(), v)}
-        />
-      </Show>
-    </article>
-  );
-}
-
-// Settings of the built-in skills; empty fields keep stationd's defaults.
-function SkillSettings(props) {
-  const s = () => props.s;
-  const v = (name) => s().settings?.[name];
-  const set = (name) => (value) => setSetting(s(), name, value);
-  const has = (name) => s().builtin_settings.includes(name);
-  return (
-    <div class="settings">
-      <Show when={has("todo_entity")}>
-        <Text label="Список по умолчанию" placeholder="todo.shopping_list" value={v("todo_entity")} onValue={set("todo_entity")} />
-      </Show>
-      <Show when={has("sounds")}>
-        <Pairs
-          label="Свои звуки: название = ссылка (http/https; HLS или MP3 без ICY)"
-          rows={3}
-          value={v("sounds")}
-          onValue={set("sounds")}
-        />
-      </Show>
-      <Show when={has("fallback_model")}>
-        <div class="grid">
-          <Pick
-            label="Запасной поиск: провайдер"
-            options={providerNames("llm")}
-            value={v("fallback_provider") ?? "openrouter"}
-            onValue={set("fallback_provider")}
-          />
-          <Text
-            label="Модель с поиском"
-            placeholder="google/gemini-2.5-flash-lite:online"
-            value={v("fallback_model")}
-            onValue={set("fallback_model")}
-          />
-        </div>
-        <p class="hint">
-          Если Tavily недоступен или кончились кредиты, ищет эта модель (у OpenRouter — суффикс :online, около $0.015 за
-          запрос). Пусто — модель по умолчанию; пробел — без запасного поиска.
-        </p>
-      </Show>
-      <Show when={has("start")}>
-        <div class="grid">
-          <Text type="time" label="С" placeholder="23:00" value={v("start") ?? "23:00"} onValue={set("start")} />
-          <Text type="time" label="До" placeholder="07:00" value={v("end") ?? "07:00"} onValue={set("end")} />
-          <Num label="Громкость не выше (0–10)" placeholder="3" value={v("max_level")} onValue={set("max_level")} />
-          <Num label="Голос, % от обычного" placeholder="60" value={v("tts_percent")} onValue={set("tts_percent")} />
-        </div>
-      </Show>
-    </div>
-  );
-}
-
-function ImportButton(props) {
+/** «+ Добавить»: a new skill or package, or one brought in from a file or Home Assistant. */
+function AddMenu(props) {
+  let menu;
   let input;
+  const haConfigured = () => !!cfg.plugins?.home_assistant?.connections?.home_assistant;
+  const run = (fn) => () => {
+    menu.open = false;
+    fn();
+  };
   const pick = (e) => {
     const file = e.currentTarget.files[0];
     e.currentTarget.value = "";
@@ -314,7 +156,320 @@ function ImportButton(props) {
   return (
     <>
       <input ref={input} type="file" accept=".json,application/json" hidden onChange={pick} />
-      <button onClick={() => input.click()}>Импорт пакета…</button>
+      <details class="menu" ref={menu}>
+        <summary class="primary">+ Добавить</summary>
+        <div class="menu-list">
+          <button onClick={run(() => setDialog({ kind: "skill" }))}>Навык</button>
+          <button onClick={run(() => setDialog({ kind: "plugin" }))}>Пакет</button>
+          <button onClick={run(() => input.click())}>Пакет из файла…</button>
+          <Show when={haConfigured()}>
+            <button onClick={run(() => props.guard(loadScripts))}>Скрипты Home Assistant</button>
+          </Show>
+        </div>
+      </details>
+    </>
+  );
+}
+
+function UserPackage(props) {
+  const p = () => plugins(cfg).find((x) => x.id === props.id);
+  return (
+    <Show when={p()}>
+      <div class="card flush">
+        <header class="pkg">
+          <h2>
+            {p().title} <span class="badge" title={`Id пакета: ${props.id}`}>свой пакет</span>
+          </h2>
+          <PackageActions p={p()} />
+        </header>
+        <Show when={p().description}>
+          <p class="hint pkg-about">{p().description}</p>
+        </Show>
+        <For each={props.ids(p().skills)} fallback={<p class="empty">Навыков нет.</p>}>
+          {(id) => <SkillRow id={id} />}
+        </For>
+      </div>
+    </Show>
+  );
+}
+
+function PackageActions(props) {
+  const id = () => props.p.id;
+  const remove = async () => {
+    const yes = await ask({
+      title: `Удалить пакет «${props.p.title}»?`,
+      text: "Вместе с ним уйдут его подключения, инструменты и навыки. Удаление вступит в силу после сохранения.",
+      action: "Удалить",
+    });
+    if (!yes) return;
+    toOverview();
+    edit((c) => {
+      delete c.plugins[id()];
+      prune(c, "plugins");
+    });
+  };
+  return (
+    <div class="bar">
+      <Show
+        when={!props.p.builtin}
+        fallback={
+          <>
+            <button class="small" onClick={() => download(`${id()}.plugin.json`, builtinExport(id()))}>
+              Экспорт
+            </button>
+            <button class="small" onClick={() => setDialog({ kind: "copy", id: id() })}>
+              Создать копию…
+            </button>
+          </>
+        }
+      >
+        <button class="small" onClick={() => setDialog({ kind: "skill", plugin: id() })}>
+          + Навык
+        </button>
+        <button class="small" onClick={() => setDialog({ kind: "tool", plugin: id() })}>
+          + Инструмент
+        </button>
+        <button class="small" onClick={() => setDialog({ kind: "connection", plugin: id() })}>
+          + Подключение
+        </button>
+        <button class="small" onClick={() => download(`${id()}.plugin.json`, { id: id(), ...snapshot(cfg.plugins[id()]) })}>
+          Экспорт
+        </button>
+        <button class="small ghost danger" onClick={remove}>
+          Удалить…
+        </button>
+      </Show>
+    </div>
+  );
+}
+
+function SkillRow(props) {
+  const s = () => findSkill(props.id);
+  const state = () => skillState(cfg, s());
+  const changed = () => JSON.stringify(s()) !== JSON.stringify(findSkill(props.id, savedConfig()));
+  const count = () => (s().tools ?? []).length;
+  return (
+    <Show when={s()}>
+      <div class={["li", "srow", { off: !s().enabled }]}>
+        <label class="check">
+          <input
+            type="checkbox"
+            role="switch"
+            aria-label={s().title}
+            checked={s().enabled}
+            onChange={(e) => toggle(s(), e.currentTarget.checked)}
+          />
+        </label>
+        <div class="grow">
+          <a class="sname" href={href("skills", "skill", s().plugin, s().id)}>
+            {s().title}
+          </a>
+          <Show
+            when={state() === "broken" || state() === "degraded"}
+            fallback={
+              <Show when={s().description}>
+                <div class="hint ell">{s().description}</div>
+              </Show>
+            }
+          >
+            <div class="hint bad">
+              {SKILL_STATES[state()]} · {skillProblems(s()).join(" · ")}
+            </div>
+          </Show>
+        </div>
+        <Show when={changed()}>
+          <span class="badge warn">изменено</span>
+        </Show>
+        <span class="hint count">
+          {!s().enabled ? "выкл" : count() ? `${count()} ${plural(count(), "инструмент", "инструмента", "инструментов")}` : ""}
+        </span>
+      </div>
+    </Show>
+  );
+}
+
+function LocalAbilities() {
+  return (
+    <details class="local">
+      <summary>Колонка сама умеет: {LOCAL_ABILITIES.map(([n]) => n.toLowerCase()).join(", ")}</summary>
+      <dl class="facts">
+        <For each={LOCAL_ABILITIES}>
+          {([name, examples]) => (
+            <div>
+              <dt>{name}</dt>
+              <dd>{examples}</dd>
+            </div>
+          )}
+        </For>
+      </dl>
+      <p class="hint">Колонка выполняет их без stationd и без сети, здесь их не настроить.</p>
+    </details>
+  );
+}
+
+function SkillPage(props) {
+  const s = () => all(cfg, "skills").find((x) => x.plugin === props.plugin && x.id === props.id);
+  const p = () => plugins(cfg).find((x) => x.id === props.plugin);
+  const bind = cfgBind(`plugins.${props.plugin}.skills.${props.id}`);
+  const state = () => skillState(cfg, s());
+  onSettled(() => window.scrollTo(0, 0));
+  const remove = async () => {
+    const yes = await ask({
+      title: `Удалить навык «${s().title}»?`,
+      text: "Удаление вступит в силу после сохранения.",
+      action: "Удалить",
+    });
+    if (!yes) return;
+    toOverview();
+    edit((c) => {
+      delete c.plugins[props.plugin].skills[props.id];
+      prune(c, `plugins.${props.plugin}.skills`);
+    });
+  };
+  return (
+    <section>
+      <Show when={s()} fallback={<NotFound text="Такого навыка нет." />}>
+        <div class="head">
+          <div class="title">
+            <nav class="crumbs" aria-label="Навигация">
+              <a href={href("skills")}>Навыки</a> / {p()?.title}
+            </nav>
+            <h1>{s().title}</h1>
+          </div>
+          <Check label={s().enabled ? "Включён" : "Выключен"} value={s().enabled} onValue={(v) => toggle(s(), v)} />
+          <Show when={!s().builtin}>
+            <button class="danger" onClick={remove}>
+              Удалить
+            </button>
+          </Show>
+        </div>
+        <Show when={s().enabled && state() !== "ok" && skillProblems(s()).length}>
+          <p class="alert bad">
+            {SKILL_STATES[state()]} · {skillProblems(s()).join(" · ")} · <a href={href("connections")}>Подключения</a>
+          </p>
+        </Show>
+        <div class="split">
+          <div class="col">
+            <section class="card" aria-labelledby="skill-h">
+              <h2 id="skill-h">Навык</h2>
+              <Show when={!s().builtin} fallback={<BuiltinAbout s={s()} />}>
+                <Text label="Название" placeholder={props.id} value={bind.v("title")} onValue={bind.set("title")} />
+                <SkillAbout bind={bind} />
+              </Show>
+            </section>
+            <Show when={s().builtin && (s().builtin_settings?.length || s().id === "devices")}>
+              <section class="card" aria-labelledby="set-h">
+                <h2 id="set-h">Настройки</h2>
+                <SkillSettings s={s()} />
+                <Show when={s().id === "devices"}>
+                  <Lines
+                    label="Домены Home Assistant"
+                    rows={3}
+                    value={getPath(cfg, `${skillPath(s())}.ha_domains`) ?? s().ha_domains}
+                    onValue={(v) => setDomains(s(), v)}
+                  />
+                </Show>
+              </section>
+            </Show>
+            <Show when={p()}>
+              <section class="card" aria-labelledby="pkg-h">
+                <h2 id="pkg-h">
+                  Пакет «{p().title}» <span class="badge">{p().builtin ? "встроенный" : "свой"}</span>
+                </h2>
+                <Show when={p().description}>
+                  <p class="hint">{p().description}</p>
+                </Show>
+                <PackageActions p={p()} />
+              </section>
+            </Show>
+          </div>
+          <section class="card flush" aria-labelledby="gives-h">
+            <header>
+              <h2 id="gives-h">Даёт модели</h2>
+              <span class="hint">пока навык включён</span>
+            </header>
+            <SkillTools bind={bind} tools={s().builtin ? (s().tools ?? []) : undefined} readOnly={s().builtin} skill={s().id} />
+          </section>
+        </div>
+      </Show>
+    </section>
+  );
+}
+
+function BuiltinAbout(props) {
+  const s = () => props.s;
+  return (
+    <>
+      <Show when={s().description}>
+        <p class="about-text">{s().description}</p>
+      </Show>
+      <Show when={s().examples.length}>
+        <div class="f">
+          <span>Примеры фраз</span>
+          <p class="about-text">{s().examples.map((e) => `«${e}»`).join(", ")}</p>
+        </div>
+      </Show>
+      <div class="chips">
+        <Show when={s().offline}>
+          <span class="badge">работает без сети</span>
+        </Show>
+        <Show when={s().ha_domains.length && s().id !== "devices"}>
+          <span class="badge">домены HA: {s().ha_domains.join(", ")}</span>
+        </Show>
+      </div>
+      <p class="hint">Встроенный навык: меняются только настройки. Чтобы править остальное, создайте копию пакета.</p>
+    </>
+  );
+}
+
+// Settings of the built-in skills; empty fields keep stationd's defaults.
+function SkillSettings(props) {
+  const s = () => props.s;
+  const v = (name) => s().settings?.[name];
+  const set = (name) => (value) => setSetting(s(), name, value);
+  const has = (name) => s().builtin_settings.includes(name);
+  return (
+    <>
+      <Show when={has("todo_entity")}>
+        <Text label="Список по умолчанию" placeholder="todo.shopping_list" value={v("todo_entity")} onValue={set("todo_entity")} />
+      </Show>
+      <Show when={has("sounds")}>
+        <Pairs
+          label="Свои звуки: название = ссылка (http/https; HLS или MP3 без ICY)"
+          rows={3}
+          value={v("sounds")}
+          onValue={set("sounds")}
+        />
+      </Show>
+      <Show when={has("fallback_model")}>
+        <h3>Запасной поиск</h3>
+        <div class="grid">
+          <Pick
+            label="Провайдер"
+            options={providerNames("llm")}
+            value={v("fallback_provider") ?? "openrouter"}
+            onValue={set("fallback_provider")}
+          />
+          <Text
+            label="Модель с поиском"
+            placeholder="google/gemini-2.5-flash-lite:online"
+            value={v("fallback_model")}
+            onValue={set("fallback_model")}
+          />
+        </div>
+        <p class="hint">
+          Ищет, когда Tavily недоступен или кончились кредиты. У OpenRouter — суффикс :online, около $0.015 за запрос.
+          Пусто — модель по умолчанию; пробел — без запасного поиска.
+        </p>
+      </Show>
+      <Show when={has("start")}>
+        <div class="grid">
+          <Text type="time" label="С" placeholder="23:00" value={v("start") ?? "23:00"} onValue={set("start")} />
+          <Text type="time" label="До" placeholder="07:00" value={v("end") ?? "07:00"} onValue={set("end")} />
+          <Num label="Громкость не выше (0–10)" placeholder="3" value={v("max_level")} onValue={set("max_level")} />
+          <Num label="Голос, % от обычного" placeholder="60" value={v("tts_percent")} onValue={set("tts_percent")} />
+        </div>
+      </Show>
     </>
   );
 }
@@ -365,8 +520,8 @@ function ImportPreview(props) {
         )}
       </For>
       <p class="hint">
-        Пакет проверен stationd. Он попадёт в конфиг после «Сохранить». Секреты подключений в пакет не входят:
-        задайте их на странице <a href="#connections">Подключения</a>.
+        Пакет проверен stationd и попадёт в конфиг после «Сохранить». Секреты подключений в пакет не входят: задайте их в{" "}
+        <a href={href("connections")}>Подключениях</a>.
       </p>
       <div class="bar end">
         <button onClick={props.onClose}>Отменить</button>

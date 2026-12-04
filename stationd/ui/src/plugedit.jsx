@@ -3,7 +3,19 @@ import { AuthError, api } from "./api.js";
 import { ask } from "./dialog.jsx";
 import { Area, Check, Json, Lines, ListEditor, More, Num, Pairs, ParamsEditor, Pick, Text } from "./fields.jsx";
 import { FILLER_CATEGORIES, FILLER_LABELS } from "./fillers.jsx";
-import { CONNECTION_STATES, all, connectionState, connectionTitle, plugins, setMcpList } from "./model.js";
+import {
+  CONNECTION_STATES,
+  all,
+  blockers,
+  connectionState,
+  connectionTitle,
+  health,
+  missing,
+  plugins,
+  setMcpList,
+  skillsUsing,
+} from "./model.js";
+import { href } from "./nav.js";
 import { cfg, connKeys, edit, getPath, newConnKeys, prune, put, setNewConnKeys, setPath } from "./state.js";
 
 const METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE"];
@@ -168,9 +180,10 @@ const PLACEHOLDER_HINT =
   "аргумент убирает пару запроса, заголовок или поле тела. Результат — JSON-указатель вроде /rates/{to}; без него " +
   "модель получает всё тело, обрезанное до 4000 знаков.";
 
-async function removeTool(plugin, name) {
+/** Asks, then deletes a user tool and takes it out of every skill; true when deleted. */
+export async function removeTool(plugin, name) {
   const yes = await ask({ title: `Удалить инструмент «${name}»?`, text: "Навыки перестанут его предлагать.", action: "Удалить" });
-  if (!yes) return;
+  if (!yes) return false;
   edit((c) => {
     delete c.plugins[plugin].tools[name];
     prune(c, at(plugin, "tools"));
@@ -181,6 +194,7 @@ async function removeTool(plugin, name) {
         if (s.pinned && !Object.keys(s.pinned).length) delete s.pinned;
       }
   });
+  return true;
 }
 
 /** An `ha_script` tool: its parameters come from the script's fields in HA. */
@@ -207,17 +221,12 @@ export function ScriptToolEditor(props) {
         меняли.
       </More>
       <FillerPick bind={cfgBind(at(props.plugin, "tools", props.name))} />
-      <div class="bar end">
-        <button class="ghost danger" onClick={() => removeTool(props.plugin, props.name)}>
-          Удалить инструмент…
-        </button>
-      </div>
     </div>
   );
 }
 
 /** The filler said while the tool runs; unset, it follows from the kind of tool. */
-function FillerPick(props) {
+export function FillerPick(props) {
   return (
     <div class="grid">
       <Pick
@@ -350,21 +359,6 @@ export function RhaiToolFields(props) {
   );
 }
 
-export function RhaiToolEditor(props) {
-  return (
-    <div class="pad">
-      <RhaiToolFields bind={cfgBind(at(props.plugin, "tools", props.name))} />
-      <TryOut plugin={props.plugin} name={props.name} guard={props.guard} rhai />
-      <FillerPick bind={cfgBind(at(props.plugin, "tools", props.name))} />
-      <div class="bar end">
-        <button class="ghost danger" onClick={() => removeTool(props.plugin, props.name)}>
-          Удалить инструмент…
-        </button>
-      </div>
-    </div>
-  );
-}
-
 /** Fields of an `http` tool: a request template to one http connection. */
 export function HttpToolFields(props) {
   const { v, set } = props.bind;
@@ -423,21 +417,6 @@ export function HttpToolFields(props) {
   );
 }
 
-export function HttpToolEditor(props) {
-  return (
-    <div class="pad">
-      <HttpToolFields bind={cfgBind(at(props.plugin, "tools", props.name))} />
-      <TryOut plugin={props.plugin} name={props.name} guard={props.guard} />
-      <FillerPick bind={cfgBind(at(props.plugin, "tools", props.name))} />
-      <div class="bar end">
-        <button class="ghost danger" onClick={() => removeTool(props.plugin, props.name)}>
-          Удалить инструмент…
-        </button>
-      </div>
-    </div>
-  );
-}
-
 /** The tools an MCP server lists, fetched now with the edited connection. */
 function McpList(props) {
   const tools = () => all(cfg, "tools").filter((t) => t.kind === "mcp" && t.uses[0] === props.id);
@@ -460,8 +439,8 @@ function McpList(props) {
     <div class="tryout">
       <div class="bar">
         <span class="hint grow">
-          Инструменты сервера: {tools().filter((t) => !t.missing).length || "нет"}. Добавляйте их в навыки на странице{" "}
-          <a href="#skills">Навыки</a>; проверить можно на странице <a href="#tools">Инструменты</a>.
+          Инструменты сервера: {tools().filter((t) => !t.missing).length || "нет"}. Добавляйте их в навыки, проверить —{" "}
+          в <a href="#skills/tools">инструментах</a>.
         </span>
         <button disabled={busy()} onClick={refresh}>
           {busy() ? "Запрашиваю…" : "Обновить список"}
@@ -686,12 +665,92 @@ const tryJson = (raw) => {
   }
 };
 
-/** Everything of a skill but its title and id. */
-export function SkillFields(props) {
-  const { v, set, mut } = props.bind;
-  const chosen = () => v("tools") ?? [];
+const KIND_NAMES = { http: "запрос", rhai: "скрипт", mcp: "MCP", ha_script: "скрипт Home Assistant" };
+
+/** How a tool works, in a few words: its kind and the connections it reaches. */
+export function toolKind(t) {
+  const kind = t.builtin ? "встроенный" : (KIND_NAMES[t.kind] ?? t.kind ?? "");
+  const conns = t.kind === "ha_script" ? [] : t.uses.filter((u) => u !== "device").map((u) => connectionTitle(cfg, u));
+  return [kind, conns.join(", ")].filter(Boolean).join(" · ");
+}
+
+/** Whether tool `name` can run now, as `{dot, text, error}`; `dot` is a `.dot` class. */
+export function toolState(name) {
+  if (!all(cfg, "tools").some((t) => t.name === name)) return { dot: "bad", text: "нет такого инструмента" };
+  const why = missing(cfg, name);
+  if (why) return { dot: "bad", text: why };
+  const blocked = blockers(cfg, name);
+  if (blocked.length)
+    return {
+      dot: "bad",
+      text: blocked.map((c) => `${connectionTitle(cfg, c)}: ${CONNECTION_STATES[connectionState(cfg, c)]}`).join(", "),
+      error: blocked.map((c) => health()[c]?.error).filter(Boolean).join("; "),
+    };
+  return { dot: "ok", text: "работает" };
+}
+
+export function StateText(props) {
+  return (
+    <span class={["state", { bad: props.s.dot === "bad", off: props.s.dot === "off" }]} title={props.s.error ?? ""}>
+      <span class={["dot", props.s.dot]} />
+      {props.s.text}
+    </span>
+  );
+}
+
+/** What a skill is for: when it is needed, example phrases, its prompt. */
+export function SkillAbout(props) {
+  const { v, set } = props.bind;
+  // Read once: closing the fold while the prompt is being cleared would lose the caret.
+  const hadPrompt = !!v("prompt");
+  return (
+    <>
+      <Area
+        label="Когда нужен"
+        rows={3}
+        placeholder="Курсы валют и пересчёт сумм между валютами"
+        value={v("description")}
+        onValue={set("description")}
+      />
+      <ListEditor label="Примеры фраз" add="Фраза" placeholder="Почём доллар?" value={v("examples")} onValue={set("examples")} />
+      <Show when={(v("tools") ?? []).includes("ha_call")}>
+        <Lines
+          label="Домены Home Assistant для ha_call"
+          rows={2}
+          placeholder="climate"
+          value={v("ha_domains")}
+          onValue={set("ha_domains")}
+        />
+      </Show>
+      <details class="sub" open={hadPrompt}>
+        <summary>Подсказка модели</summary>
+        <Area
+          label="Добавляется в системный промпт, пока навык включён"
+          rows={3}
+          value={v("prompt")}
+          onValue={set("prompt")}
+        />
+      </details>
+    </>
+  );
+}
+
+const X = () => (
+  <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+    <path d="M6 6l12 12M18 6L6 18" />
+  </svg>
+);
+
+/**
+ * The tools a skill gives the model: state, pinned parameters, an inline picker.
+ * `tools` with `readOnly` shows a built-in skill's list; `skill` is left out of «ещё в».
+ */
+export function SkillTools(props) {
+  const chosen = () => props.tools ?? props.bind.v("tools") ?? [];
+  const [picking, setPicking] = createSignal(!!props.open);
+  const toolInfo = (name) => all(cfg, "tools").find((t) => t.name === name);
   const toggleTool = (name, on) =>
-    mut((s) => {
+    props.bind.mut((s) => {
       const tools = (s.tools ?? []).filter((t) => t !== name);
       if (on) tools.push(name);
       put(s, "tools", tools.length ? tools : undefined);
@@ -700,98 +759,108 @@ export function SkillFields(props) {
         prune(s, "pinned");
       }
     });
-  const toolInfo = (name) => all(cfg, "tools").find((t) => t.name === name);
+  const others = (name) =>
+    skillsUsing(cfg, name)
+      .filter((s) => s.id !== props.skill)
+      .map((s) => s.title);
   const schemaType = (tool, param) =>
     toolInfo(tool)?.parameters?.properties?.[param]?.type ??
     getPath(cfg, at(toolInfo(tool)?.plugin ?? "", "tools", tool, "parameters", "properties", param, "type"));
   const pins = (tool) =>
     Object.fromEntries(
-      Object.entries(v("pinned", tool) ?? {}).map(([k, val]) => [k, typeof val === "string" ? val : JSON.stringify(val)]),
+      Object.entries(props.bind?.v("pinned", tool) ?? {}).map(([k, val]) => [k, typeof val === "string" ? val : JSON.stringify(val)]),
     );
   const setPins = (tool) => (map) =>
-    mut((s) => {
+    props.bind.mut((s) => {
       const typed = Object.entries(map ?? {}).map(([k, raw]) => [k, schemaType(tool, k) === "string" ? raw : tryJson(raw)]);
       setPath(s, `pinned.${tool}`, typed.length ? Object.fromEntries(typed) : undefined);
       prune(s, "pinned");
     });
+  const pinLine = (tool) =>
+    Object.entries(pins(tool))
+      .map(([k, val]) => `${k} = ${val}`)
+      .join(", ");
+  const about = (name) =>
+    [toolInfo(name) && toolKind(toolInfo(name)), others(name).length && `ещё в «${others(name).join("», «")}»`]
+      .filter(Boolean)
+      .join(" · ");
   return (
-    <>
-      <div class="grid">
-        <Text class="wide" label="Описание" value={v("description")} onValue={set("description")} />
-        <ListEditor
-          label="Примеры фраз"
-          add="Фраза"
-          placeholder="Почём доллар?"
-          value={v("examples")}
-          onValue={set("examples")}
-        />
-        <ToolPicker value={chosen()} onToggle={toggleTool} />
-        <Show when={chosen().includes("ha_call")}>
-          <Lines
-            label="Домены Home Assistant для ha_call"
-            rows={2}
-            placeholder="climate"
-            value={v("ha_domains")}
-            onValue={set("ha_domains")}
-          />
-        </Show>
-        <Area
-          label="Подсказка модели"
-          rows={3}
-          placeholder="Добавляется в системный промпт, пока навык включён"
-          value={v("prompt")}
-          onValue={set("prompt")}
-        />
-      </div>
-      <Show when={!chosen().length}>
-        <p class="hint">Без инструментов навык — только подсказка модели.</p>
-      </Show>
-      <For each={chosen()}>
-        {(tool) => (
-          <Pairs
-            label={`Закреплённые параметры ${tool}`}
-            what="параметр = значение"
-            rows={2}
-            placeholder={(toolInfo(tool)?.params ?? []).map((p) => `${p} = …`).join("\n") || "параметр = значение"}
-            value={pins(tool)}
-            onValue={setPins(tool)}
-          />
+    <div class="gives">
+      <For each={chosen()} fallback={<p class="empty">Без инструментов навык — только подсказка модели.</p>}>
+        {(name) => (
+          <div class="li">
+            <div class="grow">
+              <Show when={toolInfo(name)} fallback={<code class="tname">{name}</code>}>
+                <a href={href("skills", "tool", toolInfo(name).plugin, name)}>
+                  <code class="tname">{name}</code>
+                </a>
+              </Show>
+              <Show when={about(name)}>
+                <div class="hint">{about(name)}</div>
+              </Show>
+              <Show when={!props.readOnly}>
+                <details class="pins">
+                  <summary>{pinLine(name) ? `Закреплено: ${pinLine(name)}` : "Закрепить параметры"}</summary>
+                  <Pairs
+                    label={`Закреплённые параметры ${name}`}
+                    what="параметр = значение"
+                    rows={2}
+                    placeholder={(toolInfo(name)?.params ?? []).map((p) => `${p} = …`).join("\n") || "параметр = значение"}
+                    value={pins(name)}
+                    onValue={setPins(name)}
+                  />
+                </details>
+              </Show>
+            </div>
+            <StateText s={toolState(name)} />
+            <Show when={!props.readOnly}>
+              <button
+                type="button"
+                class="ghost icon-btn"
+                aria-label={`Убрать ${name} из навыка`}
+                title="Убрать из навыка"
+                onClick={() => toggleTool(name, false)}
+              >
+                <X />
+              </button>
+            </Show>
+          </div>
         )}
       </For>
-      <More label="Что такое закреплённые параметры">
-        Закреплённый параметр модель не видит: stationd подставляет его сам. Если один инструмент закреплён в
-        нескольких включённых навыках по-разному, модель получает его отдельно для каждого навыка под именем
-        «инструмент__навык».
-      </More>
-    </>
+      <Show when={!props.readOnly}>
+        <div class="pickbar">
+          <Show
+            when={picking()}
+            fallback={
+              <button type="button" aria-expanded="false" onClick={() => setPicking(true)}>
+                Выбрать инструменты
+              </button>
+            }
+          >
+            <ToolPicker value={chosen()} onToggle={toggleTool} />
+            <Show when={!props.open}>
+              <button type="button" class="add-item" aria-expanded="true" onClick={() => setPicking(false)}>
+                Готово
+              </button>
+            </Show>
+          </Show>
+          <More label="Что такое закреплённые параметры">
+            Закреплённый параметр модель не видит: stationd подставляет его сам. Если один инструмент закреплён в
+            нескольких включённых навыках по-разному, модель получает его отдельно для каждого навыка под именем
+            «инструмент__навык».
+          </More>
+        </div>
+      </Show>
+    </div>
   );
 }
 
-export function SkillEditor(props) {
-  const bind = cfgBind(at(props.plugin, "skills", props.id));
-  const remove = async () => {
-    const yes = await ask({
-      title: `Удалить навык «${bind.v("title") ?? props.id}»?`,
-      text: "Удаление вступит в силу после сохранения.",
-      action: "Удалить",
-    });
-    if (!yes) return;
-    edit((c) => {
-      delete c.plugins[props.plugin].skills[props.id];
-      prune(c, at(props.plugin, "skills"));
-    });
-  };
+/** Everything of a skill but its title and id, for the «Новый навык» dialog. */
+export function SkillFields(props) {
   return (
-    <div>
-      <div class="grid">
-        <Text label="Название" value={bind.v("title")} onValue={bind.set("title")} />
-      </div>
-      <SkillFields bind={bind} />
-      <div class="bar end">
-        <button class="ghost danger" onClick={remove}>
-          Удалить навык…
-        </button>
-      </div>
-    </div>
+    <>
+      <SkillAbout bind={props.bind} />
+      <SkillTools bind={props.bind} open />
+    </>
   );
 }

@@ -1,175 +1,355 @@
+import "./skills.css";
 import { createSignal, createStore, For, Show, onSettled, snapshot } from "solid-js";
 import { api } from "./api.js";
-import { StateBadge } from "./connections.jsx";
 import { Actions, PluginChoice, createPluginChoice, focusFirst, loadScripts } from "./create.jsx";
 import { ErrorText, Modal, TitleId, checkPlugin, createNamed, idProblem, merged, say, useAction } from "./dialog.jsx";
-import { Pick, Text } from "./fields.jsx";
+import { More, Pick, Text } from "./fields.jsx";
 import {
-  HttpToolEditor,
+  FillerPick,
   HttpToolFields,
   McpToolInfo,
   McpTryOut,
   RHAI_TEMPLATE,
-  RhaiToolEditor,
   RhaiToolFields,
   CodeArea,
   NO_TLS,
   ScriptToolEditor,
+  StateText,
   TryOut,
+  cfgBind,
   httpConnections,
+  removeTool,
   scriptsEditable,
   storeBind,
+  toolKind,
+  toolState,
 } from "./plugedit.jsx";
-import {
-  all,
-  blockers,
-  connectionState,
-  connectionTitle,
-  health,
-  mcpLists,
-  missing,
-  setMcpList,
-  skillsUsing,
-} from "./model.js";
+import { all, missing, mcpLists, setMcpList, skillsUsing } from "./model.js";
+import { href, route } from "./nav.js";
 import { cfg, edit, getPath, newConnKeys, setPath } from "./state.js";
 
-export function Tools(props) {
-  const [offered, setOffered] = createSignal(null);
-  const refresh = () =>
-    props.guard(async () => {
-      const data = await (await api("/api/tools")).json();
-      setOffered(data.tools.map((t) => t.function));
-      await props.refresh();
-    });
-  onSettled(() => {
-    refresh();
-  });
-  const base = (name) => all(cfg, "tools").find((t) => t.name === name || name.startsWith(`${t.name}__`))?.name ?? name;
-  const live = (name) => (offered() ?? []).find((t) => t.name === name || t.name.startsWith(`${name}__`));
-  const names = () => all(cfg, "tools").map((t) => t.name);
-  const missing = () => names().filter((n) => !live(n));
-  const [adding, setAdding] = createSignal(false);
+export const plural = (n, one, few, many) => {
+  const d = n % 10;
+  const h = n % 100;
+  return d === 1 && h !== 11 ? one : d >= 2 && d <= 4 && (h < 12 || h > 14) ? few : many;
+};
 
+/** «Навыки | Инструменты» above both lists. */
+export function Seg() {
+  const tools = () => route().rest[0] === "tools";
+  return (
+    <nav class="seg" aria-label="Навыки и инструменты">
+      <a href={href("skills")} aria-current={tools() ? undefined : "page"}>
+        Навыки
+      </a>
+      <a href={href("skills", "tools")} aria-current={tools() ? "page" : undefined}>
+        Инструменты
+      </a>
+    </nav>
+  );
+}
+
+export function NotFound(props) {
+  return (
+    <div class="card">
+      <p class="hint">{props.text}</p>
+      <a href={href("skills")}>К навыкам</a>
+    </div>
+  );
+}
+
+const firstLine = (text) => (text ?? "").split("\n")[0];
+const toolByName = (name) => all(cfg, "tools").find((t) => t.name === name);
+const toolHref = (t) => href("skills", "tool", t.plugin, t.name);
+const inUse = (name) => skillsUsing(cfg, name).some((s) => s.enabled);
+
+export function ToolList(props) {
+  const [query, setQuery] = createSignal("");
+  const [adding, setAdding] = createSignal(false);
+  const fits = (t) => {
+    const q = query().trim().toLowerCase();
+    return !q || [t.name, t.title, t.description].some((x) => x?.toLowerCase().includes(q));
+  };
+  const names = (used) =>
+    all(cfg, "tools")
+      .filter((t) => inUse(t.name) === used && fits(t))
+      .map((t) => t.name);
   return (
     <section>
-      <div class="bar">
-        <p class="hint grow">
-          Функции, которые модель видит сейчас, с описаниями в том виде, в каком она их получает. Несохранённые правки
-          здесь ещё не видны.
-        </p>
-        <button onClick={refresh}>Обновить</button>
+      <div class="head">
+        <h1>Навыки</h1>
+        <input type="search" placeholder="Поиск" aria-label="Поиск инструментов" value={query()} onInput={(e) => setQuery(e.currentTarget.value)} />
+        <button onClick={props.refresh}>Обновить</button>
         <button class="primary" onClick={() => setAdding(true)}>
-          Добавить инструмент
+          + Добавить
         </button>
       </div>
+      <Seg />
       <Show when={adding()}>
         <ToolDialog guard={props.guard} onClose={() => setAdding(false)} />
       </Show>
-      <Show when={offered()} fallback={<p class="hint" role="status">Загрузка…</p>}>
-        <div class="list">
-          <For each={offered()} fallback={<p class="empty">Модели сейчас не предлагается ни один инструмент.</p>}>
-            {(t) => (
-              <Tool
-                name={t.name}
-                description={t.description}
-                parameters={t.parameters}
-                guard={props.guard}
-                editor={live(base(t.name))?.name === t.name}
-              />
+      <div class="card flush scroll">
+        <table class="t">
+          <thead>
+            <tr>
+              <th scope="col">Инструмент</th>
+              <th scope="col">Как работает</th>
+              <th scope="col">Состояние</th>
+              <th scope="col">В навыках</th>
+            </tr>
+          </thead>
+          <tbody>
+            <For
+              each={names(true)}
+              fallback={
+                <tr>
+                  <td colspan="4" class="hint">
+                    {query() ? "Ничего не найдено." : "Ни один включённый навык не даёт модели инструментов."}
+                  </td>
+                </tr>
+              }
+            >
+              {(name) => <ToolRow name={name} />}
+            </For>
+          </tbody>
+        </table>
+      </div>
+      <Show when={names(false).length}>
+        <section class="card flush" aria-labelledby="unused-h">
+          <header>
+            <h2 id="unused-h">Не используются</h2>
+            <span class="hint">нет во включённых навыках — модель их не видит</span>
+          </header>
+          <For each={names(false)}>{(name) => <UnusedRow name={name} />}</For>
+        </section>
+      </Show>
+    </section>
+  );
+}
+
+function ToolRow(props) {
+  const t = () => toolByName(props.name);
+  return (
+    <Show when={t()}>
+      <tr>
+        <td class="tcell">
+          <a href={toolHref(t())}>
+            <code class="tname">{t().name}</code>
+          </a>
+          <Show when={t().title || t().description}>
+            <div class="hint ell">{t().title || firstLine(t().description)}</div>
+          </Show>
+        </td>
+        <td class="hint">{toolKind(t())}</td>
+        <td>
+          <StateText s={toolState(t().name)} />
+        </td>
+        <td>
+          <SkillLinks name={t().name} />
+        </td>
+      </tr>
+    </Show>
+  );
+}
+
+function SkillLinks(props) {
+  return (
+    <For each={skillsUsing(cfg, props.name)} fallback={<span class="hint">—</span>}>
+      {(s, i) => (
+        <>
+          {i() ? ", " : ""}
+          <a href={href("skills", "skill", s.plugin, s.id)} class={{ off: !s.enabled }}>
+            {s.title}
+          </a>
+          {s.enabled ? "" : " (выкл)"}
+        </>
+      )}
+    </For>
+  );
+}
+
+function UnusedRow(props) {
+  const t = () => toolByName(props.name);
+  const why = () => {
+    const st = toolState(props.name);
+    const own = missing(cfg, props.name) || (skillsUsing(cfg, props.name).length ? "навык выключен" : "нет в навыках");
+    return st.dot === "bad" && st.text !== own ? `${own} · ${st.text}` : own;
+  };
+  return (
+    <Show when={t()}>
+      <div class="li">
+        <a href={toolHref(t())}>
+          <code class="tname">{t().name}</code>
+        </a>
+        <span class="hint grow">{toolKind(t())}</span>
+        <span class="hint">{why()}</span>
+        <a href={toolHref(t())}>Добавить в навык</a>
+      </div>
+    </Show>
+  );
+}
+
+export function ToolPage(props) {
+  const t = () => all(cfg, "tools").find((x) => x.plugin === props.plugin && x.name === props.name);
+  const skills = () => skillsUsing(cfg, props.name);
+  const addable = () => all(cfg, "skills").filter((s) => !s.builtin && !s.tools.includes(props.name));
+  const bind = cfgBind(`plugins.${props.plugin}.tools.${props.name}`);
+  const state = () => toolState(props.name);
+  const [offered, setOffered] = createSignal(null);
+  const live = () => (offered() ?? []).filter((f) => f.name === props.name || f.name.startsWith(`${props.name}__`));
+  onSettled(() => {
+    window.scrollTo(0, 0);
+    props.guard(async () => setOffered((await (await api("/api/tools")).json()).tools.map((x) => x.function)));
+  });
+  const addTo = (e) => {
+    const s = addable().find((x) => x.id === e.currentTarget.value);
+    e.currentTarget.value = "";
+    if (!s) return;
+    edit((c) => {
+      const path = `plugins.${s.plugin}.skills.${s.id}.tools`;
+      setPath(c, path, [...(getPath(c, path) ?? []), props.name]);
+    });
+  };
+  const remove = async () => {
+    if (await removeTool(props.plugin, props.name)) location.hash = href("skills", "tools");
+  };
+  const kind = () => (t()?.builtin ? "builtin" : t()?.kind);
+  return (
+    <section>
+      <Show when={t()} fallback={<NotFound text="Такого инструмента нет." />}>
+        <div class="head">
+          <div class="title">
+            <nav class="crumbs" aria-label="Навигация">
+              <a href={href("skills")}>Навыки</a> / <a href={href("skills", "tools")}>Инструменты</a>
+            </nav>
+            <h1>
+              <code class="h1code">{t().name}</code>
+            </h1>
+          </div>
+          <span class="hint">{toolKind(t())}</span>
+          <Show when={!t().builtin && t().kind !== "mcp"}>
+            <button class="danger" onClick={remove}>
+              Удалить
+            </button>
+          </Show>
+        </div>
+        <div class="card usedin">
+          <span class="hint">Используется в навыках:</span>
+          <For each={skills()} fallback={<span>ни в одном</span>}>
+            {(s, i) => (
+              <>
+                {i() ? <span class="hint">·</span> : ""}
+                <a href={href("skills", "skill", s.plugin, s.id)}>{s.title}</a>
+              </>
             )}
           </For>
+          <span class="grow" />
+          <Show when={skills().length > 1 && !t().builtin && t().kind !== "mcp"}>
+            <span class="hint">правка изменит его во всех</span>
+          </Show>
+          <Show when={addable().length}>
+            <select class="addto" aria-label="Добавить в навык" onChange={addTo}>
+              <option value="">+ В навык…</option>
+              <For each={addable()}>{(s) => <option value={s.id}>{s.title}</option>}</For>
+            </select>
+          </Show>
         </div>
-        <Show when={missing().length}>
-          <h3>Сейчас не предлагаются</h3>
-          <p class="hint">Ни один включённый навык их не использует, либо подключение не настроено или недоступно.</p>
-          <div class="list">
-            <For each={missing()}>{(n) => <Tool name={n} off guard={props.guard} editor />}</For>
+        <Show when={state().dot === "bad"}>
+          <p class="alert bad">
+            Не работает · {state().text}
+            {state().error ? ` · ${state().error}` : ""}
+          </p>
+        </Show>
+        <Show when={kind() === "http"}>
+          <div class="split tool">
+            <section class="card" aria-label="Настройка инструмента">
+              <HttpToolFields bind={bind} />
+              <FillerPick bind={bind} />
+            </section>
+            <CheckCard>
+              <TryOut plugin={props.plugin} name={props.name} guard={props.guard} />
+            </CheckCard>
           </div>
+        </Show>
+        <Show when={kind() === "rhai"}>
+          <div class="split tool">
+            <section class="card" aria-label="Скрипт">
+              <RhaiToolFields bind={bind} />
+            </section>
+            <div class="col">
+              <CheckCard>
+                <TryOut plugin={props.plugin} name={props.name} guard={props.guard} rhai />
+              </CheckCard>
+              <section class="card" aria-label="Поведение">
+                <FillerPick bind={bind} />
+              </section>
+            </div>
+          </div>
+        </Show>
+        <Show when={kind() === "ha_script"}>
+          <section class="card" aria-label="Скрипт Home Assistant">
+            <ScriptToolEditor plugin={props.plugin} name={props.name} />
+          </section>
+        </Show>
+        <Show when={kind() === "mcp"}>
+          <div class="split tool">
+            <section class="card" aria-label="Инструмент MCP">
+              <McpToolInfo tool={t()} />
+              <p class="hint">Описание и параметры объявляет MCP-сервер, здесь они не меняются.</p>
+            </section>
+            <Show when={!t().missing}>
+              <CheckCard>
+                <McpTryOut tool={t()} guard={props.guard} />
+              </CheckCard>
+            </Show>
+          </div>
+        </Show>
+        <Show when={kind() === "builtin"}>
+          <section class="card" aria-label="Встроенный инструмент">
+            <pre class="about-text">{t().description}</pre>
+            <Show when={t().params.length}>
+              <dl class="facts plain">
+                <For each={Object.entries(t().manifest.parameters?.properties ?? {})}>
+                  {([name, p]) => (
+                    <div>
+                      <dt>
+                        <code>{name}</code>
+                      </dt>
+                      <dd>{p.description ?? p.type}</dd>
+                    </div>
+                  )}
+                </For>
+              </dl>
+            </Show>
+            <Show when={t().script} fallback={<p class="hint">Встроенный инструмент, только чтение.</p>}>
+              <BuiltinScript tool={t()} guard={props.guard} />
+            </Show>
+          </section>
+        </Show>
+        <Show when={offered()}>
+          <More label="Как его видит модель">
+            <For each={live()} fallback={<p>Сейчас модели не предлагается.</p>}>
+              {(f) => (
+                <>
+                  <code>{f.name}</code>
+                  <pre class="raw">{f.description}</pre>
+                </>
+              )}
+            </For>
+            <p>Это сохранённый конфиг: несохранённые правки здесь ещё не видны.</p>
+          </More>
         </Show>
       </Show>
     </section>
   );
 }
 
-function Tool(props) {
-  // An offered name may be derived, `tool__skill`, for a tool a skill pins.
-  const tool = () => all(cfg, "tools").find((t) => t.name === props.name || props.name.startsWith(`${t.name}__`));
-  const skills = () => skillsUsing(cfg, tool()?.name ?? props.name);
-  const why = () => {
-    if (!props.off) return "";
-    if (missing(cfg, props.name)) return missing(cfg, props.name);
-    const blocked = blockers(cfg, tool()?.name ?? props.name);
-    if (blocked.length) return `подключение: ${blocked.map((c) => connectionTitle(cfg, c)).join(", ")}`;
-    return skills().some((s) => s.enabled) ? "" : "навык выключен";
-  };
-  const description = () => props.description ?? tool()?.description ?? "";
-  const lines = () => description().split("\n");
+function CheckCard(props) {
   return (
-    <div class={["row", "tool", { off: props.off }]}>
-      <div class="about">
-        <code class="name">{props.name}</code>
-        <Show when={description()}>
-          <span>{lines()[0]}</span>
-        </Show>
-        <Show when={lines().length > 1}>
-          <details>
-            <summary class="hint">Полное описание</summary>
-            <pre class="raw">{description()}</pre>
-          </details>
-        </Show>
-        <Show when={why()}>
-          <span class="badge warn">{why()}</span>
-        </Show>
-      </div>
-      <div class="about">
-        <span class="hint">
-          Навыки: <a href="#skills">{skills().map((s) => s.title).join(", ") || "—"}</a>
-        </span>
-        <span class="hint">
-          Подключения:{" "}
-          <For each={tool()?.uses ?? []} fallback="—">
-            {(c, i) => (
-              <>
-                {i() ? ", " : ""}
-                <a href="#connections">{connectionTitle(cfg, c)}</a>{" "}
-                <StateBadge state={connectionState(cfg, c)} error={health()[c]?.error} />
-              </>
-            )}
-          </For>
-        </span>
-      </div>
-      <Show when={tool()?.kind === "http" && props.editor}>
-        <details class="wide">
-          <summary>Изменить и проверить</summary>
-          <HttpToolEditor plugin={tool().plugin} name={tool().name} guard={props.guard} />
-        </details>
-      </Show>
-      <Show when={tool()?.kind === "mcp" && !tool().missing && props.editor}>
-        <details class="wide">
-          <summary>Схема и проверка</summary>
-          <McpToolInfo tool={tool()} />
-          <McpTryOut tool={tool()} guard={props.guard} />
-        </details>
-      </Show>
-      <Show when={tool()?.kind === "rhai" && props.editor}>
-        <details class="wide">
-          <summary>Скрипт и проверка</summary>
-          <RhaiToolEditor plugin={tool().plugin} name={tool().name} guard={props.guard} />
-        </details>
-      </Show>
-      <Show when={tool()?.builtin && tool().script && props.editor}>
-        <details class="wide">
-          <summary>Скрипт</summary>
-          <BuiltinScript tool={tool()} guard={props.guard} />
-        </details>
-      </Show>
-      <Show when={tool()?.kind === "ha_script" && props.editor}>
-        <details class="wide">
-          <summary>Изменить</summary>
-          <ScriptToolEditor plugin={tool().plugin} name={tool().name} />
-        </details>
-      </Show>
-    </div>
+    <section class="card check-card" aria-labelledby="try-h">
+      <h2 id="try-h">Проверка</h2>
+      {props.children}
+    </section>
   );
 }
 
