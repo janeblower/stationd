@@ -100,6 +100,8 @@ pub struct Thought {
     pub cut: Option<ProviderError>,
     /// The tools called on the way, for the log.
     pub tools: Vec<String>,
+    /// Tokens of every round, when the provider reports them.
+    pub tokens: Option<providers::Usage>,
 }
 
 pub struct Brain {
@@ -371,6 +373,7 @@ impl Brain {
                     .any(|m| m.role == Role::Tool);
                 let mut corrected = false;
                 let mut round = 0;
+                let mut tokens: Option<providers::Usage> = None;
                 while round <= MAX_TOOL_ROUNDS {
                     let messages = lock(transcript).clone();
                     // Without tools the last round has to answer in words.
@@ -410,8 +413,11 @@ impl Brain {
                     let mut done = match streamed {
                         Ok(done) => done,
                         Err(err) if said.is_empty() => return Err(err),
-                        Err(err) => return Ok(thought(said, Some(err), used)),
+                        Err(err) => return Ok(thought(said, Some(err), used, tokens)),
                     };
+                    if let Some(u) = done.usage {
+                        tokens = Some(tokens.unwrap_or_default() + u);
+                    }
                     // Said now, so it plays while the tools run.
                     if let Some(rest) = splitter.finish()
                         && let Some(s) = mouth.unrepeated(self, rest)
@@ -456,7 +462,7 @@ impl Brain {
                 if said.is_empty() {
                     return Err(ProviderError::BadResponse("no answer after tools".into()));
                 }
-                Ok(thought(said, None, used))
+                Ok(thought(said, None, used, tokens))
             }
         })
         .await?;
@@ -569,7 +575,7 @@ impl Brain {
         }
         let mut said = Vec::new();
         say(sentences, &mut said, text);
-        let answer = thought(said, None, used);
+        let answer = thought(said, None, used, None);
         self.dialog()
             .remember(user, &steps, &answer.text, Instant::now());
         Some(Success {
@@ -1033,11 +1039,17 @@ fn online_search(
     })
 }
 
-fn thought(said: Vec<String>, cut: Option<ProviderError>, used: &Mutex<Vec<String>>) -> Thought {
+fn thought(
+    said: Vec<String>,
+    cut: Option<ProviderError>,
+    used: &Mutex<Vec<String>>,
+    tokens: Option<providers::Usage>,
+) -> Thought {
     Thought {
         text: said.join(" "),
         cut,
         tools: lock(used).clone(),
+        tokens,
     }
 }
 

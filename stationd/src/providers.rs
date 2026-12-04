@@ -141,6 +141,34 @@ pub struct Completion {
     pub tool_calls: Vec<ToolCall>,
     /// The token limit stopped the model mid-turn.
     pub cut: bool,
+    /// Tokens the provider reports for this turn, when it does.
+    pub usage: Option<Usage>,
+}
+
+/// Tokens a chat completion spent.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Usage {
+    pub prompt: u64,
+    pub completion: u64,
+}
+
+impl std::ops::Add for Usage {
+    type Output = Usage;
+    fn add(self, other: Usage) -> Usage {
+        Usage {
+            prompt: self.prompt + other.prompt,
+            completion: self.completion + other.completion,
+        }
+    }
+}
+
+fn usage_of(value: &Value) -> Option<Usage> {
+    let usage = value.get("usage")?;
+    let count = |k: &str| usage.get(k).and_then(Value::as_u64);
+    Some(Usage {
+        prompt: count("prompt_tokens")?,
+        completion: count("completion_tokens").unwrap_or(0),
+    })
 }
 
 /// Floor for `max_tokens` while tools are offered: parallel calls cost about
@@ -211,6 +239,9 @@ pub async fn chat_with_tools(
     body.insert("model".into(), json!(route.model));
     body.insert("messages".into(), json!(messages));
     body.insert("stream".into(), json!(true));
+    // Streams report usage only when asked, in a last chunk without choices.
+    body.entry("stream_options")
+        .or_insert_with(|| json!({"include_usage": true}));
     if !tools.is_empty() {
         body.insert("tools".into(), json!(tools));
     }
@@ -242,11 +273,12 @@ pub async fn chat_with_tools(
             .and_then(|c| serde_json::from_value(c.clone()).ok())
             .unwrap_or_default();
         on_text(text);
-        return finished(text.to_owned(), calls, cut);
+        return finished(text.to_owned(), calls, cut, usage_of(&reply));
     }
     let mut text = String::new();
     let mut calls = Vec::new();
     let mut cut = false;
+    let mut usage = None;
     let mut unread = Vec::new();
     loop {
         let until = if text.is_empty() && calls.is_empty() {
@@ -261,7 +293,9 @@ pub async fn chat_with_tools(
         while let Some(newline) = unread.iter().position(|b| *b == b'\n') {
             let line: Vec<u8> = unread.drain(..=newline).collect();
             match stream_event(&String::from_utf8_lossy(&line))? {
-                StreamEvent::Choice(choice) => {
+                StreamEvent::Usage(u) => usage = Some(u),
+                StreamEvent::Choice(choice, u) => {
+                    usage = u.or(usage);
                     cut |= is_cut(Some(&choice));
                     let Some(delta) = choice.get("delta") else {
                         continue;
@@ -280,12 +314,12 @@ pub async fn chat_with_tools(
                         }
                     }
                 }
-                StreamEvent::Done => return finished(text, calls, cut),
+                StreamEvent::Done => return finished(text, calls, cut, usage),
                 StreamEvent::Other => {}
             }
         }
     }
-    finished(text, calls, cut)
+    finished(text, calls, cut, usage)
 }
 
 fn is_cut(choice: Option<&Value>) -> bool {
@@ -343,7 +377,8 @@ fn merge_tool_call(calls: &mut Vec<ToolCall>, fragment: &Value) {
 }
 
 enum StreamEvent {
-    Choice(Value),
+    Choice(Value, Option<Usage>),
+    Usage(Usage),
     Done,
     Other,
 }
@@ -361,15 +396,19 @@ fn stream_event(line: &str) -> Result<StreamEvent, ProviderError> {
     if let Some(err) = reported_error(&chunk) {
         return Err(err);
     }
-    Ok(chunk
-        .pointer_mut("/choices/0")
-        .map_or(StreamEvent::Other, |c| StreamEvent::Choice(c.take())))
+    let usage = usage_of(&chunk);
+    Ok(match (chunk.pointer_mut("/choices/0"), usage) {
+        (Some(c), u) => StreamEvent::Choice(c.take(), u),
+        (None, Some(u)) => StreamEvent::Usage(u),
+        (None, None) => StreamEvent::Other,
+    })
 }
 
 fn finished(
     text: String,
     mut tool_calls: Vec<ToolCall>,
     cut: bool,
+    usage: Option<Usage>,
 ) -> Result<Completion, ProviderError> {
     // Half-written arguments come from a token cut, and some providers also
     // leave an unfinished call behind before repeating it in full.
@@ -391,6 +430,7 @@ fn finished(
         text: text.to_owned(),
         tool_calls,
         cut,
+        usage,
     })
 }
 
@@ -888,6 +928,41 @@ mod tests {
         let mut pieces = Vec::new();
         let result = chat(&client(), ep, route, &[], |p| pieces.push(p.to_owned())).await;
         (pieces, result)
+    }
+
+    #[tokio::test]
+    async fn a_stream_asks_for_and_reports_its_usage() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(body_partial_json(
+                json!({"stream_options": {"include_usage": true}}),
+            ))
+            .respond_with(event_stream(&[
+                &delta("Да."),
+                &format!(
+                    "data: {}",
+                    json!({"choices": [], "usage": {"prompt_tokens": 1200, "completion_tokens": 8}})
+                ),
+                "data: [DONE]",
+            ]))
+            .mount(&server)
+            .await;
+        let k = key();
+        let base = server.uri();
+        let ep = Endpoint {
+            base_url: &base,
+            key: &k,
+        };
+        let done = chat_with_tools(&client(), ep, &llm(), &[], &[], |_| {})
+            .await
+            .unwrap();
+        assert_eq!(
+            done.usage,
+            Some(Usage {
+                prompt: 1200,
+                completion: 8
+            })
+        );
     }
 
     #[tokio::test]

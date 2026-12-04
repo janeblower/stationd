@@ -351,6 +351,9 @@ async fn ask(config_path: &Path, phrases: &[String]) -> anyhow::Result<()> {
                 for tool in &t.value.tools {
                     println!("  tool {tool}");
                 }
+                if let Some(u) = t.value.tokens {
+                    println!("  tokens {} in, {} out", u.prompt, u.completion);
+                }
                 let ms = started.elapsed().as_millis();
                 println!("  {} in {ms} ms", t.route);
             }
@@ -699,6 +702,12 @@ async fn answer(
                 log(format_args!("{id}: tool {tool}"));
             }
             log_stage(id, "llm", thinking_took, &thought, &thought.value.text);
+            if let Some(t) = thought.value.tokens {
+                log(format_args!(
+                    "{id}: llm tokens {} in, {} out",
+                    t.prompt, t.completion
+                ));
+            }
             if let Some(err) = &thought.value.cut {
                 log(format_args!("{id}: llm broke off: {err}"));
             }
