@@ -1,13 +1,14 @@
-import { createSignal, createStore, For, Match, Repeat, Show, Switch, snapshot } from "solid-js";
+import { createSignal, For, Match, Repeat, Show, Switch, onCleanup, onSettled, snapshot } from "solid-js";
 import { api } from "./api.js";
-import { Modal, ask } from "./dialog.jsx";
 import { Area, Check, Num, Pick, Text } from "./fields.jsx";
 import { cfg, edit, kindOf, providerNames, put, voiceNames } from "./state.js";
 import { HaEntity } from "./speechkinds.jsx";
-import { ChainsGraph, GraphLegend, loadStatus } from "./chainsgraph.jsx";
 
 const SAMPLE = "Привет! Я ваша колонка. Чем могу помочь?";
 const DAYS = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"];
+// Fields the server requires: clearing one keeps it present, so the row shows its problem instead of the save failing.
+const REQUIRED = { model: "", pcm_rate: 0 };
+
 export const POLICY_MODES = {
   "": "по порядку списка",
   fixed: "один голос",
@@ -16,14 +17,62 @@ export const POLICY_MODES = {
   weekdays: "по дням недели",
 };
 
-const ms = (v, dflt) => `таймаут ${v ?? dflt} мс`;
+export const D = {
+  up: "M12 19V5M6 11l6-6 6 6",
+  down: "M12 5v14M6 13l6 6 6-6",
+  open: "M6 9l6 6 6-6",
+  close: "M6 15l6-6 6 6",
+  play: "M8 5v14l11-7z",
+};
+export const Ico = (props) => (
+  <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+    <path d={props.d} />
+  </svg>
+);
+
+export function move(list, i, by) {
+  const j = i + by;
+  if (j < 0 || j >= list.length) return;
+  [list[i], list[j]] = [list[j], list[i]];
+}
+
+/** Up/down buttons for row `i` of `n`; `onMove(by)` swaps it with a neighbour. */
+export function MoveButtons(props) {
+  return (
+    <>
+      <button type="button" class="icon-btn" aria-label="Выше" title="Выше" disabled={props.i === 0} onClick={() => props.onMove(-1)}>
+        <Ico d={D.up} />
+      </button>
+      <button type="button" class="icon-btn" aria-label="Ниже" title="Ниже" disabled={props.i >= props.n - 1} onClick={() => props.onMove(1)}>
+        <Ico d={D.down} />
+      </button>
+    </>
+  );
+}
+
+export const seconds = (ms, dflt) => `${((ms ?? dflt) / 1000).toLocaleString("ru-RU")} с`;
 const kindAt = (r) => kindOf(cfg.providers?.[r.provider]);
 // Wyoming, WebSocket and HTTP engines run without a model name.
 const needsModel = (r) => ["openai", "home_assistant"].includes(kindAt(r));
-const routeTitle = (r) =>
-  r.model || needsModel(r) ? `${r.provider || "?"} · ${r.model || "модель не задана"}` : r.provider || "?";
-const needRoute = (r) =>
-  !r.provider ? "Выберите провайдера." : needsModel(r) && !r.model?.trim() ? "Укажите модель." : "";
+const needRoute = (r) => (!r.provider ? "нет провайдера" : needsModel(r) && !r.model?.trim() ? "нет модели" : "");
+const modelTitle = (r) => (r.model || needsModel(r) ? [r.model || "модель не задана", r.provider || "?"] : [r.provider || "?"]);
+
+// Cooldowns as the running stationd reported them, counted down here between reloads.
+const [status, setStatus] = createSignal(null);
+const [now, setNow] = createSignal(Date.now());
+async function loadStatus() {
+  try {
+    setStatus({ ...(await (await api("/api/status")).json()), at: Date.now() });
+  } catch {
+    setStatus(null);
+  }
+}
+function cooling(label) {
+  const s = status();
+  const c = s?.cooldowns?.find((x) => x.route === label);
+  const left = c ? c.remaining_ms - (now() - s.at) : 0;
+  return left > 0 ? Math.ceil(left / 1000) : 0;
+}
 
 /** The model field: a Home Assistant entity, or a model name where the kind uses one. */
 function Model(props) {
@@ -39,33 +88,117 @@ function Model(props) {
   );
 }
 
-// One route dialog at a time, opened from a list or from the graph.
-const [editing, setEditing] = createSignal(null);
-const openRoute = (list, index) => setEditing({ list, index, route: snapshot(cfg[list][index]) });
+/**
+ * The ordered fallback list `cfg[list]`: 1 is tried first, the rest are spares.
+ * Rows edit the config in place; the save bar keeps the changes.
+ */
+function Queue(props) {
+  const [open, setOpen] = createSignal(-1);
+  const items = () => cfg[props.list] ?? [];
+  const set = (i) => (k) => (v) =>
+    edit((s) => {
+      const blank = v === undefined || v === "";
+      if (blank && Object.hasOwn(REQUIRED, k)) s[props.list][i][k] = REQUIRED[k];
+      else put(s[props.list][i], k, v);
+    });
+  const shift = (i, by) => {
+    edit((s) => move(s[props.list], i, by));
+    if (open() === i) setOpen(i + by);
+  };
+  const remove = (i) => {
+    edit((s) => {
+      const [r] = s[props.list].splice(i, 1);
+      props.onRemove?.(s, r);
+    });
+    setOpen(-1);
+  };
+  const add = () => {
+    // A store read right after the write still returns the old list.
+    const n = items().length;
+    edit((s) => void (s[props.list] ??= []).push(props.fresh()));
+    setOpen(n);
+  };
+  onSettled(() => {
+    loadStatus();
+  });
+  const timer = setInterval(() => status()?.cooldowns?.length && setNow(Date.now()), 1000);
+  onCleanup(() => clearInterval(timer));
 
-export function Chains(props) {
   return (
-    <section>
-      <div class="card flush">
-        <header>
-          <h2>Схема цепочек</h2>
-          <span class="grow" />
-          <button class="small" onClick={() => props.guard(loadStatus)}>
-            Обновить состояние
-          </button>
-        </header>
-        <ChainsGraph onOpen={openRoute} />
-        <GraphLegend />
-      </div>
+    <section class="card flush">
+      <header>
+        <h2>{props.heading}</h2>
+        <span class="hint">{props.note}</span>
+      </header>
+      <ol class="queue">
+        <For each={items()} fallback={<li class="empty alert bad">Список пуст: stationd не запустится.</li>}>
+          {(r, i) => {
+            const [main, sub] = [() => props.title(r)[0], () => props.title(r)[1]];
+            const isOpen = () => open() === i();
+            return (
+              <li class={{ open: isOpen() }}>
+                <div class="li">
+                  <span class={["num", { first: i() === 0 }]}>{i() + 1}</span>
+                  <div class="grow ell">
+                    <b>{main()}</b>
+                    <Show when={sub()}>
+                      <span class="hint"> · {sub()}</span>
+                    </Show>
+                  </div>
+                  <Show when={props.check(r, i())}>
+                    <span class="badge bad">{props.check(r, i())}</span>
+                  </Show>
+                  <Show when={cooling(props.label(r))}>
+                    <span class="badge warn">пауза {cooling(props.label(r))} с</span>
+                  </Show>
+                  <span class="hint meta">{props.meta(r).filter(Boolean).join(" · ")}</span>
+                  {props.extra?.(r)}
+                  <button
+                    type="button"
+                    class="icon-btn"
+                    aria-expanded={String(isOpen())}
+                    aria-label={isOpen() ? "Свернуть" : `Изменить ${main()}`}
+                    onClick={() => setOpen(isOpen() ? -1 : i())}
+                  >
+                    <Ico d={isOpen() ? D.close : D.open} />
+                  </button>
+                </div>
+                <Show when={isOpen()}>
+                  <div class="grid qbody">
+                    {props.children(r, set(i()), i())}
+                    <div class="bar qacts wide">
+                      <MoveButtons i={i()} n={items().length} onMove={(by) => shift(i(), by)} />
+                      <span class="grow" />
+                      <button type="button" class="ghost danger" onClick={() => remove(i())}>
+                        Убрать
+                      </button>
+                    </div>
+                  </div>
+                </Show>
+              </li>
+            );
+          }}
+        </For>
+      </ol>
+      <footer>
+        <button onClick={add}>+ Добавить</button>
+      </footer>
+    </section>
+  );
+}
 
-      <h2>Распознавание речи</h2>
+export function Hear() {
+  return (
+    <>
       <LocalAsr />
-      <Chain
+      <Queue
         list="stt"
-        noun="маршрут распознавания"
+        heading="Распознавание по очереди"
+        note="если первое не ответило, пробуем следующее"
         fresh={() => ({ provider: providerNames("stt")[0] ?? "", model: "", language: "ru" })}
-        title={routeTitle}
-        summary={(r) => [r.language ? `язык ${r.language}` : "язык авто", ms(r.timeout_ms, 4000)]}
+        title={modelTitle}
+        label={(r) => `stt ${r.provider}/${r.model ?? ""}`}
+        meta={(r) => [r.language ? `язык ${r.language}` : "язык авто", `ждать ${seconds(r.timeout_ms, 4000)}`]}
         check={needRoute}
       >
         {(r, set) => (
@@ -73,59 +206,58 @@ export function Chains(props) {
             <Pick label="Провайдер" options={providerNames("stt")} value={r.provider} onValue={set("provider")} />
             <Model stage="stt" route={r} onValue={set("model")} />
             <Text label="Язык" placeholder="авто" value={r.language} onValue={set("language")} />
-            <Num label="Таймаут, мс" placeholder="4000" value={r.timeout_ms} onValue={set("timeout_ms")} />
+            <Num label="Ждать, мс" placeholder="4000" value={r.timeout_ms} onValue={set("timeout_ms")} />
           </>
         )}
-      </Chain>
+      </Queue>
+    </>
+  );
+}
 
-      <h2>Языковые модели</h2>
-      <Chain
-        list="llm"
-        noun="модель"
-        fresh={() => ({ provider: providerNames("llm")[0] ?? "", model: "" })}
-        title={routeTitle}
-        summary={(r) => [
-          ms(r.timeout_ms, 6000),
-          r.max_tokens && `до ${r.max_tokens} токенов`,
-          r.temperature !== undefined && `температура ${r.temperature}`,
-          r.extra && Object.keys(r.extra).length && "доп. поля запроса",
-        ]}
-        check={needRoute}
-      >
-        {(r, set) => (
-          <>
-            <Pick label="Провайдер" options={providerNames("llm")} value={r.provider} onValue={set("provider")} />
-            <Text label="Модель" value={r.model} onValue={set("model")} />
-            <Num label="Таймаут, мс" placeholder="6000" value={r.timeout_ms} onValue={set("timeout_ms")} />
-            <Num label="Ответ не длиннее, токенов" value={r.max_tokens} onValue={set("max_tokens")} />
-            <Num label="Температура" value={r.temperature} onValue={set("temperature")} />
-            <Extra value={r.extra} onValue={set("extra")} />
-          </>
-        )}
-      </Chain>
+export function Models() {
+  return (
+    <Queue
+      list="llm"
+      heading="Модели по очереди"
+      note="если первая не ответила, спрашиваем следующую"
+      fresh={() => ({ provider: providerNames("llm")[0] ?? "", model: "" })}
+      title={(r) => [r.model || "модель не задана", r.provider || "?"]}
+      label={(r) => `llm ${r.provider}/${r.model ?? ""}`}
+      meta={(r) => [`ждать ${seconds(r.timeout_ms, 6000)}`, r.max_tokens && `до ${r.max_tokens} токенов`]}
+      check={needRoute}
+    >
+      {(r, set) => (
+        <>
+          <Pick label="Провайдер" options={providerNames("llm")} value={r.provider} onValue={set("provider")} />
+          <Text label="Модель" value={r.model} onValue={set("model")} />
+          <Num label="Ждать, мс" placeholder="6000" value={r.timeout_ms} onValue={set("timeout_ms")} />
+          <Num label="Ответ до, токенов" value={r.max_tokens} onValue={set("max_tokens")} />
+          <Num label="Температура" value={r.temperature} onValue={set("temperature")} />
+          <Extra value={r.extra} onValue={set("extra")} />
+        </>
+      )}
+    </Queue>
+  );
+}
 
-      <h2>Синтез речи</h2>
-      <VoiceTest />
-      <Chain
+export function Voices() {
+  return (
+    <>
+      <Queue
         list="tts"
-        noun="голос"
-        fresh={() => ({
-          name: freeVoiceName(),
-          provider: providerNames("tts")[0] ?? "",
-          model: "",
-          voice: "",
-          pcm_rate: 24000,
-        })}
-        title={(r) => r.name}
-        summary={(r) => [[r.provider, r.model].filter(Boolean).join(" · "), r.voice && `голос ${r.voice}`, ms(r.timeout_ms, 4000)]}
+        heading="Голоса по очереди"
+        note="если голос не ответил, звучит следующий"
+        fresh={() => ({ name: freeVoiceName(), provider: providerNames("tts")[0] ?? "", model: "", voice: "", pcm_rate: 24000 })}
+        title={(r) => [r.name, [r.provider, r.model, r.voice].filter(Boolean).join(" · ")]}
+        label={(r) => `tts ${r.name}`}
+        meta={(r) => [`ждать ${seconds(r.timeout_ms, 4000)}`]}
         check={checkVoice}
-        onApply={(s, before, after) => before && before.name !== after.name && renameVoice(s, before.name, after.name)}
         onRemove={(s, r) => renameVoice(s, r.name, null)}
-        extra={(r) => <PreviewButton route={r} />}
+        extra={(r) => <PreviewButton route={r} icon />}
       >
-        {(r, set) => (
+        {(r, set, i) => (
           <>
-            <Text label="Имя" value={r.name} onValue={set("name")} />
+            <VoiceName value={r.name} index={i} />
             <Pick label="Провайдер" options={providerNames("tts")} value={r.provider} onValue={set("provider")} />
             <Model stage="tts" route={r} onValue={set("model")} />
             <Text
@@ -138,178 +270,72 @@ export function Chains(props) {
               <Text label="Язык" placeholder="ru" value={r.language} onValue={set("language")} />
             </Show>
             <Num label="Частота PCM, Гц" value={r.pcm_rate} onValue={set("pcm_rate")} />
-            <Num label="Таймаут, мс" placeholder="4000" value={r.timeout_ms} onValue={set("timeout_ms")} />
+            <Num label="Ждать, мс" placeholder="4000" value={r.timeout_ms} onValue={set("timeout_ms")} />
             <Num label="Скорость" placeholder="1.0" value={r.speed} onValue={set("speed")} />
-            <Area label="Указания по манере речи" value={r.instructions} onValue={set("instructions")} />
-            <Text
-              label="Перед каждой фразой"
-              placeholder="[whispers]"
-              value={r.prefix}
-              onValue={set("prefix")}
-            />
+            <Text label="Перед каждой фразой" placeholder="[whispers]" value={r.prefix} onValue={set("prefix")} />
+            <Area label="Манера речи" value={r.instructions} onValue={set("instructions")} />
           </>
         )}
-      </Chain>
+      </Queue>
       <Policy />
-    </section>
-  );
-}
-
-/**
- * An ordered fallback chain `cfg[list]`. Rows only summarize; a route is
- * changed in a dialog on a copy and lands in the config on "Готово".
- */
-function Chain(props) {
-  const items = () => cfg[props.list] ?? [];
-  return (
-    <>
-      <ol class="chain">
-        <For each={items()} fallback={<li class="empty">Цепочка пуста: stationd не запустится без хотя бы одного маршрута.</li>}>
-          {(r, i) => (
-            <li>
-              <span class="order">{i() + 1}</span>
-              <div class="grow">
-                <b>{props.title(r)}</b>
-                <span class="hint">{props.summary(r).filter(Boolean).join(" · ")}</span>
-              </div>
-              {props.extra?.(r)}
-              <button class="small" onClick={() => openRoute(props.list, i())}>Изменить</button>
-            </li>
-          )}
-        </For>
-      </ol>
-      <button class="add" onClick={() => setEditing({ list: props.list, index: -1, route: props.fresh() })}>
-        + Добавить {props.noun}
-      </button>
-      <Show when={editing()?.list === props.list && editing()} keyed>
-        {(e) => <RouteDialog {...props} index={e.index} route={e.route} onClose={() => setEditing(null)} />}
-      </Show>
+      <VoiceTest />
     </>
   );
 }
 
-function RouteDialog(props) {
-  const [draft, setDraft] = createStore(structuredClone(props.route));
+/** The voice name, taken on change and only when unique: the voice policy refers to voices by name. */
+function VoiceName(props) {
   const [error, setError] = createSignal("");
-  const items = () => cfg[props.list] ?? [];
-  const isNew = props.index < 0;
-  const next = props.index + 1;
-  const [before, setBefore] = createSignal(isNew || next >= items().length ? "end" : String(next));
-  const set = (k) => (v) => setDraft((d) => void put(d, k, v));
-
-  const apply = (e) => {
-    e.preventDefault();
-    const route = structuredClone(snapshot(draft));
-    const problem = props.check(route, props.index);
-    if (problem) return setError(problem);
+  const commit = (e) => {
+    const v = e.currentTarget.value.trim();
+    const problem = !v ? "Укажите имя." : (cfg.tts ?? []).some((o, i) => i !== props.index && o.name === v) ? "Такой голос уже есть." : "";
+    setError(problem);
+    if (problem || v === props.value) return;
     edit((s) => {
-      const list = (s[props.list] ??= []);
-      let at = before() === "end" ? list.length : Number(before());
-      if (!isNew) {
-        list.splice(props.index, 1);
-        if (at > props.index) at -= 1;
-      }
-      list.splice(Math.min(at, list.length), 0, route);
-      props.onApply?.(s, isNew ? null : props.route, route);
+      const from = s.tts[props.index].name;
+      s.tts[props.index].name = v;
+      renameVoice(s, from, v);
     });
-    props.onClose();
   };
-  const remove = async () => {
-    const yes = await ask({
-      title: `Удалить «${props.title(props.route)}» из цепочки?`,
-      text: "Маршрут уйдёт из цепочки после сохранения.",
-      action: "Удалить",
-    });
-    if (!yes) return;
-    edit((s) => {
-      s[props.list].splice(props.index, 1);
-      props.onRemove?.(s, props.route);
-    });
-    props.onClose();
-  };
-
   return (
-    <Modal title={isNew ? `Новый ${props.noun}` : props.title(props.route)} onClose={props.onClose}>
-      <form class="mform" onSubmit={apply}>
-        <div class="grid">
-          {props.children(draft, set)}
-          <Pick
-            class="wide"
-            label="Место в цепочке"
-            options={[...items().map((_, i) => String(i)).filter((i) => Number(i) !== props.index), "end"]}
-            labels={Object.fromEntries([
-              ...items().map((r, i) => [String(i), `Перед ${i + 1}. ${props.title(r)}`]),
-              ["end", "В конце цепочки"],
-            ])}
-            value={before()}
-            onValue={setBefore}
-          />
-        </div>
-        <Show when={props.extra}>
-          <div class="bar">
-            <span class="hint grow">Проверить, как звучит голос с этими настройками:</span>
-            {props.extra(draft)}
-          </div>
-        </Show>
-        <Show when={error()}>
-          <p class="bad" role="alert">
-            {error()}
-          </p>
-        </Show>
-        <div class="bar end">
-          <Show when={!isNew}>
-            <button type="button" class="ghost danger" onClick={remove}>
-              Удалить…
-            </button>
-          </Show>
-          <span class="grow" />
-          <button type="button" onClick={props.onClose}>
-            Отменить
-          </button>
-          <button class="primary">Готово</button>
-        </div>
-      </form>
-    </Modal>
+    <label class="f">
+      <span>Имя</span>
+      <input value={props.value ?? ""} autocomplete="off" aria-invalid={error() ? "true" : undefined} onChange={commit} />
+      <Show when={error()}>
+        <em class="bad">{error()}</em>
+      </Show>
+    </label>
   );
 }
 
 function LocalAsr() {
+  const set = (k) => (v) => edit((s) => void put(s.local_asr, k, v));
   return (
-    <div class="card">
-      <Check
-        label="Сначала офлайн-распознавание колонки, облако — если фраза не распознана уверенно"
-        value={!!cfg.local_asr}
-        onValue={(v) =>
-          edit((s) => {
-            if (v) s.local_asr = {};
-            else delete s.local_asr;
-          })
-        }
-      />
+    <section class="card">
+      <div class="bar">
+        <div class="grow">
+          <h2>Офлайн-распознавание колонки</h2>
+          <p class="hint">облако — только если фраза не распознана уверенно</p>
+        </div>
+        <Check
+          label={cfg.local_asr ? "Сначала офлайн" : "Выключено"}
+          value={!!cfg.local_asr}
+          onValue={(v) =>
+            edit((s) => {
+              if (v) s.local_asr = {};
+              else delete s.local_asr;
+            })
+          }
+        />
+      </div>
       <Show when={cfg.local_asr}>
         <div class="grid">
-          <Text
-            class="wide"
-            label="Файл журнала распознавания (maind)"
-            placeholder="/data/quasar/daemons_logs/maind.log"
-            value={cfg.local_asr?.log}
-            onValue={(v) => edit((s) => void put(s.local_asr, "log", v))}
-          />
-          <Num
-            label="Порог уверенности"
-            placeholder="-0.5"
-            value={cfg.local_asr?.min_score}
-            onValue={(v) => edit((s) => void put(s.local_asr, "min_score", v))}
-          />
-          <Num
-            label="Ждать фразу, мс"
-            placeholder="150"
-            value={cfg.local_asr?.wait_ms}
-            onValue={(v) => edit((s) => void put(s.local_asr, "wait_ms", v))}
-          />
+          <Text class="wide" label="Журнал maind" placeholder="/data/quasar/daemons_logs/maind.log" value={cfg.local_asr?.log} onValue={set("log")} />
+          <Num label="Уверенность от" placeholder="-0.5" value={cfg.local_asr?.min_score} onValue={set("min_score")} />
+          <Num label="Ждать фразу, мс" placeholder="150" value={cfg.local_asr?.wait_ms} onValue={set("wait_ms")} />
         </div>
       </Show>
-    </div>
+    </section>
   );
 }
 
@@ -332,7 +358,7 @@ function Extra(props) {
   };
   return (
     <Area
-      label="Доп. поля запроса (JSON)"
+      label="Доп. поля запроса, JSON"
       placeholder='{"reasoning": {"enabled": false}}'
       value={text()}
       error={error()}
@@ -364,26 +390,32 @@ async function preview(route) {
 
 function PreviewButton(props) {
   return (
-    <button type="button" disabled={playing()} onClick={() => preview(snapshot(props.route))}>
-      {playing() ? "…" : "▶ Прослушать"}
+    <button
+      type="button"
+      class={props.icon ? "icon-btn" : undefined}
+      disabled={playing()}
+      aria-label={`Послушать ${props.route.name}`}
+      title="Послушать"
+      onClick={() => preview(snapshot(props.route))}
+    >
+      <Ico d={D.play} />
+      <Show when={!props.icon}>Послушать</Show>
     </button>
   );
 }
 
 function VoiceTest() {
   return (
-    <div class="card">
+    <section class="card">
+      <h2>Послушать</h2>
       <div class="grid">
-        <Text class="wide" label="Фраза для прослушивания" value={sample()} onValue={setSample} />
+        <Text class="wide" label="Фраза" value={sample()} onValue={setSample} />
       </div>
-      <p class="hint">
-        Голос синтезируется ключами запущенного stationd: у нового провайдера сначала сохраните ключ. Кнопка
-        «Прослушать» есть у каждого голоса и в его редакторе, там — с несохранёнными настройками.
-      </p>
+      <p class="hint">Кнопка у каждого голоса, с несохранёнными настройками. Ключ нового провайдера сначала сохраните.</p>
       <Show when={previewError()}>
-        <p class="bad">{previewError()}</p>
+        <p class="alert bad">{previewError()}</p>
       </Show>
-    </div>
+    </section>
   );
 }
 
@@ -395,10 +427,10 @@ function freeVoiceName() {
 }
 
 function checkVoice(r, index) {
-  if (!r.name?.trim()) return "Укажите имя голоса.";
-  if ((cfg.tts ?? []).some((o, i) => i !== index && o.name === r.name)) return `Голос «${r.name}» уже есть.`;
-  if (kindAt(r) === "openai" && !r.voice?.trim()) return "Укажите голос модели.";
-  if (!(r.pcm_rate > 0)) return "Частота PCM должна быть положительной.";
+  if (!r.name?.trim()) return "нет имени";
+  if ((cfg.tts ?? []).some((o, i) => i !== index && o.name === r.name)) return "имя повторяется";
+  if (kindAt(r) === "openai" && !r.voice?.trim()) return "нет голоса";
+  if (!(r.pcm_rate > 0)) return "частота PCM не задана";
   return needRoute(r);
 }
 
@@ -432,28 +464,23 @@ function Policy() {
       s.voice_policy.pool = on ? voiceNames().filter((n) => n === name || pool.includes(n)) : pool;
     });
   return (
-    <div class="card">
-      <b>Какой голос звучит первым</b>
-      <p class="hint">Остальные голоса остаются запасными в порядке цепочки.</p>
+    <section class="card">
+      <div>
+        <h2>Какой голос первым</h2>
+        <p class="hint">остальные — запасные по очереди</p>
+      </div>
       <div class="grid">
-        <Pick label="Выбор голоса" options={Object.keys(POLICY_MODES)} labels={POLICY_MODES} value={mode()} onValue={setMode} />
+        <Pick label="Выбор" options={Object.keys(POLICY_MODES)} labels={POLICY_MODES} value={mode()} onValue={setMode} />
         <Switch>
           <Match when={mode() === "fixed"}>
-            <Pick
-              label="Голос"
-              options={voiceNames()}
-              value={cfg.voice_policy?.voice}
-              onValue={(v) => edit((s) => void (s.voice_policy.voice = v))}
-            />
+            <Pick label="Голос" options={voiceNames()} value={cfg.voice_policy?.voice} onValue={(v) => edit((s) => void (s.voice_policy.voice = v))} />
           </Match>
           <Match when={mode() === "random" || mode() === "daily"}>
-            <div class="f wide">
-              <span>Голоса в ротации</span>
+            <div class="f wide" role="group" aria-label="В ротации">
+              <span>В ротации</span>
               <div class="chips">
                 <For each={voiceNames()}>
-                  {(n) => (
-                    <Check label={n} value={cfg.voice_policy?.pool?.includes(n)} onValue={(on) => togglePool(n, on)} />
-                  )}
+                  {(n) => <Check label={n} value={cfg.voice_policy?.pool?.includes(n)} onValue={(on) => togglePool(n, on)} />}
                 </For>
               </div>
             </div>
@@ -472,6 +499,6 @@ function Policy() {
           </Match>
         </Switch>
       </div>
-    </div>
+    </section>
   );
 }

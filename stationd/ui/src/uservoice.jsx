@@ -7,10 +7,10 @@ import { cfg, edit, prune, setPath } from "./state.js";
 const MODES = ["off", "log", "on"];
 const MODE_LABELS = { off: "Выключено", log: "Только в журнал", on: "Включено" };
 const FEATURES = [
-  ["whisper", "Распознавать шёпот", "log", "Ответ шёпотом, когда пользователь шепчет."],
-  ["filter", "Отсекать ложные срабатывания", "log", "Слишком короткая, тихая или беззвучная фраза заканчивается молча вместо «не поняла»."],
-  ["noise", "Учитывать шум", "on", "В шуме — просьба к модели ответить короче; неуверенное распознавание — переспросить."],
-  ["rate", "Подстраиваться под темп", "on", "Скорость речи ответа следует за темпом пользователя (0,9–1,15), быстрым — короче."],
+  ["whisper", "Шёпот", "log", "шепчут — отвечаем шёпотом"],
+  ["filter", "Ложные срабатывания", "log", "короткая или тихая фраза — молчим, без «не поняла»"],
+  ["noise", "Шум", "on", "шумно — отвечаем короче, неуверенно — переспрашиваем"],
+  ["rate", "Темп", "on", "темп ответа следует за темпом речи, 0,9–1,15"],
 ];
 const THRESHOLDS = [
   ["whisper_voiced_pct", "Шёпот: звонких кадров меньше, %", "20"],
@@ -58,61 +58,43 @@ export function UserVoice() {
   const medians = () => status()?.medians ?? {};
 
   return (
-    <details class="group" open>
-      <summary>Голос пользователя</summary>
-      <div class="pad">
-        <p class="hint">Как stationd учитывает шёпот, шум и темп речи пользователя.</p>
-        <More>
-          stationd меряет каждую фразу: длительность, долю звонких кадров, наклон спектра, шум до и после речи и темп.
-          Шёпот и темп сравниваются с обычной речью этого пользователя (медиана последних фраз). Пока пороги не
-          откалиброваны, шёпот и отсев ложных срабатываний только пишутся в журнал. Голосовые команды «говори шёпотом» и
-          «выключи шёпот» работают сразу.
-        </More>
+    <section class="card">
+      <div>
+        <h2>Голос пользователя</h2>
+        <p class="hint">шёпот, шум и темп речи</p>
       </div>
-      <For each={FEATURES}>
-        {([key, label, fallback, help]) => (
-          <div class="row">
-            <div class="about">
-              <b>{label}</b>
+      <div class="grid">
+        <For each={FEATURES}>
+          {([key, label, fallback, help]) => (
+            <div class="f">
+              <Pick label={label} options={MODES} labels={MODE_LABELS} value={value(key) ?? fallback} onValue={(v) => set(key, v === fallback ? undefined : v)} />
               <span class="hint">{help}</span>
             </div>
-            <div class="editor">
-              <Pick
-                class="bare"
-                label={label}
-                options={MODES}
-                labels={MODE_LABELS}
-                value={value(key) ?? fallback}
-                onValue={(v) => set(key, v === fallback ? undefined : v)}
-              />
-            </div>
-          </div>
-        )}
-      </For>
-      <div class="pad">
+          )}
+        </For>
+      </div>
       <Check
-        label="Шептать всю ночь, пока включён ночной режим"
+        label="Шептать всю ночь в ночном режиме"
         value={!!value("whisper_at_night")}
         onValue={(on) => set("whisper_at_night", on || undefined)}
       />
+      <More>
+        Каждая фраза измеряется: длительность, доля звонких кадров, наклон спектра, шум и темп. Шёпот и темп сравниваются с
+        обычной речью этого пользователя (медиана последних фраз). Пока пороги не откалиброваны, шёпот и отсев только пишутся в
+        журнал. Команды «говори шёпотом» и «выключи шёпот» работают сразу.
+      </More>
       <details class="sub">
         <summary>Пороги</summary>
         <div class="grid">
           <For each={THRESHOLDS}>
-            {([key, label, placeholder]) => (
-              <Num label={label} placeholder={placeholder} value={value(key)} onValue={(v) => set(key, v)} />
-            )}
+            {([key, label, placeholder]) => <Num label={label} placeholder={placeholder} value={value(key)} onValue={(v) => set(key, v)} />}
           </For>
         </div>
       </details>
       <div class="bar">
+        <Check label="Запись для калибровки" value={!!value("calibration")} onValue={(on) => set("calibration", on || undefined)} />
         <Check
-          label="Запись для калибровки"
-          value={!!value("calibration")}
-          onValue={(on) => set("calibration", on || undefined)}
-        />
-        <Check
-          label="Сохранять звук последних 30 фраз"
+          label="Хранить звук 30 последних фраз"
           value={!!value("save_audio")}
           disabled={!value("calibration")}
           onValue={(on) => set("save_audio", on || undefined)}
@@ -121,20 +103,19 @@ export function UserVoice() {
       <div class="bar">
         <span class="hint grow">
           <Show when={status()} fallback="Измерений ещё нет.">
-            Обычная речь: наклон {round(medians().tilt_db)} дБ, темп {round(medians().rate)} слогов/с по{" "}
-            {medians().samples ?? 0} фразам{medians().samples < 5 ? " (нужно хотя бы 5)" : ""}. Режим шёпота голосом:{" "}
-            {status().whisper_mode ? "включён" : "выключен"}.
+            Обычная речь: наклон {round(medians().tilt_db)} дБ, темп {round(medians().rate)} слогов/с · {medians().samples ?? 0} фраз
+            {medians().samples < 5 ? " (нужно от 5)" : ""} · шёпот голосом {status().whisper_mode ? "включён" : "выключен"}
           </Show>
         </span>
         <button onClick={load}>Обновить</button>
       </div>
       <Show when={status()?.recent?.length}>
         <div class="scroll">
-          <table class="measure">
+          <table class="t measure">
             <thead>
               <tr>
-                <For each={COLUMNS}>{([, title]) => <th>{title}</th>}</For>
-                <th>Вывод</th>
+                <For each={COLUMNS}>{([, title]) => <th scope="col">{title}</th>}</For>
+                <th scope="col">Вывод</th>
               </tr>
             </thead>
             <tbody>
@@ -150,7 +131,6 @@ export function UserVoice() {
           </table>
         </div>
       </Show>
-      </div>
-    </details>
+    </section>
   );
 }

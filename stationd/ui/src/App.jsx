@@ -72,7 +72,7 @@ const Logo = () => (
 const isConnection = (p) => /^plugins\.[^.]+\.connections(\.|$)/.test(p) || p.startsWith("connections.");
 // Config sections each page edits, for the per-page change count in the menu.
 const OWNS = {
-  path: ["stt", "llm", "tts", "voice_policy", "local_asr", "router"],
+  path: ["stt", "llm", "tts", "voice_policy", "local_asr", "router", "fillers", "user_voice"],
   skills: (p) => (p === "plugins" || p.startsWith("plugins.")) && !isConnection(p),
   connections: isConnection,
   providers: ["providers"],
