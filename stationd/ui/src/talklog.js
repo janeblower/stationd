@@ -88,6 +88,7 @@ const EVENTS = [
     return { stage: "route", title: routeTitle(name), sub: join(by.replace(/^router (?:.*\/)?/, "выбрала ").replace(/^rule/, "по правилу"), sure && `уверенность ${sure.replace(".", ",")}`) };
   }],
   [/^llm first sentence after (\d+) ms$/, (c, [, ms]) => void (c.firstSentence = +ms)],
+  [/^llm tokens (\d+) in, (\d+) out$/, (c, [, input, output]) => void (c.tokens = { input: +input, output: +output })],
   [/^tool ([^\s{]+)(\{.*?\})? (\d+) ms(?: \(([^)]*)\))?: (.*)$/, (c, [, name, json, ms, via, result]) => ({
     stage: "tool",
     title: name,
@@ -110,8 +111,8 @@ const EVENTS = [
   [/^llm broke off: (.*)$/, (c, [, why]) => fail(c, "model", "Модель оборвала ответ", why)],
   [/^llm failed: (.*)$/, (c, [, why]) => fail(c, "model", "Модель не ответила", why)],
   [/^tts (\d+) (\d+) ms via (.+?)(?: after \[(.*)\])?: (\d+) bytes$/, (c, [, , , route, after]) => {
-    const filler = /^(?:tts )?filler (.+)$/.exec(route);
-    if (filler) return { stage: "voice", title: "Фраза-заполнитель", sub: filler[1] };
+    const filler = /^(?:tts )?filler (\S+)(?: «(.*)»)?$/.exec(route);
+    if (filler) return { stage: "voice", filler: true, title: "Фраза-заполнитель", sub: filler[1], quote: filler[2] };
     if (c.voiceStep) {
       c.voiceStep.count++;
       if (after) c.voiceStep.sub = join(c.voiceStep.sub, failedRoutes(after));
@@ -136,6 +137,18 @@ const EVENTS = [
   }],
 ];
 
+/** A token count the way a person says it: «200 ток», «1,2к ток». */
+export function tokens(n) {
+  if (n < 1000) return `${n} ток`;
+  const k = n / 1000;
+  return `${k.toLocaleString("ru-RU", { maximumFractionDigits: k < 10 ? 1 : 0 })}к ток`;
+}
+
+// The log writes tools and the model's line when the answer is done, after speech has begun,
+// so the step line follows the order things mean, not the order they were written.
+const ORDER = { hear: 0, route: 1, filler: 2, tool: 3, model: 4, voice: 5, other: 6 };
+const rank = (s) => ORDER[s.filler ? "filler" : s.stage] ?? ORDER.other;
+
 function fail(c, stage, title, why) {
   c.failed ??= title;
   return { stage, title, sub: why, bad: true };
@@ -144,20 +157,32 @@ function fail(c, stage, title, why) {
 function conversation(id, entries) {
   const t0 = entries[0].ms;
   const c = { id, stamp: entries[0].stamp, lines: [], steps: [], notes: [], text: "", failed: null, total: null };
+  let spokeAt = null;
   for (const e of entries) {
     c.lines.push(...e.lines);
+    const at = (e.ms - t0 + DAY_MS) % DAY_MS;
+    if (/^tts \d+ \d+ ms via (?!filler )/.test(e.body)) spokeAt = at;
     for (const [re, take] of EVENTS) {
       const m = re.exec(e.body);
       if (!m) continue;
       const step = take(c, m);
-      if (step) c.steps.push(Object.assign(step, { at: (e.ms - t0 + DAY_MS) % DAY_MS }));
+      if (step) c.steps.push(Object.assign(step, { at }));
       break;
     }
   }
+  // The voice step ends with the last sentence spoken, which is when the answer is heard in full.
+  if (c.voiceStep && spokeAt != null) c.voiceStep.at = spokeAt;
+  const model = c.steps.findLast((s) => s.stage === "model");
+  if (model && c.tokens) {
+    model.sub = join(model.sub, tokens(c.tokens.input + c.tokens.output));
+    model.hint = `вход ${c.tokens.input} · ответ ${c.tokens.output} ток`;
+  }
+  c.steps.sort((a, b) => rank(a) - rank(b));
   c.model = c.llm != null;
   c.stages = stages(c);
   delete c.notes;
   delete c.voiceStep;
+  delete c.tokens;
   return c;
 }
 
