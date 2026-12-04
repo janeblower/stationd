@@ -90,12 +90,11 @@ const ROWS = {
       path: TAVILY,
       kind: "section",
       label: "Подключение",
-      help: "Поисковый API Tavily. Ключ задаётся после добавления; проверка связи — запрос к /usage, он кредитов не тратит.",
+      help: "Поисковый API Tavily. Ключ задаётся после добавления.",
       fresh: () => ({
         type: "http",
         base_url: "https://api.tavily.com",
         auth: { header: "Authorization", scheme: "Bearer" },
-        health_path: "/usage",
       }),
     },
   ],
