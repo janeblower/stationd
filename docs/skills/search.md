@@ -48,7 +48,7 @@
 ```json
 "plugins": {"search": {
   "connections": {"tavily": {"type": "http", "base_url": "https://api.tavily.com",
-    "auth": {"header": "Authorization", "scheme": "Bearer"}, "health_path": "/usage"}},
+    "auth": {"header": "Authorization", "scheme": "Bearer"}}},
   "skills": {"search": {"settings": {"fallback_model": "perplexity/sonar"}}}
 }}
 ```

@@ -265,6 +265,21 @@ async fn probes_check_the_health_path_or_any_answer() {
 }
 
 #[tokio::test]
+async fn a_rate_limited_probe_keeps_the_connection_up() {
+    let server = MockServer::start().await;
+    Mock::given(path("/usage"))
+        .respond_with(ResponseTemplate::new(429))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let checked = api(
+        &server.uri(),
+        json!({"allow_private": true, "health_path": "/usage"}),
+    );
+    probe(&checked).await.unwrap();
+}
+
+#[tokio::test]
 async fn a_reachability_probe_spends_no_key() {
     let server = MockServer::start().await;
     Mock::given(wiremock::matchers::header_exists("authorization"))
