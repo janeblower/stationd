@@ -206,7 +206,7 @@ function Detail(props) {
                   <div class="hint">{STAGES[s.stage]}</div>
                   <b>{s.title}</b>
                   <Show when={s.sub || s.count > 1}>
-                    <div class="hint sub" title={s.hint}>
+                    <div class="hint sub" title={s.sub?.includes("↑") ? "токены: ↑ вход, ↓ выход" : undefined}>
                       {[s.count > 1 && `предложений: ${s.count}`, s.sub].filter(Boolean).join(" · ")}
                     </div>
                   </Show>

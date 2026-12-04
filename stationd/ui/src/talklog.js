@@ -78,7 +78,8 @@ const EVENTS = [
     };
   }],
   [/^local phrase \[(.*)\] score (.*) not used$/, (c, [, text, s]) => void (c.offline = { text, score: score(s) })],
-  [/^stt tokens (\d+) in, (\d+) out$/, (c, [, input, output]) => void (c.sttTokens = +input + +output)],
+  [/^stt tokens (\d+) in, (\d+) out$/, (c, [, input, output]) => void (c.sttTokens = { input: +input, output: +output })],
+  [/^route tokens (\d+) in, (\d+) out$/, (c, [, input, output]) => void (c.routeTokens = { input: +input, output: +output })],
   [/^no local phrase$/, (c) => void c.notes.push("офлайн не услышала")],
   [/^stt failed: (.*)$/, (c, [, why]) => fail(c, "hear", "Не расслышала", why)],
   [/^dropped silently \((.*?)\): (.*)$/, (c, [, why, text]) => {
@@ -146,12 +147,13 @@ const EVENTS = [
   }],
 ];
 
-/** A token count the way a person says it: «200 ток», «1,2к ток». */
-export function tokens(n) {
-  if (n < 1000) return `${n} ток`;
+const count = (n) => {
+  if (n < 1000) return String(n);
   const k = n / 1000;
-  return `${k.toLocaleString("ru-RU", { maximumFractionDigits: k < 10 ? 1 : 0 })}к ток`;
-}
+  return `${k.toLocaleString("ru-RU", { maximumFractionDigits: k < 10 ? 1 : 0 })}к`;
+};
+/** Tokens in and out, short: «↑1,8к ↓72». */
+export const tokens = (t) => `↑${count(t.input)} ↓${count(t.output)}`;
 
 // The log writes tools and the model's line when the answer is done, after speech has begun,
 // so the step line follows the order things mean, not the order they were written.
@@ -183,12 +185,13 @@ function conversation(id, entries) {
   if (c.voiceStep && spokeAt != null) c.voiceStep.at = spokeAt;
   const hear = c.steps.find((s) => s.stage === "hear" && !s.bad);
   if (hear && c.sttTokens) hear.sub = join(hear.sub, tokens(c.sttTokens));
+  const routeStep = c.steps.find((s) => s.stage === "route");
+  if (routeStep && c.routeTokens) routeStep.sub = join(routeStep.sub, tokens(c.routeTokens));
   const model = c.steps.findLast((s) => s.stage === "model");
   // Speech APIs report no tokens; what they bill by and what is known is the text spoken.
   if (c.voiceStep && model?.quote) c.voiceStep.sub = join(c.voiceStep.sub, `${model.quote.length} симв`);
   if (model && c.tokens) {
-    model.sub = join(model.sub, tokens(c.tokens.input + c.tokens.output));
-    model.hint = `вход ${c.tokens.input} · ответ ${c.tokens.output} ток`;
+    model.sub = join(model.sub, tokens(c.tokens));
   }
   c.steps.sort((a, b) => rank(a) - rank(b));
   c.model = c.llm != null;
@@ -197,6 +200,7 @@ function conversation(id, entries) {
   delete c.voiceStep;
   delete c.tokens;
   delete c.sttTokens;
+  delete c.routeTokens;
   delete c.offline;
   return c;
 }
