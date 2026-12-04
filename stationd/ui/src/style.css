@@ -135,6 +135,9 @@ fieldset.body > section { display: flex; flex-direction: column; gap: 12px; min-
 .facts:empty { display: none; }
 .fbadge { align-self: end; padding-bottom: 6px; }
 .limits { display: flex; flex-direction: column; gap: 8px; }
+.limit-cols { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 16px 32px; }
+.provider-limits { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.provider-limits .end { margin-left: auto; }
 .limit { display: flex; flex-direction: column; gap: 4px; font-size: 12.5px; }
 .meter { height: 6px; border-radius: 3px; background: var(--sunk); overflow: hidden; }
 .meter > span { display: block; height: 100%; background: var(--ok); }

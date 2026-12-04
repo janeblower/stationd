@@ -5,7 +5,19 @@ import { cfg } from "./state.js";
 export const FREE_LOW = 0.1;
 const money = (v) => (typeof v === "number" ? `$${v.toFixed(2)}` : "—");
 const date = (iso) => (iso ? new Date(iso).toLocaleDateString("ru-RU") : "");
-const BUDGET_RESETS = { daily: "сброс каждый день", weekly: "сброс по понедельникам", monthly: "сброс 1-го числа" };
+const zoned = (d, opts) => {
+  try {
+    return d.toLocaleString("ru-RU", { ...opts, timeZone: cfg.timezone || undefined });
+  } catch {
+    return d.toLocaleString("ru-RU", opts);
+  }
+};
+const clock = (d) => zoned(d, { hour: "2-digit", minute: "2-digit" });
+// Within a day the time says it; further off, the date.
+const resetAt = (ms) => {
+  const d = new Date(ms);
+  return d - Date.now() < 86_400_000 ? `сброс в ${clock(d)}` : `сброс ${zoned(d, { day: "2-digit", month: "2-digit" })}`;
+};
 
 export const freeLow = (l) => {
   const f = l?.free_model_daily_requests;
@@ -16,18 +28,13 @@ export const freeLow = (l) => {
 function utcMidnightHere() {
   const midnight = new Date();
   midnight.setUTCHours(24, 0, 0, 0);
-  const at = (timeZone) => midnight.toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit", timeZone });
-  try {
-    return at(cfg.timezone || undefined);
-  } catch {
-    return at(undefined);
-  }
+  return midnight.getTime();
 }
 
 function Meter(props) {
   const share = () => (props.max > 0 ? Math.min(1, Math.max(0, props.value / props.max)) : 0);
   return (
-    <div class="limit">
+    <div class="limit" title={props.title}>
       <div class="bar">
         <span class="grow">{props.label}</span>
         <b class={{ warn: props.warn }}>{props.text}</b>
@@ -42,93 +49,83 @@ function Meter(props) {
   );
 }
 
-const when = (ms) =>
-  new Date(ms).toLocaleString("ru-RU", { day: "numeric", month: "numeric", hour: "2-digit", minute: "2-digit", timeZone: cfg.timezone || undefined });
-
 function Window(props) {
   const w = () => props.window;
-  const warn = () => w().exceeded || (w().cap > 0 && 1 - w().used / w().cap < FREE_LOW);
   return (
     <Meter
       label={props.label}
       value={w().used}
       max={w().cap}
-      warn={warn()}
-      text={`потрачено ${money(w().used)} из ${money(w().cap)}`}
-      note={w().resetAt > 0 ? `Сброс ${when(w().resetAt)}.` : "Окно откроется с первого запроса."}
+      warn={w().exceeded || (w().cap > 0 && 1 - w().used / w().cap < FREE_LOW)}
+      text={`${money(w().used)} / ${money(w().cap)}`}
+      note={w().resetAt > 0 && resetAt(w().resetAt)}
+      title="Потрачено в долларах; окно открывается с первого запроса"
     />
   );
 }
 
-/** CommandCode subscription: the 5-hour and weekly windows and when the period ends. */
-function SubscriptionLimits(props) {
-  const l = () => props.limits;
-  return (
-    <div class="limits wide">
-      <Show when={l().five_hour}>
-        <Window label="Окно 5 часов" window={l().five_hour} />
-      </Show>
-      <Show when={l().weekly}>
-        <Window label="Окно недели" window={l().weekly} />
-      </Show>
-      <Show when={l().period_end}>
-        <p class="hint">
-          Подписка {l().plan ?? ""} {l().status === "active" ? "действует" : `(${l().status})`} до {date(l().period_end)}.
-        </p>
-      </Show>
-    </div>
-  );
-}
-
-/** Provider limits: OpenRouter's from `GET /key`, or a CommandCode subscription's. */
+/** Provider limits: a CommandCode subscription's windows, or OpenRouter's from `GET /key`. */
 export function Limits(props) {
-  return (
-    <Show when={props.limits}>
-      <Show when={props.limits.five_hour || props.limits.weekly || props.limits.period_end} fallback={<KeyLimits limits={props.limits} />}>
-        <SubscriptionLimits limits={props.limits} />
-      </Show>
-    </Show>
-  );
-}
-
-/** OpenRouter key limits from `GET /key`: free requests today, the key budget and spending. */
-function KeyLimits(props) {
   const l = () => props.limits;
   const free = () => l()?.free_model_daily_requests;
-  const budgetReset = () =>
-    [BUDGET_RESETS[l().limit_reset] ?? (l().limit_reset ? `сброс: ${l().limit_reset}` : "без сброса"), l().resets_at && `(${date(l().resets_at)})`]
-      .filter(Boolean)
-      .join(" ");
   return (
     <Show when={l()}>
-      <div class="limits wide">
+      <div class="limits">
+        <Show when={l().five_hour}>
+          <Window label="5 часов" window={l().five_hour} />
+        </Show>
+        <Show when={l().weekly}>
+          <Window label="Неделя" window={l().weekly} />
+        </Show>
         <Show when={free()}>
           <Meter
-            label="Бесплатные запросы за сутки"
+            label="Бесплатные"
             value={free().used}
             max={free().limit}
             warn={freeLow(l())}
-            text={`использовано ${free().used} из ${free().limit}`}
-            note={`Счётчик обнуляется каждый день в ${utcMidnightHere()} (00:00 UTC).`}
+            text={`${free().used} / ${free().limit}`}
+            note={resetAt(utcMidnightHere())}
+            title="Бесплатные запросы за сутки, счётчик обнуляется в 00:00 UTC"
           />
-          <Show when={freeLow(l())}>
-            <p class="alert warn">Бесплатных запросов меньше 10%: маршрутизатор сначала спрашивает платные модели.</p>
-          </Show>
+        </Show>
+        <Show when={freeLow(l())}>
+          <p class="alert warn">Бесплатных запросов меньше 10%: маршрутизатор сначала спрашивает платные модели.</p>
         </Show>
         <Show when={typeof l().limit === "number"}>
           <Meter
-            label="Бюджет ключа, $"
+            label="Бюджет"
             value={l().limit - (l().limit_remaining ?? l().limit)}
             max={l().limit}
             warn={l().limit_remaining / l().limit < FREE_LOW}
-            text={`потрачено ${money(l().limit - (l().limit_remaining ?? l().limit))} из ${money(l().limit)}`}
-            note={`Сумма в долларах, ${budgetReset()}.`}
+            text={`${money(l().limit - (l().limit_remaining ?? l().limit))} / ${money(l().limit)}`}
+            note={l().resets_at && `сброс ${date(l().resets_at)}`}
+            title={`Бюджет ключа в долларах. Потрачено: за день ${money(l().usage_daily)}, за неделю ${money(l().usage_weekly)}, за месяц ${money(l().usage_monthly)}`}
           />
         </Show>
-        <p class="hint">
-          Потрачено: за день {money(l().usage_daily)}, за неделю {money(l().usage_weekly)}, за месяц {money(l().usage_monthly)}.
-        </p>
       </div>
     </Show>
+  );
+}
+
+/** One provider's column: name, balance, subscription end and its limits. */
+export function ProviderLimits(props) {
+  const b = () => props.balance;
+  return (
+    <div class="provider-limits">
+      <div class="bar">
+        <b>{b().provider}</b>
+        {b().error ? (
+          <span class="bad" title={b().error}>
+            баланс не узнать
+          </span>
+        ) : (
+          <span>{money(b().balance)}</span>
+        )}
+        <Show when={b().limits?.period_end}>
+          <span class="hint end">до {date(b().limits.period_end)}</span>
+        </Show>
+      </div>
+      <Limits limits={b().limits} />
+    </div>
   );
 }

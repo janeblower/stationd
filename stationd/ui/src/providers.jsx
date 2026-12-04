@@ -95,8 +95,16 @@ export function Providers(props) {
                     </dd>
                   </div>
                 </Show>
+                <Show when={balance()?.limits?.period_end}>
+                  <div>
+                    <dt>Подписка</dt>
+                    <dd>до {new Date(balance().limits.period_end).toLocaleDateString("ru-RU")}</dd>
+                  </div>
+                </Show>
                 <Show when={balance()?.limits}>
-                  <Limits limits={balance().limits} />
+                  <div class="wide">
+                    <Limits limits={balance().limits} />
+                  </div>
                 </Show>
                 <Show when={state()}>
                   <div>

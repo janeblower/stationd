@@ -1,7 +1,7 @@
 import { createSignal, For, Show, onSettled } from "solid-js";
 import { api } from "./api.js";
 import { POLICY_MODES } from "./chains.jsx";
-import { Limits } from "./limits.jsx";
+import { ProviderLimits } from "./limits.jsx";
 import { CONNECTION_STATES, all, connectionState, health, skillState } from "./model.js";
 import { cfg, changes } from "./state.js";
 
@@ -38,31 +38,12 @@ export function Overview(props) {
           <span class="hint">{checked() && `проверено в ${checked()}`}</span>
           <button onClick={refresh}>Обновить</button>
         </div>
+        <Show when={status()?.balances?.length}>
+          <div class="limit-cols">
+            <For each={status().balances}>{(b) => <ProviderLimits balance={b} />}</For>
+          </div>
+        </Show>
         <dl class="facts">
-          <For each={status()?.balances ?? []}>
-            {(b) => (
-              <div>
-                <dt>Баланс {b.provider}</dt>
-                <dd>
-                  {b.error ? (
-                    <span class="bad" title={b.error}>
-                      не удалось узнать
-                    </span>
-                  ) : (
-                    `$${b.balance.toFixed(2)}`
-                  )}
-                </dd>
-              </div>
-            )}
-          </For>
-          <For each={(status()?.balances ?? []).filter((b) => b.limits)}>
-            {(b) => (
-              <div class="wide">
-                <dt>Лимиты ключа {b.provider}</dt>
-                <Limits limits={b.limits} />
-              </div>
-            )}
-          </For>
           <div>
             <dt>Панель</dt>
             <dd>
