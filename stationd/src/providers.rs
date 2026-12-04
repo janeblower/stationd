@@ -613,6 +613,10 @@ async fn send(req: RequestBuilder) -> Result<Response, ProviderError> {
         });
     }
     let body = resp.text().await.unwrap_or_default();
+    // CommandCode reports an empty balance as 400, not 402.
+    if status == StatusCode::BAD_REQUEST && body.to_lowercase().contains("insufficient credits") {
+        return Err(ProviderError::NoCredits);
+    }
     Err(ProviderError::Status {
         status: status.as_u16(),
         body: body.chars().take(ERROR_BODY_CHARS).collect(),
@@ -1211,6 +1215,25 @@ mod tests {
         let err = transcribe(&client(), ep, &stt(), vec![1], None)
             .await
             .unwrap_err();
+        assert_eq!(err, ProviderError::NoCredits);
+    }
+
+    #[tokio::test]
+    async fn commandcode_insufficient_credits_mean_no_credits() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(json!({"error": {
+                "message": "You have insufficient credits to make this request.",
+                "type": "invalid_request_error", "code": "BAD_REQUEST"}})))
+            .mount(&server)
+            .await;
+        let k = key();
+        let base = server.uri();
+        let ep = Endpoint {
+            base_url: &base,
+            key: &k,
+        };
+        let err = chat(&client(), ep, &llm(), &[], |_| {}).await.unwrap_err();
         assert_eq!(err, ProviderError::NoCredits);
     }
 
