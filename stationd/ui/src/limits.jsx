@@ -42,8 +42,57 @@ function Meter(props) {
   );
 }
 
-/** OpenRouter key limits from `GET /key`: free requests today, the key budget and spending. */
+const when = (ms) =>
+  new Date(ms).toLocaleString("ru-RU", { day: "numeric", month: "numeric", hour: "2-digit", minute: "2-digit", timeZone: cfg.timezone || undefined });
+
+function Window(props) {
+  const w = () => props.window;
+  const warn = () => w().exceeded || (w().cap > 0 && 1 - w().used / w().cap < FREE_LOW);
+  return (
+    <Meter
+      label={props.label}
+      value={w().used}
+      max={w().cap}
+      warn={warn()}
+      text={`потрачено ${money(w().used)} из ${money(w().cap)}`}
+      note={w().resetAt > 0 ? `Сброс ${when(w().resetAt)}.` : "Окно откроется с первого запроса."}
+    />
+  );
+}
+
+/** CommandCode subscription: the 5-hour and weekly windows and when the period ends. */
+function SubscriptionLimits(props) {
+  const l = () => props.limits;
+  return (
+    <div class="limits wide">
+      <Show when={l().five_hour}>
+        <Window label="Окно 5 часов" window={l().five_hour} />
+      </Show>
+      <Show when={l().weekly}>
+        <Window label="Окно недели" window={l().weekly} />
+      </Show>
+      <Show when={l().period_end}>
+        <p class="hint">
+          Подписка {l().plan ?? ""} {l().status === "active" ? "действует" : `(${l().status})`} до {date(l().period_end)}.
+        </p>
+      </Show>
+    </div>
+  );
+}
+
+/** Provider limits: OpenRouter's from `GET /key`, or a CommandCode subscription's. */
 export function Limits(props) {
+  return (
+    <Show when={props.limits}>
+      <Show when={props.limits.five_hour || props.limits.weekly || props.limits.period_end} fallback={<KeyLimits limits={props.limits} />}>
+        <SubscriptionLimits limits={props.limits} />
+      </Show>
+    </Show>
+  );
+}
+
+/** OpenRouter key limits from `GET /key`: free requests today, the key budget and spending. */
+function KeyLimits(props) {
   const l = () => props.limits;
   const free = () => l()?.free_model_daily_requests;
   const budgetReset = () =>

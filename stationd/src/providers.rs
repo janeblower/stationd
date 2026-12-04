@@ -598,6 +598,67 @@ pub async fn key_limits(http: &Client, ep: Endpoint<'_>) -> Result<Value, Provid
     Ok(Value::Object(out))
 }
 
+/// Whether `base_url` is CommandCode's API, which reports usage its own way.
+pub fn is_commandcode(base_url: &str) -> bool {
+    reqwest::Url::parse(base_url).is_ok_and(|u| u.host_str() == Some("api.commandcode.ai"))
+}
+
+/// Credits left on a CommandCode subscription and its usage windows, from
+/// the undocumented `/alpha/billing` endpoints behind its CLI's `/usage`.
+pub async fn commandcode_usage(
+    http: &Client,
+    ep: Endpoint<'_>,
+) -> Result<(f64, Value), ProviderError> {
+    let (credits, sub) = tokio::join!(
+        alpha(http, ep, "/alpha/billing/credits"),
+        alpha(http, ep, "/alpha/billing/subscriptions")
+    );
+    let credits = credits?;
+    let left = ["monthlyCredits", "purchasedCredits", "freeCredits"]
+        .iter()
+        .map(|k| {
+            credits
+                .pointer(&format!("/credits/{k}"))
+                .and_then(Value::as_f64)
+        })
+        .sum::<Option<f64>>()
+        .ok_or_else(|| ProviderError::BadResponse("no credits in usage".into()))?;
+    let mut out = serde_json::Map::new();
+    for (name, window) in [("five_hour", "fiveHour"), ("weekly", "weekly")] {
+        if let Some(w) = credits.pointer(&format!("/windowLimits/{window}")) {
+            let kept = ["used", "cap", "exceeded", "resetAt"]
+                .iter()
+                .filter_map(|k| Some(((*k).to_owned(), w.get(*k)?.clone())))
+                .collect();
+            out.insert(name.into(), Value::Object(kept));
+        }
+    }
+    // Usage stays useful without the subscription, e.g. on purchased credits only.
+    if let Ok(sub) = sub {
+        for (name, field) in [
+            ("plan", "planId"),
+            ("status", "status"),
+            ("period_end", "currentPeriodEnd"),
+        ] {
+            if let Some(v) = sub.pointer(&format!("/data/{field}")) {
+                out.insert(name.into(), v.clone());
+            }
+        }
+    }
+    Ok((left, Value::Object(out)))
+}
+
+async fn alpha(http: &Client, ep: Endpoint<'_>, path: &str) -> Result<Value, ProviderError> {
+    let url = reqwest::Url::parse(ep.base_url)
+        .and_then(|u| u.join(path))
+        .map_err(|e| ProviderError::Transport(format!("bad base_url: {e}")))?;
+    let req = http
+        .get(url)
+        .bearer_auth(ep.key.expose())
+        .timeout(BALANCE_TIMEOUT);
+    json_body(send(req).await?).await
+}
+
 async fn send(req: RequestBuilder) -> Result<Response, ProviderError> {
     let resp = req.send().await?;
     let status = resp.status();
@@ -1235,6 +1296,49 @@ mod tests {
         };
         let err = chat(&client(), ep, &llm(), &[], |_| {}).await.unwrap_err();
         assert_eq!(err, ProviderError::NoCredits);
+    }
+
+    #[tokio::test]
+    async fn commandcode_usage_sums_credits_and_keeps_windows_and_period() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/alpha/billing/credits"))
+            .and(header("authorization", "Bearer sk-test"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "credits": {"monthlyCredits": 70, "purchasedCredits": 5, "freeCredits": 0.5},
+                "windowLimits": {"limited": true,
+                    "fiveHour": {"used": 1.5, "cap": 14, "exceeded": false, "resetAt": 0},
+                    "weekly": {"used": 3, "cap": 35, "exceeded": false, "resetAt": 0}}})))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/alpha/billing/subscriptions"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"success": true,
+                "data": {"id": "sub_1", "userId": "u1", "status": "active",
+                "planId": "individual-goat", "currentPeriodEnd": "2027-01-04T01:55:54.000Z"}})),
+            )
+            .mount(&server)
+            .await;
+        let k = key();
+        let base = format!("{}/provider/v1", server.uri());
+        let ep = Endpoint {
+            base_url: &base,
+            key: &k,
+        };
+        let (left, limits) = commandcode_usage(&client(), ep).await.unwrap();
+        assert_eq!(left, 75.5);
+        assert_eq!(
+            limits,
+            json!({
+                "five_hour": {"used": 1.5, "cap": 14, "exceeded": false, "resetAt": 0},
+                "weekly": {"used": 3, "cap": 35, "exceeded": false, "resetAt": 0},
+                "plan": "individual-goat", "status": "active",
+                "period_end": "2027-01-04T01:55:54.000Z"
+            })
+        );
+        assert!(is_commandcode("https://api.commandcode.ai/provider/v1"));
+        assert!(!is_commandcode("https://openrouter.ai/api/v1"));
     }
 
     #[tokio::test]

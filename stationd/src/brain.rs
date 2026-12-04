@@ -110,7 +110,7 @@ pub struct Brain {
     cooldowns: Cooldowns,
     dialog: Mutex<Dialog>,
     balances: Mutex<BTreeMap<String, f64>>,
-    /// OpenRouter key limits by provider, as last polled.
+    /// Key or subscription limits by provider, as last polled.
     limits: Mutex<BTreeMap<String, serde_json::Value>>,
     rules: Rules,
     conversation_seed: AtomicU64,
@@ -840,6 +840,12 @@ impl Brain {
                 continue;
             }
             let (result, limits) = match self.endpoint(name) {
+                Ok(ep) if providers::is_commandcode(ep.base_url) => {
+                    match providers::commandcode_usage(&self.http, ep).await {
+                        Ok((left, limits)) => (Ok(left), Ok(limits)),
+                        Err(err) => (Err(err.clone()), Err(err)),
+                    }
+                }
                 Ok(ep) => {
                     tokio::join!(
                         providers::balance(&self.http, ep),
