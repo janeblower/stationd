@@ -38,9 +38,10 @@ button.pick em { font-style: normal; font-size: 12px; color: var(--warn); }
 .pickrow input, .prow .req input { width: 16px; height: 16px; min-height: 0; margin: 2px 0 0; padding: 0; flex: none; accent-color: var(--flow); }
 .items { display: flex; flex-direction: column; gap: 6px; }
 .item { display: flex; align-items: center; gap: 6px; }
-.prow { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 120px) auto auto; align-items: center; gap: 6px; padding-bottom: 6px; border-bottom: 1px dashed var(--rule); }
-.prow .d { grid-column: 1 / -1; }
-.prow .req { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--muted); white-space: nowrap; }
+.prow { display: grid; grid-template-columns: minmax(120px, 180px) 120px minmax(0, 1fr) auto auto; align-items: center; gap: 8px; padding-bottom: 8px; border-bottom: 1px solid var(--rule-soft); }
+.prow > input:first-child { font: 13px var(--mono); }
+.prow .d { grid-column: 3; grid-row: 1; }
+.prow .req { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: var(--muted); white-space: nowrap; }
 button.add-item { align-self: flex-start; }
 [aria-invalid="true"] { border-color: var(--bad); }
 .facts.plain dd { font-weight: 400; }
@@ -48,20 +49,29 @@ button.add-item { align-self: flex-start; }
 .tryout { display: flex; flex-direction: column; gap: 8px; padding-top: 12px; border-top: 1px solid var(--rule); }
 .tryout .facts { grid-template-columns: minmax(0, 1fr); }
 .tryout .facts dd { font-weight: 400; }
-.code { display: flex; border: 1px solid var(--rule); border-radius: var(--r-s); background: var(--surface); overflow: hidden; }
+.code { display: flex; border: 1px solid var(--line); border-radius: var(--r-s); background: var(--surface); overflow: hidden; }
 .code:focus-within { outline: 2px solid var(--flow); outline-offset: -1px; }
-.code .gutter { margin: 0; padding: 5px 8px; min-width: 2.6em; text-align: right; font: 12.5px/1.6 var(--mono); color: var(--faint); background: var(--sunk); user-select: none; overflow: hidden; }
+.code.ro, .code.ro .gutter { background: var(--sunk); }
+/* Gutter, highlight layer and textarea share one metric, or line numbers drift from the code. */
+.code .gutter, .code .hl, .code textarea { margin: 0; padding: 10px 12px; font: 13px/1.6 var(--mono); tab-size: 2; }
+.code .gutter { padding-inline: 10px; min-width: 3em; text-align: right; color: var(--faint); background: var(--sunk); border-right: 1px solid var(--rule-soft); user-select: none; overflow: hidden; }
 .code .gutter span { display: block; }
 .code .gutter .bad { background: var(--bad-bg); color: var(--bad); font-weight: 600; }
-.code textarea { flex: 1; min-width: 0; border: 0; border-radius: 0; white-space: pre; overflow: auto; }
+.code .ed { position: relative; flex: 1; min-width: 0; display: flex; }
+.code .hl { position: absolute; inset: 0; overflow: hidden; white-space: pre; color: var(--ink); pointer-events: none; }
+.code textarea { position: relative; flex: 1; min-width: 0; min-height: 0; border: 0; border-radius: 0; background: transparent; color: transparent; caret-color: var(--ink); white-space: pre; overflow: auto; }
 .code textarea:focus { outline: none; }
-.code textarea[readonly] { background: var(--sunk); }
+.code textarea::selection { background: color-mix(in srgb, var(--flow) 25%, transparent); color: transparent; }
+.t-c { color: var(--muted); }
+.t-s { color: var(--hear); }
+.t-n { color: var(--voice); }
+.t-k { color: var(--route); font-weight: 600; }
+.t-f { color: var(--model); }
 
 table.measure { border-collapse: collapse; font-size: 0.85em; width: 100%; }
 table.measure th, table.measure td { padding: 4px 6px; border-bottom: 1px solid var(--rule); text-align: right; white-space: nowrap; }
 table.measure td:last-child, table.measure th:last-child { text-align: left; white-space: normal; }
 @media (max-width: 860px) {
-  .prow { grid-template-columns: minmax(0, 1fr) minmax(0, 110px) auto; }
-  .prow .req { grid-row: 2; grid-column: 1 / 3; }
-  .prow .d { grid-row: 3; }
+  .prow { grid-template-columns: minmax(0, 1fr) 110px auto auto; }
+  .prow .d { grid-column: 1 / -1; grid-row: 2; }
 }

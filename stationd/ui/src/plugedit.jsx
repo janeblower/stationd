@@ -16,6 +16,7 @@ import {
   skillsUsing,
 } from "./model.js";
 import { href } from "./nav.js";
+import { highlight } from "./rhai.js";
 import { cfg, connKeys, edit, getPath, newConnKeys, prune, put, setNewConnKeys, setPath } from "./state.js";
 
 const METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE"];
@@ -244,24 +245,31 @@ export function FillerPick(props) {
 /** A monospace editor with line numbers; `errorLine` is marked in the gutter. */
 export function CodeArea(props) {
   let gutter;
+  let layer;
   const numbers = () => Array.from({ length: Math.max(1, (props.value ?? "").split("\n").length) }, (_, i) => i + 1);
   return (
     <div class={["f", "wide", props.class]}>
       <span>{props.label}</span>
-      <div class="code">
+      <div class={["code", { ro: props.readOnly }]}>
         <pre class="gutter" ref={gutter} aria-hidden="true">
           <For each={numbers()}>{(n) => <span class={{ bad: n === props.errorLine }}>{n}</span>}</For>
         </pre>
-        <textarea
-          aria-label={props.label}
-          spellcheck={false}
-          wrap="off"
-          rows={props.rows ?? 14}
-          value={props.value ?? ""}
-          readOnly={props.readOnly}
-          onInput={(e) => props.onValue?.(e.currentTarget.value)}
-          onScroll={(e) => (gutter.scrollTop = e.currentTarget.scrollTop)}
-        />
+        <div class="ed">
+          <pre class="hl" ref={layer} aria-hidden="true" innerHTML={highlight(props.value ?? "")} />
+          <textarea
+            aria-label={props.label}
+            spellcheck={false}
+            wrap="off"
+            rows={props.rows ?? 14}
+            value={props.value ?? ""}
+            readOnly={props.readOnly}
+            onInput={(e) => props.onValue?.(e.currentTarget.value)}
+            onScroll={(e) => {
+              gutter.scrollTop = layer.scrollTop = e.currentTarget.scrollTop;
+              layer.scrollLeft = e.currentTarget.scrollLeft;
+            }}
+          />
+        </div>
       </div>
       <Show when={props.error}>
         <em class="bad">{props.error}</em>
