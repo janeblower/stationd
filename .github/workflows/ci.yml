@@ -28,6 +28,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: stationd
+          # Branches restore master's cache; their own entries would only evict it.
+          save-if: ${{ github.ref == 'refs/heads/master' }}
       - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
