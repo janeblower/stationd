@@ -150,6 +150,9 @@ pub struct Completion {
 pub struct Usage {
     pub prompt: u64,
     pub completion: u64,
+    /// Of `prompt`, read from the provider's prompt cache; `None` when the
+    /// provider does not say.
+    pub cached: Option<u64>,
 }
 
 impl std::ops::Add for Usage {
@@ -158,6 +161,10 @@ impl std::ops::Add for Usage {
         Usage {
             prompt: self.prompt + other.prompt,
             completion: self.completion + other.completion,
+            cached: match (self.cached, other.cached) {
+                (None, None) => None,
+                (a, b) => Some(a.unwrap_or(0) + b.unwrap_or(0)),
+            },
         }
     }
 }
@@ -168,6 +175,11 @@ fn usage_of(value: &Value) -> Option<Usage> {
     Some(Usage {
         prompt: count("prompt_tokens")?,
         completion: count("completion_tokens").unwrap_or(0),
+        // OpenAI and OpenRouter nest it; DeepSeek reports hits at the top.
+        cached: usage
+            .pointer("/prompt_tokens_details/cached_tokens")
+            .and_then(Value::as_u64)
+            .or_else(|| count("prompt_cache_hit_tokens")),
     })
 }
 
@@ -236,6 +248,7 @@ fn transcription_usage(body: &Value) -> Option<Usage> {
         completion: count("output_tokens")
             .or_else(|| count("completion_tokens"))
             .unwrap_or(0),
+        cached: None,
     })
 }
 
@@ -806,6 +819,18 @@ mod tests {
         Secret::new("sk-test")
     }
 
+    #[test]
+    fn cache_hits_are_read_in_either_shape_and_summed() {
+        let deepseek = json!({"usage": {"prompt_tokens": 900, "completion_tokens": 9,
+                                        "prompt_cache_hit_tokens": 768}});
+        let silent = json!({"usage": {"prompt_tokens": 800, "completion_tokens": 7}});
+        let (a, b) = (usage_of(&deepseek).unwrap(), usage_of(&silent).unwrap());
+        assert_eq!(a.cached, Some(768));
+        assert_eq!(b.cached, None);
+        assert_eq!((a + b).cached, Some(768));
+        assert_eq!((b + b).cached, None);
+    }
+
     fn client() -> Client {
         let _ = rustls::crypto::ring::default_provider().install_default();
         http_client().unwrap()
@@ -875,7 +900,8 @@ mod tests {
             heard.usage,
             Some(Usage {
                 prompt: 41,
-                completion: 6
+                completion: 6,
+                cached: None
             })
         );
     }
@@ -984,7 +1010,8 @@ mod tests {
                 &delta("Да."),
                 &format!(
                     "data: {}",
-                    json!({"choices": [], "usage": {"prompt_tokens": 1200, "completion_tokens": 8}})
+                    json!({"choices": [], "usage": {"prompt_tokens": 1200, "completion_tokens": 8,
+                        "prompt_tokens_details": {"cached_tokens": 1024}}})
                 ),
                 "data: [DONE]",
             ]))
@@ -1003,7 +1030,8 @@ mod tests {
             done.usage,
             Some(Usage {
                 prompt: 1200,
-                completion: 8
+                completion: 8,
+                cached: Some(1024)
             })
         );
     }
@@ -1528,7 +1556,8 @@ mod tests {
                 },
                 Some(Usage {
                     prompt: 310,
-                    completion: 2
+                    completion: 2,
+                    cached: None
                 })
             )
         );

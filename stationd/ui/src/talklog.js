@@ -98,7 +98,7 @@ const EVENTS = [
     return { stage: "route", title: routeTitle(name), sub: join(by.replace(/^router (?:.*\/)?/, "выбрала ").replace(/^rule/, "по правилу"), sure && `${Math.round(+sure * 100)}%`) };
   }],
   [/^llm first sentence after (\d+) ms$/, (c, [, ms]) => void (c.firstSentence = +ms)],
-  [/^llm tokens (\d+) in, (\d+) out$/, (c, [, input, output]) => void (c.tokens = { input: +input, output: +output })],
+  [/^llm tokens (\d+) in, (\d+) out(?:, (\d+) cached)?$/, (c, [, input, output, cached]) => void (c.tokens = { input: +input, output: +output, cached: cached && +cached })],
   [/^tool ([^\s{]+)(\{.*?\})? (\d+) ms(?: \(([^)]*)\))?: (.*)$/, (c, [, name, json, ms, via, result]) => ({
     stage: "tool",
     title: name,
@@ -153,7 +153,7 @@ const count = (n) => {
   return `${k.toLocaleString("ru-RU", { maximumFractionDigits: k < 10 ? 1 : 0 })}к`;
 };
 /** Tokens in and out, short: «↑1,8к ↓72». */
-export const tokens = (t) => `↑${count(t.input)} ↓${count(t.output)}`;
+export const tokens = (t) => `↑${count(t.input)}${t.cached ? ` (${count(t.cached)} из кэша)` : ""} ↓${count(t.output)}`;
 
 // The log writes tools and the model's line when the answer is done, after speech has begun,
 // so the step line follows the order things mean, not the order they were written.

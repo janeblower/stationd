@@ -718,8 +718,12 @@ async fn answer(
             }
             log_stage(id, "llm", thinking_took, &thought, &thought.value.text);
             if let Some(t) = thought.value.tokens {
+                let cached = t
+                    .cached
+                    .map(|c| format!(", {c} cached"))
+                    .unwrap_or_default();
                 log(format_args!(
-                    "{id}: llm tokens {} in, {} out",
+                    "{id}: llm tokens {} in, {} out{cached}",
                     t.prompt, t.completion
                 ));
             }
