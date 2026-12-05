@@ -230,7 +230,7 @@ fn json_directive(name: &str, payload: serde_json::Value) -> Directive {
     }
 }
 
-fn json_struct(object: serde_json::Map<String, serde_json::Value>) -> Struct {
+pub(crate) fn json_struct(object: serde_json::Map<String, serde_json::Value>) -> Struct {
     Struct {
         fields: object
             .into_iter()

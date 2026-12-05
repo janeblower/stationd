@@ -1,3 +1,4 @@
+pub mod alice;
 pub mod audio;
 pub mod brain;
 pub mod config;

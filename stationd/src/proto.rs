@@ -79,7 +79,10 @@ pub mod client_message {
 pub struct ClientEvent {
     #[prost(message, optional, tag = "1")]
     pub header: Option<EventHeader>,
-    #[prost(oneof = "client_event::Event", tags = "2, 3, 5, 7, 9, 10, 11, 28")]
+    #[prost(
+        oneof = "client_event::Event",
+        tags = "2, 3, 5, 7, 9, 10, 11, 12, 13, 28"
+    )]
     pub event: Option<client_event::Event>,
 }
 
@@ -101,9 +104,47 @@ pub mod client_event {
         ContinueRequest(super::RequestRef),
         #[prost(message, tag = "11")]
         CancelRequest(super::RequestRef),
+        /// Recognition only, as stationd asks it of the real Uniproxy.
+        #[prost(message, boxed, tag = "12")]
+        AsrRecognize(Box<super::AsrRecognize>),
+        /// Synthesis only, as stationd asks it of the real Uniproxy.
+        #[prost(message, boxed, tag = "13")]
+        TtsGenerate(Box<super::TtsGenerate>),
         #[prost(message, tag = "28")]
         RequestStat(super::RequestStat),
     }
+}
+
+/// `NAlice.NAliceApi.TAsrRecognize`, reduced to what a recognition needs.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct AsrRecognize {
+    #[prost(string, tag = "1")]
+    pub lang: String,
+    #[prost(string, tag = "2")]
+    pub topic: String,
+    #[prost(string, tag = "3")]
+    pub format: String,
+}
+
+/// `NAlice.NAliceApi.TTtsGenerate`; fields 5 and 9 are speed and volume.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct TtsGenerate {
+    #[prost(string, tag = "1")]
+    pub lang: String,
+    #[prost(string, tag = "2")]
+    pub emotion: String,
+    #[prost(string, tag = "3")]
+    pub format: String,
+    #[prost(string, tag = "4")]
+    pub quality: String,
+    #[prost(double, tag = "5")]
+    pub speed: f64,
+    #[prost(string, tag = "7")]
+    pub text: String,
+    #[prost(string, tag = "8")]
+    pub voice: String,
+    #[prost(double, tag = "9")]
+    pub volume: f64,
 }
 
 /// `TAliceRequestProto`, reduced to its header and event.
@@ -207,7 +248,7 @@ pub struct ServerEvent {
     pub header: Option<EventHeader>,
     #[prost(
         oneof = "server_event::Event",
-        tags = "2, 5, 10, 13, 14, 15, 16, 24, 36"
+        tags = "2, 3, 5, 10, 13, 14, 15, 16, 24, 36"
     )]
     pub event: Option<server_event::Event>,
 }
@@ -217,6 +258,8 @@ pub mod server_event {
     pub enum Event {
         #[prost(message, boxed, tag = "2")]
         AliceResponse(Box<super::AliceResponse>),
+        #[prost(message, tag = "3")]
+        DeferredAliceResponse(super::DeferredAliceResponse),
         #[prost(message, tag = "5")]
         Push(super::Push),
         #[prost(message, tag = "10")]
@@ -234,6 +277,22 @@ pub mod server_event {
         #[prost(message, tag = "36")]
         RequestStatAck(super::Unit),
     }
+}
+
+/// `TDeferedAliceResponseProto`: an answer sent after a response that held
+/// only a speech placeholder, reduced to its text and request.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct DeferredAliceResponse {
+    #[prost(message, optional, tag = "1")]
+    pub answer: Option<DeferredAnswer>,
+    #[prost(string, tag = "6")]
+    pub request_id: String,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct DeferredAnswer {
+    #[prost(string, tag = "1")]
+    pub text: String,
 }
 
 /// `TPush`: directives the server sends on its own, outside any request.

@@ -23,8 +23,9 @@ pub use plugins::{
     parse_manifest, split_mcp, validate as plugins_valid, whole_placeholder,
 };
 pub use speech::{
-    AudioFormat, HaSpeech, HttpSpeech, HttpStt, HttpTts, OpenAiProvider, Provider, Stage, SttAudio,
-    TtsResponse, Upload, WebsocketProvider, WsProtocol, WyomingProvider, connection,
+    ALICE_MODEL, AliceProvider, AudioFormat, DirectiveTool, HaSpeech, HttpSpeech, HttpStt, HttpTts,
+    OpenAiProvider, Provider, Stage, SttAudio, TtsResponse, Upload, WebsocketProvider, WsProtocol,
+    WyomingProvider, connection,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -318,6 +319,11 @@ fn default_radio_stations() -> BTreeMap<String, String> {
 }
 
 impl Config {
+    /// The enabled Alice provider, if any.
+    pub fn alice(&self) -> Option<&AliceProvider> {
+        self.providers.values().find_map(Provider::alice)
+    }
+
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
         let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
             path: path.display().to_string(),

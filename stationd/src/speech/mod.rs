@@ -58,6 +58,15 @@ pub async fn transcribe(
             timeout_at(by, websocket::transcribe(w, &pcm(w.sample_rate)?)).await??
         }
         Provider::Http(h) => timeout_at(by, http::transcribe(ctx, h, route, ogg)).await??,
+        Provider::Alice(a) => {
+            crate::alice::recognize(
+                crate::alice::enabled(a)?,
+                route.language.as_deref(),
+                ogg,
+                by,
+            )
+            .await?
+        }
     };
     if text.is_empty() {
         return Err(ProviderError::BadResponse("empty transcript".into()));
@@ -94,8 +103,28 @@ pub async fn speak_stream(
             let speech = timeout_at(deadlines.next(), http::speak(ctx, h, route, text)).await??;
             Ok(whole(speech, &mut on_pcm))
         }
+        Provider::Alice(a) => {
+            let voice = Some(route.voice.as_str()).filter(|v| !v.is_empty());
+            let speed = route.speed.map_or(1.0, f64::from);
+            let ogg = crate::alice::synthesize(
+                crate::alice::enabled(a)?,
+                text,
+                voice.unwrap_or(ALICE_VOICE),
+                speed,
+                deadlines.next(),
+            )
+            .await?;
+            let speech = Speech {
+                pcm: convert::ogg_to_pcm(&ogg, route.pcm_rate)?,
+                rate: route.pcm_rate,
+            };
+            Ok(whole(speech, &mut on_pcm))
+        }
     }
 }
+
+/// Alice's own voice, the one checked to work.
+pub const ALICE_VOICE: &str = "shitova.us";
 
 /// Whether a provider answers, with a line about what it offers.
 pub async fn probe(ctx: Ctx<'_>, provider: &Provider) -> Result<String, ProviderError> {
@@ -106,6 +135,7 @@ pub async fn probe(ctx: Ctx<'_>, provider: &Provider) -> Result<String, Provider
         Provider::HomeAssistant(h) => timeout_at(by, home_assistant::probe(ctx, h)).await?,
         Provider::Websocket(w) => timeout_at(by, websocket::probe(w)).await?,
         Provider::Http(h) => timeout_at(by, http::probe(ctx, h)).await?,
+        Provider::Alice(a) => crate::alice::probe(crate::alice::enabled(a)?, by).await,
     }
 }
 

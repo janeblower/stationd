@@ -262,7 +262,10 @@ impl<I: IdSource> Session<I> {
             ClientEv::ContinueRequest(r) => self.finish_listening(&r.request_message_id),
             ClientEv::CancelRequest(r) => self.cancel(&r.request_message_id),
             ClientEv::TextInput(req) => self.text_input(id, req),
-            ClientEv::MatchedUser(_) | ClientEv::Ack(_) => Vec::new(),
+            ClientEv::MatchedUser(_)
+            | ClientEv::Ack(_)
+            | ClientEv::AsrRecognize(_)
+            | ClientEv::TtsGenerate(_) => Vec::new(),
         }
     }
 

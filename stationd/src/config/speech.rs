@@ -18,6 +18,7 @@ pub enum Provider {
     HomeAssistant(HaSpeech),
     Websocket(WebsocketProvider),
     Http(Box<HttpSpeech>),
+    Alice(Box<AliceProvider>),
 }
 
 impl<'de> Deserialize<'de> for Provider {
@@ -57,6 +58,129 @@ pub struct OpenAiProvider {
 
 fn yes() -> bool {
     true
+}
+
+/// Yandex Alice through the real Uniproxy, with the credentials aliced
+/// sends: recognition, text answers and synthesis. Only stationd's own
+/// socket, marked `mark`, may reach `addresses`; the rest of the speaker
+/// stays cut off from Yandex.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AliceProvider {
+    /// Off: no firewall exception, no connection; chains skip it.
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_alice_url")]
+    pub url: String,
+    /// Uniproxy's addresses, used instead of DNS: Yandex names stay blocked.
+    #[serde(default = "default_alice_addresses")]
+    pub addresses: Vec<String>,
+    /// SO_MARK of stationd's socket, the one thing the firewall lets through.
+    #[serde(default = "default_alice_mark")]
+    pub mark: u32,
+    #[serde(default = "default_alice_lang")]
+    pub lang: String,
+    #[serde(default = "default_alice_topic")]
+    pub topic: String,
+    #[serde(default = "default_alice_emotion")]
+    pub emotion: String,
+    /// Directives that only accompany speech; any other one is an action.
+    #[serde(default = "default_speech_directives")]
+    pub speech_directives: Vec<String>,
+    /// Answers matching one of these (case-insensitive) go to the next model.
+    #[serde(default = "default_declines")]
+    pub declines: Vec<String>,
+    /// Her action directives run as our tools; an unmapped action goes to
+    /// the next model, so nothing is claimed that did not happen.
+    #[serde(default = "default_directive_tools")]
+    pub directives: BTreeMap<String, DirectiveTool>,
+    /// How long to wait for an answer she sends after the response.
+    #[serde(default = "default_deferred_ms")]
+    pub deferred_ms: u64,
+}
+
+/// A tool run for one of Alice's directives. A string argument that is a
+/// whole `{/json/pointer}` takes that value from the directive's payload.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DirectiveTool {
+    pub tool: String,
+    #[serde(default)]
+    pub args: serde_json::Map<String, Value>,
+}
+
+pub const ALICE_MODEL: &str = "alice";
+
+fn default_alice_url() -> String {
+    "wss://uniproxy.alice.yandex.net/uni.ws".into()
+}
+
+fn default_alice_addresses() -> Vec<String> {
+    vec!["213.180.193.76".into(), "213.180.204.80".into()]
+}
+
+fn default_alice_mark() -> u32 {
+    0x1771
+}
+
+fn default_alice_lang() -> String {
+    "ru-RU".into()
+}
+
+fn default_alice_topic() -> String {
+    "quasar-general".into()
+}
+
+fn default_alice_emotion() -> String {
+    "neutral".into()
+}
+
+fn default_speech_directives() -> Vec<String> {
+    vec![
+        "tts_play_placeholder".into(),
+        "draw_animation_directive".into(),
+    ]
+}
+
+fn default_declines() -> Vec<String> {
+    [
+        "не умею",
+        "не могу",
+        "не знаю,? как",
+        "у вас нет",
+        "не нашла",
+        "не получилось",
+        "пока не",
+    ]
+    .map(String::from)
+    .into()
+}
+
+fn default_directive_tools() -> BTreeMap<String, DirectiveTool> {
+    let timer = DirectiveTool {
+        tool: "set_timer".into(),
+        args: [("seconds".to_owned(), Value::from("{/duration}"))]
+            .into_iter()
+            .collect(),
+    };
+    [("set_timer".to_owned(), timer)].into()
+}
+
+fn default_deferred_ms() -> u64 {
+    3_000
+}
+
+impl AliceProvider {
+    pub fn new() -> Self {
+        serde_json::from_value(serde_json::json!({}))
+            .expect("every field of AliceProvider has a default")
+    }
+}
+
+impl Default for AliceProvider {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 fn is_true(v: &bool) -> bool {
@@ -240,12 +364,13 @@ impl Provider {
             Self::HomeAssistant(_) => "home_assistant",
             Self::Websocket(_) => "websocket",
             Self::Http(_) => "http",
+            Self::Alice(_) => "alice",
         }
     }
 
     pub fn serves(&self, stage: Stage) -> bool {
         match (self, stage) {
-            (Self::Openai(_), _) => true,
+            (Self::Openai(_) | Self::Alice(_), _) => true,
             (_, Stage::Llm) => false,
             (Self::Wyoming(_) | Self::HomeAssistant(_), _) => true,
             (Self::Websocket(_), s) => s == Stage::Stt,
@@ -257,6 +382,14 @@ impl Provider {
     pub fn openai(&self) -> Option<&OpenAiProvider> {
         match self {
             Self::Openai(p) => Some(p),
+            _ => None,
+        }
+    }
+
+    /// The Alice provider, while it is enabled.
+    pub fn alice(&self) -> Option<&AliceProvider> {
+        match self {
+            Self::Alice(p) if p.enabled => Some(p),
             _ => None,
         }
     }
@@ -278,6 +411,7 @@ impl Provider {
                 Ok(())
             }
             Self::Websocket(_) => Err("url must be ws(s)://".into()),
+            Self::Alice(a) => validate_alice(a),
             Self::Http(h) => {
                 if !matches!(
                     connection(plugins, &h.connection),
@@ -319,6 +453,37 @@ impl Provider {
     }
 }
 
+fn validate_alice(a: &AliceProvider) -> Result<(), String> {
+    if !a.url.starts_with("wss://") {
+        return Err("url must be wss://".into());
+    }
+    if a.addresses.is_empty() {
+        return Err("give at least one address".into());
+    }
+    if let Some(bad) = a
+        .addresses
+        .iter()
+        .find(|ip| ip.parse::<std::net::IpAddr>().is_err())
+    {
+        return Err(format!("{bad} is not an IP address"));
+    }
+    if a.mark == 0 {
+        return Err("mark must not be 0".into());
+    }
+    if let Some(Err(err)) = a
+        .declines
+        .iter()
+        .map(|d| regex::Regex::new(d))
+        .find(Result::is_err)
+    {
+        return Err(format!("declines: {err}"));
+    }
+    match a.directives.iter().find(|(_, t)| t.tool.trim().is_empty()) {
+        Some((name, _)) => Err(format!("directive {name} needs a tool")),
+        None => Ok(()),
+    }
+}
+
 /// The connection `id`, in whichever package holds it.
 pub fn connection<'a>(plugins: &'a BTreeMap<String, Plugin>, id: &str) -> Option<&'a Connection> {
     plugins.values().find_map(|p| p.connections.get(id))
@@ -332,6 +497,28 @@ fn is_web(url: &str) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn alice_takes_defaults_and_refuses_unsafe_settings() {
+        let p: Provider = serde_json::from_value(json!({"kind": "alice"})).unwrap();
+        assert_eq!(p.kind(), "alice");
+        assert!(p.alice().is_none(), "off until enabled");
+        assert!(p.validate(&BTreeMap::new()).is_ok());
+        let on: Provider =
+            serde_json::from_value(json!({"kind": "alice", "enabled": true})).unwrap();
+        let a = on.alice().unwrap();
+        assert_eq!(a.mark, 0x1771);
+        assert_eq!(a.directives["set_timer"].tool, "set_timer");
+        for bad in [
+            json!({"kind": "alice", "url": "ws://x/uni.ws"}),
+            json!({"kind": "alice", "addresses": ["uniproxy.alice.yandex.net"]}),
+            json!({"kind": "alice", "declines": ["("]}),
+            json!({"kind": "alice", "mark": 0}),
+        ] {
+            let p: Provider = serde_json::from_value(bad.clone()).unwrap();
+            assert!(p.validate(&BTreeMap::new()).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn a_provider_without_kind_is_openai() {
