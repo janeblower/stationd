@@ -193,6 +193,13 @@ fn default_routes() -> BTreeMap<String, Route> {
             ),
         ),
         (
+            "alice",
+            route(
+                "спросить Алису Яндекса, например «спроси у Алисы, кто выиграл матч»",
+                Some(&["alice"]),
+            ),
+        ),
+        (
             "device",
             route(
                 "сама колонка: таймеры, будильники, напоминания, громкость, тишина, шёпот, \
@@ -236,6 +243,9 @@ fn default_routes() -> BTreeMap<String, Route> {
     if let Some(search) = routes.get_mut("search") {
         search.call = Some("web_search".into());
         search.filler = Some(Category::Search);
+    }
+    if let Some(alice) = routes.get_mut("alice") {
+        alice.filler = Some(Category::Search);
     }
     if let Some(music) = routes.get_mut("music") {
         music.filler = Some(Category::Music);
@@ -318,6 +328,7 @@ fn default_rules() -> Vec<Rule> {
             false,
             "Хорошо, говорю обычным голосом.",
         ),
+        rule(r"^(спроси|узнай|уточни)( у)? алис", "alice"),
         rule(
             r"^(найди|поищи|посмотри|глянь|узнай)( мне)?,? (в интернете|в сети|в гугле|в яндексе)|^(погугли|загугли)|что (пишут|говорят) (в интернете|в сети)",
             "search",
@@ -638,6 +649,13 @@ mod tests {
             assert_eq!(resume.args["if_paused"], true);
         }
         assert_eq!(route("Продолжи рассказ"), None);
+        for alice in [
+            "Спроси у Алисы, когда будет ноябрь",
+            "Узнай у Алисы про пробки",
+            "Спроси Алису о погоде",
+        ] {
+            assert_eq!(route(alice).as_deref(), Some("alice"), "{alice}");
+        }
     }
 
     #[test]
@@ -686,7 +704,7 @@ mod tests {
         assert_eq!(question["instructions"], INSTRUCTIONS);
         let criteria = question["criteria"].as_object().unwrap();
         for name in [
-            "home", "music", "search", "device", "weather", "news", "chat",
+            "home", "music", "search", "alice", "device", "weather", "news", "chat",
         ] {
             assert!(criteria.contains_key(name), "{name}");
         }
