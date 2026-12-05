@@ -9,11 +9,11 @@ pub mod http;
 mod speech;
 pub mod tls;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
 use serde_json::json;
@@ -38,6 +38,9 @@ const FAILED_LOGIN_DELAY: Duration = Duration::from_secs(1);
 const IO_TIMEOUT: Duration = Duration::from_secs(15);
 const PREVIEW_MAX_CHARS: usize = 300;
 /// Listing an MCP server can take three round trips.
+/// A browser that refuses the certificate retries every poll; the same error
+/// from a peer is logged again only after this long without it.
+const REPEAT_QUIET: Duration = Duration::from_secs(60);
 const MCP_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub struct Server {
@@ -642,6 +645,7 @@ pub async fn serve(
     restart: Arc<Notify>,
     tls: Option<TlsAcceptor>,
 ) {
+    let repeats = Arc::new(Repeats::default());
     loop {
         let (stream, peer) = match listener.accept().await {
             Ok(accepted) => accepted,
@@ -654,13 +658,33 @@ pub async fn serve(
         let server = server.clone();
         let restart = restart.clone();
         let tls = tls.clone();
+        let repeats = repeats.clone();
         tokio::spawn(async move {
             match accept(stream, peer.ip(), &server, tls).await {
                 Ok(true) => restart.notify_one(),
                 Ok(false) | Err(HttpError::Closed) => {}
-                Err(err) => log(format_args!("ui: {peer}: {err}")),
+                Err(err) => {
+                    let err = err.to_string();
+                    if repeats.fresh(peer.ip(), &err, Instant::now()) {
+                        log(format_args!("ui: {peer}: {err}"));
+                    }
+                }
             }
         });
+    }
+}
+
+/// Connection errors seen lately, by peer and message.
+#[derive(Default)]
+struct Repeats(Mutex<HashMap<(IpAddr, String), Instant>>);
+
+impl Repeats {
+    /// Whether `err` from `peer` is worth logging: not seen in the last
+    /// [`REPEAT_QUIET`].
+    fn fresh(&self, peer: IpAddr, err: &str, now: Instant) -> bool {
+        let mut seen = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        seen.retain(|_, at| now.duration_since(*at) < REPEAT_QUIET);
+        seen.insert((peer, err.to_owned()), now).is_none()
     }
 }
 

@@ -1278,3 +1278,17 @@ async fn engines_without_keys_save_and_keys_for_them_are_refused() {
     assert_eq!(view["config"]["providers"]["openrouter"]["kind"], "openai");
     assert_eq!(view["keys"], json!({"openrouter": true}));
 }
+
+#[test]
+fn a_repeated_connection_error_is_logged_once_until_quiet() {
+    let repeats = Repeats::default();
+    let ip: IpAddr = "192.168.1.5".parse().unwrap();
+    let t = Instant::now();
+    let err = "io: received fatal alert: CertificateUnknown";
+    assert!(repeats.fresh(ip, err, t));
+    assert!(!repeats.fresh(ip, err, t + Duration::from_secs(3)));
+    assert!(repeats.fresh(ip, "io: other", t + Duration::from_secs(4)));
+    assert!(repeats.fresh("192.168.1.6".parse().unwrap(), err, t + Duration::from_secs(5)));
+    assert!(!repeats.fresh(ip, err, t + Duration::from_secs(60)));
+    assert!(repeats.fresh(ip, err, t + Duration::from_secs(121)));
+}
