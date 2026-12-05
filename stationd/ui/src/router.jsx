@@ -1,7 +1,7 @@
 import { createSignal, For, Show } from "solid-js";
 import { D, Ico, MoveButtons, move } from "./chains.jsx";
 import { ask } from "./dialog.jsx";
-import { Check, Num, Pick, Text } from "./fields.jsx";
+import { Area, Check, Num, Pick, Text } from "./fields.jsx";
 import { FILLER_CATEGORIES, FILLER_LABELS } from "./fillers.jsx";
 import { all, routerDefaults } from "./model.js";
 import { cfg, edit, kindOf, put } from "./state.js";
@@ -303,6 +303,17 @@ function RouteRow(props) {
 
 function Decide() {
   const list = () => cfg.router.backends ?? [];
+  const defaults = routerDefaults;
+  const question = () => ({
+    state: "…",
+    questions: {
+      route: {
+        type: "choice",
+        instructions: cfg.router.instructions || defaults().instructions,
+        criteria: Object.fromEntries(Object.entries(cfg.router.routes ?? {}).map(([n, r]) => [n, r.description])),
+      },
+    },
+  });
   const add = () => edit((c) => void (c.router.backends ??= []).push({ provider: openaiProviders()[0] ?? "", model: "" }));
   return (
     <section class="card">
@@ -329,8 +340,19 @@ function Decide() {
       </div>
       <div class="grid">
         <Num label="Ждать, мс" placeholder="600" value={cfg.router.timeout_ms} onValue={write((x) => x, "timeout_ms")} />
-        <Num label="Уверенность от, 0–1" placeholder="0.6" value={cfg.router.min_confidence} onValue={write((x) => x, "min_confidence")} />
+        <Num label="Один маршрут от, 0–1" placeholder={String(defaults().min_confidence ?? 0.6)} value={cfg.router.min_confidence} onValue={write((x) => x, "min_confidence")} />
+        <Num label="Несколько маршрутов от, 0–1" placeholder={String(defaults().blend_confidence ?? 0.3)} value={cfg.router.blend_confidence} onValue={write((x) => x, "blend_confidence")} />
+        <Num label="Сколько маршрутов" placeholder={String(defaults().blend_routes ?? 2)} value={cfg.router.blend_routes} onValue={write((x) => x, "blend_routes")} />
       </div>
+      <p class="hint">
+        Уверенность модели не ниже первого порога — один маршрут. Ниже, но не ниже второго — инструменты нескольких самых вероятных маршрутов вместе. Ещё ниже — модель со всеми инструментами.
+      </p>
+      <Area label="Инструкция модели" rows={2} placeholder={defaults().instructions} value={cfg.router.instructions} onValue={write((x) => x, "instructions")} />
+      <details>
+        <summary>Что видит модель</summary>
+        <p class="hint">Инструкция и описания маршрутов; вместо state — распознанная фраза.</p>
+        <pre class="mono">{JSON.stringify(question(), null, 2)}</pre>
+      </details>
       <p class="hint">
         OpenRouter и CommandCode отвечают через Decisions API; другому провайдеру задайте путь решений в <a href="#providers">Провайдерах</a>.
       </p>
