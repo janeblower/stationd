@@ -18,7 +18,10 @@ const RULES: &str = "Никогда не сообщай о действии (п�
                      остановила, удалила, готово), если не вызвала для него инструмент \
                      в этом ходе: прошлые ответы не в счёт. На вопросы о будильниках, \
                      таймерах и напоминаниях вызывай list_timers. Время и дату бери \
-                     только из строки «Сейчас», а не из прошлых ответов. Не объявляй,                      что ищешь или что сейчас сделаешь («Сейчас поищу», «Секунду»):                      колонка скажет это сама, а ты сразу вызывай инструмент и                      отвечай по сути.";
+                     только из строки «Сейчас», а не из прошлых ответов. Не объявляй, \
+                     что ищешь или что сейчас сделаешь («Сейчас поищу», «Секунду»): \
+                     колонка скажет это сама, а ты сразу вызывай инструмент и \
+                     отвечай по сути.";
 
 struct Turn {
     user: String,
@@ -111,8 +114,10 @@ fn cut(text: &str, max: usize) -> String {
     }
 }
 
-/// Appends the rules and the local date and time, which the model cannot
-/// know otherwise, with tomorrow's date so it need not count weekdays.
+/// Appends the rules and the local date, which the model cannot know
+/// otherwise, with tomorrow's so it need not count weekdays. The time is left
+/// to [`time_note`]: changing every minute, it would keep the provider from
+/// caching the prompt and the tools after it.
 pub fn system_prompt(base: &str, now: &ZonedDateTime) -> String {
     let tomorrow = match now.date().tomorrow() {
         Ok(d) => format!(
@@ -123,10 +128,9 @@ pub fn system_prompt(base: &str, now: &ZonedDateTime) -> String {
         Err(_) => String::new(),
     };
     format!(
-        "{base}\n\n{RULES}\n\nСейчас {}, {}, {}.{tomorrow} Часовой пояс: {}.",
+        "{base}\n\n{RULES}\n\nСегодня {}, {}.{tomorrow} Часовой пояс: {}.",
         now.strftime("%d.%m.%Y"),
         weekday_ru(now.weekday()),
-        now.strftime("%H:%M"),
         now.time_zone().iana_name().unwrap_or("UTC"),
     )
 }
@@ -225,9 +229,10 @@ mod tests {
             "{p}"
         );
         assert!(p.contains("вызывай list_timers"), "{p}");
+        assert!(!p.contains("  "), "a lost line continuation: {p}");
         assert!(
             p.ends_with(
-                "Сейчас 02.12.2026, среда, 20:15. Завтра 03.12.2026, четверг. \
+                "Сегодня 02.12.2026, среда. Завтра 03.12.2026, четверг. \
                  Часовой пояс: Asia/Bangkok."
             ),
             "{p}"
