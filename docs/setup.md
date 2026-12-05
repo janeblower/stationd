@@ -305,6 +305,7 @@ $SSH 'sh -s -- --archive /data/opt/tmp/stationd-0.1.0-aarch64.tar.gz' <install-s
 | `home_assistant` | `connection` — id подключения к HA, по умолчанию `home_assistant` | `stt`, `tts` |
 | `websocket` | `url` — `ws(s)://`, обязательное; `protocol` — `vosk` (по умолчанию), `sherpa`, `sherpa_offline`; `sample_rate` — число, 16000 | `stt` |
 | `http` | `connection` — id HTTP-подключения, обязательное; `stt` и/или `tts` — шаблоны запросов, хотя бы один | то, для чего задан шаблон |
+| `alice` | `enabled`, сеть и поведение — см. [alice.md](alice.md#поля); модель `alice` | `stt`, `llm`, `tts` |
 
 Поля шаблонов `http`:
 
@@ -452,6 +453,7 @@ Assistant `ha_domains`, а у навыков с настройками — `sett
 | [`night`](skills/night.md) | `tts_percent` | число 10–100 | 60 | Громкость речи ночью, % от обычной |
 | [`search`](skills/search.md) | `fallback_provider` | строка | `openrouter` | Провайдер запасной модели с поиском |
 | [`search`](skills/search.md) | `fallback_model` | строка | `google/gemini-2.5-flash-lite:online` | Запасная модель; пустая строка выключает запас |
+| [`search`](skills/search.md) | `backends` | массив строк | `["tavily", "model"]` | Где искать по порядку: `tavily`, `model`, `alice` ([Алиса](alice.md)) |
 
 Ночной режим выключен по умолчанию. В конфиг панель пишет только отличия от
 умолчаний.

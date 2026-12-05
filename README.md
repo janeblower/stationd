@@ -94,6 +94,7 @@ $SSH '/etc/init.d/S96stationd start; tail -n 20 /data/opt/stationd/stationd.log'
 | [docs/fillers.md](docs/fillers.md) | Фразы-заполнители |
 | [docs/user-voice.md](docs/user-voice.md) | Шёпот, ложные срабатывания, шум и темп; калибровка |
 | [docs/speech-engines.md](docs/speech-engines.md) | Свои движки речи: Wyoming, Home Assistant, Vosk, sherpa-onnx, HTTP |
+| [docs/alice.md](docs/alice.md) | Алиса Яндекса как провайдер: слух, текст и голос через облако, одно исключение в файрволе |
 | [docs/connections.md](docs/connections.md) | Home Assistant, Open-Meteo, RSS, радио, yt-resolver, Tavily, колонка, HTTP, MCP |
 | [docs/plugins.md](docs/plugins.md) | Свои пакеты: формат, инструменты, безопасность |
 | [docs/rhai-host.md](docs/rhai-host.md) | Функции хоста для скриптов Rhai |
