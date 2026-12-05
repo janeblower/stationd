@@ -1,7 +1,7 @@
 {
   "cancel_timer": {
     "function": {
-      "description": "Cancel a timer, alarm, reminder or sleep timer by its id from list_timers.",
+      "description": "Cancel a timer, alarm, reminder or sleep timer by id from list_timers.",
       "name": "cancel_timer",
       "parameters": {
         "properties": {
@@ -49,11 +49,10 @@
   },
   "get_volume": {
     "function": {
-      "description": "The current speaker volume level 0–10 and whether it is muted.",
+      "description": "Current volume 0–10 and mute state.",
       "name": "get_volume",
       "parameters": {
         "properties": {},
-        "required": [],
         "type": "object"
       }
     },
@@ -155,11 +154,10 @@
   },
   "list_timers": {
     "function": {
-      "description": "List the running timers, alarms, pending reminders and the sleep timer.",
+      "description": "Running timers, alarms, reminders and the sleep timer.",
       "name": "list_timers",
       "parameters": {
         "properties": {},
-        "required": [],
         "type": "object"
       }
     },
@@ -167,7 +165,7 @@
   },
   "mute_sound": {
     "function": {
-      "description": "Mute (выключи звук) or unmute (включи звук) the speaker.",
+      "description": "Mute (выключи звук) or unmute the speaker.",
       "name": "mute_sound",
       "parameters": {
         "properties": {
@@ -209,7 +207,7 @@
   },
   "pause_timer": {
     "function": {
-      "description": "Pause a running timer by its id from list_timers.",
+      "description": "Pause a timer by id from list_timers.",
       "name": "pause_timer",
       "parameters": {
         "properties": {
@@ -266,7 +264,7 @@
   },
   "play_sound": {
     "function": {
-      "description": "Play a sleep sound on the speaker until stopped, or for minutes (a sleep timer). шум = белый шум.",
+      "description": "Play a sleep sound until stopped or for minutes. шум = белый шум.",
       "name": "play_sound",
       "parameters": {
         "properties": {
@@ -308,7 +306,7 @@
   },
   "resume_timer": {
     "function": {
-      "description": "Resume a paused timer by its id from list_timers.",
+      "description": "Resume a paused timer by id.",
       "name": "resume_timer",
       "parameters": {
         "properties": {
@@ -326,27 +324,27 @@
   },
   "set_alarm": {
     "function": {
-      "description": "Set an alarm on the speaker at a local time: once (the next such time, or on date), or every week on days. It rings by itself, even offline, and raises the volume step by step while ringing.",
+      "description": "Alarm at a local time: once (next such time, or on date) or weekly on days. Rings even offline.",
       "name": "set_alarm",
       "parameters": {
         "properties": {
           "date": {
-            "description": "YYYY-MM-DD, for a one-time alarm on another day",
+            "description": "YYYY-MM-DD, one-time on another day",
             "type": "string"
           },
           "days": {
-            "description": "Weekdays to repeat on, 1 = Monday … 7 = Sunday; по будням = [1,2,3,4,5]",
+            "description": "1 = Mon … 7 = Sun; по будням = [1,2,3,4,5]",
             "items": {
               "type": "integer"
             },
             "type": "array"
           },
           "time": {
-            "description": "Local time, HH:MM",
+            "description": "HH:MM",
             "type": "string"
           },
           "title": {
-            "description": "What the alarm is for, if said",
+            "description": "What for, if said",
             "type": "string"
           }
         },
@@ -360,16 +358,16 @@
   },
   "set_reminder": {
     "function": {
-      "description": "Say a reminder aloud at a local date and time.",
+      "description": "Say a reminder aloud at a local time.",
       "name": "set_reminder",
       "parameters": {
         "properties": {
           "at": {
-            "description": "Local time, YYYY-MM-DDTHH:MM",
+            "description": "YYYY-MM-DDTHH:MM",
             "type": "string"
           },
           "text": {
-            "description": "What to remind about",
+            "description": "What to remind",
             "type": "string"
           }
         },
@@ -384,16 +382,16 @@
   },
   "set_timer": {
     "function": {
-      "description": "Start a timer on the speaker; it rings when the time is up.",
+      "description": "Start a timer; it rings when done.",
       "name": "set_timer",
       "parameters": {
         "properties": {
           "seconds": {
-            "description": "Duration in seconds, up to 86400",
+            "description": "Up to 86400",
             "type": "integer"
           },
           "title": {
-            "description": "What the timer is for, if said",
+            "description": "What for, if said",
             "type": "string"
           }
         },
@@ -407,20 +405,19 @@
   },
   "set_volume": {
     "function": {
-      "description": "Set the speaker volume, by level or by percent. минимум = level 1, максимум = level 10, на ноль = level 0, на половину = 50 percent. A level above 10 is refused: ask again. After it, answer with one or two words, like «Готово».",
+      "description": "Set volume by level 0–10 or percent: минимум = 1, максимум = 10, на половину = 50 percent. Above 10: ask again. Then answer in a word or two.",
       "name": "set_volume",
       "parameters": {
         "properties": {
           "level": {
-            "description": "0 to 10",
+            "description": "0–10",
             "type": "integer"
           },
           "percent": {
-            "description": "0 to 100, if said in percent",
+            "description": "If said in percent",
             "type": "integer"
           }
         },
-        "required": [],
         "type": "object"
       }
     },
@@ -452,11 +449,10 @@
   },
   "stop_sound": {
     "function": {
-      "description": "Stop the sleep sound now.",
+      "description": "Stop the sleep sound.",
       "name": "stop_sound",
       "parameters": {
         "properties": {},
-        "required": [],
         "type": "object"
       }
     },
@@ -527,7 +523,7 @@
   },
   "whisper_mode": {
     "function": {
-      "description": "Turn whisper mode on (говори шёпотом) or off (выключи шёпот, говори нормально): all replies are whispered until it is turned off. After it, answer with a few words. For a one-off «скажи шёпотом …» pass once: true, which whispers only this reply and then answer the request.",
+      "description": "Whisper all replies (говори шёпотом) or stop (говори нормально); then answer in a few words. For one «скажи шёпотом …» pass once: true and answer the request.",
       "name": "whisper_mode",
       "parameters": {
         "properties": {
@@ -535,7 +531,7 @@
             "type": "boolean"
           },
           "once": {
-            "description": "Only this reply",
+            "description": "This reply only",
             "type": "boolean"
           }
         },
