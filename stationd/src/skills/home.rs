@@ -772,11 +772,43 @@ mod tests {
         assert!(
             description.ends_with(
                 "Allowed domains: light, switch, script.\n\
-                 Controllable entities (entity_id | name | area):\n\
-                 light.bedroom | Люстра | Спальня\nscript.movie | Кино"
+                 Controllable entities by area, entity_id (name):\n\
+                 Спальня: light.bedroom (Люстра)\nscript.movie (Кино)"
             ),
             "{description}"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn catalog_writes_each_area_once() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/states"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {"entity_id": "light.hall", "state": "on", "attributes": {"friendly_name": "Люстра"}},
+                {"entity_id": "switch.hall", "state": "on", "attributes": {"friendly_name": "Выключатель"}},
+                {"entity_id": "light.desk", "state": "off", "attributes": {"friendly_name": "Лампа"}}
+            ])))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/template"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string("light.hall\tЗал\nswitch.hall\tЗал\nlight.desk\tКабинет\n"),
+            )
+            .mount(&server)
+            .await;
+        let h = home(&server, Some("t0k")).await;
+        let call = h.define("ha_call").await.unwrap();
+        let description = call["description"].as_str().unwrap();
+        assert!(
+            description.ends_with(
+                "Зал: light.hall (Люстра), switch.hall (Выключатель)\nКабинет: light.desk (Лампа)"
+            ),
+            "{description}"
+        );
+        assert!(!description.contains("climate"), "{description}");
     }
 
     #[tokio::test(flavor = "multi_thread")]
