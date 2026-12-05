@@ -1288,7 +1288,11 @@ fn a_repeated_connection_error_is_logged_once_until_quiet() {
     assert!(repeats.fresh(ip, err, t));
     assert!(!repeats.fresh(ip, err, t + Duration::from_secs(3)));
     assert!(repeats.fresh(ip, "io: other", t + Duration::from_secs(4)));
-    assert!(repeats.fresh("192.168.1.6".parse().unwrap(), err, t + Duration::from_secs(5)));
+    assert!(repeats.fresh(
+        "192.168.1.6".parse().unwrap(),
+        err,
+        t + Duration::from_secs(5)
+    ));
     assert!(!repeats.fresh(ip, err, t + Duration::from_secs(60)));
     assert!(repeats.fresh(ip, err, t + Duration::from_secs(121)));
 }
