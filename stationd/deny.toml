@@ -1,0 +1,39 @@
+# cargo deny check: known vulnerabilities, licenses, duplicates and crate sources.
+
+[graph]
+# Only the targets stationd is built and tested for.
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-musl",
+]
+
+[advisories]
+unmaintained = "all"
+yanked = "deny"
+ignore = []
+
+[licenses]
+# Permissive licenses, plus MPL-2.0 (file-level copyleft) for rhai's smartstring.
+allow = [
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "MPL-2.0",
+    "Unicode-3.0",
+]
+confidence-threshold = 0.9
+
+[licenses.private]
+# stationd itself is not published.
+ignore = true
+
+[bans]
+multiple-versions = "warn"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

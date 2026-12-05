@@ -54,6 +54,19 @@ jobs:
             stationd/target/aarch64-unknown-linux-musl/release/stationd
             dist/
 
+  deps:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: stationd
+    steps:
+      - uses: actions/checkout@v7
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+      - run: cargo deny check advisories licenses bans sources
+
   ui:
     runs-on: ubuntu-latest
     timeout-minutes: 10
