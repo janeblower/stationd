@@ -24,6 +24,9 @@ const TARGET_KEYS: [&str; 5] = ["entity_id", "area_id", "device_id", "floor_id",
 /// REST nor the template API exposes; this websocket command does, and needs
 /// no admin token.
 const REGISTRY_LIST: &str = "config/entity_registry/list_for_display";
+/// The entities exposed to Assist, the user's own choice of what voice may
+/// reach; it needs an admin token.
+const EXPOSED_LIST: &str = "homeassistant/expose_entity/list";
 /// Settings and diagnostics of devices, such as Zigbee permit-join switches.
 const INTERNAL_CATEGORIES: [&str; 2] = ["config", "diagnostic"];
 /// Device settings by id: Zigbee2MQTT leaves its permit-join switch without a
@@ -58,7 +61,17 @@ pub struct Home {
     cache: Mutex<Option<(Instant, Arc<Vec<Entity>>)>>,
     /// Kept apart from `cache`, which every call clears: categories do not
     /// change when a light is switched.
-    internal: Mutex<Option<(Instant, Arc<HashSet<String>>)>>,
+    registry: Mutex<Option<(Instant, Arc<Registry>)>>,
+}
+
+/// What the entity registry says about voice.
+#[derive(Debug, Default)]
+struct Registry {
+    /// Config and diagnostic entities, which voice must not touch.
+    internal: HashSet<String>,
+    /// Entities the user keeps out of sight: hidden in Home Assistant, or
+    /// controllable and not exposed to Assist. Left out of lists only.
+    unseen: HashSet<String>,
 }
 
 impl Home {
@@ -69,7 +82,7 @@ impl Home {
             registry_url: registry_url(&config.base_url),
             config,
             cache: Mutex::new(None),
-            internal: Mutex::new(None),
+            registry: Mutex::new(None),
         }
     }
 
@@ -115,8 +128,11 @@ impl Home {
             check_entity_id(id)?;
             self.check_callable(id.split('.').next().unwrap_or_default())?;
         }
-        let internal = self.internal_entities().await;
-        if let Some(id) = entity_ids.iter().find(|id| is_internal(&internal, id)) {
+        let registry = self.registry().await;
+        if let Some(id) = entity_ids
+            .iter()
+            .find(|id| is_internal(&registry.internal, id))
+        {
             bail!("{id} is a device setting and may not be changed by voice");
         }
         let mut body = data.cloned().unwrap_or_default();
@@ -151,7 +167,7 @@ impl Home {
         }
         let id = format!("{SCRIPT}.{}", tool.script);
         check_entity_id(&id)?;
-        if is_internal(&*self.internal_entities().await, &id) {
+        if is_internal(&self.registry().await.internal, &id) {
             bail!("{id} is a device setting and may not be changed by voice");
         }
         let (path, body) = scripts::request(tool, args)?;
@@ -166,10 +182,10 @@ impl Home {
     pub async fn scripts(&self) -> anyhow::Result<Vec<Found>> {
         let services = self.request::<Value>(self.http.get(self.url("services")));
         let states = self.request::<Value>(self.http.get(self.url("states")));
-        let internal = self.internal_entities();
-        let (services, states, internal) = tokio::join!(services, states, internal);
+        let registry = self.registry();
+        let (services, states, registry) = tokio::join!(services, states, registry);
         let mut found = scripts::found(&services?, &states?);
-        found.retain(|f| !is_internal(&internal, &format!("{SCRIPT}.{}", f.id)));
+        found.retain(|f| !is_internal(&registry.internal, &format!("{SCRIPT}.{}", f.id)));
         Ok(found)
     }
 
@@ -198,8 +214,8 @@ impl Home {
         }
         let states = self.request::<Vec<Value>>(self.http.get(self.url("states")));
         let areas = self.areas();
-        let internal = self.internal_entities();
-        let (states, areas, internal) = tokio::join!(states, areas, internal);
+        let registry = self.registry();
+        let (states, areas, registry) = tokio::join!(states, areas, registry);
         let states = states?;
         let areas = areas.unwrap_or_default();
         let text = |s: &Value, pointer: &str| {
@@ -210,7 +226,10 @@ impl Home {
         };
         let entities: Vec<Entity> = states
             .iter()
-            .filter(|s| !is_internal(&internal, &text(s, "/entity_id")))
+            .filter(|s| {
+                let id = text(s, "/entity_id");
+                !is_internal(&registry.internal, &id) && !registry.unseen.contains(&id)
+            })
             .map(|s| {
                 let id = text(s, "/entity_id");
                 Entity {
@@ -230,36 +249,38 @@ impl Home {
     /// Without the registry only [`INTERNAL_ID_PARTS`] guard them: refusing
     /// every command would leave voice control dead while the allowed
     /// domains already keep it away from anything worse than a setting.
-    async fn internal_entities(&self) -> Arc<HashSet<String>> {
-        let mut cache = self.internal.lock().await;
+    async fn registry(&self) -> Arc<Registry> {
+        let mut cache = self.registry.lock().await;
         let ttl = Duration::from_secs(self.config.cache_s);
         if let Some((at, ids)) = cache.as_ref()
             && at.elapsed() < ttl
         {
             return ids.clone();
         }
-        let fetched = tokio::time::timeout(REGISTRY_TIMEOUT, self.fetch_internal())
+        let fetched = tokio::time::timeout(REGISTRY_TIMEOUT, self.fetch_registry())
             .await
             .unwrap_or_else(|_| Err(anyhow::anyhow!("timed out")));
         let ids = Arc::new(fetched.unwrap_or_else(|err| {
             log(format_args!("ha: entity registry: {err:#}"));
-            HashSet::new()
+            Registry::default()
         }));
         *cache = Some((Instant::now(), ids.clone()));
         ids
     }
 
-    async fn fetch_internal(&self) -> anyhow::Result<HashSet<String>> {
+    async fn fetch_registry(&self) -> anyhow::Result<Registry> {
         let token = self
             .token()
             .context("Home Assistant token is not set up yet")?;
         let (mut ws, _) = tokio_tungstenite::connect_async(self.registry_url.as_str()).await?;
         let send = |v: Value| Message::text(v.to_string());
+        let mut entities = None;
+        let mut exposed = None;
         while let Some(msg) = ws.next().await {
             let Message::Text(text) = msg? else {
                 continue;
             };
-            let msg: Value = serde_json::from_str(&text)?;
+            let mut msg: Value = serde_json::from_str(&text)?;
             match msg["type"].as_str() {
                 Some("auth_required") => {
                     ws.send(send(json!({"type": "auth", "access_token": token})))
@@ -268,14 +289,26 @@ impl Home {
                 Some("auth_ok") => {
                     ws.send(send(json!({"id": 1, "type": REGISTRY_LIST})))
                         .await?;
+                    ws.send(send(json!({"id": 2, "type": EXPOSED_LIST})))
+                        .await?;
                 }
                 Some("auth_invalid") => bail!("Home Assistant refused the token"),
-                Some("result") if msg["success"] == true => {
-                    let _ = ws.close(None).await;
-                    return Ok(internal_ids(&msg["result"]));
+                Some("result") if msg["id"] == 1 && msg["success"] == true => {
+                    entities = Some(msg["result"].take());
                 }
-                Some("result") => bail!("Home Assistant answered {}", msg["error"]),
+                Some("result") if msg["id"] == 1 => {
+                    bail!("Home Assistant answered {}", msg["error"])
+                }
+                // Without an admin token the exposure stays unknown.
+                Some("result") => exposed = Some(msg["result"].take()),
                 _ => {}
+            }
+            if let (Some(registry), Some(exposed)) = (&entities, &exposed) {
+                let _ = ws.close(None).await;
+                return Ok(Registry {
+                    internal: internal_ids(registry),
+                    unseen: unseen_ids(registry, exposed, &self.domains),
+                });
             }
         }
         bail!("Home Assistant closed the connection")
@@ -441,6 +474,34 @@ fn internal_ids(registry: &Value) -> HashSet<String> {
         .collect()
 }
 
+/// Hidden entities, and controllable ones not exposed to Assist. Exposure
+/// counts only while it exposes some controllable entity: a user who never
+/// set up Assist would otherwise lose every device.
+fn unseen_ids(registry: &Value, exposed: &Value, domains: &[String]) -> HashSet<String> {
+    let entities = registry["entities"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let controllable = |id: &str| {
+        let domain = id.split('.').next().unwrap_or_default();
+        domains.iter().any(|d| d == domain)
+    };
+    let to_assist = |id: &str| exposed["exposed_entities"][id]["conversation"] == true;
+    let uses_assist = entities
+        .iter()
+        .filter_map(|e| e["ei"].as_str())
+        .any(|id| controllable(id) && to_assist(id));
+    entities
+        .iter()
+        .filter_map(|e| {
+            let id = e["ei"].as_str()?;
+            let hidden = e["hb"] == true;
+            let unexposed = uses_assist && controllable(id) && !to_assist(id);
+            (hidden || unexposed).then(|| id.to_owned())
+        })
+        .collect()
+}
+
 fn is_internal(registry: &HashSet<String>, id: &str) -> bool {
     registry.contains(id) || INTERNAL_ID_PARTS.iter().any(|part| id.contains(part))
 }
@@ -539,7 +600,8 @@ mod tests {
     }
 
     /// A Home Assistant websocket that accepts token `t0k` and lists the
-    /// permit-join switch as a config entity and a sensor as diagnostic.
+    /// permit-join switch as a config entity and a sensor as diagnostic; of
+    /// the hall, the relay is hidden and the bulb is not exposed to Assist.
     async fn registry() -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}/api/websocket", listener.local_addr().unwrap());
@@ -571,19 +633,31 @@ mod tests {
             return;
         }
         ws.send(send(json!({"type": "auth_ok"}))).await.unwrap();
-        let request = next(&mut ws).await;
-        assert_eq!(request["type"], "config/entity_registry/list_for_display");
-        let result = json!({
-            "entity_categories": {"0": "config", "1": "diagnostic"},
-            "entities": [
-                {"ei": "light.bedroom"},
-                {"ei": "switch.zigbee2mqtt_bridge_permit_join", "ec": 0},
-                {"ei": "sensor.bedroom_t_battery", "ec": 1}
-            ]
-        });
-        let reply =
-            json!({"id": request["id"], "type": "result", "success": true, "result": result});
-        ws.send(send(reply)).await.unwrap();
+        for _ in 0..2 {
+            let request = next(&mut ws).await;
+            let result = match request["type"].as_str() {
+                Some("config/entity_registry/list_for_display") => json!({
+                    "entity_categories": {"0": "config", "1": "diagnostic"},
+                    "entities": [
+                        {"ei": "light.bedroom"},
+                        {"ei": "light.kitchen"},
+                        {"ei": "light.hall_bulb"},
+                        {"ei": "switch.hall_relay", "hb": true},
+                        {"ei": "switch.zigbee2mqtt_bridge_permit_join", "ec": 0},
+                        {"ei": "sensor.bedroom_t_battery", "ec": 1}
+                    ]
+                }),
+                Some("homeassistant/expose_entity/list") => json!({"exposed_entities": {
+                    "light.bedroom": {"conversation": true},
+                    "light.kitchen": {"conversation": true},
+                    "switch.hall_relay": {"conversation": true}
+                }}),
+                other => panic!("unexpected request {other:?}"),
+            };
+            let reply =
+                json!({"id": request["id"], "type": "result", "success": true, "result": result});
+            ws.send(send(reply)).await.unwrap();
+        }
     }
 
     async fn mount_states(server: &MockServer) {
@@ -597,6 +671,10 @@ mod tests {
                  "attributes": {"friendly_name": "Свет на кухне"}},
                 {"entity_id": "sensor.bedroom_t", "state": "21.5",
                  "attributes": {"friendly_name": "Температура"}},
+                {"entity_id": "light.hall_bulb", "state": "on",
+                 "attributes": {"friendly_name": "Лампа в зале"}},
+                {"entity_id": "switch.hall_relay", "state": "on",
+                 "attributes": {"friendly_name": "Реле в зале"}},
                 {"entity_id": "script.movie", "state": "off",
                  "attributes": {"friendly_name": "Кино"}},
                 {"entity_id": "switch.zigbee2mqtt_bridge_permit_join", "state": "off",
@@ -646,6 +724,36 @@ mod tests {
             internal["found"], 0,
             "config and diagnostic entities are hidden"
         );
+        let hall = h.call("ha_find", &json!({"query": "зале"})).await.unwrap();
+        assert_eq!(
+            hall["found"], 0,
+            "hidden and unexposed entities are left out: {hall}"
+        );
+    }
+
+    #[test]
+    fn exposure_counts_only_once_assist_is_in_use() {
+        let registry = json!({"entities": [
+            {"ei": "light.a"}, {"ei": "light.b"}, {"ei": "switch.c", "hb": true},
+            {"ei": "sensor.t"}
+        ]});
+        let domains = ["light".to_owned(), "switch".to_owned()];
+        let some = json!({"exposed_entities": {"light.a": {"conversation": true}}});
+        let unseen = |exposed: &Value| {
+            let mut ids: Vec<_> = unseen_ids(&registry, exposed, &domains)
+                .into_iter()
+                .collect();
+            ids.sort();
+            ids
+        };
+        assert_eq!(unseen(&some), ["light.b", "switch.c"]);
+        let none = json!({"exposed_entities": {"sensor.t": {"conversation": true}}});
+        assert_eq!(
+            unseen(&none),
+            ["switch.c"],
+            "no controllable entity exposed"
+        );
+        assert_eq!(unseen(&Value::Null), ["switch.c"], "exposure unknown");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -694,7 +802,7 @@ mod tests {
     async fn registry_refuses_a_wrong_token() {
         let server = MockServer::start().await;
         let h = home(&server, Some("wrong")).await;
-        let err = format!("{:#}", h.fetch_internal().await.unwrap_err());
+        let err = format!("{:#}", h.fetch_registry().await.unwrap_err());
         assert!(err.contains("token"), "{err}");
     }
 
