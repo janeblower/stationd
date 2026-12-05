@@ -134,16 +134,19 @@ fn default_routes() -> BTreeMap<String, Route> {
             "home",
             route(
                 "управление умным домом: устройства, свет, сценарии",
-                Some(&[
-                    "light",
-                    "switch",
-                    "scene",
-                    "devices",
-                    "lists",
-                    "phone",
-                    "ha_scripts",
-                ]),
+                Some(&["light", "switch", "scene", "devices", "ha_scripts"]),
             ),
+        ),
+        (
+            "lists",
+            route(
+                "списки покупок и дел: добавить, убрать, прочитать",
+                Some(&["lists"]),
+            ),
+        ),
+        (
+            "phone",
+            route("найти телефон: позвонить на него", Some(&["phone"])),
         ),
         (
             "music",
@@ -236,6 +239,11 @@ fn default_rules() -> Vec<Rule> {
             "home",
         ),
         rule(r"^(какая )?погода|^что с погодой", "weather"),
+        rule(
+            r"^(добавь|запиши|внеси|убери|удали|вычеркни) .*списо?к|^(что (у меня )?в списке|прочитай список)",
+            "lists",
+        ),
+        rule(r"^(найди|позвони на|где) (мой )?телефон", "phone"),
         rule(
             r"^(расскажи |какие |свежие |главные )?(последние |свежие |главные )?новости|^что нового",
             "news",
@@ -488,7 +496,12 @@ mod tests {
         assert_eq!(route("Какая погода завтра?").as_deref(), Some("weather"));
         assert_eq!(route("Включи Битлз"), None);
         assert_eq!(route("Кто президент Франции?"), None);
-        assert_eq!(route("Найди телефон"), None);
+        assert_eq!(route("Найди телефон").as_deref(), Some("phone"));
+        assert_eq!(
+            route("Добавь молоко в список покупок").as_deref(),
+            Some("lists")
+        );
+        assert_eq!(route("Что в списке покупок?").as_deref(), Some("lists"));
         for search in [
             "Найди в интернете, кто президент Франции.",
             "Поищи в сети рецепт борща",
