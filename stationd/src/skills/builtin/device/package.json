@@ -21,7 +21,7 @@
     }
   },
   "title": "Колонка",
-  "description": "Таймеры, будильники, напоминания, громкость, звуки для сна и ночной \n                      режим самой колонки.",
+  "description": "Таймеры, будильники, напоминания, громкость, звуки для сна и ночной \n режим самой колонки.",
   "tools": {
     "set_timer": {
       "description": "Start a timer on the speaker; it rings when the time is up.",
@@ -292,7 +292,7 @@
       }
     },
     "whisper_mode": {
-      "description": "Turn whisper mode on (говори шёпотом) or off (выключи шёпот, говори нормально): all replies are whispered until it is turned off. After it, answer with a few words. For a one-off «скажи шёпотом …» pass                 once: true, which whispers only this reply and then answer the request.",
+      "description": "Turn whisper mode on (говори шёпотом) or off (выключи шёпот, говори нормально): all replies are whispered until it is turned off. After it, answer with a few words. For a one-off «скажи шёпотом …» pass once: true, which whispers only this reply and then answer the request.",
       "parameters": {
         "properties": {
           "on": {
@@ -364,7 +364,7 @@
     },
     "alarms": {
       "title": "Будильники",
-      "description": "Ставит штатный будильник колонки: разовый или по дням недели.                               Звенит сам, без сети, и сам плавно прибавляет громкость.",
+      "description": "Ставит штатный будильник колонки: разовый или по дням недели. Звенит сам, без сети, и сам плавно прибавляет громкость.",
       "examples": [
         "Разбуди меня в 7 утра",
         "Поставь будильник на 6:30 по будням",
@@ -379,7 +379,7 @@
     },
     "sounds": {
       "title": "Звуки для сна",
-      "description": "Шум дождя, моря, белый, розовый и коричневый шум, которые stationd                               генерирует сам, и свои ссылки; можно выключить через N минут.",
+      "description": "Шум дождя, моря, белый, розовый и коричневый шум, которые stationd генерирует сам, и свои ссылки; можно выключить через N минут.",
       "examples": [
         "Включи шум дождя",
         "Включи белый шум на 30 минут",
@@ -394,13 +394,13 @@
     },
     "night": {
       "title": "Ночной режим",
-      "description": "В заданные часы не даёт громкости подняться выше потолка и говорит                               тише.",
+      "description": "В заданные часы не даёт громкости подняться выше потолка и говорит тише.",
       "enabled": false,
       "tools": []
     },
     "whisper": {
       "title": "Шёпот",
-      "description": "Отвечает шёпотом, пока режим не выключат. Шёпот пользователя                               распознаётся и сам, см. настройку «Голос пользователя».",
+      "description": "Отвечает шёпотом, пока режим не выключат. Шёпот пользователя распознаётся и сам, см. настройку «Голос пользователя».",
       "examples": [
         "Говори шёпотом",
         "Выключи шёпот"

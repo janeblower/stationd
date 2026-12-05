@@ -1412,6 +1412,25 @@ mod tests {
         }
     }
 
+    #[test]
+    fn builtin_texts_have_no_runs_of_spaces() {
+        fn walk(v: &Value, file: &Path) {
+            match v {
+                Value::String(s) => assert!(!s.contains("  "), "{}: {s}", file.display()),
+                Value::Array(a) => a.iter().for_each(|v| walk(v, file)),
+                Value::Object(o) => o.values().for_each(|v| walk(v, file)),
+                _ => {}
+            }
+        }
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/skills/builtin");
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let file = entry.unwrap().path().join("package.json");
+            if let Ok(text) = std::fs::read_to_string(&file) {
+                walk(&serde_json::from_str(&text).unwrap(), &file);
+            }
+        }
+    }
+
     /// Definitions by tool name, without `prefix` on the names.
     fn by_name(definitions: Vec<Value>, prefix: &str) -> BTreeMap<String, Value> {
         definitions

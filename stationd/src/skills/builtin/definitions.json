@@ -185,7 +185,7 @@
   },
   "now_playing": {
     "function": {
-      "description": "The music started last: title, artist, and its state on the speaker:              playing, paused, stopped or unknown.",
+      "description": "The music started last: title, artist, and its state on the speaker: playing, paused, stopped or unknown.",
       "name": "now_playing",
       "parameters": {
         "properties": {},
@@ -527,7 +527,7 @@
   },
   "whisper_mode": {
     "function": {
-      "description": "Turn whisper mode on (говори шёпотом) or off (выключи шёпот, говори нормально): all replies are whispered until it is turned off. After it, answer with a few words. For a one-off «скажи шёпотом …» pass                 once: true, which whispers only this reply and then answer the request.",
+      "description": "Turn whisper mode on (говори шёпотом) or off (выключи шёпот, говори нормально): all replies are whispered until it is turned off. After it, answer with a few words. For a one-off «скажи шёпотом …» pass once: true, which whispers only this reply and then answer the request.",
       "name": "whisper_mode",
       "parameters": {
         "properties": {
