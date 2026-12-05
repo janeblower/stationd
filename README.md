@@ -107,3 +107,9 @@ $SSH '/etc/init.d/S96stationd start; tail -n 20 /data/opt/stationd/stationd.log'
 | [stationd/deploy/README.md](stationd/deploy/README.md) | Загрузочные скрипты, пакет yse, удаление |
 | [deploy/helm/yt-resolver/README.md](deploy/helm/yt-resolver/README.md) | Сервис yt-resolver для музыки |
 | [docs/examples/plugins/](docs/examples/plugins/currency.json) | Примеры пакетов: курс валют, MCP Home Assistant, скрипт Rhai |
+
+## Лицензия
+
+GNU GPL версии 3, см. [LICENSE](LICENSE). Зависимость `smartstring`
+(через rhai) распространяется под MPL-2.0, её исходники:
+https://github.com/bodil/smartstring.
