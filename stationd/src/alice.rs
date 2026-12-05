@@ -20,8 +20,8 @@ use crate::config::AliceProvider;
 use crate::journal::log;
 use crate::proto::{
     AsrRecognize, ClientEvent, ClientMessage, EventHeader, RequestRef, ServerMessage,
-    StreamControl, TtsGenerate, Unit, client_event::Event as C, client_message,
-    server_event::Event as S, server_message, stream_control,
+    StreamControl, TtsGenerate, client_event::Event as C, client_message, server_event::Event as S,
+    server_message, stream_control,
 };
 use crate::providers::ProviderError;
 use crate::wire::{self, ClientFrame, PREFIX};
@@ -289,7 +289,10 @@ pub async fn recognize(
     let end = StreamControl {
         stream_id: AUDIO_STREAM.into(),
         message_id: new_id(),
-        action: Some(stream_control::Action::SpotterEnd(Unit {})),
+        // A plain close, not SpotterEnd: only then does Uniproxy mark the end of the utterance.
+        action: Some(stream_control::Action::Close(crate::proto::Close {
+            reason: 0,
+        })),
     };
     send(
         &mut ws,
@@ -497,9 +500,15 @@ fn varint(b: &[u8], i: &mut usize) -> Option<u64> {
 }
 
 fn raw_fields(b: &[u8]) -> Option<Vec<(u64, Raw<'_>)>> {
+    Some(raw_spans(b)?.into_iter().map(|(f, v, _)| (f, v)).collect())
+}
+
+/// The fields of `b`, each with the bytes it takes, key included.
+fn raw_spans(b: &[u8]) -> Option<Vec<(u64, Raw<'_>, &[u8])>> {
     let mut i = 0;
     let mut out = Vec::new();
     while i < b.len() {
+        let start = i;
         let key = varint(b, &mut i)?;
         let value = match key & 7 {
             0 => {
@@ -519,7 +528,7 @@ fn raw_fields(b: &[u8]) -> Option<Vec<(u64, Raw<'_>)>> {
             }
             _ => return None,
         };
-        out.push((key >> 3, value));
+        out.push((key >> 3, value, b.get(start..i)?));
     }
     Some(out)
 }
@@ -587,7 +596,7 @@ fn text_input(
     put_bytes(&mut header, 1, request_id.as_bytes());
     let mut alice = Vec::new();
     put_bytes(&mut alice, 1, &header);
-    put_bytes(&mut alice, 2, bytes_of(&sync, 3)?);
+    put_bytes(&mut alice, 2, &fresh_application(bytes_of(&sync, 3)?)?);
     put_bytes(&mut alice, 3, &request);
     put_bytes(&mut alice, 18, p.lang.as_bytes());
     put_bytes(&mut alice, 19, p.topic.as_bytes());
@@ -613,6 +622,25 @@ pub async fn tool(p: Option<&AliceProvider>, args: &Value) -> anyhow::Result<Val
         anyhow::bail!("Alice gave no answer");
     }
     Ok(serde_json::json!({ "answer": answer.text }))
+}
+
+/// aliced's application info with the time of now: aliced keeps one
+/// connection for hours, and Alice tells the time by these fields.
+fn fresh_application(app: &[u8]) -> Option<Vec<u8>> {
+    let now = jiff::Timestamp::now();
+    let mut out = Vec::new();
+    for (field, _, span) in raw_spans(app)? {
+        match field {
+            8 => put_bytes(
+                &mut out,
+                8,
+                now.strftime("%Y%m%dT%H%M%S").to_string().as_bytes(),
+            ),
+            10 => put_bytes(&mut out, 10, now.as_second().to_string().as_bytes()),
+            _ => out.extend_from_slice(span),
+        }
+    }
+    Some(out)
 }
 
 /// What to do with Alice's answer.

@@ -15,6 +15,8 @@ use crate::wire::encode_server;
 pub(crate) fn test_hello() -> Vec<u8> {
     let mut app = Vec::new();
     put_bytes(&mut app, 1, b"aliced");
+    put_bytes(&mut app, 8, b"20200101T000000");
+    put_bytes(&mut app, 10, b"1577836800");
     let mut sync = Vec::new();
     put_bytes(&mut sync, 1, b"y0_test");
     put_bytes(&mut sync, 3, &app);
@@ -320,6 +322,10 @@ fn the_text_input_holds_the_phrase_lang_and_aliceds_application() {
     ] {
         assert!(raw.contains(part), "{part}");
     }
+    assert!(
+        !raw.contains("20200101T000000") && !raw.contains("1577836800"),
+        "the time is now's"
+    );
     assert!(text_input(b"AAPI", "m", "r", "x", &p).is_none());
 }
 
