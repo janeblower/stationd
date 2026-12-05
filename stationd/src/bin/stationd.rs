@@ -355,7 +355,11 @@ async fn ask(config_path: &Path, phrases: &[String]) -> anyhow::Result<()> {
                     println!("  tool {tool}");
                 }
                 if let Some(u) = t.value.tokens {
-                    println!("  tokens {} in, {} out", u.prompt, u.completion);
+                    let cached = u
+                        .cached
+                        .map(|c| format!(", {c} cached"))
+                        .unwrap_or_default();
+                    println!("  tokens {} in, {} out{cached}", u.prompt, u.completion);
                 }
                 let ms = started.elapsed().as_millis();
                 println!("  {} in {ms} ms", t.route);
