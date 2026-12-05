@@ -5,7 +5,9 @@ import { Actions } from "./create.jsx";
 import { Modal, ask, say } from "./dialog.jsx";
 import { Check, Pick, Text } from "./fields.jsx";
 import { Limits } from "./limits.jsx";
+import { all } from "./model.js";
 import { href, route } from "./nav.js";
+import { addDefaultRoute, routeTitle, routesWith } from "./router.jsx";
 import { AliceSummary, CheckProvider, freshProvider, KIND_HINTS, KINDS, KindFields, providerProblem, withProvider } from "./speechkinds.jsx";
 import { cfg, edit, keys, kindOf, newKeys, providerNames, put, setNewKeys, setPath } from "./state.js";
 
@@ -185,6 +187,86 @@ function ProviderCard(props) {
   );
 }
 
+const DEFAULT_SOURCES = ["tavily", "model"];
+const findSkill = (plugin, id) => all(cfg, "skills").find((s) => s.plugin === plugin && s.id === id);
+
+/** The five ways Alice can be used, each with its state and where it is switched. */
+function AliceUses(props) {
+  const at = (list) => (list ?? []).findIndex((r) => r.provider === props.name);
+  const chain = (list, first, spare) => {
+    const i = at(list);
+    return i < 0 ? null : i === 0 ? first : spare;
+  };
+  const search = () => {
+    const s = findSkill("search", "search");
+    const k = (s?.settings?.backends ?? DEFAULT_SOURCES).indexOf("alice");
+    if (k < 0) return null;
+    if (s && !s.enabled) return { off: true, text: "в источниках, но навык «Поиск в интернете» выключен" };
+    return k === 0 ? "ищет первой, остальные — если она не ответила" : `источник №${k + 1}: если предыдущие не ответили`;
+  };
+  const ask = () => {
+    const s = findSkill("search", "alice");
+    if (s && !s.enabled) return { off: true, text: "навык «Спросить Алису» выключен" };
+    if (!cfg.router) return "маршрутизатора нет: инструмент ask_alice модель получает всегда";
+    const routes = routesWith("alice");
+    if (!routes.length) return null;
+    const ruled = (cfg.router.rules ?? []).some((r) => routes.includes(r.route));
+    return `маршрут ${routes.map((r) => `«${routeTitle(r)}»`).join(", ")}${ruled ? "; «спроси у Алисы …» попадает туда правилом" : ""}`;
+  };
+  const addRoute = () =>
+    edit((c) => {
+      addDefaultRoute(c, "alice");
+      const r = c.router.routes.alice;
+      if (r.skills && !r.skills.includes("alice")) r.skills.push("alice");
+    });
+  const tts = () => cfg.tts?.[at(cfg.tts)];
+  const uses = () => [
+    { title: "Слух", state: chain(cfg.stt, "распознаёт речь первой", "запасное распознавание"), where: ["path", "hear"], place: "Путь фразы → Слух" },
+    {
+      title: "Главная модель",
+      state: chain(cfg.llm, "отвечает первой: модель-маршрутизатор пропускается, отказы уходят следующей модели", "запасная модель без инструментов"),
+      where: ["path", "model"],
+      place: "Путь фразы → Модель",
+    },
+    { title: "Голос", state: tts() && `голос «${tts().name}» в цепочке синтеза`, where: ["path", "voice"], place: "Путь фразы → Голос" },
+    { title: "Источник поиска", state: search(), where: ["skills", "skill", "search", "search"], place: "Навыки → Поиск в интернете" },
+    { title: "«Спросить Алису»", state: ask(), where: ["path", "route"], place: "Путь фразы → Маршрут", none: "ни в одном маршруте: модель не может спросить Алису", add: cfg.router && !routesWith("alice").length },
+  ];
+  return (
+    <div class="f">
+      <span>Где используется Алиса</span>
+      <Show when={!props.on}>
+        <p class="hint">Провайдер выключен: всё ниже пропускается, пока его не включить.</p>
+      </Show>
+      <ul class="uses">
+        <For each={uses()}>
+          {(u) => {
+            const text = () => (typeof u.state === "string" ? u.state : u.state?.text ?? u.none ?? "не используется");
+            const on = () => typeof u.state === "string";
+            return (
+              <li>
+                <span class={["dot", on() && props.on ? "ok" : "off"]} />
+                <div class="grow">
+                  <b>{u.title}</b>
+                  <div class="hint">{text()}</div>
+                </div>
+                <div class="where">
+                  <Show when={u.add}>
+                    <button type="button" class="small" onClick={addRoute}>
+                      Добавить маршрут
+                    </button>
+                  </Show>
+                  <a href={href(...u.where)}>{u.place}</a>
+                </div>
+              </li>
+            );
+          }}
+        </For>
+      </ul>
+    </div>
+  );
+}
+
 function ProviderEditor(props) {
   const n = props.name;
   const p = () => cfg.providers[n];
@@ -226,7 +308,9 @@ function ProviderEditor(props) {
         </Show>
         <Balance name={n} balance={props.balance} big />
         <Health health={props.health} />
-        <Stages name={n} />
+        <Show when={kindOf(p()) === "alice"} fallback={<Stages name={n} />}>
+          <AliceUses name={n} on={!!p()?.enabled} />
+        </Show>
       </div>
       <div class="pfields">
         <div class="grid">

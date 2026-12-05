@@ -53,6 +53,9 @@ a.pcard:hover { text-decoration: none; border-color: var(--line); background: va
 .stage-chip.route { background: var(--route-bg); color: var(--route); } .stage-chip.route .dot { background: var(--route); }
 .stage-chip.model { background: var(--model-bg); color: var(--model); } .stage-chip.model .dot { background: var(--model); }
 .stage-chip.voice { background: var(--voice-bg); color: var(--voice); } .stage-chip.voice .dot { background: var(--voice); }
+.uses { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 10px; }
+.uses li { display: flex; align-items: baseline; gap: 10px; }
+.uses .where { display: flex; flex-direction: column; align-items: flex-end; gap: 4px; font-size: 13px; text-align: right; }
 .pedit { grid-column: 1 / -1; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.3fr); gap: 24px; padding: 20px; }
 .pedit h2 { font-size: 19px; }
 .pside { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
