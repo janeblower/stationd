@@ -6,7 +6,7 @@ import { Modal, ask, say } from "./dialog.jsx";
 import { Check, Pick, Text } from "./fields.jsx";
 import { Limits } from "./limits.jsx";
 import { href, route } from "./nav.js";
-import { CheckProvider, freshProvider, KIND_HINTS, KINDS, KindFields, providerProblem, withProvider } from "./speechkinds.jsx";
+import { AliceSummary, CheckProvider, freshProvider, KIND_HINTS, KINDS, KindFields, providerProblem, withProvider } from "./speechkinds.jsx";
 import { cfg, edit, keys, kindOf, newKeys, providerNames, put, setNewKeys, setPath } from "./state.js";
 
 const STAGES = [
@@ -221,6 +221,9 @@ function ProviderEditor(props) {
             </svg>
           </a>
         </div>
+        <Show when={kindOf(p()) === "alice"}>
+          <AliceSummary value={p()} />
+        </Show>
         <Balance name={n} balance={props.balance} big />
         <Health health={props.health} />
         <Stages name={n} />

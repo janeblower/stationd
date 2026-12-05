@@ -112,52 +112,89 @@ const ALICE = {
   mark: 6001,
 };
 
+const hex = (mark) => `0x${(mark ?? ALICE.mark).toString(16)}`;
+
+/** What the provider opens, for the side of its card. */
+export function AliceSummary(props) {
+  const p = () => props.value ?? {};
+  const addresses = () => p().addresses ?? ALICE.addresses;
+  return (
+    <div class="f">
+      <div class="bar">
+        <span class={["badge", p().enabled ? "warn" : "ok"]}>{p().enabled ? "включён" : "выключен"}</span>
+      </div>
+      <Show
+        when={p().enabled}
+        fallback={<p class="hint">Колонка отрезана от Яндекса полностью: исключений в файрволе нет, соединений нет.</p>}
+      >
+        <p class="hint">
+          Открыто только для stationd: TCP 443 к {addresses().join(", ")}, соединение с меткой {hex(p().mark)}. Остальные процессы колонки от Яндекса
+          отрезаны, имена Яндекса не резолвятся.
+        </p>
+        <p class="hint">Учётные данные берутся у aliced и хранятся только в памяти. Всё, что уходит в Алису, Яндекс связывает с аккаунтом колонки.</p>
+      </Show>
+    </div>
+  );
+}
+
 function AliceFields(props) {
   const p = () => props.value;
   const set = props.set;
-  const mark = () => (p().mark ?? ALICE.mark).toString(16);
   return (
     <>
       <Check class="wide" label="Провайдер включён" value={!!p().enabled} onValue={set("enabled", true)} />
-      <p class="hint wide">
-        Пока включён, stationd открывает в файрволе колонки одно исключение: TCP 443 к адресам ниже и только для своего соединения с меткой 0x{mark()}.
-        Остальные процессы колонки от Яндекса по-прежнему отрезаны, имена Яндекса не резолвятся. Учётные данные берутся у aliced и хранятся только в
-        памяти. Всё, что уходит в Алису (звук, текст), Яндекс видит и связывает с аккаунтом колонки.
-      </p>
+      <p class="hint wide">Включённый провайдер ничего не делает сам: функции Алисы работают, только если её выбрать в цепочках Пути фразы.</p>
       <Show when={props.error}>
         <p class="bad wide">{props.error}</p>
       </Show>
-      <Text class="wide" label="Адрес Uniproxy" placeholder={ALICE.url} value={p().url} onValue={set("url")} />
-      <Lines label="IP-адреса Uniproxy, по одному в строке" placeholder={ALICE.addresses.join("\n")} value={p().addresses} onValue={set("addresses")} />
-      <Num label="Метка соединения (SO_MARK)" placeholder={String(ALICE.mark)} value={p().mark} onValue={set("mark")} />
-      <Text label="Язык" placeholder="ru-RU" value={p().lang} onValue={set("lang")} />
-      <Text label="Тема распознавания" placeholder="quasar-general" value={p().topic} onValue={set("topic")} />
-      <Text label="Эмоция голоса" placeholder="neutral" value={p().emotion} onValue={set("emotion")} />
-      <p class="hint wide">Голос выбирается в цепочке синтеза (по умолчанию shitova.us — голос Алисы), скорость — там же.</p>
-      <Lines
-        label="Отказы Алисы: такой ответ уходит следующей модели"
-        placeholder={"не умею\nне могу\nу вас нет"}
-        value={p().declines}
-        onValue={set("declines")}
-      />
-      <Lines
-        label="Директивы, которые только сопровождают речь"
-        placeholder={"tts_play_placeholder\ndraw_animation_directive"}
-        value={p().speech_directives}
-        onValue={set("speech_directives")}
-      />
-      <Json
-        class="wide"
-        label="Директивы Алисы → наши инструменты"
-        placeholder={'{"set_timer": {"tool": "set_timer", "args": {"seconds": "{/duration}"}}}'}
-        value={p().directives}
-        onValue={set("directives")}
-      />
-      <p class="hint wide">
-        «{"{/путь}"}» берёт значение из директивы. Директива без сопоставления, отказ или ошибка инструмента — фраза уходит следующей модели цепочки,
-        так колонка не скажет «готово», если ничего не сделано.
-      </p>
-      <Num label="Ждать отложенный ответ, мс" placeholder="3000" value={p().deferred_ms} onValue={set("deferred_ms")} />
+      <details class="sub wide">
+        <summary>Сеть</summary>
+        <div class="grid">
+          <Text class="wide" label="Адрес Uniproxy" placeholder={ALICE.url} value={p().url} onValue={set("url")} />
+          <Lines label="IP-адреса, по одному в строке" rows={2} placeholder={ALICE.addresses.join("\n")} value={p().addresses} onValue={set("addresses")} />
+          <Num label={`Метка соединения, ${hex(p().mark)}`} placeholder={String(ALICE.mark)} value={p().mark} onValue={set("mark")} />
+        </div>
+      </details>
+      <details class="sub wide">
+        <summary>Речь</summary>
+        <div class="grid">
+          <Text label="Язык" placeholder="ru-RU" value={p().lang} onValue={set("lang")} />
+          <Text label="Тема распознавания" placeholder="quasar-general" value={p().topic} onValue={set("topic")} />
+          <Text label="Эмоция голоса" placeholder="neutral" value={p().emotion} onValue={set("emotion")} />
+          <p class="hint wide">Голос и скорость задаются в цепочке синтеза; по умолчанию shitova.us — голос Алисы.</p>
+        </div>
+      </details>
+      <details class="sub wide">
+        <summary>Ответы Алисы</summary>
+        <div class="grid">
+          <Lines
+            label="Отказы: такой ответ уходит следующей модели"
+            rows={3}
+            placeholder={"не умею\nне могу\nу вас нет"}
+            value={p().declines}
+            onValue={set("declines")}
+          />
+          <Lines
+            label="Директивы, которые только сопровождают речь"
+            rows={2}
+            placeholder={"tts_play_placeholder\ndraw_animation_directive"}
+            value={p().speech_directives}
+            onValue={set("speech_directives")}
+          />
+          <Json
+            class="wide"
+            label="Директивы → наши инструменты"
+            placeholder={'{"set_timer": {"tool": "set_timer", "args": {"seconds": "{/duration}"}}}'}
+            value={p().directives}
+            onValue={set("directives")}
+          />
+          <p class="hint wide">
+            «{"{/путь}"}» берёт значение из директивы. Директива без сопоставления, отказ или ошибка инструмента — фраза уходит следующей модели, так
+            колонка не скажет «готово», если ничего не сделано.
+          </p>
+          <Num label="Ждать отложенный ответ, мс" placeholder="3000" value={p().deferred_ms} onValue={set("deferred_ms")} />
+        </div>
+      </details>
     </>
   );
 }
