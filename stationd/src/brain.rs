@@ -11,8 +11,9 @@ use reqwest::Client;
 use tokio::sync::{Notify, OnceCell, mpsc};
 use tokio::time::Instant;
 
+use crate::alice::{self, Verdict};
 use crate::audio::encode_ogg_opus;
-use crate::config::{Config, LlmRoute, Provider, Secret, SttRoute, TtsRoute};
+use crate::config::{AliceProvider, Config, LlmRoute, Provider, Secret, SttRoute, TtsRoute};
 use crate::dialog::{Dialog, speakable, system_prompt, time_note};
 use crate::fallback::{self, ChainError, Cooldowns, Success};
 use crate::fillers::{Category, Store};
@@ -298,6 +299,34 @@ impl Brain {
         }
         // A whisper is not interrupted by a filler in the normal voice.
         let mouth = Mouth::new(sentences, self.whispering(style));
+        let first = decision.map_or(self.alice_first(), |d| d.route == ALICE_ROUTE);
+        let rerouted;
+        let mut decision = decision;
+        if let Some((p, route)) = self.alice_first_model().filter(|_| first) {
+            match self
+                .alice_turn(p, user, route.timeout_ms, &mouth, &used)
+                .await
+            {
+                Ok((thought, steps)) => {
+                    self.dialog()
+                        .remember(user, &steps, &thought.text, Instant::now());
+                    return Ok(Success {
+                        value: thought,
+                        route: label(route),
+                        failures: Vec::new(),
+                    });
+                }
+                Err(err) => {
+                    rerouted = self.decide(user).await;
+                    let routed = rerouted
+                        .as_ref()
+                        .map(|d| format!("; route {} by {}", d.route, d.by))
+                        .unwrap_or_default();
+                    lock(&used).push(format!("{err}{routed}"));
+                    decision = rerouted.as_ref();
+                }
+            }
+        }
         let merged;
         let route = match (decision.filter(|d| !d.fallback), self.router()) {
             (Some(d), Some(router)) if !d.blend.is_empty() => {
@@ -310,7 +339,7 @@ impl Brain {
         if let Some(category) = route.and_then(|r| r.filler) {
             mouth.fill(self, category);
         }
-        let answering = self.answer(user, route, &style.hints, &mouth, &used);
+        let answering = self.answer(user, route, &style.hints, &mouth, &used, first);
         let silence = || {
             mouth.fill(self, Category::Generic);
         };
@@ -331,6 +360,7 @@ impl Brain {
         hints: &[&str],
         mouth: &Mouth<'_>,
         used: &Mutex<Vec<String>>,
+        alice_tried: bool,
     ) -> Result<(Success<Thought>, Vec<ChatMessage>), ChainError> {
         // A route whose skills offer nothing now gets every tool; one
         // listing no skills gets none.
@@ -375,10 +405,25 @@ impl Brain {
         // Shared by every model in the chain, so a fallback model sees the
         // tools already run instead of switching a light twice.
         let transcript = Mutex::new(messages);
-        let label = |r: &LlmRoute| format!("llm {}/{}", r.provider, r.model);
-        let answer = fallback::run(&self.config.llm, label, &self.cooldowns, |route| {
+        let chain: Vec<LlmRoute> = self
+            .config
+            .llm
+            .iter()
+            .filter(|r| !(alice_tried && self.alice_of(r).is_some()))
+            .cloned()
+            .collect();
+        let answer = fallback::run(&chain, label, &self.cooldowns, |route| {
             let (tools, transcript) = (&tools, &transcript);
             async move {
+                if let Some(p) = self.alice_of(route) {
+                    let (thought, steps) = self
+                        .alice_turn(p, user, route.timeout_ms, mouth, used)
+                        .await?;
+                    let mut t = lock(transcript);
+                    t.extend(steps);
+                    t.push(ChatMessage::new(Role::Assistant, thought.text.clone()));
+                    return Ok(thought);
+                }
                 let ep = self.paid_endpoint(&route.provider, &route.model)?;
                 let mut said = Vec::new();
                 // A model taking over sees the tools the one before it ran.
@@ -490,7 +535,7 @@ impl Brain {
 
     /// Picks the route for `text`; `None` while the router is off.
     pub async fn route(&self, text: &str) -> Option<Decision> {
-        let router = self.router()?;
+        self.router()?;
         let started = Instant::now();
         if let Some((n, rule)) = self.rules.find(text) {
             return Some(Decision {
@@ -504,6 +549,22 @@ impl Brain {
                 blend: Vec::new(),
             });
         }
+        // Alice picks her own scenario; the router runs only if she hands over.
+        if self.alice_first() {
+            return Some(Decision {
+                route: ALICE_ROUTE.into(),
+                by: "alice first".into(),
+                fallback: false,
+                ..Decision::chat("", started.elapsed())
+            });
+        }
+        self.decide(text).await
+    }
+
+    /// The decision models' route for `text`; `None` while the router is off.
+    async fn decide(&self, text: &str) -> Option<Decision> {
+        let router = self.router()?;
+        let started = Instant::now();
         let backends = router.ordered(|p| self.free_low(p));
         if backends.is_empty() {
             return Some(Decision::chat("no rule matched", started.elapsed()));
@@ -815,6 +876,64 @@ impl Brain {
         }
     }
 
+    /// The enabled Alice provider `route` names.
+    fn alice_of(&self, route: &LlmRoute) -> Option<&AliceProvider> {
+        self.config
+            .providers
+            .get(&route.provider)
+            .and_then(Provider::alice)
+    }
+
+    /// Alice and her route when she is the first model of the chain.
+    fn alice_first_model(&self) -> Option<(&AliceProvider, &LlmRoute)> {
+        let route = self.config.llm.first()?;
+        Some((self.alice_of(route)?, route))
+    }
+
+    fn alice_first(&self) -> bool {
+        self.alice_first_model().is_some()
+    }
+
+    /// Asks Alice and acts on her answer: runs the tools her directives map
+    /// to, then says her text. An answer that is not hers to give is an
+    /// error that rests no one, so the chain goes on to the next model.
+    async fn alice_turn(
+        &self,
+        p: &AliceProvider,
+        user: &str,
+        timeout_ms: u64,
+        mouth: &Mouth<'_>,
+        used: &Mutex<Vec<String>>,
+    ) -> Result<(Thought, Vec<ChatMessage>), ProviderError> {
+        let handed = |why: &str| ProviderError::BadResponse(format!("alice handed over: {why}"));
+        let answer =
+            alice::ask(p, user, Instant::now() + Duration::from_millis(timeout_ms)).await?;
+        let tools = match alice::judge(p, &answer) {
+            Verdict::Say { tools } => tools,
+            Verdict::HandOver(why) => return Err(handed(&why)),
+        };
+        if let Some((tool, _)) = tools.iter().find(|(t, _)| !self.skills.offers(t)) {
+            return Err(handed(&format!("{tool} is not on offer")));
+        }
+        let mut steps = Vec::new();
+        for (tool, args) in tools {
+            let (result, s) = self.run_logged(&tool, args.to_string(), used).await;
+            if is_error(&result) {
+                return Err(handed(&format!("{tool} failed")));
+            }
+            steps.extend(s);
+        }
+        let mut said = Vec::new();
+        let mut splitter = Splitter::default();
+        for sentence in splitter.push(&answer.text) {
+            mouth.say(&mut said, &sentence);
+        }
+        if let Some(rest) = splitter.finish() {
+            mouth.say(&mut said, &rest);
+        }
+        Ok((thought(said, None, used, None), steps))
+    }
+
     /// Whether an Alice provider is on, so aliced's credentials are kept.
     pub fn alice_on(&self) -> bool {
         self.config.alice().is_some()
@@ -1100,6 +1219,13 @@ fn online_search(
         provider: provider.to_owned(),
         model: model.to_owned(),
     })
+}
+
+/// The route of a turn Alice answers first, past the rules.
+pub const ALICE_ROUTE: &str = "@alice";
+
+fn label(r: &LlmRoute) -> String {
+    format!("llm {}/{}", r.provider, r.model)
 }
 
 fn thought(
@@ -1489,6 +1615,66 @@ mod tests {
         let bodies = llm_bodies(&server).await;
         assert_eq!(bodies.len(), MAX_TOOL_ROUNDS + 1);
         assert!(!bodies[MAX_TOOL_ROUNDS].contains("\"tools\""));
+    }
+
+    /// A brain whose first model is Alice at a local Uniproxy, then `free`.
+    async fn alice_brain(server: &MockServer, says: &'static str) -> Brain {
+        use crate::alice::tests::{provider, response, server_event, test_hello, uniproxy};
+        use crate::proto::client_event::Event as C;
+        let url = uniproxy(move |id, _, event| match event {
+            C::TextInput(_) => vec![server_event(id, None, response(Some(says), Vec::new()))],
+            _ => Vec::new(),
+        })
+        .await;
+        crate::alice::set_hello(
+            vec![("x-uprx-oauth-token".into(), "y0_test".into())],
+            test_hello(),
+        );
+        let mut cfg = config(server);
+        cfg.providers
+            .insert("alice".into(), Provider::Alice(Box::new(provider(&url))));
+        let mut first = cfg.llm[0].clone();
+        first.provider = "alice".into();
+        first.model = crate::config::ALICE_MODEL.into();
+        cfg.llm.insert(0, first);
+        brain_with(cfg)
+    }
+
+    #[tokio::test]
+    async fn alice_first_answers_without_the_models() {
+        let server = MockServer::start().await;
+        let b = alice_brain(&server, "Сейчас 13:45.").await;
+        let (said, answer) = think(&b, "сколько времени").await;
+        assert_eq!(said, ["Сейчас 13:45."]);
+        assert_eq!(answer.unwrap().route, "llm alice/alice");
+        assert!(llm_bodies(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn alice_hands_what_she_cannot_do_to_the_next_model() {
+        let server = MockServer::start().await;
+        Mock::given(path("/free/chat/completions"))
+            .respond_with(completion("Включила свет."))
+            .mount(&server)
+            .await;
+        let b = alice_brain(&server, "Я пока не умею управлять этим устройством.").await;
+        let (said, answer) = think(&b, "включи свет в коридоре").await;
+        assert_eq!(said, ["Включила свет."]);
+        let answer = answer.unwrap();
+        assert!(
+            answer
+                .value
+                .tools
+                .iter()
+                .any(|t| t.contains("alice handed over")),
+            "{:?}",
+            answer.value.tools
+        );
+        assert_eq!(
+            llm_bodies(&server).await.len(),
+            1,
+            "alice is not asked twice"
+        );
     }
 
     #[tokio::test]

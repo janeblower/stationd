@@ -729,4 +729,4 @@ pub fn apply_firewall(p: Option<&AliceProvider>) {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

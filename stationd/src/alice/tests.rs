@@ -12,7 +12,7 @@ use crate::proto::{
 use crate::wire::encode_server;
 
 /// aliced's hello as the tests know it: no real token.
-fn test_hello() -> Vec<u8> {
+pub(crate) fn test_hello() -> Vec<u8> {
     let mut app = Vec::new();
     put_bytes(&mut app, 1, b"aliced");
     let mut sync = Vec::new();
@@ -30,7 +30,7 @@ fn test_hello() -> Vec<u8> {
     out
 }
 
-fn provider(url: &str) -> AliceProvider {
+pub(crate) fn provider(url: &str) -> AliceProvider {
     AliceProvider {
         enabled: true,
         url: url.into(),
@@ -39,7 +39,7 @@ fn provider(url: &str) -> AliceProvider {
     }
 }
 
-fn server_event(ref_id: &str, stream_id: Option<i64>, event: S) -> Vec<u8> {
+pub(crate) fn server_event(ref_id: &str, stream_id: Option<i64>, event: S) -> Vec<u8> {
     encode_server(&ServerMessage {
         message: Some(server_message::Message::Event(ServerEvent {
             header: Some(EventHeader {
@@ -72,7 +72,7 @@ fn client_event(data: &[u8]) -> Option<(String, String, C)> {
 
 /// A Uniproxy on localhost: checks aliced's credentials, then hands each
 /// client event to `answer`, which returns the frames to send back.
-async fn uniproxy<F>(answer: F) -> String
+pub(crate) async fn uniproxy<F>(answer: F) -> String
 where
     F: Fn(&str, &str, &C) -> Vec<Vec<u8>> + Send + Sync + 'static,
 {
@@ -117,7 +117,7 @@ where
     url
 }
 
-fn soon() -> Instant {
+pub(crate) fn soon() -> Instant {
     Instant::now() + Duration::from_secs(5)
 }
 
@@ -205,7 +205,7 @@ async fn synthesis_collects_its_own_stream_until_closed() {
     assert_eq!(ogg, b"OggS");
 }
 
-fn response(text: Option<&str>, directives: Vec<Directive>) -> S {
+pub(crate) fn response(text: Option<&str>, directives: Vec<Directive>) -> S {
     S::AliceResponse(Box::new(AliceResponse {
         header: Some(AliceResponseHeader::default()),
         voice_response: Some(VoiceResponse {
@@ -226,7 +226,7 @@ fn response(text: Option<&str>, directives: Vec<Directive>) -> S {
     }))
 }
 
-fn directive(name: &str, payload: Value) -> Directive {
+pub(crate) fn directive(name: &str, payload: Value) -> Directive {
     let Value::Object(fields) = payload else {
         panic!("payload must be an object")
     };
