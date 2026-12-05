@@ -398,12 +398,13 @@ impl Router {
         first.into_iter().chain(last).collect()
     }
 
-    /// What the decision model is asked: the instructions, and the route
-    /// descriptions as its choices.
-    pub fn question(&self) -> Value {
+    /// What the decision model is asked: the instructions, and as its
+    /// choices the descriptions of the routes for which `offers` holds.
+    pub fn question(&self, offers: impl Fn(&Route) -> bool) -> Value {
         let criteria: Map<String, Value> = self
             .routes
             .iter()
+            .filter(|(_, r)| offers(r))
             .map(|(name, r)| (name.clone(), Value::String(r.description.clone())))
             .collect();
         serde_json::json!({
@@ -700,7 +701,7 @@ mod tests {
     fn defaults_are_valid_and_routes_are_criteria() {
         let router = Router::default();
         router.validate(&BTreeMap::new()).unwrap();
-        let question = router.question();
+        let question = router.question(|_| true);
         assert_eq!(question["instructions"], INSTRUCTIONS);
         let criteria = question["criteria"].as_object().unwrap();
         for name in [

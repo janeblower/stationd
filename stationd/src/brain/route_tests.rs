@@ -517,3 +517,28 @@ async fn an_unsure_decision_offers_the_likeliest_routes_and_a_hopeless_one_every
         );
     }
 }
+
+#[tokio::test]
+async fn the_router_model_is_not_offered_routes_without_a_skill_on_offer() {
+    let server = MockServer::start().await;
+    Mock::given(path("/decide"))
+        .respond_with(decided("news", 0.9))
+        .mount(&server)
+        .await;
+    Mock::given(path("/free/chat/completions"))
+        .respond_with(completion("Ответ."))
+        .mount(&server)
+        .await;
+    let mut router = routes();
+    router["routes"]["ghost"] = json!({"description": "призрак", "skills": ["no_such_skill"]});
+    let b = routed(&server, router);
+    think_routed(&b, "что-то").await;
+    let asked = server.received_requests().await.unwrap();
+    let body = asked
+        .iter()
+        .find(|r| r.url.path() == "/decide")
+        .map(|r| String::from_utf8_lossy(&r.body).into_owned())
+        .unwrap();
+    assert!(body.contains("news") && body.contains("chat"), "{body}");
+    assert!(!body.contains("ghost"), "{body}");
+}

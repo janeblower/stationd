@@ -570,7 +570,13 @@ impl Brain {
         if backends.is_empty() {
             return Some(Decision::chat("no rule matched", started.elapsed()));
         }
-        let question = router.question();
+        // A route whose skills offer nothing now, such as Alice's while she is
+        // off, would only get every tool.
+        let question = router.question(|r| {
+            r.skills
+                .as_deref()
+                .is_none_or(|s| s.is_empty() || self.skills.offers_any(s))
+        });
         let deadline = started + router.timeout();
         let label = |b: &Backend| format!("router {}/{}", b.provider, b.model);
         let chain = fallback::run(&backends, label, &self.cooldowns, |b| {
