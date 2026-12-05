@@ -34,7 +34,7 @@ export const kindOf = (p) => p?.kind ?? "openai";
 /** Whether provider `p` can serve chain `stage` (stt, llm or tts). */
 export function serves(p, stage) {
   const kind = kindOf(p);
-  if (kind === "openai") return true;
+  if (kind === "openai" || kind === "alice") return true;
   if (stage === "llm") return false;
   if (kind === "websocket") return stage === "stt";
   if (kind === "http") return !!p[stage];

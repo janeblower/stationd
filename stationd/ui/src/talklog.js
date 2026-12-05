@@ -25,7 +25,7 @@ function split(raw) {
 
 const routeName = (r, stage) => r.replace(new RegExp(`^${stage} `), "");
 const failedRoutes = (after) => (after ? `не ответили: ${after}` : "");
-export const ROUTE_TITLES = { home: "Умный дом", music: "Музыка", search: "Поиск", device: "Колонка", weather: "Погода", chat: "Разговор", news: "Новости", lists: "Списки", phone: "Телефон" };
+export const ROUTE_TITLES = { home: "Умный дом", music: "Музыка", search: "Поиск", device: "Колонка", weather: "Погода", chat: "Разговор", news: "Новости", lists: "Списки", phone: "Телефон", "@alice": "Алиса" };
 const routeTitle = (n) => n.split("+").map((r) => ROUTE_TITLES[r] ?? r).join(" + ");
 const join = (...parts) => parts.filter(Boolean).join(" · ");
 // stationd prints the score as a Rust Option: `Some(-5.12677)` or `None`.

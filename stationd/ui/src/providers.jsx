@@ -84,6 +84,15 @@ export function Providers(props) {
       <Show when={!providerNames().length}>
         <p class="card hint">Провайдеров нет.</p>
       </Show>
+      <Show when={!Object.values(cfg.providers ?? {}).some((p) => kindOf(p) === "alice")}>
+        <div class="card bar">
+          <div class="grow">
+            <b>Алиса Яндекса</b>
+            <p class="hint">{KIND_HINTS.alice}</p>
+          </div>
+          <button onClick={() => edit((c) => void ((c.providers ??= {}).alice = freshProvider("alice")))}>Добавить выключенной</button>
+        </div>
+      </Show>
       <div class="pgrid">
         <For each={providerNames()}>
           {(n) => {

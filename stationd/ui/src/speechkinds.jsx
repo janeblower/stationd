@@ -1,6 +1,6 @@
 import { createSignal, For, Match, Show, Switch, snapshot } from "solid-js";
 import { api } from "./api.js";
-import { Check, Json, Num, Pairs, Pick, Text } from "./fields.jsx";
+import { Check, Json, Lines, Num, Pairs, Pick, Text } from "./fields.jsx";
 import { cfg, connectionIds, kindOf, serves } from "./state.js";
 
 export const KINDS = {
@@ -9,6 +9,7 @@ export const KINDS = {
   home_assistant: "Home Assistant",
   websocket: "WebSocket (Vosk, sherpa-onnx)",
   http: "HTTP по шаблону",
+  alice: "Алиса Яндекса (встроенный)",
 };
 
 export const KIND_HINTS = {
@@ -17,7 +18,11 @@ export const KIND_HINTS = {
   home_assistant: "Распознавание и синтез, настроенные в Home Assistant. Используется токен подключения к HA.",
   websocket: "Потоковое распознавание: vosk-server или сервер sherpa-onnx (в том числе GigaAM). Только распознавание.",
   http: "Любой HTTP API по шаблону запроса. Секрет и разрешённые хосты берутся из HTTP-подключения.",
+  alice:
+    "Настоящая Алиса через облако Яндекса с учётными данными колонки: слух, текст и голос. Пока провайдер выключен, колонка от Яндекса отрезана полностью.",
 };
+
+const IP = /^(\d{1,3}(\.\d{1,3}){3}|[0-9a-fA-F:]+)$/;
 
 const PROTOCOLS = { vosk: "vosk-server", sherpa: "sherpa-onnx, потоковый", sherpa_offline: "sherpa-onnx, офлайн (GigaAM, Whisper)" };
 const UPLOADS = { multipart: "multipart, файл в поле", raw: "файл — всё тело запроса" };
@@ -37,6 +42,8 @@ export function freshProvider(kind, name) {
       return { kind, url: "ws://192.168.1.10:2700", protocol: "vosk" };
     case "http":
       return { kind, connection: connectionIds("http")[0] ?? "", stt: { url: "/v1/asr", transcript: "/text" } };
+    case "alice":
+      return { kind, enabled: false };
     default:
       return { kind: "openai", base_url: "https://openrouter.ai/api/v1", key_file: `keys/${name}` };
   }
@@ -58,6 +65,9 @@ export function providerProblem(p) {
       if (!p.stt && !p.tts) return "Включите распознавание, синтез или оба.";
       if (p.tts && p.tts.response && p.tts.response !== "audio" && !p.tts.pointer) return "Для ответа в JSON нужен указатель.";
       return "";
+    case "alice":
+      if (p.url && !p.url.startsWith("wss://")) return "Адрес — только wss://";
+      return (p.addresses ?? ["213.180.193.76"]).every((a) => IP.test(a)) ? "" : "Адреса — только IP: имена Яндекса на колонке закрыты.";
   }
   return "";
 }
@@ -89,7 +99,66 @@ export function KindFields(props) {
       <Match when={kindOf(p()) === "http"}>
         <HttpFields value={p()} set={set} error={props.error} />
       </Match>
+      <Match when={kindOf(p()) === "alice"}>
+        <AliceFields value={p()} set={set} error={props.error} />
+      </Match>
     </Switch>
+  );
+}
+
+const ALICE = {
+  url: "wss://uniproxy.alice.yandex.net/uni.ws",
+  addresses: ["213.180.193.76", "213.180.204.80"],
+  mark: 6001,
+};
+
+function AliceFields(props) {
+  const p = () => props.value;
+  const set = props.set;
+  const mark = () => (p().mark ?? ALICE.mark).toString(16);
+  return (
+    <>
+      <Check class="wide" label="Провайдер включён" value={!!p().enabled} onValue={set("enabled", true)} />
+      <p class="hint wide">
+        Пока включён, stationd открывает в файрволе колонки одно исключение: TCP 443 к адресам ниже и только для своего соединения с меткой 0x{mark()}.
+        Остальные процессы колонки от Яндекса по-прежнему отрезаны, имена Яндекса не резолвятся. Учётные данные берутся у aliced и хранятся только в
+        памяти. Всё, что уходит в Алису (звук, текст), Яндекс видит и связывает с аккаунтом колонки.
+      </p>
+      <Show when={props.error}>
+        <p class="bad wide">{props.error}</p>
+      </Show>
+      <Text class="wide" label="Адрес Uniproxy" placeholder={ALICE.url} value={p().url} onValue={set("url")} />
+      <Lines label="IP-адреса Uniproxy, по одному в строке" placeholder={ALICE.addresses.join("\n")} value={p().addresses} onValue={set("addresses")} />
+      <Num label="Метка соединения (SO_MARK)" placeholder={String(ALICE.mark)} value={p().mark} onValue={set("mark")} />
+      <Text label="Язык" placeholder="ru-RU" value={p().lang} onValue={set("lang")} />
+      <Text label="Тема распознавания" placeholder="quasar-general" value={p().topic} onValue={set("topic")} />
+      <Text label="Эмоция голоса" placeholder="neutral" value={p().emotion} onValue={set("emotion")} />
+      <p class="hint wide">Голос выбирается в цепочке синтеза (по умолчанию shitova.us — голос Алисы), скорость — там же.</p>
+      <Lines
+        label="Отказы Алисы: такой ответ уходит следующей модели"
+        placeholder={"не умею\nне могу\nу вас нет"}
+        value={p().declines}
+        onValue={set("declines")}
+      />
+      <Lines
+        label="Директивы, которые только сопровождают речь"
+        placeholder={"tts_play_placeholder\ndraw_animation_directive"}
+        value={p().speech_directives}
+        onValue={set("speech_directives")}
+      />
+      <Json
+        class="wide"
+        label="Директивы Алисы → наши инструменты"
+        placeholder={'{"set_timer": {"tool": "set_timer", "args": {"seconds": "{/duration}"}}}'}
+        value={p().directives}
+        onValue={set("directives")}
+      />
+      <p class="hint wide">
+        «{"{/путь}"}» берёт значение из директивы. Директива без сопоставления, отказ или ошибка инструмента — фраза уходит следующей модели цепочки,
+        так колонка не скажет «готово», если ничего не сделано.
+      </p>
+      <Num label="Ждать отложенный ответ, мс" placeholder="3000" value={p().deferred_ms} onValue={set("deferred_ms")} />
+    </>
   );
 }
 

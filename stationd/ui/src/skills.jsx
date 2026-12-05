@@ -469,6 +469,15 @@ function SkillSettings(props) {
           Пусто — модель по умолчанию; пробел — без запасного поиска.
         </p>
       </Show>
+      <Show when={has("backends")}>
+        <Lines
+          label="Где искать, по порядку: tavily, model, alice"
+          placeholder={"tavily\nmodel"}
+          value={v("backends")}
+          onValue={set("backends")}
+        />
+        <p class="hint">Следующий источник спрашивается, если предыдущий не ответил. alice — Алиса Яндекса, когда её провайдер включён.</p>
+      </Show>
       <Show when={has("start")}>
         <div class="grid">
           <Text type="time" label="С" placeholder="23:00" value={v("start") ?? "23:00"} onValue={set("start")} />
