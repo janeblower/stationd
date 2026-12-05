@@ -481,3 +481,39 @@ async fn plain_answers_and_answers_without_tools_are_not_held() {
     assert!(!claims_action("Сейчас 12:53."));
     assert!(claims_action("Остановила музыку."));
 }
+
+fn decided_with(confidence: f64, probabilities: serde_json::Value) -> ResponseTemplate {
+    ResponseTemplate::new(200).set_body_json(json!({"answers": {"route":
+        {"type": "choice", "choice": "news", "confidence": confidence,
+         "probabilities": probabilities}}}))
+}
+
+#[tokio::test]
+async fn an_unsure_decision_offers_the_likeliest_routes_and_a_hopeless_one_every_tool() {
+    let likely = json!({"news": 0.5, "chat": 0.3, "lookup": 0.2});
+    for (confidence, route, weather) in [(0.45, "news+chat", false), (0.2, CHAT, true)] {
+        let server = MockServer::start().await;
+        Mock::given(path("/decide"))
+            .and(body_string_contains("Куда это?"))
+            .respond_with(decided_with(confidence, likely.clone()))
+            .mount(&server)
+            .await;
+        Mock::given(path("/free/chat/completions"))
+            .respond_with(completion("Ответ."))
+            .mount(&server)
+            .await;
+        let mut router = routes();
+        router["instructions"] = json!("Куда это?");
+        let b = routed(&server, router);
+        let (d, _, _) = think_routed(&b, "что-то среднее").await;
+        let d = d.unwrap();
+        assert_eq!(d.route, route, "{confidence}");
+        let body = &llm_bodies(&server).await[0];
+        assert!(body.contains("get_news"), "{body}");
+        assert_eq!(
+            body.contains("get_weather"),
+            weather,
+            "{confidence}: {body}"
+        );
+    }
+}

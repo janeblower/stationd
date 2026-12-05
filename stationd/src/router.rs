@@ -17,8 +17,8 @@ use crate::fillers::Category;
 /// it gets every tool.
 pub const CHAT: &str = "chat";
 const MAX_TIMEOUT_MS: u64 = 5_000;
-pub const INSTRUCTIONS: &str = "Распознанная речь пользователя голосовому ассистенту (возможны \
-                                ошибки распознавания). Какой маршрут обработает запрос?";
+pub const INSTRUCTIONS: &str = "Фраза пользователя умной колонке, распознанная из речи (возможны \
+                                ошибки). Выбери модуль, который выполнит запрос.";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -34,6 +34,15 @@ pub struct Router {
     /// A less confident decision goes to chat.
     #[serde(default = "default_min_confidence")]
     pub min_confidence: f64,
+    /// From this confidence up to `min_confidence`, the `blend_routes`
+    /// likeliest routes share their tools; below it, chat gets every tool.
+    #[serde(default = "default_blend_confidence")]
+    pub blend_confidence: f64,
+    #[serde(default = "default_blend_routes")]
+    pub blend_routes: usize,
+    /// What the decision model is told before the route descriptions.
+    #[serde(default = "default_instructions")]
+    pub instructions: String,
     #[serde(default = "default_routes")]
     pub routes: BTreeMap<String, Route>,
     #[serde(default = "default_rules")]
@@ -94,6 +103,18 @@ fn default_min_confidence() -> f64 {
     0.6
 }
 
+fn default_blend_confidence() -> f64 {
+    0.3
+}
+
+fn default_blend_routes() -> usize {
+    2
+}
+
+fn default_instructions() -> String {
+    INSTRUCTIONS.into()
+}
+
 impl Default for Router {
     /// No backends: they name providers, which only the config knows.
     fn default() -> Self {
@@ -102,6 +123,9 @@ impl Default for Router {
             backends: Vec::new(),
             timeout_ms: default_timeout(),
             min_confidence: default_min_confidence(),
+            blend_confidence: default_blend_confidence(),
+            blend_routes: default_blend_routes(),
+            instructions: default_instructions(),
             routes: default_routes(),
             rules: default_rules(),
         }
@@ -133,40 +157,46 @@ fn default_routes() -> BTreeMap<String, Route> {
         (
             "home",
             route(
-                "управление умным домом: устройства, свет, сценарии",
+                "умный дом: свет, выключатели, розетки, датчики, сценарии, например \
+                 «включи свет в зале», «яркость 50», «какая температура в спальне»",
                 Some(&["light", "switch", "scene", "devices", "ha_scripts"]),
             ),
         ),
         (
             "lists",
             route(
-                "списки покупок и дел: добавить, убрать, прочитать",
+                "списки покупок и дел, например «добавь молоко в список», «что в списке»",
                 Some(&["lists"]),
             ),
         ),
         (
             "phone",
-            route("найти телефон: позвонить на него", Some(&["phone"])),
+            route(
+                "найти потерянный телефон: позвонить на него, например «найди телефон», \
+                 «где мой телефон»",
+                Some(&["phone"]),
+            ),
         ),
         (
             "music",
             route(
-                "включить музыку, песни, исполнителей, радио",
+                "музыка и радио, например «включи Битлз», «включи радио»",
                 Some(&["music", "radio", "sounds"]),
             ),
         ),
         (
             "search",
             route(
-                "нужна свежая информация из интернета: спортивные результаты, цены, \
-                 текущие события, факты после 2024 года",
+                "свежие факты из интернета: цены, курсы, результаты, события, например \
+                 «сколько стоит биткоин»",
                 Some(&["search"]),
             ),
         ),
         (
             "device",
             route(
-                "таймеры, будильники, напоминания, громкость, шёпот",
+                "сама колонка: таймеры, будильники, напоминания, громкость, тишина, шёпот, \
+                 например «поставь будильник», «тише», «замолчи», «хватит»",
                 Some(&[
                     "timers",
                     "reminders",
@@ -177,18 +207,22 @@ fn default_routes() -> BTreeMap<String, Route> {
                 ]),
             ),
         ),
-        ("weather", route("прогноз погоды", Some(&["weather"]))),
+        (
+            "weather",
+            route("погода, например «какая погода завтра»", Some(&["weather"])),
+        ),
         (
             "news",
             route(
-                "сводка новостей: последние новости, что нового в мире и в стране",
+                "сводка новостей, например «что нового», «расскажи новости»",
                 Some(&["news"]),
             ),
         ),
         (
             CHAT,
             route(
-                "общие вопросы, объяснения, разговор, шутки, знания без интернета",
+                "разговор и знания без интернета, например «расскажи анекдот», \
+                 «что такое фотосинтез»",
                 Some(&[]),
             ),
         ),
@@ -299,6 +333,15 @@ impl Router {
         if !(0.0..=1.0).contains(&self.min_confidence) {
             return Err("router: min_confidence must be 0..1".into());
         }
+        if !(0.0..=self.min_confidence).contains(&self.blend_confidence) {
+            return Err("router: blend_confidence must be 0..min_confidence".into());
+        }
+        if self.blend_routes < 2 {
+            return Err("router: blend_routes must be at least 2".into());
+        }
+        if self.instructions.trim().is_empty() {
+            return Err("router: instructions must not be empty".into());
+        }
         for (name, r) in &self.routes {
             if name.is_empty() || !name.chars().all(|c| c.is_ascii_lowercase() || c == '_') {
                 return Err(format!(
@@ -344,16 +387,66 @@ impl Router {
         first.into_iter().chain(last).collect()
     }
 
-    /// The route descriptions as the decision model's choices.
-    pub fn criteria(&self) -> Map<String, Value> {
-        self.routes
+    /// What the decision model is asked: the instructions, and the route
+    /// descriptions as its choices.
+    pub fn question(&self) -> Value {
+        let criteria: Map<String, Value> = self
+            .routes
             .iter()
             .map(|(name, r)| (name.clone(), Value::String(r.description.clone())))
-            .collect()
+            .collect();
+        serde_json::json!({
+            "type": "choice",
+            "instructions": self.instructions,
+            "criteria": criteria,
+        })
     }
 
     pub fn timeout(&self) -> Duration {
         Duration::from_millis(self.timeout_ms)
+    }
+
+    /// The likeliest known routes for a decision too unsure for one route
+    /// but sure enough to skip every tool; `None` below `blend_confidence`
+    /// or without probabilities.
+    pub fn blend(&self, confidence: f64, probabilities: &[(String, f64)]) -> Option<Vec<String>> {
+        if confidence < self.blend_confidence {
+            return None;
+        }
+        let mut likely: Vec<_> = probabilities
+            .iter()
+            .filter(|(route, _)| self.routes.contains_key(route))
+            .collect();
+        likely.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let names: Vec<String> = likely
+            .into_iter()
+            .take(self.blend_routes)
+            .map(|(route, _)| route.clone())
+            .collect();
+        (!names.is_empty()).then_some(names)
+    }
+
+    /// One route offering the skills of all `names`; every tool if any of
+    /// them offers every tool.
+    pub fn merged(&self, names: &[String]) -> Route {
+        let mut skills: Option<Vec<String>> = Some(Vec::new());
+        for r in names.iter().filter_map(|n| self.routes.get(n)) {
+            match (&mut skills, &r.skills) {
+                (Some(all), Some(own)) => all.extend(
+                    own.iter()
+                        .filter(|s| !all.contains(s))
+                        .cloned()
+                        .collect::<Vec<_>>(),
+                ),
+                _ => skills = None,
+            }
+        }
+        Route {
+            description: String::new(),
+            skills,
+            call: None,
+            filler: None,
+        }
     }
 }
 
@@ -420,6 +513,8 @@ pub struct Decision {
     pub tokens: Option<crate::providers::Usage>,
     /// Nothing decided: the request goes to chat with every tool.
     pub fallback: bool,
+    /// Routes whose tools are offered together, when no one route was sure.
+    pub blend: Vec<String>,
 }
 
 impl Decision {
@@ -432,6 +527,7 @@ impl Decision {
             rule: None,
             tokens: None,
             fallback: true,
+            blend: Vec::new(),
         }
     }
 }
@@ -439,7 +535,12 @@ impl Decision {
 /// A decision model's answer.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Answer {
-    Choice { route: String, confidence: f64 },
+    Choice {
+        route: String,
+        confidence: f64,
+        /// Every route's probability, when the provider gives them.
+        probabilities: Vec<(String, f64)>,
+    },
     Refusal,
 }
 
@@ -540,10 +641,50 @@ mod tests {
     }
 
     #[test]
+    fn blend_takes_the_likeliest_known_routes_and_merges_their_skills() {
+        let router = Router {
+            blend_routes: 2,
+            ..Router::default()
+        };
+        let p = |pairs: &[(&str, f64)]| -> Vec<(String, f64)> {
+            pairs.iter().map(|(r, p)| ((*r).to_owned(), *p)).collect()
+        };
+        let likely = p(&[
+            ("home", 0.3),
+            ("ghost", 0.4),
+            ("device", 0.25),
+            ("chat", 0.05),
+        ]);
+        assert_eq!(
+            router.blend(0.45, &likely),
+            Some(vec!["home".into(), "device".into()])
+        );
+        assert_eq!(router.blend(0.1, &likely), None, "below blend_confidence");
+        assert_eq!(router.blend(0.45, &[]), None, "no probabilities");
+        let merged = router.merged(&["home".into(), "device".into(), "chat".into()]);
+        let skills = merged.skills.unwrap();
+        assert!(skills.contains(&"light".to_owned()) && skills.contains(&"timers".to_owned()));
+        let everything = Router {
+            routes: [(
+                "all".to_owned(),
+                Route {
+                    skills: None,
+                    ..router.routes["chat"].clone()
+                },
+            )]
+            .into(),
+            ..router.clone()
+        };
+        assert_eq!(everything.merged(&["all".into()]).skills, None);
+    }
+
+    #[test]
     fn defaults_are_valid_and_routes_are_criteria() {
         let router = Router::default();
         router.validate(&BTreeMap::new()).unwrap();
-        let criteria = router.criteria();
+        let question = router.question();
+        assert_eq!(question["instructions"], INSTRUCTIONS);
+        let criteria = question["criteria"].as_object().unwrap();
         for name in [
             "home", "music", "search", "device", "weather", "news", "chat",
         ] {
@@ -567,6 +708,32 @@ mod tests {
         let mut router = Router::default();
         router.rules[0].route = "nowhere".into();
         assert!(router.validate(&BTreeMap::new()).is_err());
+        for (bad, field) in [
+            (
+                Router {
+                    blend_confidence: 0.7,
+                    ..Router::default()
+                },
+                "blend_confidence",
+            ),
+            (
+                Router {
+                    blend_routes: 1,
+                    ..Router::default()
+                },
+                "blend_routes",
+            ),
+            (
+                Router {
+                    instructions: " ".into(),
+                    ..Router::default()
+                },
+                "instructions",
+            ),
+        ] {
+            let err = bad.validate(&BTreeMap::new()).unwrap_err();
+            assert!(err.contains(field), "{err}");
+        }
         let mut router = Router {
             backends: default_backends(),
             ..Router::default()

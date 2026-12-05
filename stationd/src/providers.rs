@@ -603,25 +603,21 @@ pub async fn balance(http: &Client, ep: Endpoint<'_>) -> Result<f64, ProviderErr
 }
 
 /// Asks a decision model (OpenRouter's Decisions API or CommandCode's
-/// `systemone`) which of `criteria` fits `state`.
+/// `systemone`) `question` about `state`.
 pub async fn decide(
     http: &Client,
     url: &str,
     key: &Secret,
     model: &str,
     state: &str,
-    criteria: &serde_json::Map<String, Value>,
+    question: &Value,
     timeout: Duration,
 ) -> Result<(crate::router::Answer, Option<Usage>), ProviderError> {
     use crate::router::Answer;
     let body = json!({
         "model": model,
         "state": state,
-        "questions": {"route": {
-            "type": "choice",
-            "instructions": crate::router::INSTRUCTIONS,
-            "criteria": criteria,
-        }},
+        "questions": {"route": question},
     });
     let req = http
         .post(url)
@@ -641,6 +637,12 @@ pub async fn decide(
             Answer::Choice {
                 route: route.to_owned(),
                 confidence,
+                probabilities: answer["probabilities"]
+                    .as_object()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|(r, p)| Some((r.clone(), p.as_f64()?)))
+                    .collect(),
             },
             usage,
         )),
@@ -1515,12 +1517,13 @@ mod tests {
             .and(header("authorization", "Bearer sk-test"))
             .and(body_partial_json(
                 json!({"model": "m", "state": "включи свет",
-                "questions": {"route": {"type": "choice", "criteria": {"home": "дом"}}}}),
+                "questions": {"route": {"type": "choice", "instructions": "Куда?",
+                                        "criteria": {"home": "дом"}}}}),
             ))
             .respond_with(
                 ResponseTemplate::new(200).set_body_json(json!({"answers": {"route":
                 {"type": "choice", "choice": "home", "confidence": 0.93,
-                 "probabilities": {"home": 0.93}}},
+                 "probabilities": {"home": 0.93, "chat": 0.07}}},
                  "usage": {"prompt_tokens": 310, "completion_tokens": 2}})),
             )
             .up_to_n_times(1)
@@ -1534,7 +1537,8 @@ mod tests {
             .mount(&server)
             .await;
         let url = format!("{}/alpha/decisions", server.uri());
-        let criteria = json!({"home": "дом"}).as_object().unwrap().clone();
+        let question = json!({"type": "choice", "instructions": "Куда?",
+                              "criteria": {"home": "дом"}});
         let (http, key) = (client(), key());
         let ask = || {
             decide(
@@ -1543,7 +1547,7 @@ mod tests {
                 &key,
                 "m",
                 "включи свет",
-                &criteria,
+                &question,
                 Duration::from_secs(2),
             )
         };
@@ -1552,7 +1556,8 @@ mod tests {
             (
                 Answer::Choice {
                     route: "home".into(),
-                    confidence: 0.93
+                    confidence: 0.93,
+                    probabilities: vec![("chat".into(), 0.07), ("home".into(), 0.93)],
                 },
                 Some(Usage {
                     prompt: 310,

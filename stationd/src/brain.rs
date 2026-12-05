@@ -298,9 +298,15 @@ impl Brain {
         }
         // A whisper is not interrupted by a filler in the normal voice.
         let mouth = Mouth::new(sentences, self.whispering(style));
-        let route = decision
-            .filter(|d| !d.fallback)
-            .and_then(|d| self.router()?.routes.get(&d.route));
+        let merged;
+        let route = match (decision.filter(|d| !d.fallback), self.router()) {
+            (Some(d), Some(router)) if !d.blend.is_empty() => {
+                merged = router.merged(&d.blend);
+                Some(&merged)
+            }
+            (Some(d), Some(router)) => router.routes.get(&d.route),
+            _ => None,
+        };
         if let Some(category) = route.and_then(|r| r.filler) {
             mouth.fill(self, category);
         }
@@ -495,17 +501,18 @@ impl Brain {
                 rule: rule.tool.is_some().then(|| rule.clone()),
                 tokens: None,
                 fallback: false,
+                blend: Vec::new(),
             });
         }
         let backends = router.ordered(|p| self.free_low(p));
         if backends.is_empty() {
             return Some(Decision::chat("no rule matched", started.elapsed()));
         }
-        let criteria = router.criteria();
+        let question = router.question();
         let deadline = started + router.timeout();
         let label = |b: &Backend| format!("router {}/{}", b.provider, b.model);
         let chain = fallback::run(&backends, label, &self.cooldowns, |b| {
-            let criteria = &criteria;
+            let question = &question;
             async move {
                 let left = deadline.saturating_duration_since(Instant::now());
                 // Not an error that rests the backend: it was never asked.
@@ -521,7 +528,7 @@ impl Brain {
                     .and_then(decisions_url)
                     .ok_or_else(missing)?;
                 let key = self.keys.get(&b.provider).ok_or_else(missing)?;
-                providers::decide(&self.http, &url, key, &b.model, text, criteria, left).await
+                providers::decide(&self.http, &url, key, &b.model, text, question, left).await
             }
         });
         // A little past the deadline, so a backend that ran out of time is
@@ -535,16 +542,33 @@ impl Brain {
                 let (answer, tokens) = s.value;
                 let decision = match answer {
                     Answer::Refusal => Decision::chat(format!("{} refused", s.route), took),
-                    Answer::Choice { route, confidence }
-                        if confidence < router.min_confidence
-                            || !router.routes.contains_key(&route) =>
+                    Answer::Choice {
+                        route,
+                        confidence,
+                        probabilities,
+                    } if confidence < router.min_confidence
+                        || !router.routes.contains_key(&route) =>
                     {
-                        Decision {
-                            confidence: Some(confidence),
-                            ..Decision::chat(format!("{}: {route} not taken", s.route), took)
+                        match router.blend(confidence, &probabilities) {
+                            Some(blend) => Decision {
+                                route: blend.join("+"),
+                                by: s.route,
+                                confidence: Some(confidence),
+                                took,
+                                rule: None,
+                                tokens: None,
+                                fallback: false,
+                                blend,
+                            },
+                            None => Decision {
+                                confidence: Some(confidence),
+                                ..Decision::chat(format!("{}: {route} not taken", s.route), took)
+                            },
                         }
                     }
-                    Answer::Choice { route, confidence } => Decision {
+                    Answer::Choice {
+                        route, confidence, ..
+                    } => Decision {
                         route,
                         by: s.route,
                         confidence: Some(confidence),
@@ -552,6 +576,7 @@ impl Brain {
                         rule: None,
                         tokens: None,
                         fallback: false,
+                        blend: Vec::new(),
                     },
                 };
                 Decision { tokens, ..decision }
