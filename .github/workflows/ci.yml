@@ -24,6 +24,7 @@ jobs:
         with:
           components: rustfmt, clippy
           targets: aarch64-unknown-linux-musl
+      - run: cargo fmt --check
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: stationd
@@ -31,7 +32,6 @@ jobs:
         with:
           python-version: "3.13"
       - run: pip install cargo-zigbuild ziglang==0.17.1
-      - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
       - run: cargo zigbuild --release --target aarch64-unknown-linux-musl --bin stationd
