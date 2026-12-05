@@ -297,6 +297,9 @@ pub struct Settings {
     /// fallback off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback_model: Option<String>,
+    /// Where `web_search` looks, in order: `tavily`, `model`, `alice`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backends: Option<Vec<String>>,
 }
 
 impl Settings {
@@ -1152,11 +1155,12 @@ mod tests {
     }
 
     #[test]
-    fn without_plugins_only_device_tools_are_offered() {
+    fn without_plugins_only_device_tools_and_ask_alice_are_offered() {
         let plan = Plan::new(&BTreeMap::new());
         assert_eq!(
             names(&plan.offered(|_| true)),
             [
+                "ask_alice",
                 "cancel_timer",
                 "get_volume",
                 "list_timers",
@@ -1172,7 +1176,7 @@ mod tests {
                 "whisper_mode"
             ]
         );
-        assert!(plan.offered(|c| c != DEVICE).is_empty());
+        assert_eq!(names(&plan.offered(|c| c != DEVICE)), ["ask_alice"]);
     }
 
     #[test]
@@ -1191,6 +1195,7 @@ mod tests {
         assert_eq!(
             names(&all),
             [
+                "ask_alice",
                 "cancel_timer",
                 "find_phone",
                 "get_weather",

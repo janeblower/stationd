@@ -34,6 +34,9 @@ const AUDIO_STREAM: u32 = 1;
 /// aliced's own WebSocket client; Uniproxy sees the same as from aliced.
 const USER_AGENT: &str = "WebSocket++/0.8.2";
 pub const CHAIN: &str = "stationd_alice";
+/// The tool through which models ask Alice.
+pub const TOOL: &str = "ask_alice";
+const TOOL_TIMEOUT: Duration = Duration::from_secs(8);
 /// `TEvent.Type` of a typed phrase.
 const TEXT_INPUT: u64 = 2;
 
@@ -596,6 +599,20 @@ fn text_input(
     let mut out = PREFIX.to_vec();
     put_bytes(&mut out, 1, &client_event);
     Some(out)
+}
+
+/// `ask_alice`: her text for a model to use; her directives never run.
+pub async fn tool(p: Option<&AliceProvider>, args: &Value) -> anyhow::Result<Value> {
+    let p = p.ok_or_else(|| anyhow::anyhow!("Alice is off"))?;
+    let question = args["question"].as_str().unwrap_or_default().trim();
+    if question.is_empty() {
+        anyhow::bail!("say what to ask");
+    }
+    let answer = ask(p, question, Instant::now() + TOOL_TIMEOUT).await?;
+    if answer.text.is_empty() {
+        anyhow::bail!("Alice gave no answer");
+    }
+    Ok(serde_json::json!({ "answer": answer.text }))
 }
 
 /// What to do with Alice's answer.

@@ -1,5 +1,6 @@
-//! Web search through Tavily's REST API, and a web search model when
-//! Tavily fails or its credits run out.
+//! Web search through Tavily's REST API, a web search model and Yandex
+//! Alice, in the order the search skill sets; the next one is asked when
+//! one fails or its credits run out.
 
 use std::time::Duration;
 
@@ -8,7 +9,7 @@ use reqwest::Client;
 use serde_json::{Value, json};
 
 use super::web;
-use crate::config::{LlmRoute, Secret};
+use crate::config::{AliceProvider, LlmRoute, Secret};
 use crate::providers::{self, ChatMessage, Endpoint, Role};
 
 pub const CONNECTION: &str = "tavily";
@@ -17,6 +18,9 @@ pub const DEFAULT_FALLBACK_PROVIDER: &str = "openrouter";
 pub const DEFAULT_FALLBACK_MODEL: &str = "google/gemini-2.5-flash-lite:online";
 /// Tavily, then the fallback model: both fit.
 pub const TIMEOUT: Duration = Duration::from_secs(20);
+/// The sources asked when the skill names none.
+pub const DEFAULT_BACKENDS: [&str; 2] = ["tavily", "model"];
+const ALICE_TIMEOUT: Duration = Duration::from_secs(8);
 const TAVILY_TIMEOUT: Duration = Duration::from_secs(7);
 const FALLBACK_TIMEOUT_MS: u64 = 12_000;
 const FALLBACK_MAX_TOKENS: u32 = 400;
@@ -46,9 +50,16 @@ pub struct Online {
     pub model: String,
 }
 
+/// The places `web_search` may look.
+pub struct Sources<'a> {
+    pub tavily: Option<&'a web::Api>,
+    pub online: Option<&'a Online>,
+    pub alice: Option<&'a AliceProvider>,
+}
+
 pub async fn call(
-    tavily: Option<&web::Api>,
-    online: Option<&Online>,
+    sources: &Sources<'_>,
+    order: &[String],
     http: &Client,
     args: &Value,
 ) -> anyhow::Result<Value> {
@@ -63,24 +74,48 @@ pub async fn call(
     if query.is_empty() {
         bail!("say what to search for");
     }
-    let failed = match tavily {
-        Some(api) => match tokio::time::timeout(TAVILY_TIMEOUT, ask_tavily(api, &query)).await {
-            Ok(Ok(found)) => return Ok(found),
-            Ok(Err(err)) => err,
-            Err(_) => anyhow::anyhow!("Tavily timed out"),
-        },
-        None => anyhow::anyhow!("Tavily is down or not set up"),
-    };
-    let Some(online) = online else {
-        return Err(failed);
-    };
-    crate::journal::log(format_args!(
-        "web_search: {failed:#}; asking {}/{}",
-        online.provider, online.model
-    ));
-    ask_model(http, online, &query)
-        .await
-        .with_context(|| format!("{failed:#}; then {}", online.model))
+    let mut failed: Vec<String> = Vec::new();
+    for backend in order {
+        if !failed.is_empty() {
+            crate::journal::log(format_args!(
+                "web_search: {}; asking {backend}",
+                failed.join("; ")
+            ));
+        }
+        let found = match backend.as_str() {
+            "tavily" => match sources.tavily {
+                Some(api) => tokio::time::timeout(TAVILY_TIMEOUT, ask_tavily(api, &query))
+                    .await
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("Tavily timed out"))),
+                None => Err(anyhow::anyhow!("Tavily is down or not set up")),
+            },
+            "model" => match sources.online {
+                Some(online) => ask_model(http, online, &query)
+                    .await
+                    .with_context(|| online.model.clone()),
+                None => Err(anyhow::anyhow!("no search model")),
+            },
+            "alice" => match sources.alice {
+                Some(p) => ask_alice(p, &query).await,
+                None => Err(anyhow::anyhow!("Alice is off")),
+            },
+            other => Err(anyhow::anyhow!("unknown source {other}")),
+        };
+        match found {
+            Ok(found) => return Ok(found),
+            Err(err) => failed.push(format!("{err:#}")),
+        }
+    }
+    bail!("{}", failed.join("; "))
+}
+
+async fn ask_alice(p: &AliceProvider, query: &str) -> anyhow::Result<Value> {
+    let by = tokio::time::Instant::now() + ALICE_TIMEOUT;
+    let answer = crate::alice::ask(p, &format!("найди в интернете: {query}"), by).await?;
+    if answer.text.is_empty() {
+        bail!("Alice found nothing");
+    }
+    Ok(json!({"answer": answer.text, "source": "alice"}))
 }
 
 async fn ask_tavily(api: &web::Api, query: &str) -> anyhow::Result<Value> {
@@ -199,14 +234,9 @@ mod tests {
             .await;
         let dir = temp_dir();
         let api = tavily(&server, &dir);
-        let out = call(
-            Some(&api),
-            None,
-            &client(),
-            &json!({"query": " курс биткоина "}),
-        )
-        .await
-        .unwrap();
+        let out = search(Some(&api), None, &json!({"query": " курс биткоина "}))
+            .await
+            .unwrap();
         assert_eq!(out["answer"], "Около 90 000 долларов.");
         assert_eq!(out["results"][0]["title"], "BTC");
         assert_eq!(
@@ -242,15 +272,65 @@ mod tests {
         let dir = temp_dir();
         let api = tavily(&server, &dir);
         let args = json!({"query": "курс биткоина"});
-        let out = call(Some(&api), Some(&online(&server)), &client(), &args)
+        let out = search(Some(&api), Some(&online(&server)), &args)
             .await
             .unwrap();
         assert_eq!(
             out,
             json!({"answer": "Около 90 тысяч.", "source": "m:online"})
         );
-        let err = call(Some(&api), None, &client(), &args).await.unwrap_err();
+        let err = search(Some(&api), None, &args).await.unwrap_err();
         assert!(format!("{err:#}").contains("out of credits"), "{err:#}");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// `web_search` in the default order.
+    async fn search(
+        tavily: Option<&web::Api>,
+        online: Option<&Online>,
+        args: &Value,
+    ) -> anyhow::Result<Value> {
+        let sources = Sources {
+            tavily,
+            online,
+            alice: None,
+        };
+        let order = DEFAULT_BACKENDS.map(String::from);
+        call(&sources, &order, &client(), args).await
+    }
+
+    #[tokio::test]
+    async fn alice_answers_when_she_comes_first_and_is_skipped_when_off() {
+        use crate::alice::tests::{provider, response, server_event, test_hello, uniproxy};
+        use crate::proto::client_event::Event as C;
+        let url = uniproxy(|id, _, event| match event {
+            C::TextInput(_) => vec![server_event(
+                id,
+                None,
+                response(Some("Около 90 тысяч."), Vec::new()),
+            )],
+            _ => Vec::new(),
+        })
+        .await;
+        crate::alice::set_hello(
+            vec![("x-uprx-oauth-token".into(), "y0_test".into())],
+            test_hello(),
+        );
+        let alice = provider(&url);
+        let order = ["alice".to_owned(), "tavily".to_owned()];
+        let args = json!({"query": "курс биткоина"});
+        let on = Sources {
+            tavily: None,
+            online: None,
+            alice: Some(&alice),
+        };
+        let out = call(&on, &order, &client(), &args).await.unwrap();
+        assert_eq!(out, json!({"answer": "Около 90 тысяч.", "source": "alice"}));
+        let off = Sources { alice: None, ..on };
+        let err = call(&off, &order, &client(), &args).await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("Alice is off; Tavily"),
+            "{err:#}"
+        );
     }
 }

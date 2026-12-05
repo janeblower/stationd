@@ -83,6 +83,8 @@ pub struct Skills {
     pub(crate) sound_port: Option<u16>,
     /// The web search model behind `web_search` when Tavily fails.
     pub(crate) online: Option<search::Online>,
+    /// The enabled Alice provider, for `ask_alice` and `web_search`.
+    pub(crate) alice: Option<crate::config::AliceProvider>,
 }
 
 /// State of stationd itself that tools read and change.
@@ -230,6 +232,7 @@ impl Skills {
             schedule: None,
             sound_port: None,
             online: None,
+            alice: None,
         }
     }
 
@@ -294,6 +297,7 @@ impl Skills {
             self.mcp_client(&o.tool)
                 .is_none_or(|client| client.tool(&o.tool).is_some())
         });
+        offered.retain(|_, o| o.tool != crate::alice::TOOL || self.alice.is_some());
         offered
     }
 
@@ -662,11 +666,23 @@ impl Skills {
         }
         if name == search::TOOL {
             // A Tavily that fails its check would only delay the fallback.
-            let tavily = self
-                .apis
-                .get(search::CONNECTION)
-                .filter(|_| !self.is_down(search::CONNECTION));
-            return search::call(tavily, self.online.as_ref(), &self.http, args).await;
+            let sources = search::Sources {
+                tavily: self
+                    .apis
+                    .get(search::CONNECTION)
+                    .filter(|_| !self.is_down(search::CONNECTION)),
+                online: self.online.as_ref(),
+                alice: self.alice.as_ref(),
+            };
+            let order = self
+                .plan
+                .enabled_settings("search")
+                .and_then(|s| s.backends.clone())
+                .unwrap_or_else(|| search::DEFAULT_BACKENDS.map(String::from).into());
+            return search::call(&sources, &order, &self.http, args).await;
+        }
+        if name == crate::alice::TOOL {
+            return crate::alice::tool(self.alice.as_ref(), args).await;
         }
         anyhow::bail!("no such tool: {name}")
     }

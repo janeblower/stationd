@@ -11,7 +11,8 @@
     "settings": {
       "search": [
         "fallback_provider",
-        "fallback_model"
+        "fallback_model",
+        "backends"
       ]
     }
   },
@@ -38,6 +39,25 @@
       "implementation": {
         "kind": "builtin"
       }
+    },
+    "ask_alice": {
+      "description": "Ask Yandex Alice and get her spoken answer: facts, fresh news, the weather, searching the web. She does not act on anything.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "question": {
+            "type": "string",
+            "description": "The question, in Russian"
+          }
+        },
+        "required": [
+          "question"
+        ]
+      },
+      "uses": [],
+      "implementation": {
+        "kind": "builtin"
+      }
     }
   },
   "skills": {
@@ -53,6 +73,17 @@
         "web_search"
       ],
       "prompt": "Поиск: для свежих фактов вызывай web_search и отвечай по найденному коротко, одной-двумя фразами, без ссылок и списков."
+    },
+    "alice": {
+      "title": "Спросить Алису",
+      "description": "Модель спрашивает Алису Яндекса о фактах, новостях и погоде и пересказывает её ответ. Работает, когда включён провайдер «Алиса».",
+      "examples": [
+        "Спроси у Алисы, кто выиграл матч",
+        "Что Алиса знает про пробки?"
+      ],
+      "tools": [
+        "ask_alice"
+      ]
     }
   }
 }

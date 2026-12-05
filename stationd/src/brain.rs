@@ -146,6 +146,7 @@ impl Brain {
             &config.dir,
         );
         skills.online = online_search(&config, &keys, &skills);
+        skills.alice = config.alice().cloned();
         let rules = Rules::new(config.router.as_ref().map_or(&[][..], |r| &r.rules));
         Self {
             fillers: Store::new(config.dir.join("fillers")),
