@@ -815,6 +815,11 @@ impl Brain {
         }
     }
 
+    /// Whether an Alice provider is on, so aliced's credentials are kept.
+    pub fn alice_on(&self) -> bool {
+        self.config.alice().is_some()
+    }
+
     pub(crate) fn engines<'a>(&'a self, config: &'a Config) -> speech::Ctx<'a> {
         speech::Ctx {
             http: &self.http,

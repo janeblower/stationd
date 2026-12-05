@@ -45,6 +45,16 @@ stop() {
 	while kill -0 "$pid" 2>/dev/null && [ $i -lt 10 ]; do sleep 1; i=$((i + 1)); done
 	kill -KILL -"$pid" 2>/dev/null
 	rm -f "$pidfile"
+	unalice
+}
+
+# The Alice provider's firewall exception lives only while stationd runs.
+unalice() {
+	for t in iptables ip6tables; do
+		$t -D OUTPUT -j stationd_alice 2>/dev/null
+		$t -F stationd_alice 2>/dev/null
+		$t -X stationd_alice 2>/dev/null
+	done
 }
 
 start() {

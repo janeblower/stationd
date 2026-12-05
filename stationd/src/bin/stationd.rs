@@ -74,6 +74,7 @@ async fn main() -> anyhow::Result<()> {
         );
     };
     let config = Config::load(Path::new(config_path))?;
+    stationd::alice::apply_firewall(config.alice());
     let keys = config.load_keys()?;
     let listen = config.listen.clone();
     let ui_settings = config.ui.clone();
@@ -426,7 +427,15 @@ async fn serve(
     mut pushes: broadcast::Receiver<Vec<Directive>>,
     local: Option<Local>,
 ) -> anyhow::Result<()> {
-    let ws = tokio_tungstenite::accept_async(stream)
+    let alice = brain.alice_on();
+    let keep_credentials = |req: &tokio_tungstenite::tungstenite::handshake::server::Request,
+                            resp| {
+        if alice {
+            stationd::alice::remember_headers(req.headers());
+        }
+        Ok(resp)
+    };
+    let ws = tokio_tungstenite::accept_hdr_async(stream, keep_credentials)
         .await
         .context("handshake")?;
     let (mut tx, mut rx) = ws.split();
@@ -438,7 +447,12 @@ async fn serve(
             msg = rx.next() => {
                 let Some(msg) = msg else { break Ok(()) };
                 let effects = match msg.context("read") {
-                    Ok(Message::Binary(data)) => frame_effects(&mut session, &data),
+                    Ok(Message::Binary(data)) => {
+                        if alice {
+                            stationd::alice::observe(&data);
+                        }
+                        frame_effects(&mut session, &data)
+                    }
                     Ok(Message::Close(_)) => break Ok(()),
                     Ok(_) => Vec::new(),
                     Err(err) => break Err(err),
