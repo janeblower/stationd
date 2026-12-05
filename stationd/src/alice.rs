@@ -107,8 +107,11 @@ async fn connect_marked(ip: IpAddr, port: u16, mark: u32) -> std::io::Result<Tcp
     use socket2::{Domain, Protocol, Socket, Type};
     let addr = SocketAddr::new(ip, port);
     let socket = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
+    // The config refuses 0; tests use it, as marking needs CAP_NET_ADMIN.
     #[cfg(target_os = "linux")]
-    socket.set_mark(mark)?;
+    if mark != 0 {
+        socket.set_mark(mark)?;
+    }
     #[cfg(not(target_os = "linux"))]
     let _ = mark;
     socket.set_nonblocking(true)?;

@@ -37,6 +37,7 @@ pub(crate) fn provider(url: &str) -> AliceProvider {
         enabled: true,
         url: url.into(),
         addresses: vec!["127.0.0.1".into()],
+        mark: 0,
         ..AliceProvider::new()
     }
 }
