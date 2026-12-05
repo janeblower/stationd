@@ -11,6 +11,10 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  # A warning fails every cargo run, including the aarch64 build Clippy does not see.
+  CARGO_BUILD_WARNINGS: deny
+
 jobs:
   rust:
     runs-on: ubuntu-latest
