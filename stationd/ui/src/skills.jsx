@@ -9,8 +9,9 @@ import { Check, Lines, Num, Pairs, Pick, Text } from "./fields.jsx";
 import { CodeArea, SkillAbout, SkillTools, cfgBind, toolState } from "./plugedit.jsx";
 import { CopyPackageDialog, builtinExport, download } from "./packagecopy.jsx";
 import { Seg, ToolDialog, ToolList, ToolPage, hideBuiltin, plural, NotFound } from "./tools.jsx";
-import { LOCAL_ABILITIES, SKILL_STATES, all, blockers, plugins, skillState } from "./model.js";
+import { LOCAL_ABILITIES, SKILL_STATES, all, blockers, plugins, routerDefaults, skillState } from "./model.js";
 import { href, route } from "./nav.js";
+import { addDefaultRoute, routeTitle, routesWith } from "./router.jsx";
 import { cfg, edit, getPath, providerNames, prune, savedConfig, setPath } from "./state.js";
 
 const skillPath = (s) => `plugins.${s.plugin}.skills.${s.id}`;
@@ -315,6 +316,42 @@ function LocalAbilities() {
   );
 }
 
+/** The router routes that offer skill `id` to the model. */
+function SkillRoutes(props) {
+  const routes = () => routesWith(props.id);
+  // A route stationd ships with this skill that a config saved earlier lacks.
+  const shipped = () => Object.entries(routerDefaults().routes ?? {}).find(([n, r]) => r.skills?.includes(props.id) && !cfg.router.routes?.[n])?.[0];
+  return (
+    <Show when={cfg.router}>
+      <div class="f">
+        <span>В маршрутах</span>
+        <Show
+          when={routes().length}
+          fallback={
+            <>
+              <p class="hint">
+                Ни в одном: модель получит навык, только когда маршрут не выбран и ей отданы все инструменты. Добавить —{" "}
+                <a href={href("path", "route")}>Путь фразы → Маршрут</a>.
+              </p>
+              <Show when={shipped()}>
+                <div>
+                  <button type="button" class="small" onClick={() => edit((c) => addDefaultRoute(c, shipped()))}>
+                    Добавить маршрут «{routeTitle(shipped())}» с его правилами
+                  </button>
+                </div>
+              </Show>
+            </>
+          }
+        >
+          <p class="about-text">
+            {routes().map((r) => `«${routeTitle(r)}»`).join(", ")} · <a href={href("path", "route")}>изменить</a>
+          </p>
+        </Show>
+      </div>
+    </Show>
+  );
+}
+
 function SkillPage(props) {
   const s = () => all(cfg, "skills").find((x) => x.plugin === props.plugin && x.id === props.id);
   const p = () => plugins(cfg).find((x) => x.id === props.plugin);
@@ -364,6 +401,7 @@ function SkillPage(props) {
                 <Text label="Название" placeholder={props.id} value={bind.v("title")} onValue={bind.set("title")} />
                 <SkillAbout bind={bind} />
               </Show>
+              <SkillRoutes id={s().id} />
             </section>
             <Show when={s().builtin && (s().builtin_settings?.length || s().id === "devices")}>
               <section class="card" aria-labelledby="set-h">

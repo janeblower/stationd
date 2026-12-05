@@ -8,7 +8,7 @@ import { cfg, edit, kindOf, put } from "./state.js";
 import { ROUTE_TITLES } from "./talklog.js";
 
 export { ROUTE_TITLES };
-const routeTitle = (n) => ROUTE_TITLES[n] ?? n;
+export const routeTitle = (n) => ROUTE_TITLES[n] ?? n;
 
 // Providers whose decision endpoint stationd knows or that set one.
 const decides = (p) => kindOf(p) === "openai" && (!!p?.decisions_path || /^https:\/\/(openrouter\.ai|api\.commandcode\.ai)\//.test(p?.base_url ?? ""));
@@ -18,6 +18,23 @@ const openaiProviders = () =>
     .filter(([, p]) => kindOf(p) === "openai")
     .map(([n]) => n);
 const toolNames = () => [...new Set(all(cfg, "tools").map((t) => t.name))];
+
+/** Routes whose model is offered skill `id`. */
+export const routesWith = (id) =>
+  Object.entries(cfg.router?.routes ?? {})
+    .filter(([, r]) => r.skills?.includes(id))
+    .map(([n]) => n);
+
+/** Adds route `name` and its rules as stationd ships them, keeping what is already there. */
+export function addDefaultRoute(c, name) {
+  const d = routerDefaults();
+  c.router.routes ??= {};
+  c.router.routes[name] ??= structuredClone(d.routes?.[name] ?? { description: name, skills: [] });
+  c.router.rules ??= [];
+  for (const rule of d.rules ?? []) {
+    if (rule.route === name && !c.router.rules.some((x) => x.pattern === rule.pattern)) c.router.rules.push(structuredClone(rule));
+  }
+}
 
 /** Writes `value` at `key` of the router part `pick` returns; empty removes it. */
 const write = (pick, key) => (value) => edit((c) => put(pick(c.router), key, value));
