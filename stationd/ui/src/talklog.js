@@ -147,13 +147,12 @@ const EVENTS = [
   }],
 ];
 
-const count = (n) => {
+export const count = (n) => {
   if (n < 1000) return String(n);
   const k = n / 1000;
   return `${k.toLocaleString("ru-RU", { maximumFractionDigits: k < 10 ? 1 : 0 })}к`;
 };
 /** Tokens in and out, short: «↑1,8к ↓72». */
-export const tokens = (t) => `↑${count(t.input)}${t.cached ? ` (${count(t.cached)} из кэша)` : ""} ↓${count(t.output)}`;
 
 // The log writes tools and the model's line when the answer is done, after speech has begun,
 // so the step line follows the order things mean, not the order they were written.
@@ -184,15 +183,13 @@ function conversation(id, entries) {
   // The voice step ends with the last sentence spoken, which is when the answer is heard in full.
   if (c.voiceStep && spokeAt != null) c.voiceStep.at = spokeAt;
   const hear = c.steps.find((s) => s.stage === "hear" && !s.bad);
-  if (hear && c.sttTokens) hear.sub = join(hear.sub, tokens(c.sttTokens));
+  if (hear && c.sttTokens) hear.tokens = c.sttTokens;
   const routeStep = c.steps.find((s) => s.stage === "route");
-  if (routeStep && c.routeTokens) routeStep.sub = join(routeStep.sub, tokens(c.routeTokens));
+  if (routeStep && c.routeTokens) routeStep.tokens = c.routeTokens;
   const model = c.steps.findLast((s) => s.stage === "model");
   // Speech APIs report no tokens; what they bill by and what is known is the text spoken.
   if (c.voiceStep && model?.quote) c.voiceStep.sub = join(c.voiceStep.sub, `${model.quote.length} симв`);
-  if (model && c.tokens) {
-    model.sub = join(model.sub, tokens(c.tokens));
-  }
+  if (model && c.tokens) model.tokens = c.tokens;
   c.steps.sort((a, b) => rank(a) - rank(b));
   c.model = c.llm != null;
   c.stages = stages(c);

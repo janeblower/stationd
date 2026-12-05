@@ -96,6 +96,7 @@ a.phrase-row:hover { background: var(--sunk); text-decoration: none; }
 .step .sub { margin-top: 2px; font-size: 13.5px; overflow-wrap: anywhere; }
 .step .quote { margin-top: 4px; font-size: 13.5px; color: var(--ink-2); overflow-wrap: anywhere; }
 .step .at { font-size: 13px; color: var(--muted); text-align: right; padding-top: 2px; white-space: nowrap; }
+.sub .cached { opacity: 0.55; }
 .step .rail { position: relative; display: block; }
 .step .rail::before { content: ""; position: absolute; left: 10px; top: 0; bottom: 0; width: 6px; background: var(--stage); }
 .step .rail::after { content: ""; position: absolute; left: 3px; top: 2px; width: 10px; height: 10px; border-radius: 50%; background: var(--surface); border: 5px solid var(--stage); }

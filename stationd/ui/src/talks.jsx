@@ -2,7 +2,7 @@ import { createMemo, createSignal, For, Show, onSettled } from "solid-js";
 import "./overview.css";
 import { api } from "./api.js";
 import { href, route } from "./nav.js";
-import { STAGES, localTime, offset, outcome, parseLog, plural, seconds } from "./talklog.js";
+import { STAGES, count, localTime, offset, outcome, parseLog, plural, seconds } from "./talklog.js";
 
 const POLL_MS = 3000;
 const RAW = "log";
@@ -12,6 +12,19 @@ const FILTERS = {
   plain: ["Без модели", (t) => !t.model],
 };
 const lower = (s) => s.toLocaleLowerCase("ru-RU");
+
+function Tokens(props) {
+  const title = () => `токены: ↑ вход, ↓ выход${props.t.cached ? `; серым — ${props.t.cached} из кэша` : ""}`;
+  return (
+    <span title={title()}>
+      ↑{count(props.t.input)}
+      <Show when={props.t.cached}>
+        <span class="cached">·{count(props.t.cached)}</span>
+      </Show>{" "}
+      ↓{count(props.t.output)}
+    </span>
+  );
+}
 
 export function Talks() {
   const [lines, setLines] = createSignal(null);
@@ -205,9 +218,13 @@ function Detail(props) {
                 <div>
                   <div class="hint">{STAGES[s.stage]}</div>
                   <b>{s.title}</b>
-                  <Show when={s.sub || s.count > 1}>
-                    <div class="hint sub" title={s.sub?.includes("↑") ? "токены: ↑ вход, ↓ выход" : undefined}>
+                  <Show when={s.sub || s.count > 1 || s.tokens}>
+                    <div class="hint sub">
                       {[s.count > 1 && `предложений: ${s.count}`, s.sub].filter(Boolean).join(" · ")}
+                      <Show when={s.tokens}>
+                        {(s.sub || s.count > 1) && " · "}
+                        <Tokens t={s.tokens} />
+                      </Show>
                     </div>
                   </Show>
                   <Show when={s.quote}>
