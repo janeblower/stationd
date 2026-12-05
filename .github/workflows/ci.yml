@@ -41,6 +41,11 @@ jobs:
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
       - run: cargo zigbuild --release --target aarch64-unknown-linux-musl --bin stationd
+      # The static binary starts on aarch64: --voice-features with no files exits at once.
+      - name: Run the aarch64 binary under qemu
+        run: |
+          sudo apt-get update && sudo apt-get install -y qemu-user
+          qemu-aarch64 target/aarch64-unknown-linux-musl/release/stationd --voice-features
       - run: sh deploy/package.sh target/aarch64-unknown-linux-musl/release/stationd ../dist
       - uses: actions/upload-artifact@v7
         with:
