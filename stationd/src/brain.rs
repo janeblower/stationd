@@ -1661,12 +1661,12 @@ mod tests {
     async fn alice_hands_what_she_cannot_do_to_the_next_model() {
         let server = MockServer::start().await;
         Mock::given(path("/free/chat/completions"))
-            .respond_with(completion("Включила свет."))
+            .respond_with(completion("Это сделает модель."))
             .mount(&server)
             .await;
         let b = alice_brain(&server, "Я пока не умею управлять этим устройством.").await;
         let (said, answer) = think(&b, "включи свет в коридоре").await;
-        assert_eq!(said, ["Включила свет."]);
+        assert_eq!(said, ["Это сделает модель."]);
         let answer = answer.unwrap();
         assert!(
             answer

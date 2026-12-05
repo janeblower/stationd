@@ -543,6 +543,9 @@ impl Skills {
         if on_offer.contains(search::TOOL) {
             tools.push(search::definition());
         }
+        if on_offer.contains(crate::alice::TOOL) {
+            tools.push(crate::alice::definition());
+        }
         let asked = self
             .user_tools
             .iter()
@@ -866,6 +869,26 @@ mod tests {
             &client(),
             Path::new(""),
         )
+    }
+
+    #[tokio::test]
+    async fn ask_alice_reaches_the_model_only_while_alice_is_on() {
+        let mut skills = skills(json!({}), 1_000);
+        let alice = ["alice".to_owned()];
+        let names = |defs: Vec<Value>| -> Vec<String> {
+            defs.iter()
+                .map(|d| d["function"]["name"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        assert!(names(skills.definitions_in(Some(&alice)).await).is_empty());
+        skills.alice = Some(crate::config::AliceProvider {
+            enabled: true,
+            ..Default::default()
+        });
+        assert_eq!(
+            names(skills.definitions_in(Some(&alice)).await),
+            [crate::alice::TOOL]
+        );
     }
 
     fn with_schedule(mut skills: Skills) -> Skills {

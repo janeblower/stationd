@@ -610,6 +610,18 @@ fn text_input(
     Some(out)
 }
 
+/// How `ask_alice` is offered to a model.
+pub fn definition() -> Value {
+    serde_json::json!({"type": "function", "function": {
+        "name": TOOL,
+        "description": "Ask Yandex Alice and get her answer as text: facts, fresh news, \
+                        weather, search on the web. Use it when the user asks to ask Alice.",
+        "parameters": {"type": "object", "properties": {
+            "question": {"type": "string", "description": "The question for Alice, in the user's language"}
+        }, "required": ["question"]}
+    }})
+}
+
 /// `ask_alice`: her text for a model to use; her directives never run.
 pub async fn tool(p: Option<&AliceProvider>, args: &Value) -> anyhow::Result<Value> {
     let p = p.ok_or_else(|| anyhow::anyhow!("Alice is off"))?;
