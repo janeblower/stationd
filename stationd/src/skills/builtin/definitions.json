@@ -81,7 +81,7 @@
   },
   "ha_call": {
     "function": {
-      "description": "Call a Home Assistant service, e.g. light turn_on with data {\"brightness_pct\": 50}, climate set_temperature with {\"temperature\": 22}. Put every target of one command into a single call's entity_id list, e.g. all lights at once. Scenes and scripts are the user's presets: run them with scene turn_on or script turn_on. Allowed domains: climate, cover, fan, light, media_player, scene, script, switch.\nControllable entities by area, entity_id (name):\nКухня: light.kitchen (Свет на кухне)",
+      "description": "Call a Home Assistant service, e.g. light turn_on with data {\"brightness_pct\": 50}, climate set_temperature with {\"temperature\": 22}. Put every target of one command into a single call's entity_id list, e.g. all lights at once. Scenes and scripts are the user's presets: run them with scene turn_on or script turn_on. Allowed domains: climate, cover, fan, light, media_player, scene, script, switch.\nControllable entities by area, entity_id (name):\nКухня: light.kitchen (Свет на кухне)\nswitch.kettle (Чайник)",
       "name": "ha_call",
       "parameters": {
         "properties": {

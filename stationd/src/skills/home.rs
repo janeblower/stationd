@@ -881,7 +881,7 @@ mod tests {
             description.ends_with(
                 "Allowed domains: light, switch, script.\n\
                  Controllable entities by area, entity_id (name):\n\
-                 Спальня: light.bedroom (Люстра)\nscript.movie (Кино)"
+                 Спальня: light.bedroom (Люстра)\nlight.kitchen (Свет на кухне), script.movie (Кино)"
             ),
             "{description}"
         );

@@ -2,13 +2,8 @@
 // the domain, the entities and the data, and drops keys that would
 // retarget the call.
 
-// Devices outside any area, such as the bulbs of a grouped chandelier, are
-// rarely named by voice; ha_find still reaches them. Without areas known (no
-// admin token) every device stays.
-fn listable(e, domains, placed) {
-    let domain = e.id.split(".")[0];
-    let preset = domain == "scene" || domain == "script";
-    domains.contains(domain) && (preset || !placed || e.area != "")
+fn listable(e, domains) {
+    domains.contains(e.id.split(".")[0])
 }
 
 // The entities of one area on one line, so the area is written once.
@@ -30,11 +25,10 @@ fn catalog(domains) {
         entities = ha_entities();
     } catch {
     }
-    let placed = entities.some(|e| e.area != "");
     let kept = [];
     for e in entities {
         // Past this the list costs more prompt than the ha_find round it saves.
-        if kept.len() < 60 && listable(e, domains, placed) {
+        if kept.len() < 60 && listable(e, domains) {
             kept.push(e);
         }
     }
