@@ -51,6 +51,11 @@ const FREE_LOW: f64 = 0.1;
 const MIN_DECISION_TIME: Duration = Duration::from_millis(30);
 /// Said when the model twice claims an action without calling a tool.
 const NOT_DONE: &str = "Не получилось это сделать.";
+/// Said instead of a second model round once every call settled.
+const DONE: &str = "Готово.";
+/// Tools whose `ok` result leaves the model nothing to tell, so the turn ends
+/// without paying for another round.
+const SETTLING_TOOLS: [&str; 1] = ["ha_call"];
 const CLAIM_CORRECTION: &str = "Ты сообщила о действии, но не вызвала инструмент, поэтому \
                                 ничего не сделано. Вызови нужный инструмент сейчас или \
                                 честно скажи, что сделать это не можешь.";
@@ -460,7 +465,11 @@ impl Brain {
                     {
                         done.text = filler;
                     }
-                    self.use_tools(done, transcript, used).await;
+                    if self.use_tools(done, transcript, used).await {
+                        mouth.say(&mut said, DONE);
+                        lock(transcript).push(ChatMessage::new(Role::Assistant, DONE));
+                        break;
+                    }
                 }
                 if said.is_empty() {
                     return Err(ProviderError::BadResponse("no answer after tools".into()));
@@ -653,7 +662,7 @@ impl Brain {
         done: Completion,
         transcript: &Mutex<Vec<ChatMessage>>,
         used: &Mutex<Vec<String>>,
-    ) {
+    ) -> bool {
         let calls: Vec<ToolCall> = done
             .tool_calls
             .into_iter()
@@ -673,6 +682,7 @@ impl Brain {
             let r: String = r.chars().take(TOOL_LOG_CHARS).collect();
             format!("{}{} {ms} ms: {r}", c.function.name, c.function.arguments)
         }));
+        let settled = settled(&calls, &results);
         let mut transcript = lock(transcript);
         let replies: Vec<ChatMessage> = calls
             .iter()
@@ -681,6 +691,7 @@ impl Brain {
             .collect();
         transcript.push(ChatMessage::calling(done.text, calls));
         transcript.extend(replies);
+        settled
     }
 
     /// Synthesizes `text` into a complete Ogg/Opus stream, in the voice the
@@ -986,6 +997,15 @@ fn words(s: &str) -> Vec<String> {
 
 /// Whether `sentence` reports something done, as «Готово» or «Поставила
 /// будильник» do.
+/// Whether every call is a settling tool that reported `ok`.
+fn settled(calls: &[ToolCall], results: &[String]) -> bool {
+    !calls.is_empty()
+        && calls.iter().zip(results).all(|(c, r)| {
+            SETTLING_TOOLS.contains(&c.function.name.as_str())
+                && serde_json::from_str::<serde_json::Value>(r).is_ok_and(|v| v["ok"] == true)
+        })
+}
+
 fn claims_action(sentence: &str) -> bool {
     const CLAIMS: [&str; 24] = [
         "готово",
@@ -1338,6 +1358,31 @@ mod tests {
             ],
             "the tool call is remembered with the turn"
         );
+    }
+
+    #[test]
+    fn only_ok_home_calls_end_the_turn_without_another_round() {
+        let call = |name: &str| -> ToolCall {
+            serde_json::from_value(json!({"function": {"name": name, "arguments": "{}"}})).unwrap()
+        };
+        let ok = r#"{"changed":[],"ok":true,"targets":1}"#.to_owned();
+        let failed = r#"{"error":"unknown entity"}"#.to_owned();
+        assert!(settled(&[call("ha_call")], std::slice::from_ref(&ok)));
+        assert!(settled(
+            &[call("ha_call"), call("ha_call")],
+            &[ok.clone(), ok.clone()]
+        ));
+        assert!(!settled(
+            &[call("ha_call"), call("ha_call")],
+            &[ok.clone(), failed.clone()]
+        ));
+        assert!(!settled(&[call("ha_call")], &[failed]));
+        assert!(!settled(
+            &[call("ha_call"), call("ha_state")],
+            &[ok.clone(), ok.clone()]
+        ));
+        assert!(!settled(&[call("get_news")], &[ok]));
+        assert!(!settled(&[], &[]));
     }
 
     #[tokio::test]
