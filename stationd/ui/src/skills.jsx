@@ -4,6 +4,7 @@ import { api } from "./api.js";
 import { ConnectionDialog } from "./connections.jsx";
 import { PluginDialog, SkillDialog, loadScripts } from "./create.jsx";
 import { ask, say } from "./dialog.jsx";
+import { MoveButtons, move } from "./chains.jsx";
 import { Check, Lines, Num, Pairs, Pick, Text } from "./fields.jsx";
 import { CodeArea, SkillAbout, SkillTools, cfgBind, toolState } from "./plugedit.jsx";
 import { CopyPackageDialog, builtinExport, download } from "./packagecopy.jsx";
@@ -448,8 +449,11 @@ function SkillSettings(props) {
           onValue={set("sounds")}
         />
       </Show>
+      <Show when={has("backends")}>
+        <SearchSources value={v("backends")} onValue={set("backends")} />
+      </Show>
       <Show when={has("fallback_model")}>
-        <h3>Запасной поиск</h3>
+        <h3>Модель с поиском</h3>
         <div class="grid">
           <Pick
             label="Провайдер"
@@ -465,18 +469,9 @@ function SkillSettings(props) {
           />
         </div>
         <p class="hint">
-          Ищет, когда Tavily недоступен или кончились кредиты. У OpenRouter — суффикс :online, около $0.015 за запрос.
+          Источник «Модель с поиском» в списке выше. У OpenRouter — суффикс :online, около $0.015 за запрос.
           Пусто — модель по умолчанию; пробел — без запасного поиска.
         </p>
-      </Show>
-      <Show when={has("backends")}>
-        <Lines
-          label="Где искать, по порядку: tavily, model, alice"
-          placeholder={"tavily\nmodel"}
-          value={v("backends")}
-          onValue={set("backends")}
-        />
-        <p class="hint">Следующий источник спрашивается, если предыдущий не ответил. alice — Алиса Яндекса, когда её провайдер включён.</p>
       </Show>
       <Show when={has("start")}>
         <div class="grid">
@@ -486,6 +481,54 @@ function SkillSettings(props) {
           <Num label="Голос, % от обычного" placeholder="60" value={v("tts_percent")} onValue={set("tts_percent")} />
         </div>
       </Show>
+    </>
+  );
+}
+
+const SOURCES = {
+  tavily: ["Tavily", "поисковый API, ключ — в Подключениях"],
+  model: ["Модель с поиском", "LLM с доступом в интернет, настройки ниже"],
+  alice: ["Алиса Яндекса", "нужен включённый провайдер «Алиса»"],
+};
+const DEFAULT_SOURCES = ["tavily", "model"];
+const aliceOn = () => Object.values(cfg.providers ?? {}).some((p) => p?.kind === "alice" && p.enabled);
+
+/** web_search's sources: the checked ones are asked top to bottom. */
+function SearchSources(props) {
+  const order = () => props.value ?? DEFAULT_SOURCES;
+  const rows = () => [...order(), ...Object.keys(SOURCES).filter((id) => !order().includes(id))];
+  const write = (next) => props.onValue(JSON.stringify(next) === JSON.stringify(DEFAULT_SOURCES) ? undefined : next);
+  const toggle = (id, on) => write(on ? [...order(), id] : order().filter((x) => x !== id));
+  const shift = (i, by) => {
+    const next = [...order()];
+    move(next, i, by);
+    write(next);
+  };
+  return (
+    <>
+      <h3>Где искать</h3>
+      <ul class="sources">
+        <For each={rows()}>
+          {(id) => {
+            const i = () => order().indexOf(id);
+            const [title, hint] = SOURCES[id] ?? [id, "неизвестный источник"];
+            const skipped = () => id === "alice" && i() >= 0 && !aliceOn();
+            return (
+              <li>
+                <Check label={i() >= 0 ? `${i() + 1}. ${title}` : title} value={i() >= 0} disabled={i() >= 0 && order().length === 1} onValue={(on) => toggle(id, on)} />
+                <span class={["hint", "grow", { bad: skipped() }]}>{skipped() ? "провайдер «Алиса» выключен — пропускается" : hint}</span>
+                <Show when={i() >= 0}>
+                  <MoveButtons i={i()} n={order().length} onMove={(by) => shift(i(), by)} />
+                </Show>
+              </li>
+            );
+          }}
+        </For>
+      </ul>
+      <p class="hint">
+        Отмеченные спрашиваются сверху вниз: следующий — если предыдущий не ответил. Чтобы модель сама спрашивала Алису, есть отдельный навык{" "}
+        <a href={href("skills", "skill", "search", "alice")}>«Спросить Алису»</a>.
+      </p>
     </>
   );
 }

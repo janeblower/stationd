@@ -54,3 +54,5 @@ a.off { color: var(--muted); }
   .usedin .grow { display: none; }
 }
 .seg-row { display: flex; align-items: center; flex-wrap: wrap; gap: 12px 20px; }
+.sources { list-style: none; margin: 0 0 8px; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.sources li { display: flex; align-items: center; gap: 10px; }
