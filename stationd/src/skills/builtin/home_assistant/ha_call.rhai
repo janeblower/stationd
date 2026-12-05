@@ -14,11 +14,16 @@ fn catalog(domains) {
         entities = ha_entities();
     } catch {
     }
+    // Devices outside any area, such as the bulbs of a grouped chandelier,
+    // are rarely named by voice; ha_find still reaches them. Without areas
+    // known (no admin token) every device stays.
+    let placed = entities.some(|e| e.area != "");
     let lines = [];
     for e in entities {
         let domain = e.id.split(".")[0];
+        let preset = domain == "scene" || domain == "script";
         // Past this the list costs more prompt than the ha_find round it saves.
-        if lines.len() < 60 && domains.contains(domain) {
+        if lines.len() < 60 && domains.contains(domain) && (preset || !placed || e.area != "") {
             lines.push(entity_line(e));
         }
     }
