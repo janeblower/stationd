@@ -287,10 +287,9 @@ impl Skills {
     /// model sees, held ones among them. An MCP tool counts only while its
     /// server lists it.
     fn usable(&self) -> BTreeMap<String, Offer> {
-        // Search has a fallback model.
         let mut offered = self.plan.offered(|id| {
             self.kept_when_down.contains(id)
-                || (id == search::CONNECTION && self.online.is_some())
+                || (id == search::CONNECTION && self.searches_past_tavily())
                 || !self.is_down(id)
         });
         offered.retain(|_, o| {
@@ -299,6 +298,18 @@ impl Skills {
         });
         offered.retain(|_, o| o.tool != crate::alice::TOOL || self.alice.is_some());
         offered
+    }
+
+    /// Whether `web_search` has a source other than Tavily: the model's
+    /// own search, or Alice while she is enabled and among the sources.
+    fn searches_past_tavily(&self) -> bool {
+        let alice = self.alice.is_some()
+            && self
+                .plan
+                .enabled_settings("search")
+                .and_then(|s| s.backends.as_ref())
+                .is_some_and(|order| order.iter().any(|b| b == "alice"));
+        self.online.is_some() || alice
     }
 
     /// Tools to offer now: the usable ones not held back.
