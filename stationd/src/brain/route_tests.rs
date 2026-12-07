@@ -542,3 +542,19 @@ async fn the_router_model_is_not_offered_routes_without_a_skill_on_offer() {
     assert!(body.contains("news") && body.contains("chat"), "{body}");
     assert!(!body.contains("ghost"), "{body}");
 }
+
+#[tokio::test]
+async fn volume_commands_skip_the_rules_and_the_backends() {
+    let server = MockServer::start().await;
+    Mock::given(path("/decide"))
+        .respond_with(decided("chat", 0.9))
+        .expect(0)
+        .mount(&server)
+        .await;
+    let b = routed(&server, routes());
+    let d = b.route("Сделай потише").await.unwrap();
+    assert_eq!((d.route.as_str(), d.by.as_str()), ("device", "volume"));
+    let rule = d.rule.unwrap();
+    assert_eq!(rule.tool.as_deref(), Some("set_volume"));
+    assert_eq!(rule.args["change"], -1);
+}

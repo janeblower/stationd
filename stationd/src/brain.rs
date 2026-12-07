@@ -538,10 +538,16 @@ impl Brain {
     pub async fn route(&self, text: &str) -> Option<Decision> {
         self.router()?;
         let started = Instant::now();
-        if let Some((n, rule)) = self.rules.find(text) {
+        let found = crate::router::volume::rule(text)
+            .map(|rule| ("volume".to_owned(), rule))
+            .or_else(|| {
+                let (n, rule) = self.rules.find(text)?;
+                Some((format!("rule {n}"), rule.clone()))
+            });
+        if let Some((by, rule)) = found {
             return Some(Decision {
                 route: rule.route.clone(),
-                by: format!("rule {n}"),
+                by,
                 confidence: None,
                 took: started.elapsed(),
                 rule: rule.tool.is_some().then(|| rule.clone()),

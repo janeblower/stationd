@@ -222,6 +222,30 @@ async fn current_volume_is_read_from_maind_files() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_change_moves_from_the_current_level_within_the_scale() {
+    let dir = std::env::temp_dir().join(format!("stationd-vol-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(
+        dir.join("last_vendor_volume"),
+        "12
+",
+    )
+    .unwrap();
+    let schedule = schedule();
+    let mut rx = schedule.subscribe();
+    for (change, level) in [(2, 8), (-3, 3), (9, 10), (-7, 0)] {
+        let host = Host {
+            volume_data: dir.clone(),
+            ..device(&schedule)
+        };
+        let out = call("set_volume", host, json!({ "change": change })).await;
+        assert_eq!(out.unwrap(), json!({ "level": level }), "{change}");
+        assert_eq!(names(&rx.try_recv().unwrap()), ["sound_set_level"]);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn whisper_mode_sticks_until_switched_off() {
     use std::sync::atomic::Ordering::Relaxed;
     let schedule = schedule();

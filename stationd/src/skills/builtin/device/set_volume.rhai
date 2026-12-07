@@ -15,6 +15,14 @@ let level = if "percent" in args {
         throw "level is a whole number";
     }
     level
+} else if "change" in args {
+    // Not offered to the model: the router's «громче на два» passes it.
+    let change = args.change;
+    if type_of(change) != "i64" {
+        throw "change is a whole number";
+    }
+    let level = volume_get().level + change;
+    if level < 0 { 0 } else if level > 10 { 10 } else { level }
 } else {
     throw "give a level or a percent";
 };
