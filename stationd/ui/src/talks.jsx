@@ -33,13 +33,17 @@ export function Talks() {
   const [systemOnly, setSystemOnly] = createSignal(false);
   const [paused, setPaused] = createSignal(false);
   const [error, setError] = createSignal("");
+  // The server sends this much of the log's tail; «Показать раньше» asks for more.
+  const [kb, setKb] = createSignal(256);
+  const [more, setMore] = createSignal(false);
   let box;
 
   const load = async () => {
     if (paused() || document.hidden) return;
     try {
-      const { log } = await (await api("/api/log")).json();
+      const { log, more: older } = await (await api(`/api/log?kb=${kb()}`)).json();
       setError("");
+      setMore(!!older);
       const was = lines();
       // Same lines: keep the DOM, so open details and the scroll stay put.
       if (was && was.length === log.length && was.at(-1) === log.at(-1)) return;
@@ -77,6 +81,11 @@ export function Talks() {
     a.download = `stationd-${new Date().toISOString().slice(0, 19).replace(/[T:]/g, "-")}.txt`;
     a.click();
     URL.revokeObjectURL(url);
+  };
+
+  const earlier = () => {
+    setKb(kb() * 4);
+    load();
   };
 
   const search = (placeholder) => (
@@ -128,7 +137,14 @@ export function Talks() {
                 {(l) => <div>{l}</div>}
               </For>
             </div>
-            <p class="hint">Последние 300 строк с запуска stationd, время UTC. Полный журнал остаётся на колонке.</p>
+            <p class="hint">
+              Журнал с последней перезагрузки колонки, время UTC.{" "}
+              <Show when={more()}>
+                <button class="ghost" onClick={earlier}>
+                  Показать раньше
+                </button>
+              </Show>
+            </p>
           </section>
         }
       >
@@ -150,7 +166,7 @@ export function Talks() {
               each={shown()}
               fallback={
                 <p class="empty">
-                  {!lines() ? "Загружаем журнал…" : parsed().talks.length ? "Ничего не найдено." : "Фраз с запуска stationd пока не было."}
+                  {!lines() ? "Загружаем журнал…" : parsed().talks.length ? "Ничего не найдено." : "Фраз пока не было."}
                 </p>
               }
             >
@@ -168,6 +184,11 @@ export function Talks() {
                 </a>
               )}
             </For>
+            <Show when={more()}>
+              <button class="ghost" onClick={earlier}>
+                Показать раньше
+              </button>
+            </Show>
           </section>
 
           <Show
@@ -177,7 +198,7 @@ export function Talks() {
                 <a class="crumbs back" href={href("talks")}>
                   Все разговоры
                 </a>
-                <p class="hint">{picked() ? "Этого разговора уже нет в журнале: остаются последние 300 строк." : "Выберите разговор."}</p>
+                <p class="hint">{picked() ? "Этого разговора уже нет в загруженной части журнала." : "Выберите разговор."}</p>
               </section>
             }
           >

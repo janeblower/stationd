@@ -74,6 +74,7 @@ async fn main() -> anyhow::Result<()> {
             "usage: stationd CONFIG.json | stationd --mcp-tools URL KEY_FILE |              stationd --ask CONFIG.json PHRASE..."
         );
     };
+    stationd::journal::to_file_from_env().context("STATIOND_LOG")?;
     let config = Config::load(Path::new(config_path))?;
     stationd::alice::apply_firewall(config.alice());
     let keys = config.load_keys()?;
