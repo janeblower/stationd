@@ -1296,3 +1296,40 @@ fn a_repeated_connection_error_is_logged_once_until_quiet() {
     assert!(!repeats.fresh(ip, err, t + Duration::from_secs(60)));
     assert!(repeats.fresh(ip, err, t + Duration::from_secs(121)));
 }
+
+#[tokio::test]
+async fn talks_are_served_a_page_at_a_time() {
+    let f = Fixture::new();
+    let cookie = f.session().await;
+    let ids = [
+        "aaaaaaaa-0000-4000-8000-000000000001",
+        "aaaaaaaa-0000-4000-8000-000000000002",
+    ];
+    for id in ids {
+        log(format_args!("{id}: stt 1 ms via local asr: ui talks test"));
+    }
+    let page = |q: String| {
+        let f = &f;
+        let cookie = cookie.clone();
+        async move {
+            let resp = f
+                .server
+                .handle(&request("GET", &format!("/api/talks?{q}"), Some(&cookie)))
+                .await;
+            assert_eq!(resp.status, 200);
+            body_json(&resp)
+        }
+    };
+    let newest = page("n=1".into()).await;
+    let log = newest["log"].as_array().unwrap();
+    assert!(
+        log.iter().all(|l| l.as_str().unwrap().contains(ids[1])),
+        "{log:?}"
+    );
+    assert_eq!(newest["older"], ids[1]);
+    let older = page(format!("n=1&before={}", ids[1])).await;
+    assert!(
+        older["log"][0].as_str().unwrap().contains(ids[0]),
+        "{older}"
+    );
+}
