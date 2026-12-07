@@ -164,7 +164,8 @@ impl Server {
             ("POST", "/api/preview") => self.preview(req).await,
             ("GET", "/api/status") => self.status().await,
             // The log view polls this; /api/status would query every balance each time.
-            ("GET", "/api/log") => Response::json(200, &json!({ "log": journal::recent() })),
+            ("GET", "/api/log") => log_view(&req.path),
+            ("GET", "/api/talks") => talks_view(&req.path),
             ("GET", "/api/tools") => {
                 Response::json(200, &json!({ "tools": self.brain.tools().await }))
             }
@@ -915,6 +916,39 @@ fn revision(text: &[u8]) -> String {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()
+}
+
+/// The log's tail for the history: `?kb=N` asks for more of it, up to
+/// what is on disk.
+fn log_view(path: &str) -> Response {
+    const DEFAULT_KB: u64 = 256;
+    let kb = path
+        .split_once("?kb=")
+        .and_then(|(_, kb)| kb.parse::<u64>().ok())
+        .unwrap_or(DEFAULT_KB);
+    let (log, more) = journal::tail(kb.saturating_mul(1024));
+    Response::json(200, &json!({ "log": log, "more": more }))
+}
+
+/// A page of the history: `?n=15&before=<request id>` gives the lines of
+/// up to `n` requests older than that one, and `older`, the id to ask
+/// with for the page after it.
+fn talks_view(path: &str) -> Response {
+    const DEFAULT_TALKS: usize = 15;
+    const MAX_TALKS: usize = 200;
+    let query = path.split_once('?').map_or("", |(_, q)| q);
+    let param = |key: &str| {
+        query
+            .split('&')
+            .find_map(|kv| kv.strip_prefix(key)?.strip_prefix('='))
+    };
+    let n = param("n")
+        .and_then(|n| n.parse::<usize>().ok())
+        .unwrap_or(DEFAULT_TALKS)
+        .clamp(1, MAX_TALKS);
+    let before = param("before").filter(|b| !b.is_empty());
+    let (log, older) = journal::talks(n, before);
+    Response::json(200, &json!({ "log": log, "older": older }))
 }
 
 fn now_s() -> u64 {

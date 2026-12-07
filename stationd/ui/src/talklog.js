@@ -5,7 +5,7 @@ const STAMP = /^(\d\d):(\d\d):(\d\d)\.(\d{3}) (.*)$/;
 const DAY_MS = 86_400_000;
 // Events that only a request logs; a head like "ui" or "fillers" never has one of these after it.
 const PHRASE_EVENT =
-  /^(player |stt |local phrase |no local phrase|dropped silently|noisy and unsure|route |llm |tool |tts |first audio|cancelled$|done in |saying |voice|utterance |\S+ phrase failed)/;
+  /^(player |stt |local phrase |no local phrase|dropped silently|noisy and unsure|route |llm |reply |tool |tts |first audio|cancelled$|done in |saying |voice|utterance |speaker answered |\S+ phrase failed)/;
 const PEER = /:\d+$/;
 
 /** A log line split into its stamp, its head (a request id, a peer, "balance x"…) and the rest. */
@@ -77,6 +77,11 @@ const EVENTS = [
       alt: off ? join(`офлайн: «${off.text}»`, off.score && `оценка ${off.score}`) : undefined,
     };
   }],
+  [/^speaker answered \[(.*)\] score (.*?): (.*)$/, (c, [, text, s, directives]) => {
+    c.text = text;
+    c.outcome = "колонка сама";
+    return { stage: "hear", title: "Колонка сама", sub: join(`оценка ${score(s)}`, directives) };
+  }],
   [/^local phrase \[(.*)\] score (.*) not used$/, (c, [, text, s]) => void (c.offline = { text, score: score(s) })],
   [/^stt tokens (\d+) in, (\d+) out$/, (c, [, input, output]) => void (c.sttTokens = { input: +input, output: +output })],
   [/^route tokens (\d+) in, (\d+) out$/, (c, [, input, output]) => void (c.routeTokens = { input: +input, output: +output })],
@@ -95,7 +100,7 @@ const EVENTS = [
   [/^route (\S+) by (.+?)(?: ([\d.]+))? in (\d+) ms$/, (c, [, name, by, sure, ms]) => {
     c.route = +ms;
     c.routeName = name;
-    return { stage: "route", title: routeTitle(name), sub: join(by.replace(/^router (?:.*\/)?/, "выбрала ").replace(/^rule/, "по правилу"), sure && `${Math.round(+sure * 100)}%`) };
+    return { stage: "route", title: routeTitle(name), sub: join(by.replace(/^router (?:.*\/)?/, "выбрала ").replace(/^rule/, "по правилу").replace(/^volume$/, "громкость"), sure && `${Math.round(+sure * 100)}%`) };
   }],
   [/^llm first sentence after (\d+) ms$/, (c, [, ms]) => void (c.firstSentence = +ms)],
   [/^llm tokens (\d+) in, (\d+) out(?:, (\d+) cached)?$/, (c, [, input, output, cached]) => void (c.tokens = { input: +input, output: +output, cached: cached && +cached })],
@@ -108,6 +113,11 @@ const EVENTS = [
   [/^tool (.*)$/, (c, [, call]) => {
     const name = /^[^\s{]+/.exec(call)?.[0] ?? call;
     return { stage: "tool", title: name, sub: clip(call.slice(name.length).trim()) };
+  }],
+  // Older logs wrote a rule's answer as `llm … via rule`.
+  [/^(?:reply|llm) (\d+) ms via (rule): (.*)$/, (c, [, ms, , reply]) => {
+    c.local = +ms;
+    return { stage: "local", title: "Правило", sub: "без модели", quote: reply };
   }],
   [/^llm (\d+) ms via (.+?)(?: after \[(.*)\])?: (.*)$/, (c, [, ms, route, after, reply]) => {
     c.llm = +ms;
@@ -156,7 +166,7 @@ export const count = (n) => {
 
 // The log writes tools and the model's line when the answer is done, after speech has begun,
 // so the step line follows the order things mean, not the order they were written.
-const ORDER = { hear: 0, route: 1, filler: 2, tool: 3, model: 4, voice: 5, other: 6 };
+const ORDER = { hear: 0, route: 1, filler: 2, tool: 3, model: 4, local: 4, voice: 5, other: 6 };
 const rank = (s) => ORDER[s.filler ? "filler" : s.stage] ?? ORDER.other;
 
 function fail(c, stage, title, why) {
@@ -187,8 +197,9 @@ function conversation(id, entries) {
   const routeStep = c.steps.find((s) => s.stage === "route");
   if (routeStep && c.routeTokens) routeStep.tokens = c.routeTokens;
   const model = c.steps.findLast((s) => s.stage === "model");
+  const answer = c.steps.findLast((s) => s.stage === "model" || s.stage === "local");
   // Speech APIs report no tokens; what they bill by and what is known is the text spoken.
-  if (c.voiceStep && model?.quote) c.voiceStep.sub = join(c.voiceStep.sub, `${model.quote.length} симв`);
+  if (c.voiceStep && answer?.quote) c.voiceStep.sub = join(c.voiceStep.sub, `${answer.quote.length} симв`);
   if (model && c.tokens) model.tokens = c.tokens;
   c.steps.sort((a, b) => rank(a) - rank(b));
   c.model = c.llm != null;
@@ -209,8 +220,9 @@ function stages(c) {
   if (c.hear != null) out.push(["hear", c.hear]);
   if (c.route != null) out.push(["route", c.route]);
   if (c.llm != null) out.push(["model", Math.max(0, c.llm - (c.route ?? 0))]);
+  if (c.local != null) out.push(["local", Math.max(0, c.local - (c.route ?? 0))]);
   if (c.total != null && c.hear != null) {
-    const rest = c.total - c.hear - (c.llm ?? c.route ?? 0);
+    const rest = c.total - c.hear - (c.llm ?? c.local ?? c.route ?? 0);
     if (rest > 0) out.push(["voice", rest]);
   }
   return out;
@@ -266,4 +278,4 @@ export const plural = (n, one, few, many) => {
   return d === 1 && h !== 11 ? one : d >= 2 && d <= 4 && (h < 12 || h > 14) ? few : many;
 };
 
-export const STAGES = { hear: "Слух", route: "Маршрут", model: "Модель", tool: "Инструмент", voice: "Голос", other: "Запрос" };
+export const STAGES = { hear: "Слух", route: "Маршрут", model: "Модель", local: "Локально", tool: "Инструмент", voice: "Голос", other: "Запрос" };

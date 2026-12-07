@@ -36,7 +36,7 @@ export function Overview(props) {
     props.guard(async () => {
       const [s, l] = await Promise.all([
         api("/api/status").then((r) => r.json()),
-        api("/api/log").then((r) => r.json()),
+        api("/api/talks?n=15").then((r) => r.json()),
         loadHealth(),
       ]);
       setStatus({ ...s, at: Date.now() });

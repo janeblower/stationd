@@ -12,6 +12,7 @@
 :is(.station, .bar-seg, .step).route { --stage: var(--route); }
 :is(.station, .bar-seg, .step).model, .step.tool { --stage: var(--model); }
 :is(.station, .bar-seg, .step).voice { --stage: var(--voice); }
+:is(.bar-seg, .step).local { --stage: var(--route); }
 .step.other { --stage: var(--faint); }
 
 .alerts { display: flex; flex-direction: column; gap: 8px; }
@@ -75,6 +76,7 @@ a.phrase-row:hover { background: var(--sunk); text-decoration: none; }
 .talk-list { overflow: hidden; }
 .talk-tools { display: flex; flex-direction: column; gap: 10px; padding: 14px 16px; }
 .talk-tools .seg { width: 100%; }
+.talk-list .pager { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 16px; }
 .talk-tools .seg > button { flex: 1; justify-content: center; padding: 0 8px; }
 .seg > button.bad { color: var(--bad); }
 .li.talk { flex-direction: column; align-items: stretch; gap: 4px; padding: 12px 16px; font-size: 14px; }

@@ -156,6 +156,20 @@ impl Brain {
             .any(|t| words(t) == said)
     }
 
+    /// What is said without the model, voiced ahead like the fillers so it
+    /// needs no network.
+    pub(super) fn offline_answers(&self) -> Vec<String> {
+        let mut texts = Vec::new();
+        if let Some(router) = self.router() {
+            texts.extend(router.rules.iter().filter_map(|r| r.say.clone()));
+            texts.extend(crate::router::volume::answers());
+        }
+        if self.config.user_voice.is_some() {
+            texts.push(crate::voice_features::REASK.to_owned());
+        }
+        texts
+    }
+
     /// The ready audio of `text`, if it is a filler of the answering voice.
     pub(super) fn filler_speech(&self, text: &str) -> Option<(&TtsRoute, Arc<Speech>)> {
         if !self.filler_settings().enabled {
@@ -175,7 +189,11 @@ impl Brain {
             return Ok(0);
         };
         lock(&self.making).generating = true;
-        let made = self.make_fillers(route, &settings.texts()).await;
+        let mut texts = settings.texts();
+        texts.extend(self.offline_answers());
+        texts.sort();
+        texts.dedup();
+        let made = self.make_fillers(route, &texts).await;
         let mut making = lock(&self.making);
         making.generating = false;
         making.error = made.as_ref().err().cloned();

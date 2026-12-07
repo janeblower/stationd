@@ -542,3 +542,43 @@ async fn the_router_model_is_not_offered_routes_without_a_skill_on_offer() {
     assert!(body.contains("news") && body.contains("chat"), "{body}");
     assert!(!body.contains("ghost"), "{body}");
 }
+
+#[tokio::test]
+async fn volume_commands_skip_the_rules_and_the_backends() {
+    let server = MockServer::start().await;
+    Mock::given(path("/decide"))
+        .respond_with(decided("chat", 0.9))
+        .expect(0)
+        .mount(&server)
+        .await;
+    let b = routed(&server, routes());
+    let d = b.route("Сделай потише").await.unwrap();
+    assert_eq!((d.route.as_str(), d.by.as_str()), ("device", "volume"));
+    let rule = d.rule.unwrap();
+    assert_eq!(rule.tool.as_deref(), Some("set_volume"));
+    assert_eq!(rule.args["change"], -1);
+}
+
+#[tokio::test]
+async fn answers_without_the_model_are_voiced_ahead_and_need_no_synthesis() {
+    let server = MockServer::start().await;
+    Mock::given(path("/paid/audio/speech"))
+        .respond_with(super::tests::speech())
+        .expect(0)
+        .mount(&server)
+        .await;
+    let b = routed(&server, routes());
+    let ahead = b.offline_answers();
+    for text in ["Вот новости.", "Сделала тише.", "Громкость шесть."]
+    {
+        assert!(ahead.contains(&text.to_owned()), "{text}");
+    }
+    let speech = Speech {
+        pcm: vec![0; 240],
+        rate: 24_000,
+    };
+    b.fillers.put("main", "Сделала тише.", speech);
+    let voiced = b.voice("Сделала тише.").await.unwrap();
+    assert_eq!(voiced.route, "filler main");
+    assert!(!voiced.value.is_empty());
+}

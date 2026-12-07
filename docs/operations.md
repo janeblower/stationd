@@ -9,14 +9,15 @@ SSH="ssh -p 2222 -i station_ed25519 root@192.168.x.x"
 
 ## Журнал
 
-`/data/opt/stationd/stationd.log` и предыдущий `stationd.log.1` или
-страница «Журнал» в панели (последние 300 строк). Журнал больше 1 МБ
-`S96stationd` переносит в `.log.1`; проверка при каждом запуске и раз в
-10 мин.
+`/tmp/stationd/stationd.log` (и `.1`–`.3`) или страница «Разговоры» в
+панели: по 15 разговоров на странице, «Раньше» и «Позже» листают их по
+всем этим файлам (`GET /api/talks?n=15&before=<id запроса>`); вкладка
+«Журнал» показывает строки, «Показать раньше» загружает больше.
+Журнал — в tmpfs, `/tmp/stationd/`: переживает перезапуск `stationd`, стирается при перезагрузке колонки. `stationd` пишет `stationd.log` сам и при 4 МБ сдвигает его в `.1`, `.2`, `.3` (`STATIOND_LOG_KB` в `S96stationd`), всего не больше 16 МБ; сообщения надзирателя — туда же. Паники и вывод до открытия журнала — в `stderr.log`, больше 256 КБ копируется в `stderr.log.1` и обнуляется (проверка раз в минуту). Старый `/tmp/stationd/stationd.log` больше не пишется и не удаляется.
 
 ```sh
-$SSH 'tail -n 50 /data/opt/stationd/stationd.log'
-$SSH 'grep "first audio" /data/opt/stationd/stationd.log | tail'
+$SSH 'tail -n 50 /tmp/stationd/stationd.log'
+$SSH 'grep "first audio" /tmp/stationd/stationd.log | tail'
 ```
 
 Строки запроса начинаются с его id.
@@ -89,7 +90,7 @@ $SSH 'cat >/data/opt/stationd/bin/stationd.new && chmod 755 /data/opt/stationd/b
   <stationd/target/aarch64-unknown-linux-musl/release/stationd
 $SSH 'cd /data/opt/stationd/bin && /etc/init.d/S96stationd stop \
   && mv stationd stationd.prev && mv stationd.new stationd && /etc/init.d/S96stationd start'
-$SSH 'tail -n 5 /data/opt/stationd/stationd.log'
+$SSH 'tail -n 5 /tmp/stationd/stationd.log'
 ```
 
 После обновления:

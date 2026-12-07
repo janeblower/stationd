@@ -11,6 +11,13 @@
 //!
 //! so following the log gives the text for free and about a second sooner
 //! than cloud speech recognition.
+//!
+//! A phrase maind's own grammars answer, such as «сделай потише», never
+//! reaches aliced; only the log tells of it:
+//!
+//! ```text
+//! [local_stack.cpp:313] Response directives=[sound_quiter]; outputSpeech=
+//! ```
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -26,6 +33,7 @@ use crate::config;
 const PHRASE: &str = "LocalRecognizedPhrase: [";
 const SCORE: &str = "\"acoustic_score\":";
 const REQUEST: &str = "Vins.VoiceInput, messageId=";
+const ANSWERED: &str = "Response directives=[";
 /// Phrases nobody asked for are dropped after this.
 const KEEP: Duration = Duration::from_secs(60);
 const POLL: Duration = Duration::from_millis(30);
@@ -38,14 +46,24 @@ pub struct Heard {
     pub score: Option<f64>,
 }
 
-/// Pairs maind log lines into `(messageId, Heard)`.
+/// What a maind log line completes.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Event {
+    /// A phrase and the request it belongs to.
+    Heard(String, Heard),
+    /// The last request, answered by maind itself with these directives.
+    Answered(String, Heard, String),
+}
+
+/// Pairs maind log lines into requests and their phrases.
 #[derive(Debug, Default)]
 pub struct LogParser {
     pending: Option<Heard>,
+    last: Option<(String, Heard)>,
 }
 
 impl LogParser {
-    pub fn line(&mut self, line: &str) -> Option<(String, Heard)> {
+    pub fn line(&mut self, line: &str) -> Option<Event> {
         if let Some(rest) = after(line, PHRASE) {
             let text = rest.rsplit_once(']').map_or(rest, |(text, _)| text);
             self.pending = Some(Heard {
@@ -63,7 +81,18 @@ impl LogParser {
         } else if let Some(rest) = after(line, REQUEST) {
             let id = rest.split([',', ' ']).next().unwrap_or_default();
             let heard = self.pending.take()?;
-            return (!id.is_empty()).then(|| (id.to_owned(), heard));
+            if id.is_empty() {
+                return None;
+            }
+            self.last = Some((id.to_owned(), heard.clone()));
+            return Some(Event::Heard(id.to_owned(), heard));
+        } else if let Some(rest) = after(line, ANSWERED) {
+            let directives = rest.split_once(']').map_or(rest, |(d, _)| d).trim();
+            if directives.is_empty() {
+                return None;
+            }
+            let (id, heard) = self.last.take()?;
+            return Some(Event::Answered(id, heard, directives.to_owned()));
         }
         None
     }
@@ -161,17 +190,38 @@ fn follow(log: &Path, asr: &LocalAsr) {
         partial.extend_from_slice(&chunk);
         while let Some(newline) = partial.iter().position(|b| *b == b'\n') {
             let line: Vec<u8> = partial.drain(..=newline).collect();
-            if let Some((id, heard)) = parser.line(&String::from_utf8_lossy(&line)) {
-                asr.insert(id, heard);
+            match parser.line(&String::from_utf8_lossy(&line)) {
+                Some(Event::Heard(id, heard)) => asr.insert(id, heard),
+                // Shown in the panel's history like a request stationd answered.
+                Some(Event::Answered(id, heard, directives)) => crate::journal::log(format_args!(
+                    "{id}: speaker answered [{}] score {:?}: {directives}",
+                    heard.text, heard.score
+                )),
+                None => {}
             }
         }
-        let rotated = std::fs::metadata(log).map_or(true, |m| m.len() < *read);
+        let rotated =
+            std::fs::metadata(log).map_or(true, |m| m.len() < *read || replaced(&m, file));
         if rotated {
             opened = File::open(log).ok().map(|f| (f, 0));
             partial.clear();
         }
         std::thread::sleep(POLL);
     }
+}
+
+/// Whether `path` now names another file than `open`: a new log written
+/// fast at maind's start can outgrow the old read position before the poll.
+#[cfg(unix)]
+fn replaced(path: &std::fs::Metadata, open: &File) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    open.metadata()
+        .is_ok_and(|m| (m.dev(), m.ino()) != (path.dev(), path.ino()))
+}
+
+#[cfg(not(unix))]
+fn replaced(_: &std::fs::Metadata, _: &File) -> bool {
+    false
 }
 
 #[cfg(test)]
@@ -204,12 +254,36 @@ mod tests {
         assert_eq!(p.line("[info] unrelated"), None);
         assert_eq!(
             p.line(REQUEST_LINE),
-            Some((
+            Some(Event::Heard(
                 "0ec227ae-873b-4e93-bf12-7faaddc27bd4".into(),
                 heard("что за окном", Some(-0.0682002))
             ))
         );
         assert_eq!(p.line(REQUEST_LINE), None, "one phrase, one request");
+    }
+
+    #[test]
+    fn a_request_maind_answered_itself_is_reported_once() {
+        let answered = "[27190:27208] [2026-12-07 14:39:31.230] [info]             [local_stack.cpp:313] Response directives=[sound_quiter]; outputSpeech=";
+        let mut p = LogParser::default();
+        p.line(PHRASE_LINE);
+        p.line(STATS_LINE);
+        p.line(REQUEST_LINE);
+        assert_eq!(
+            p.line(answered),
+            Some(Event::Answered(
+                "0ec227ae-873b-4e93-bf12-7faaddc27bd4".into(),
+                heard("что за окном", Some(-0.0682002)),
+                "sound_quiter".into()
+            ))
+        );
+        assert_eq!(p.line(answered), None);
+        p.line(PHRASE_LINE);
+        p.line(REQUEST_LINE);
+        assert_eq!(
+            p.line("[local_stack.cpp:313] Response directives=[]; outputSpeech="),
+            None
+        );
     }
 
     #[test]
@@ -253,7 +327,9 @@ SIL 22
     fn empty_phrase_and_missing_stats_are_kept_as_is() {
         let mut p = LogParser::default();
         p.line("[local_recognizer.cpp:197] LocalRecognizedPhrase: []");
-        let (_, h) = p.line(REQUEST_LINE).unwrap();
+        let Some(Event::Heard(_, h)) = p.line(REQUEST_LINE) else {
+            panic!("no request");
+        };
         assert_eq!(h, heard("", None));
     }
 
@@ -300,6 +376,44 @@ SIL 22
         std::fs::write(&log, format!("{PHRASE_LINE}\n{next}\n")).unwrap();
         let rotated = rt.block_on(asr.take("11111111-873b-4e93-bf12-7faaddc27bd4", wait));
         assert_eq!(rotated.map(|h| h.text), Some("что за окном".into()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn follows_a_new_log_already_longer_than_the_old_one() {
+        let dir = std::env::temp_dir().join(format!("stationd-asr-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("maind.log");
+        std::fs::write(
+            &log, "start
+",
+        )
+        .unwrap();
+        let asr = LocalAsr::follow(&log);
+        std::thread::sleep(POLL * 4);
+
+        let next = dir.join("maind.log.new");
+        std::fs::write(
+            &next,
+            format!(
+                "{STATS_LINE}
+{PHRASE_LINE}
+{REQUEST_LINE}
+"
+            ),
+        )
+        .unwrap();
+        std::fs::rename(&log, dir.join("maind.log.1")).unwrap();
+        std::fs::rename(&next, &log).unwrap();
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let id = "0ec227ae-873b-4e93-bf12-7faaddc27bd4";
+        let got = rt.block_on(asr.take(id, Duration::from_secs(2)));
+        assert_eq!(got.map(|h| h.text), Some("что за окном".into()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

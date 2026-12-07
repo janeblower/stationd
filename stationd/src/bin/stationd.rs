@@ -15,11 +15,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, bail};
 use futures_util::{Sink, SinkExt, StreamExt};
-use stationd::brain::{Brain, Phrase};
+use stationd::brain::{Brain, Phrase, RULE_ROUTE};
+use stationd::capture::{Capture, Utterance};
 use stationd::config::{self, Config};
 use stationd::fallback::{Attempt, ChainError, Success};
 use stationd::journal::log;
-use stationd::local_asr::{self, LocalAsr};
+use stationd::local_asr::{self, Heard, LocalAsr};
 use stationd::proto::Directive;
 use stationd::providers::{Transcript, http_client};
 use stationd::schedule::Schedule;
@@ -73,6 +74,7 @@ async fn main() -> anyhow::Result<()> {
             "usage: stationd CONFIG.json | stationd --mcp-tools URL KEY_FILE |              stationd --ask CONFIG.json PHRASE..."
         );
     };
+    stationd::journal::to_file_from_env().context("STATIOND_LOG")?;
     let config = Config::load(Path::new(config_path))?;
     stationd::alice::apply_firewall(config.alice());
     let keys = config.load_keys()?;
@@ -92,6 +94,10 @@ async fn main() -> anyhow::Result<()> {
             settings: Arc::new(settings),
         }
     });
+    let capture = config
+        .capture
+        .as_ref()
+        .map(|settings| Capture::new(settings, &config.dir));
     let schedule_path = Path::new(config_path).with_file_name(SCHEDULE_FILE);
     let tz = jiff::tz::TimeZone::get(&config.timezone).context("timezone")?;
     let schedule = Arc::new(Schedule::load(Some(schedule_path), tz)?);
@@ -124,7 +130,7 @@ async fn main() -> anyhow::Result<()> {
         }
     }
     tokio::select! {
-        result = accept(listener, brain, schedule, local) => result,
+        result = accept(listener, brain, schedule, local, capture) => result,
         () = restart.notified() => Err(reexec()),
     }
 }
@@ -134,14 +140,16 @@ async fn accept(
     brain: Arc<Brain>,
     schedule: Arc<Schedule>,
     local: Option<Local>,
+    capture: Option<Arc<Capture>>,
 ) -> anyhow::Result<()> {
     loop {
         let (stream, peer) = listener.accept().await.context("accept")?;
         let brain = brain.clone();
         let local = local.clone();
+        let capture = capture.clone();
         let pushes = schedule.subscribe();
         tokio::spawn(async move {
-            match serve(stream, brain, pushes, local).await {
+            match serve(stream, brain, pushes, local, capture).await {
                 Ok(()) => log(format_args!("{peer}: closed")),
                 Err(err) => log(format_args!("{peer}: {err:#}")),
             }
@@ -426,6 +434,7 @@ async fn serve(
     brain: Arc<Brain>,
     mut pushes: broadcast::Receiver<Vec<Directive>>,
     local: Option<Local>,
+    capture: Option<Arc<Capture>>,
 ) -> anyhow::Result<()> {
     let alice = brain.alice_on();
     let keep_credentials = |req: &tokio_tungstenite::tungstenite::handshake::server::Request,
@@ -462,7 +471,13 @@ async fn serve(
                         Effect::Send(out) => send(&mut tx, out).await?,
                         Effect::Answer(req) => {
                             let id = req.message_id.clone();
-                            let job = handle(brain.clone(), local.clone(), req, progress_tx.clone());
+                            let job = handle(
+                                brain.clone(),
+                                local.clone(),
+                                capture.clone(),
+                                req,
+                                progress_tx.clone(),
+                            );
                             tasks.insert(id, tokio::spawn(job));
                         }
                         Effect::Say { message_id, text } => {
@@ -522,6 +537,7 @@ fn frame_effects(session: &mut Session<UuidIds>, data: &[u8]) -> Vec<Effect> {
 async fn handle(
     brain: Arc<Brain>,
     local: Option<Local>,
+    capture: Option<Arc<Capture>>,
     req: VoiceRequest,
     progress: mpsc::UnboundedSender<Progress>,
 ) {
@@ -539,7 +555,7 @@ async fn handle(
     };
     let started = Instant::now();
     let request_id = req.request_id.as_deref();
-    let (verdict, heard) = tokio::join!(
+    let (verdict, (heard, local_heard)) = tokio::join!(
         brain.assess(&id, request_id, &req.audio),
         hear(&brain, local.as_ref(), &id, &req.audio)
     );
@@ -560,6 +576,22 @@ async fn handle(
             (UNHEARD.to_owned(), false)
         }
     };
+    if let Some(capture) = &capture {
+        let ok = heard.as_ref().ok();
+        capture.keep(
+            req.audio.clone(),
+            Utterance {
+                message_id: id.clone(),
+                request_id: req.request_id.clone(),
+                at: jiff::Timestamp::now().to_string(),
+                text: ok.map(|s| s.value.text.clone()),
+                route: ok.map(|s| s.route.clone()),
+                local_text: local_heard.as_ref().map(|h| h.text.clone()),
+                local_score: local_heard.and_then(|h| h.score),
+                local_used: trusted,
+            },
+        );
+    }
     // The speaker's own recognizer was confident: a command, not a false trigger.
     let dropped = verdict.drop.filter(|_| !trusted);
     if let Some(why) = dropped {
@@ -642,14 +674,14 @@ async fn say(
 }
 
 /// The offline recognizer's phrase when it is there and confident enough,
-/// otherwise cloud recognition of `audio`.
+/// otherwise cloud recognition of `audio`; with the offline phrase, if any.
 async fn hear(
     brain: &Brain,
     local: Option<&Local>,
     id: &str,
     audio: &[u8],
-) -> Result<Success<Transcript>, ChainError> {
-    let mut hint = None;
+) -> (Result<Success<Transcript>, ChainError>, Option<Heard>) {
+    let mut heard = None;
     if let Some(Local {
         asr,
         settings,
@@ -660,23 +692,25 @@ async fn hear(
         match asr.take(id, wait).await {
             Some(h) if local_asr::accepts(&h, settings, commands) => {
                 let score = h.score.map_or("?".into(), |s| format!("{s:.3}"));
-                return Ok(Success {
-                    value: h.text.into(),
+                let ok = Success {
+                    value: h.text.clone().into(),
                     route: format!("{LOCAL_ROUTE}, score {score}"),
                     failures: Vec::new(),
-                });
+                };
+                return (Ok(ok), Some(h));
             }
             Some(h) => {
                 log(format_args!(
                     "{id}: local phrase [{}] score {:?} not used",
                     h.text, h.score
                 ));
-                hint = Some(h.text);
+                heard = Some(h);
             }
             None => log(format_args!("{id}: no local phrase")),
         }
     }
-    brain.transcribe(audio, hint.as_deref()).await
+    let hint = heard.as_ref().map(|h| h.text.as_str());
+    (brain.transcribe(audio, hint).await, heard)
 }
 
 /// Speaks the answer sentence by sentence while the model is still writing it.
@@ -713,12 +747,13 @@ async fn answer(
         (thought, started.elapsed())
     };
     let announced = AtomicBool::new(false);
+    // Logged once the answer is known to be the model's, not a rule's.
+    let first_sentence = std::sync::OnceLock::new();
     // The answer card goes out with the first sentence: aliced needs it
     // before the speech, and the rest is not written yet.
     let sentences = futures_util::stream::poll_fn(|cx| said_rx.poll_recv(cx)).inspect(|first| {
         if !announced.swap(true, Ordering::Relaxed) {
-            let ms = started.elapsed().as_millis();
-            log(format_args!("{id}: llm first sentence after {ms} ms"));
+            let _ = first_sentence.set(started.elapsed().as_millis());
             report(Progress::Speaking {
                 id: id.to_owned(),
                 text: first.clone(),
@@ -729,12 +764,17 @@ async fn answer(
         thinking,
         speak(brain, id, sentences, style, request_started, report)
     );
+    let by_rule = matches!(&thought, Ok(t) if t.route == RULE_ROUTE);
+    if let Some(ms) = first_sentence.get().filter(|_| !by_rule) {
+        log(format_args!("{id}: llm first sentence after {ms} ms"));
+    }
     match thought {
         Ok(thought) => {
             for tool in &thought.value.tools {
                 log(format_args!("{id}: tool {tool}"));
             }
-            log_stage(id, "llm", thinking_took, &thought, &thought.value.text);
+            let stage = if by_rule { "reply" } else { "llm" };
+            log_stage(id, stage, thinking_took, &thought, &thought.value.text);
             if let Some(t) = thought.value.tokens {
                 let cached = t
                     .cached

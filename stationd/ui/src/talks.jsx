@@ -5,6 +5,7 @@ import { href, route } from "./nav.js";
 import { STAGES, count, localTime, offset, outcome, parseLog, plural, seconds } from "./talklog.js";
 
 const POLL_MS = 3000;
+const PAGE_TALKS = 15;
 const RAW = "log";
 const FILTERS = {
   all: ["Все", () => true],
@@ -33,16 +34,33 @@ export function Talks() {
   const [systemOnly, setSystemOnly] = createSignal(false);
   const [paused, setPaused] = createSignal(false);
   const [error, setError] = createSignal("");
+  // The server sends this much of the log's tail; «Показать раньше» asks for more.
+  const [kb, setKb] = createSignal(256);
+  const [more, setMore] = createSignal(false);
+  // The history goes a page of talks at a time: the cursors of the pages before this one.
+  const [talkLines, setTalkLines] = createSignal(null);
+  const [pages, setPages] = createSignal([]);
+  const [older, setOlder] = createSignal(null);
   let box;
+  const same = (was, now) => was && was.length === now.length && was.at(-1) === now.at(-1);
 
   const load = async () => {
     if (paused() || document.hidden) return;
     try {
-      const { log } = await (await api("/api/log")).json();
+      const before = pages().at(-1);
+      const query = `n=${PAGE_TALKS}${before ? `&before=${encodeURIComponent(before)}` : ""}`;
+      const [talks, full] = await Promise.all([
+        api(`/api/talks?${query}`).then((r) => r.json()),
+        raw() ? api(`/api/log?kb=${kb()}`).then((r) => r.json()) : null,
+      ]);
       setError("");
-      const was = lines();
+      setOlder(talks.older ?? null);
       // Same lines: keep the DOM, so open details and the scroll stay put.
-      if (was && was.length === log.length && was.at(-1) === log.at(-1)) return;
+      if (!same(talkLines(), talks.log)) setTalkLines(talks.log);
+      if (!full) return;
+      const { log, more: earlier } = full;
+      setMore(!!earlier);
+      if (same(lines(), log)) return;
       const atEnd = !box || box.scrollHeight - box.scrollTop - box.clientHeight < 40;
       setLines(log);
       // The new lines reach the DOM only after this tick.
@@ -57,7 +75,8 @@ export function Talks() {
     return () => clearInterval(timer);
   });
 
-  const parsed = createMemo(() => parseLog(lines() ?? []));
+  const parsed = createMemo(() => parseLog(talkLines() ?? []));
+  const rawParsed = createMemo(() => parseLog(lines() ?? []));
   const raw = () => route().rest[0] === RAW;
   const picked = () => (raw() ? "" : (route().rest[0] ?? ""));
   const matches = (text) => {
@@ -68,15 +87,25 @@ export function Talks() {
   const shown = () => searched().filter(FILTERS[filter()][1]);
   const count = (key) => searched().filter(FILTERS[key][1]).length;
   const selected = () => parsed().talks.find((t) => t.id === picked()) ?? (picked() ? null : shown()[0]);
-  const rawShown = () => (systemOnly() ? parsed().system : (lines() ?? [])).filter(matches);
+  const rawShown = () => (systemOnly() ? rawParsed().system : (lines() ?? [])).filter(matches);
 
   const download = () => {
-    const url = URL.createObjectURL(new Blob([(lines() ?? []).join("\n") + "\n"], { type: "text/plain" }));
+    const url = URL.createObjectURL(new Blob([(lines() ?? talkLines() ?? []).join("\n") + "\n"], { type: "text/plain" }));
     const a = document.createElement("a");
     a.href = url;
     a.download = `stationd-${new Date().toISOString().slice(0, 19).replace(/[T:]/g, "-")}.txt`;
     a.click();
     URL.revokeObjectURL(url);
+  };
+
+  const earlier = () => {
+    setKb(kb() * 4);
+    load();
+  };
+  const turn = (next) => {
+    setPages(next);
+    setTalkLines(null);
+    load();
   };
 
   const search = (placeholder) => (
@@ -91,14 +120,14 @@ export function Talks() {
           <a href={href("talks")} aria-current={raw() ? undefined : "page"}>
             Разговоры
           </a>
-          <a href={href("talks", RAW)} aria-current={raw() ? "page" : undefined}>
+          <a href={href("talks", RAW)} aria-current={raw() ? "page" : undefined} onClick={() => setTimeout(load)}>
             Журнал
           </a>
         </nav>
         <button class="ghost" aria-pressed={paused()} onClick={() => setPaused(!paused())}>
           {paused() ? "Продолжить обновление" : "Приостановить"}
         </button>
-        <button onClick={download} disabled={!lines()?.length}>
+        <button onClick={download} disabled={!(lines() ?? talkLines())?.length}>
           Скачать журнал
         </button>
       </div>
@@ -119,7 +148,7 @@ export function Talks() {
                   Все · {lines()?.length ?? 0}
                 </button>
                 <button role="tab" aria-selected={systemOnly()} onClick={() => setSystemOnly(true)}>
-                  Система · {parsed().system.length}
+                  Система · {rawParsed().system.length}
                 </button>
               </div>
             </div>
@@ -128,7 +157,14 @@ export function Talks() {
                 {(l) => <div>{l}</div>}
               </For>
             </div>
-            <p class="hint">Последние 300 строк с запуска stationd, время UTC. Полный журнал остаётся на колонке.</p>
+            <p class="hint">
+              Журнал с последней перезагрузки колонки, время UTC.{" "}
+              <Show when={more()}>
+                <button class="ghost" onClick={earlier}>
+                  Показать раньше
+                </button>
+              </Show>
+            </p>
           </section>
         }
       >
@@ -150,7 +186,7 @@ export function Talks() {
               each={shown()}
               fallback={
                 <p class="empty">
-                  {!lines() ? "Загружаем журнал…" : parsed().talks.length ? "Ничего не найдено." : "Фраз с запуска stationd пока не было."}
+                  {!talkLines() ? "Загружаем журнал…" : parsed().talks.length ? "Ничего не найдено." : "Фраз пока не было."}
                 </p>
               }
             >
@@ -168,6 +204,15 @@ export function Talks() {
                 </a>
               )}
             </For>
+            <nav class="pager" aria-label="Страницы разговоров">
+              <button class="ghost" disabled={!pages().length} onClick={() => turn(pages().slice(0, -1))}>
+                Позже
+              </button>
+              <span class="hint">страница {pages().length + 1}</span>
+              <button class="ghost" disabled={!older()} onClick={() => turn([...pages(), older()])}>
+                Раньше
+              </button>
+            </nav>
           </section>
 
           <Show
@@ -177,7 +222,7 @@ export function Talks() {
                 <a class="crumbs back" href={href("talks")}>
                   Все разговоры
                 </a>
-                <p class="hint">{picked() ? "Этого разговора уже нет в журнале: остаются последние 300 строк." : "Выберите разговор."}</p>
+                <p class="hint">{picked() ? "Этого разговора нет на этой странице." : "Выберите разговор."}</p>
               </section>
             }
           >

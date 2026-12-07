@@ -13,6 +13,8 @@ use serde_json::{Map, Value};
 use crate::config::{OpenAiProvider, Provider};
 use crate::fillers::Category;
 
+pub mod volume;
+
 /// The route of a request no backend could place; without a `chat` route
 /// it gets every tool.
 pub const CHAT: &str = "chat";
@@ -501,7 +503,7 @@ impl Rules {
     }
 }
 
-fn normalize(text: &str) -> String {
+pub fn normalize(text: &str) -> String {
     text.to_lowercase()
         .replace('ё', "е")
         .split_whitespace()

@@ -57,6 +57,10 @@ pub struct Config {
     /// Use the speaker's offline recognizer before cloud speech recognition.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_asr: Option<LocalAsr>,
+    /// Keeps every utterance and its transcripts for training the offline
+    /// recognizer; without it nothing is kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture: Option<crate::capture::Settings>,
     pub assistant: Assistant,
     /// Bounds each tool call; a slow tool returns an error to the model.
     #[serde(default = "default_tool_timeout")]

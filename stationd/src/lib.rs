@@ -1,6 +1,7 @@
 pub mod alice;
 pub mod audio;
 pub mod brain;
+pub mod capture;
 pub mod config;
 pub mod device;
 pub mod dialog;

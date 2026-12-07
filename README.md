@@ -76,7 +76,7 @@ $SSH 'umask 077; cat >/data/opt/stationd/keys/openrouter' <путь/к/файл�
 $SSH 'cat >/data/opt/stationd/config.json' <config.json   # см. docs/setup.md#конфиг
 
 sh deploy/install.sh -p 2222 -i ../station_ed25519 root@192.168.x.x
-$SSH '/etc/init.d/S96stationd start; tail -n 20 /data/opt/stationd/stationd.log'
+$SSH '/etc/init.d/S96stationd start; tail -n 20 /tmp/stationd/stationd.log'
 ```
 
 В журнале должно появиться `listening on 127.0.0.1:8443`, а через минуту

@@ -3,9 +3,15 @@
 dir=/data/opt/stationd
 bin=$dir/bin/stationd
 conf=$dir/config.json
-log=$dir/stationd.log
+# In tmpfs: the history outlives a restart of stationd, not a reboot.
+logdir=/tmp/stationd
+# stationd writes and rotates this itself: 4 files of STATIOND_LOG_KB at most.
+log=$logdir/stationd.log
+# Panics and whatever is printed before the log opens.
+errlog=$logdir/stderr.log
+maxerr=262144
+export STATIOND_LOG=$log STATIOND_LOG_KB=4096
 pidfile=/tmp/stationd-supervisor.pid
-maxlog=1048576
 
 listening() { grep -q ':20FB 00000000:0000 0A' /proc/net/tcp; }
 
@@ -15,19 +21,20 @@ running() {
 
 # Copy-truncate: stationd keeps its O_APPEND fd, so a rename would not free space.
 rotate() {
-	if [ -f "$log" ] && [ "$(wc -c <"$log")" -gt $maxlog ]; then
-		cp "$log" "$log.1" && : >"$log"
+	if [ -f "$errlog" ] && [ "$(wc -c <"$errlog")" -gt $maxerr ]; then
+		cp "$errlog" "$errlog.1" && : >"$errlog"
 	fi
 }
 
 supervise() {
 	cd "$dir" || exit 1
-	while sleep 600; do rotate; done &
+	mkdir -p "$logdir"
+	while sleep 60; do rotate; done &
 	delay=1
 	while :; do
 		rotate
 		t0=$(date +%s)
-		"$bin" "$conf" >>"$log" 2>&1 </dev/null
+		"$bin" "$conf" >>"$errlog" 2>&1 </dev/null
 		rc=$?
 		[ $(($(date +%s) - t0)) -ge 60 ] && delay=1
 		echo "supervisor: stationd exited ($rc), restart in ${delay}s" >>"$log"

@@ -538,10 +538,16 @@ impl Brain {
     pub async fn route(&self, text: &str) -> Option<Decision> {
         self.router()?;
         let started = Instant::now();
-        if let Some((n, rule)) = self.rules.find(text) {
+        let found = crate::router::volume::rule(text)
+            .map(|rule| ("volume".to_owned(), rule))
+            .or_else(|| {
+                let (n, rule) = self.rules.find(text)?;
+                Some((format!("rule {n}"), rule.clone()))
+            });
+        if let Some((by, rule)) = found {
             return Some(Decision {
                 route: rule.route.clone(),
-                by: format!("rule {n}"),
+                by,
                 confidence: None,
                 took: started.elapsed(),
                 rule: rule.tool.is_some().then(|| rule.clone()),
@@ -693,7 +699,7 @@ impl Brain {
             .remember(user, &steps, &answer.text, Instant::now());
         Some(Success {
             value: answer,
-            route: "rule".into(),
+            route: RULE_ROUTE.into(),
             failures: Vec::new(),
         })
     }
@@ -792,10 +798,8 @@ impl Brain {
     pub async fn voice(&self, text: &str) -> Result<Success<Vec<u8>>, ChainError> {
         let policy = self.config.voice_policy.as_ref();
         let routes = voices::ordered(&self.config.tts, policy, self.moment());
-        let label = |r: &&TtsRoute| format!("tts {}", r.name);
-        fallback::run(&routes, label, &self.cooldowns, |route| async move {
-            let mut speech = self.speak(&self.config, route, text, true).await?;
-            let gain = self.tts_gain();
+        let gain = self.tts_gain();
+        let encode = |mut speech: Speech| async move {
             tokio::task::spawn_blocking(move || {
                 quieter(&mut speech.pcm, gain);
                 encode_ogg_opus(&speech.pcm, speech.rate, rand_serial())
@@ -803,6 +807,19 @@ impl Brain {
             .await
             .map_err(|e| ProviderError::BadResponse(format!("encoder task: {e}")))?
             .map_err(|e| ProviderError::BadResponse(format!("encode: {e}")))
+        };
+        if let Some((route, speech)) = self.filler_speech(text)
+            && let Ok(ogg) = encode((*speech).clone()).await
+        {
+            return Ok(Success {
+                value: ogg,
+                route: format!("filler {}", route.name),
+                failures: Vec::new(),
+            });
+        }
+        let label = |r: &&TtsRoute| format!("tts {}", r.name);
+        fallback::run(&routes, label, &self.cooldowns, |route| async move {
+            encode(self.speak(&self.config, route, text, true).await?).await
         })
         .await
     }
@@ -1230,6 +1247,8 @@ fn online_search(
 
 /// The route of a turn Alice answers first, past the rules.
 pub const ALICE_ROUTE: &str = "@alice";
+/// The route of an answer a rule gave without the model.
+pub const RULE_ROUTE: &str = "rule";
 
 fn label(r: &LlmRoute) -> String {
     format!("llm {}/{}", r.provider, r.model)
@@ -1321,6 +1340,7 @@ mod tests {
             }],
             voice_policy: None,
             local_asr: None,
+            capture: None,
             tool_timeout_ms: 3_000,
             plugins: BTreeMap::new(),
             assistant: Assistant {
