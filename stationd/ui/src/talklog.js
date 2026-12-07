@@ -5,7 +5,7 @@ const STAMP = /^(\d\d):(\d\d):(\d\d)\.(\d{3}) (.*)$/;
 const DAY_MS = 86_400_000;
 // Events that only a request logs; a head like "ui" or "fillers" never has one of these after it.
 const PHRASE_EVENT =
-  /^(player |stt |local phrase |no local phrase|dropped silently|noisy and unsure|route |llm |tool |tts |first audio|cancelled$|done in |saying |voice|utterance |\S+ phrase failed)/;
+  /^(player |stt |local phrase |no local phrase|dropped silently|noisy and unsure|route |llm |tool |tts |first audio|cancelled$|done in |saying |voice|utterance |speaker answered |\S+ phrase failed)/;
 const PEER = /:\d+$/;
 
 /** A log line split into its stamp, its head (a request id, a peer, "balance x"…) and the rest. */
@@ -76,6 +76,11 @@ const EVENTS = [
       quote: off ? text : undefined,
       alt: off ? join(`офлайн: «${off.text}»`, off.score && `оценка ${off.score}`) : undefined,
     };
+  }],
+  [/^speaker answered \[(.*)\] score (.*?): (.*)$/, (c, [, text, s, directives]) => {
+    c.text = text;
+    c.outcome = "колонка сама";
+    return { stage: "hear", title: "Колонка сама", sub: join(`оценка ${score(s)}`, directives) };
   }],
   [/^local phrase \[(.*)\] score (.*) not used$/, (c, [, text, s]) => void (c.offline = { text, score: score(s) })],
   [/^stt tokens (\d+) in, (\d+) out$/, (c, [, input, output]) => void (c.sttTokens = { input: +input, output: +output })],
