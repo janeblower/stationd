@@ -194,6 +194,7 @@ export function Hear() {
   return (
     <>
       <LocalAsr />
+      <Capture />
       <Queue
         list="stt"
         heading="Распознавание по очереди"
@@ -336,6 +337,36 @@ function LocalAsr() {
           <Text class="wide" label="Журнал maind" placeholder="/data/quasar/daemons_logs/maind.log" value={cfg.local_asr?.log} onValue={set("log")} />
           <Num label="Уверенность от" placeholder="-0.5" value={cfg.local_asr?.min_score} onValue={set("min_score")} />
           <Num label="Ждать фразу, мс" placeholder="150" value={cfg.local_asr?.wait_ms} onValue={set("wait_ms")} />
+        </div>
+      </Show>
+    </section>
+  );
+}
+
+function Capture() {
+  const set = (k) => (v) => edit((s) => void put(s.capture, k, v));
+  return (
+    <section class="card">
+      <div class="bar">
+        <div class="grow">
+          <h2>Запись фраз для обучения</h2>
+          <p class="hint">каждый запрос сохраняется в WAV с текстом распознавания</p>
+        </div>
+        <Check
+          label={cfg.capture ? "Записывать" : "Выключено"}
+          value={!!cfg.capture}
+          onValue={(v) =>
+            edit((s) => {
+              if (v) s.capture = {};
+              else delete s.capture;
+            })
+          }
+        />
+      </div>
+      <Show when={cfg.capture}>
+        <div class="grid">
+          <Text class="wide" label="Папка" placeholder="corpus" value={cfg.capture?.dir} onValue={set("dir")} />
+          <Num label="Не больше, МБ" placeholder="1024" value={cfg.capture?.max_mb} onValue={set("max_mb")} />
         </div>
       </Show>
     </section>

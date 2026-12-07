@@ -1321,6 +1321,7 @@ mod tests {
             }],
             voice_policy: None,
             local_asr: None,
+            capture: None,
             tool_timeout_ms: 3_000,
             plugins: BTreeMap::new(),
             assistant: Assistant {
