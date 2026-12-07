@@ -55,7 +55,7 @@ cd stationd/ui && npm ci && npm run build
   schedule.json         таймеры, напоминания, будильники
   voice_baseline.json   медианы голоса пользователя
   ui-tls.crt, ui-tls.key  сертификат панели (tls: auto)
-  stationd.log, stationd.log.1
+  stationd.log          старый журнал, больше не пишется
 ```
 
 1. Каталоги и бинарник:
@@ -89,7 +89,7 @@ cd stationd/ui && npm ci && npm run build
 5. Запуск и проверка:
 
    ```sh
-   $SSH '/etc/init.d/S96stationd start; tail -n 20 /data/opt/stationd/stationd.log'
+   $SSH '/etc/init.d/S96stationd start; tail -n 20 /tmp/stationd/stationd.log'
    ```
 
    В журнале должно быть `listening on 127.0.0.1:8443`. `aliced`
@@ -171,8 +171,7 @@ $SSH 'sh -s -- --archive /data/opt/tmp/stationd-0.1.0-aarch64.tar.gz' <install-s
 
 `S96stationd` запускает `stationd` в цикле с перезапуском: после падения
 пауза 1 с, затем удваивается до 60 с и сбрасывается, если процесс
-проработал минуту. Журнал при превышении 1 МБ копируется в
-`stationd.log.1` и обнуляется; проверка при каждом запуске и раз в 10 мин.
+проработал минуту. Журнал — в tmpfs, `/tmp/stationd/`: переживает перезапуск `stationd`, стирается при перезагрузке колонки. `stationd` пишет `stationd.log` сам и при 2 МБ сдвигает его в `.1` и `.2` (`STATIOND_LOG_KB` в `S96stationd`), всего не больше 6 МБ; сообщения надзирателя — туда же. Паники и вывод до открытия журнала — в `stderr.log`, больше 256 КБ копируется в `stderr.log.1` и обнуляется (проверка раз в минуту). Старый `/tmp/stationd/stationd.log` больше не пишется и не удаляется.
 Без бинарника или конфига `start` завершается с ошибкой.
 
 ```sh
