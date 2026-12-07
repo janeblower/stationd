@@ -165,13 +165,28 @@ fn follow(log: &Path, asr: &LocalAsr) {
                 asr.insert(id, heard);
             }
         }
-        let rotated = std::fs::metadata(log).map_or(true, |m| m.len() < *read);
+        let rotated =
+            std::fs::metadata(log).map_or(true, |m| m.len() < *read || replaced(&m, file));
         if rotated {
             opened = File::open(log).ok().map(|f| (f, 0));
             partial.clear();
         }
         std::thread::sleep(POLL);
     }
+}
+
+/// Whether `path` now names another file than `open`: a new log written
+/// fast at maind's start can outgrow the old read position before the poll.
+#[cfg(unix)]
+fn replaced(path: &std::fs::Metadata, open: &File) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    open.metadata()
+        .is_ok_and(|m| (m.dev(), m.ino()) != (path.dev(), path.ino()))
+}
+
+#[cfg(not(unix))]
+fn replaced(_: &std::fs::Metadata, _: &File) -> bool {
+    false
 }
 
 #[cfg(test)]
@@ -300,6 +315,44 @@ SIL 22
         std::fs::write(&log, format!("{PHRASE_LINE}\n{next}\n")).unwrap();
         let rotated = rt.block_on(asr.take("11111111-873b-4e93-bf12-7faaddc27bd4", wait));
         assert_eq!(rotated.map(|h| h.text), Some("что за окном".into()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn follows_a_new_log_already_longer_than_the_old_one() {
+        let dir = std::env::temp_dir().join(format!("stationd-asr-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("maind.log");
+        std::fs::write(
+            &log, "start
+",
+        )
+        .unwrap();
+        let asr = LocalAsr::follow(&log);
+        std::thread::sleep(POLL * 4);
+
+        let next = dir.join("maind.log.new");
+        std::fs::write(
+            &next,
+            format!(
+                "{STATS_LINE}
+{PHRASE_LINE}
+{REQUEST_LINE}
+"
+            ),
+        )
+        .unwrap();
+        std::fs::rename(&log, dir.join("maind.log.1")).unwrap();
+        std::fs::rename(&next, &log).unwrap();
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let id = "0ec227ae-873b-4e93-bf12-7faaddc27bd4";
+        let got = rt.block_on(asr.take(id, Duration::from_secs(2)));
+        assert_eq!(got.map(|h| h.text), Some("что за окном".into()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
