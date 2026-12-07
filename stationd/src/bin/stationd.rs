@@ -15,7 +15,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, bail};
 use futures_util::{Sink, SinkExt, StreamExt};
-use stationd::brain::{Brain, Phrase};
+use stationd::brain::{Brain, Phrase, RULE_ROUTE};
 use stationd::capture::{Capture, Utterance};
 use stationd::config::{self, Config};
 use stationd::fallback::{Attempt, ChainError, Success};
@@ -746,12 +746,13 @@ async fn answer(
         (thought, started.elapsed())
     };
     let announced = AtomicBool::new(false);
+    // Logged once the answer is known to be the model's, not a rule's.
+    let first_sentence = std::sync::OnceLock::new();
     // The answer card goes out with the first sentence: aliced needs it
     // before the speech, and the rest is not written yet.
     let sentences = futures_util::stream::poll_fn(|cx| said_rx.poll_recv(cx)).inspect(|first| {
         if !announced.swap(true, Ordering::Relaxed) {
-            let ms = started.elapsed().as_millis();
-            log(format_args!("{id}: llm first sentence after {ms} ms"));
+            let _ = first_sentence.set(started.elapsed().as_millis());
             report(Progress::Speaking {
                 id: id.to_owned(),
                 text: first.clone(),
@@ -762,12 +763,17 @@ async fn answer(
         thinking,
         speak(brain, id, sentences, style, request_started, report)
     );
+    let by_rule = matches!(&thought, Ok(t) if t.route == RULE_ROUTE);
+    if let Some(ms) = first_sentence.get().filter(|_| !by_rule) {
+        log(format_args!("{id}: llm first sentence after {ms} ms"));
+    }
     match thought {
         Ok(thought) => {
             for tool in &thought.value.tools {
                 log(format_args!("{id}: tool {tool}"));
             }
-            log_stage(id, "llm", thinking_took, &thought, &thought.value.text);
+            let stage = if by_rule { "reply" } else { "llm" };
+            log_stage(id, stage, thinking_took, &thought, &thought.value.text);
             if let Some(t) = thought.value.tokens {
                 let cached = t
                     .cached

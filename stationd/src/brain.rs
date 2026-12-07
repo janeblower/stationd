@@ -699,7 +699,7 @@ impl Brain {
             .remember(user, &steps, &answer.text, Instant::now());
         Some(Success {
             value: answer,
-            route: "rule".into(),
+            route: RULE_ROUTE.into(),
             failures: Vec::new(),
         })
     }
@@ -1247,6 +1247,8 @@ fn online_search(
 
 /// The route of a turn Alice answers first, past the rules.
 pub const ALICE_ROUTE: &str = "@alice";
+/// The route of an answer a rule gave without the model.
+pub const RULE_ROUTE: &str = "rule";
 
 fn label(r: &LlmRoute) -> String {
     format!("llm {}/{}", r.provider, r.model)

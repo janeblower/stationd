@@ -128,6 +128,8 @@
 ```
 <id>: route search by router openrouter/perplexity/pplx-decider-flash-v1.3:free 0.92 in 219 ms
 <id>: route device by rule 1 in 0 ms
+<id>: route device by volume in 0 ms
+<id>: reply 1 ms via rule: Громкость шесть.
 <id>: route chat by router openrouter/…: news not taken 0.53 in 355 ms
 <id>: route chat by failed: all routes failed; router …: timed out in 630 ms
 ```

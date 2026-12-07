@@ -12,6 +12,7 @@
 :is(.station, .bar-seg, .step).route { --stage: var(--route); }
 :is(.station, .bar-seg, .step).model, .step.tool { --stage: var(--model); }
 :is(.station, .bar-seg, .step).voice { --stage: var(--voice); }
+:is(.bar-seg, .step).local { --stage: var(--route); }
 .step.other { --stage: var(--faint); }
 
 .alerts { display: flex; flex-direction: column; gap: 8px; }

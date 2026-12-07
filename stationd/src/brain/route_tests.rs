@@ -569,7 +569,8 @@ async fn answers_without_the_model_are_voiced_ahead_and_need_no_synthesis() {
         .await;
     let b = routed(&server, routes());
     let ahead = b.offline_answers();
-    for text in ["Вот новости.", "Сделала тише.", "Громкость шесть."] {
+    for text in ["Вот новости.", "Сделала тише.", "Громкость шесть."]
+    {
         assert!(ahead.contains(&text.to_owned()), "{text}");
     }
     let speech = Speech {
