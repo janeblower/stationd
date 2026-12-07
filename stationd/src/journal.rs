@@ -12,9 +12,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
 const KEPT_LINES: usize = 300;
-/// Rotated files kept besides the current one: `.1`, `.2`.
-const ROTATED: usize = 2;
-const DEFAULT_FILE_KB: u64 = 2048;
+/// Rotated files kept besides the current one: `.1`, `.2`, `.3`.
+const ROTATED: usize = 3;
+const DEFAULT_FILE_KB: u64 = 4096;
 
 static RECENT: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
 static SINK: Mutex<Option<Sink>> = Mutex::new(None);
@@ -74,7 +74,7 @@ fn rotated(path: &Path, n: usize) -> PathBuf {
 }
 
 /// Writes the log to `STATIOND_LOG`, rotating each file at `STATIOND_LOG_KB`
-/// kilobytes (default 2048) and keeping two rotated files.
+/// kilobytes (default 4096) and keeping three rotated files.
 pub fn to_file_from_env() -> std::io::Result<()> {
     let Some(path) = std::env::var_os("STATIOND_LOG") else {
         return Ok(());
@@ -185,19 +185,19 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("stationd-journal-{}", uuid::Uuid::new_v4()));
         let path = dir.join("stationd.log");
         let mut sink = Sink::open(path.clone(), 100).unwrap();
-        for n in 0..40 {
+        for n in 0..50 {
             sink.write(&format!("line {n:02} padding"));
         }
-        let sizes: Vec<u64> = [path.clone(), rotated(&path, 1), rotated(&path, 2)]
+        let sizes: Vec<u64> = [path.clone(), rotated(&path, 1), rotated(&path, 3)]
             .iter()
             .map(|p| std::fs::metadata(p).unwrap().len())
             .collect();
         assert!(sizes.iter().all(|s| *s <= 100), "{sizes:?}");
-        assert!(!rotated(&path, 3).exists());
+        assert!(!rotated(&path, 4).exists());
 
         let (all, more) = tail_of(&path, 10_000);
         assert!(!more);
-        assert_eq!(all.last().unwrap(), "line 39 padding");
+        assert_eq!(all.last().unwrap(), "line 49 padding");
         let numbers: Vec<&str> = all.iter().map(|l| &l[5..7]).collect();
         let mut sorted = numbers.clone();
         sorted.sort_unstable();

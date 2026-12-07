@@ -5,12 +5,12 @@ bin=$dir/bin/stationd
 conf=$dir/config.json
 # In tmpfs: the history outlives a restart of stationd, not a reboot.
 logdir=/tmp/stationd
-# stationd writes and rotates this itself: 3 files of STATIOND_LOG_KB at most.
+# stationd writes and rotates this itself: 4 files of STATIOND_LOG_KB at most.
 log=$logdir/stationd.log
 # Panics and whatever is printed before the log opens.
 errlog=$logdir/stderr.log
 maxerr=262144
-export STATIOND_LOG=$log STATIOND_LOG_KB=2048
+export STATIOND_LOG=$log STATIOND_LOG_KB=4096
 pidfile=/tmp/stationd-supervisor.pid
 
 listening() { grep -q ':20FB 00000000:0000 0A' /proc/net/tcp; }
