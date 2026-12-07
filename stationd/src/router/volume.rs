@@ -41,6 +41,24 @@ pub fn rule(text: &str) -> Option<Rule> {
     })
 }
 
+/// Every answer [`rule`] gives, so it can be voiced ahead of time.
+pub fn answers() -> Vec<String> {
+    let fixed = [
+        "Выключила звук.",
+        "Включила звук.",
+        "Громкость на максимуме.",
+        "Громкость на минимуме.",
+        "Готово.",
+        "Сделала громче.",
+        "Сделала тише.",
+    ];
+    NAMES
+        .iter()
+        .map(|name| format!("Громкость {name}."))
+        .chain(fixed.map(String::from))
+        .collect()
+}
+
 type Call = (&'static str, Map<String, Value>, String);
 
 fn call(tool: &'static str, key: &str, value: impl Into<Value>, say: impl Into<String>) -> Call {
@@ -290,6 +308,26 @@ mod tests {
             "включи музыку",
         ] {
             assert_eq!(parsed(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn every_answer_is_listed_for_voicing_ahead() {
+        let answers = answers();
+        for text in [
+            "громкость шесть",
+            "громкость ноль",
+            "громкость пятнадцать",
+            "громкость на максимум",
+            "громкость минимум",
+            "громкость 30%",
+            "громче",
+            "тише на два",
+            "выключи звук",
+            "включи звук",
+        ] {
+            let (_, _, say) = parsed(text).unwrap();
+            assert!(answers.contains(&say), "{say}");
         }
     }
 

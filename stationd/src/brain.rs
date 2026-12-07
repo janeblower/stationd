@@ -798,10 +798,8 @@ impl Brain {
     pub async fn voice(&self, text: &str) -> Result<Success<Vec<u8>>, ChainError> {
         let policy = self.config.voice_policy.as_ref();
         let routes = voices::ordered(&self.config.tts, policy, self.moment());
-        let label = |r: &&TtsRoute| format!("tts {}", r.name);
-        fallback::run(&routes, label, &self.cooldowns, |route| async move {
-            let mut speech = self.speak(&self.config, route, text, true).await?;
-            let gain = self.tts_gain();
+        let gain = self.tts_gain();
+        let encode = |mut speech: Speech| async move {
             tokio::task::spawn_blocking(move || {
                 quieter(&mut speech.pcm, gain);
                 encode_ogg_opus(&speech.pcm, speech.rate, rand_serial())
@@ -809,6 +807,19 @@ impl Brain {
             .await
             .map_err(|e| ProviderError::BadResponse(format!("encoder task: {e}")))?
             .map_err(|e| ProviderError::BadResponse(format!("encode: {e}")))
+        };
+        if let Some((route, speech)) = self.filler_speech(text)
+            && let Ok(ogg) = encode((*speech).clone()).await
+        {
+            return Ok(Success {
+                value: ogg,
+                route: format!("filler {}", route.name),
+                failures: Vec::new(),
+            });
+        }
+        let label = |r: &&TtsRoute| format!("tts {}", r.name);
+        fallback::run(&routes, label, &self.cooldowns, |route| async move {
+            encode(self.speak(&self.config, route, text, true).await?).await
         })
         .await
     }
