@@ -11,6 +11,7 @@ stationd/
     bin/stationd.rs       точка входа: конфиг, слушатель aliced, панель, фоновые задачи
     bin/uniproxy-tap.rs   исследовательский прокси Uniproxy с записью трафика
     session.rs            состояние одного соединения aliced (протокол Uniproxy)
+    request.rs            один голосовой запрос: распознавание, ответ, речь
     wire.rs, proto.rs     кадры WebSocket и подмножество protobuf Uniproxy
     audio.rs              PCM → Ogg/Opus, ресэмплинг
     brain.rs              каскад STT → LLM → TTS, раунды инструментов, маршруты, прогрев
