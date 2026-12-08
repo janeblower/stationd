@@ -122,7 +122,20 @@ impl Ring {
             Pattern::load(patterns, "alice_thinking"),
         ];
         let screen = Screen::new(fb.into(), left.into(), SETTLE);
-        tokio::spawn(draw(screen, shows, rx));
+        // Each fb0 read and write waits for the LEDs' I2C, 3 to 15 ms: on
+        // the runtime they held up the player, and a busy runtime froze the ring.
+        let drawn = std::thread::Builder::new().name("ring".into()).spawn(|| {
+            match tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+            {
+                Ok(rt) => rt.block_on(draw(screen, shows, rx)),
+                Err(err) => log(format_args!("ring: {err}")),
+            }
+        });
+        if let Err(err) = drawn {
+            log(format_args!("ring: {err}"));
+        }
         Arc::new(Self { wanted })
     }
 
@@ -434,6 +447,36 @@ mod tests {
         assert_eq!(std::fs::read(&fb).unwrap(), [5; FRAME_BYTES]);
         assert!(!left.exists());
         restore_left(&fb, &left).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Waits for `done` without yielding, as a busy runtime would.
+    fn block_until(done: impl Fn() -> bool) -> bool {
+        let by = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < by {
+            if done() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        false
+    }
+
+    #[tokio::test]
+    async fn the_ring_is_drawn_and_put_out_while_the_runtime_is_blocked() {
+        let dir = temp();
+        let (fb, left) = (dir.join("fb"), dir.join("left"));
+        let before = [7; FRAME_BYTES];
+        std::fs::write(&fb, before).unwrap();
+        std::fs::write(dir.join("alice_listening.led"), line("010101", 20)).unwrap();
+        std::fs::write(dir.join("alice_thinking.led"), line("020202", 20)).unwrap();
+        let ring = Ring::spawn(&fb, &dir, &left);
+        let hold = ring.hold();
+        hold.think();
+        let read = || std::fs::read(&fb).unwrap();
+        assert!(block_until(|| read() == [2; FRAME_BYTES]), "thinking");
+        drop(hold);
+        assert!(block_until(|| read() == before && !left.exists()), "out");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
