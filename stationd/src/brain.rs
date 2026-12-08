@@ -185,12 +185,14 @@ impl Brain {
 
     /// Recognizes `ogg` along the STT chain; `hint` is the offline
     /// recognizer's untrusted phrase, given to the engines that take a prompt.
+    /// `live`, from [`Self::listen_live`], stands for the first route.
     pub async fn transcribe(
         &self,
         ogg: &[u8],
         hint: Option<&str>,
+        live: Option<speech::Live>,
     ) -> Result<Success<providers::Transcript>, ChainError> {
-        self.transcribe_with(ogg, hint, &self.cooldowns).await
+        self.transcribe_with(ogg, hint, &self.cooldowns, live).await
     }
 
     /// Recognizes `ogg` beside the voice requests: its failures put no
@@ -199,7 +201,8 @@ impl Brain {
         &self,
         ogg: &[u8],
     ) -> Result<Success<providers::Transcript>, ChainError> {
-        self.transcribe_with(ogg, None, &Cooldowns::default()).await
+        self.transcribe_with(ogg, None, &Cooldowns::default(), None)
+            .await
     }
 
     async fn transcribe_with(
@@ -207,10 +210,16 @@ impl Brain {
         ogg: &[u8],
         hint: Option<&str>,
         cooldowns: &Cooldowns,
+        mut live: Option<speech::Live>,
     ) -> Result<Success<providers::Transcript>, ChainError> {
-        let label = |r: &SttRoute| format!("stt {}/{}", r.provider, r.model);
-        fallback::run(&self.config.stt, label, cooldowns, |route| {
-            self.hear(&self.config, route, ogg, hint)
+        fallback::run(&self.config.stt, stt_label, cooldowns, |route| {
+            let live = live.take_if(|_| std::ptr::eq(route, &self.config.stt[0]));
+            async move {
+                match live {
+                    Some(live) => live.result(route).await.map(Into::into),
+                    None => self.hear(&self.config, route, ogg, hint).await,
+                }
+            }
         })
         .await
     }
@@ -1302,6 +1311,10 @@ fn online_search(
     })
 }
 
+pub(crate) fn stt_label(r: &SttRoute) -> String {
+    format!("stt {}/{}", r.provider, r.model)
+}
+
 /// The route of a turn Alice answers first, past the rules.
 pub const ALICE_ROUTE: &str = "@alice";
 /// The route of an answer a rule gave without the model.
@@ -1822,7 +1835,7 @@ mod tests {
             .await;
         let b = brain(&server);
 
-        let heard = b.transcribe(b"ogg", None).await.unwrap();
+        let heard = b.transcribe(b"ogg", None, None).await.unwrap();
         assert_eq!(heard.value.text, "Привет");
         let (said, answer) = think(&b, &heard.value.text).await;
         let answer = answer.unwrap();
@@ -1884,7 +1897,7 @@ mod tests {
         assert_eq!(balances.len(), 1, "only providers with balance_check");
         assert_eq!(balances[0].1, Ok(0.0));
 
-        let err = b.transcribe(b"ogg", None).await.unwrap_err();
+        let err = b.transcribe(b"ogg", None, None).await.unwrap_err();
         assert_eq!(err.0[0].error, ProviderError::NoCredits);
         assert_eq!(Phrase::for_failure(&err), Phrase::NoBalance);
         assert!(b.voice("free model still works").await.is_ok());
@@ -2002,7 +2015,10 @@ mod tests {
         cfg.validate().unwrap();
         let b = brain_with(cfg);
 
-        let heard = b.transcribe(crate::speech::TEST_CLIP, None).await.unwrap();
+        let heard = b
+            .transcribe(crate::speech::TEST_CLIP, None, None)
+            .await
+            .unwrap();
         assert!(
             heard.value.text.ends_with("samples"),
             "{}",
@@ -2013,5 +2029,50 @@ mod tests {
         let voiced = b.voice("Привет").await.unwrap();
         assert_eq!(voiced.route, "tts piper");
         assert_eq!(&voiced.value[..4], b"OggS");
+    }
+
+    #[tokio::test]
+    async fn a_live_recognition_stands_for_the_first_route() {
+        let server = MockServer::start().await;
+        Mock::given(path("/paid/audio/transcriptions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"text": "облако"})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut cfg = config(&server);
+        cfg.providers.insert(
+            "golos".into(),
+            Provider::Websocket(crate::config::WebsocketProvider {
+                url: "ws://127.0.0.1:1".into(),
+                protocol: crate::config::WsProtocol::Vosk,
+                sample_rate: 16_000,
+            }),
+        );
+        let golos = SttRoute {
+            provider: "golos".into(),
+            model: String::new(),
+            language: None,
+            timeout_ms: 1000,
+        };
+        cfg.stt.insert(0, golos);
+        cfg.validate().unwrap();
+        let b = brain_with(cfg);
+        let live = |text: &'static str| {
+            Some(speech::Live(tokio::spawn(
+                async move { Ok(text.to_owned()) },
+            )))
+        };
+        let heard = b.transcribe(b"ogg", None, live("стоп")).await.unwrap();
+        assert_eq!(
+            (heard.value.text.as_str(), heard.route.as_str()),
+            ("стоп", "stt golos/")
+        );
+        let heard = b.transcribe(b"ogg", None, live("")).await.unwrap();
+        assert_eq!(heard.value.text, "облако");
+        assert_eq!(heard.failures[0].route, "stt golos/");
+        let (_audio, rx) = mpsc::unbounded_channel();
+        assert!(b.listen_live(rx, 16_000).is_some());
+        let (_audio, rx) = mpsc::unbounded_channel();
+        assert!(b.listen_live(rx, 8_000).is_none());
     }
 }

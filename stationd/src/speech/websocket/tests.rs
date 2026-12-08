@@ -74,6 +74,45 @@ async fn vosk_finals_are_joined_and_partials_ignored() {
 }
 
 #[tokio::test]
+async fn live_speech_goes_out_as_it_is_said() {
+    let (p, mut seen) = server(|_, m| match m {
+        Message::Text(t) if t.as_str().contains("eof") => {
+            vec![r#"{"text": "стоп"}"#.into(), "<close>".into()]
+        }
+        _ => vec![],
+    })
+    .await;
+    let (audio, heard) = mpsc::unbounded_channel();
+    let live = tokio::spawn(async move { transcribe_live(&p, heard).await });
+    audio.send(Arc::from(vec![1i16; 512])).unwrap();
+    let config = seen.recv().await.unwrap();
+    assert!(config.to_text().unwrap().contains("16000"));
+    assert_eq!(
+        seen.recv().await.unwrap().len(),
+        1_024,
+        "sent before the end"
+    );
+    audio.send(Arc::from(vec![2i16; 512])).unwrap();
+    drop(audio);
+    assert_eq!(live.await.unwrap().unwrap(), "стоп");
+    let rest = all(&mut seen).await;
+    assert_eq!(rest.len(), 2, "the second block and eof");
+}
+
+#[test]
+fn only_streaming_protocols_at_the_rate_stream() {
+    let p = |protocol, sample_rate| WebsocketProvider {
+        url: String::new(),
+        protocol,
+        sample_rate,
+    };
+    assert!(streams(&p(WsProtocol::Vosk, 16_000), 16_000));
+    assert!(streams(&p(WsProtocol::Sherpa, 16_000), 16_000));
+    assert!(!streams(&p(WsProtocol::SherpaOffline, 16_000), 16_000));
+    assert!(!streams(&p(WsProtocol::Vosk, 8_000), 16_000));
+}
+
+#[tokio::test]
 async fn sherpa_keeps_the_last_text_of_each_segment() {
     let (mut p, mut seen) = server(|i, m| match m {
         Message::Binary(_) => vec![format!(r#"{{"text": "раз{i}", "segment": 0}}"#)],

@@ -18,6 +18,7 @@ use crate::journal::log;
 use crate::local_asr::{self, Heard, LocalAsr};
 use crate::providers::Transcript;
 use crate::session::{Reply, VoiceRequest};
+use crate::speech::Live;
 use crate::voice_features::{self, Style};
 
 /// Shown as the recognized text when speech recognition itself failed.
@@ -55,9 +56,11 @@ pub struct Local {
 }
 
 /// Runs the cascade for one request. A failed request gets a recorded phrase.
+/// `live` is the phrase already being recognized on the first stt route.
 pub async fn handle(
     brain: Arc<Brain>,
     local: Option<Local>,
+    live: Option<Live>,
     capture: Option<Arc<Capture>>,
     req: VoiceRequest,
     progress: mpsc::UnboundedSender<Progress>,
@@ -78,7 +81,7 @@ pub async fn handle(
     let request_id = req.request_id.as_deref();
     let (verdict, (heard, local_heard)) = tokio::join!(
         brain.assess(&id, request_id, &req.audio),
-        hear(&brain, local.as_ref(), &id, &req.audio)
+        hear(&brain, local.as_ref(), live, &id, &req.audio)
     );
     let verdict = verdict.unwrap_or_default();
     let (text, trusted) = match &heard {
@@ -201,6 +204,7 @@ pub async fn say(
 async fn hear(
     brain: &Brain,
     local: Option<&Local>,
+    live: Option<Live>,
     id: &str,
     audio: &[u8],
 ) -> (Result<Success<Transcript>, ChainError>, Option<Heard>) {
@@ -233,7 +237,7 @@ async fn hear(
         }
     }
     let hint = heard.as_ref().map(|h| h.text.as_str());
-    (brain.transcribe(audio, hint).await, heard)
+    (brain.transcribe(audio, hint, live).await, heard)
 }
 
 /// Speaks the answer sentence by sentence while the model is still writing it.

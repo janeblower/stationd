@@ -74,6 +74,30 @@ pub async fn transcribe(
     Ok(text)
 }
 
+/// Recognition on a streaming route, fed while the phrase is said; see
+/// [`websocket::transcribe_live`]. Dropping it ends the recognition.
+pub struct Live(pub tokio::task::JoinHandle<Result<String, ProviderError>>);
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+impl Live {
+    /// The text once the phrase has ended, within `route.timeout_ms`.
+    pub async fn result(mut self, route: &SttRoute) -> Result<String, ProviderError> {
+        let by = Instant::now() + Duration::from_millis(route.timeout_ms);
+        let text = timeout_at(by, &mut self.0)
+            .await?
+            .map_err(|e| ProviderError::Transport(e.to_string()))??;
+        if text.is_empty() {
+            return Err(ProviderError::BadResponse("empty transcript".into()));
+        }
+        Ok(text)
+    }
+}
+
 /// Synthesizes `text`, handing PCM to `on_pcm` as it arrives with its
 /// rate, which it also returns. `route.timeout_ms` bounds the wait for the
 /// first audio and every pause after it.

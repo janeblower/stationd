@@ -44,7 +44,11 @@ struct Mic {
 type Shared = Arc<Mutex<Mic>>;
 
 /// The phrase after a wake word, still being said.
-pub type Spot = BoxFuture<'static, Result<Phrase, String>>;
+pub struct Spot {
+    pub phrase: BoxFuture<'static, Result<Phrase, String>>,
+    /// The audio of [`Phrase::pcm`] as it comes.
+    pub audio: mpsc::UnboundedReceiver<Arc<[i16]>>,
+}
 
 /// What becomes of each wake word.
 pub enum Listener {
@@ -211,14 +215,18 @@ fn take(env: &frame::Envelope, mic: &Shared, listener: &Listener) {
     if pre_roll.is_zero() {
         return;
     }
-    let phrase = utterance(before, eou, live);
+    let (tap, audio) = mpsc::unbounded_channel();
+    let phrase = utterance(before, eou, live, tap);
     match listener {
         Listener::Shadow { brain, capture } => {
             tokio::spawn(shadow::compare(brain.clone(), capture.clone(), at, phrase));
         }
         Listener::Own(spots, _) => {
             // Closed only when stationd is going down.
-            let _ = spots.send(Box::pin(phrase));
+            let _ = spots.send(Spot {
+                phrase: Box::pin(phrase),
+                audio,
+            });
         }
     }
 }
@@ -229,9 +237,12 @@ async fn utterance(
     before: Vec<i16>,
     mut eou: eou::Detector,
     mut live: broadcast::Receiver<Arc<[i16]>>,
+    tap: mpsc::UnboundedSender<Arc<[i16]>>,
 ) -> Result<Phrase, String> {
     let start = before.len().saturating_sub(eou::samples(PRE_ROLL));
     let mut pcm = before[start..].to_vec();
+    // Nobody listening is no error.
+    let _ = tap.send(pcm.as_slice().into());
     loop {
         let block = match tokio::time::timeout(STALL, live.recv()).await {
             Ok(Ok(block)) => block,
@@ -239,6 +250,7 @@ async fn utterance(
             Err(_) => return Err("stream stalled".into()),
         };
         pcm.extend_from_slice(&block);
+        let _ = tap.send(block.clone());
         if let Some(end) = eou.push(&block) {
             return Ok(Phrase {
                 pcm,
@@ -294,7 +306,8 @@ mod tests {
         let (before, after) = pcm.split_at(eou::samples(mic::KEEP));
         let (tx, rx) = broadcast::channel(LIVE_BLOCKS);
         let eou = eou::Detector::new(before);
-        let phrase = tokio::spawn(utterance(before.to_vec(), eou, rx));
+        let (tap, mut audio) = mpsc::unbounded_channel();
+        let phrase = tokio::spawn(utterance(before.to_vec(), eou, rx, tap));
         for block in after.chunks(512) {
             let _ = tx.send(Arc::from(block));
             tokio::task::yield_now().await;
@@ -308,6 +321,11 @@ mod tests {
             phrase.pcm.len()
         );
         assert_eq!(&phrase.pcm[..100], &before[before.len() - 4_800..][..100]);
+        let mut tapped = Vec::new();
+        while let Some(block) = audio.recv().await {
+            tapped.extend_from_slice(&block);
+        }
+        assert_eq!(tapped, phrase.pcm);
     }
 
     #[tokio::test]
@@ -354,7 +372,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_stalled_stream_ends_the_phrase() {
         let (tx, rx) = broadcast::channel(LIVE_BLOCKS);
-        let phrase = utterance(vec![0; 32_000], eou::Detector::new(&[]), rx).await;
+        let tap = mpsc::unbounded_channel().0;
+        let phrase = utterance(vec![0; 32_000], eou::Detector::new(&[]), rx, tap).await;
         assert_eq!(phrase.err().as_deref(), Some("stream stalled"));
         drop(tx);
     }

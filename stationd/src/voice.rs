@@ -26,14 +26,19 @@ use crate::playback;
 use crate::proto::Directive;
 use crate::request::{self, Progress};
 use crate::session::VoiceRequest;
+use crate::speech::Live;
 
 /// What answers and plays; the real one is [`Speaker`].
 pub trait Mouth: Send + Sync + 'static {
+    /// Starts recognizing the phrase from its `audio` while it is said, if
+    /// the first stt route can.
+    fn listen(&self, audio: mpsc::UnboundedReceiver<Arc<[i16]>>) -> Option<Live>;
     /// Answers `ogg`, reporting as a voice request does.
     fn answer(
         &self,
         ogg: Vec<u8>,
         player: Option<Player>,
+        live: Option<Live>,
         progress: mpsc::UnboundedSender<Progress>,
     ) -> BoxFuture<'static, ()>;
     fn say(
@@ -72,10 +77,15 @@ fn player(ducker: &Arc<Ducker>) -> Option<playback::Player> {
 }
 
 impl Mouth for Speaker {
+    fn listen(&self, audio: mpsc::UnboundedReceiver<Arc<[i16]>>) -> Option<Live> {
+        self.brain.listen_live(audio, mic::SAMPLE_RATE)
+    }
+
     fn answer(
         &self,
         ogg: Vec<u8>,
         player: Option<Player>,
+        live: Option<Live>,
         progress: mpsc::UnboundedSender<Progress>,
     ) -> BoxFuture<'static, ()> {
         let req = VoiceRequest {
@@ -87,7 +97,7 @@ impl Mouth for Speaker {
             player,
         };
         let (brain, capture) = (self.brain.clone(), self.capture.clone());
-        Box::pin(request::handle(brain, None, capture, req, progress))
+        Box::pin(request::handle(brain, None, live, capture, req, progress))
     }
 
     fn say(
@@ -196,7 +206,8 @@ async fn answer<M: Mouth>(
     player: Option<Player>,
 ) {
     let _duck = mouth.duck();
-    let (phrase, ()) = tokio::join!(spot, mouth.earcon());
+    let live = mouth.listen(spot.audio);
+    let (phrase, ()) = tokio::join!(spot.phrase, mouth.earcon());
     let phrase = match phrase {
         Ok(phrase) => phrase,
         Err(err) => return log(format_args!("own: no phrase: {err}")),
@@ -224,7 +235,7 @@ async fn answer<M: Mouth>(
     let (progress, heard) = mpsc::unbounded_channel();
     let (audio, played) = mpsc::unbounded_channel();
     tokio::join!(
-        mouth.answer(ogg, player, progress),
+        mouth.answer(ogg, player, live, progress),
         forward(heard, audio),
         mouth.play(played)
     );
@@ -382,10 +393,15 @@ mod tests {
     }
 
     impl Mouth for Fake {
+        fn listen(&self, _: mpsc::UnboundedReceiver<Arc<[i16]>>) -> Option<Live> {
+            None
+        }
+
         fn answer(
             &self,
             ogg: Vec<u8>,
             player: Option<Player>,
+            _: Option<Live>,
             progress: mpsc::UnboundedSender<Progress>,
         ) -> BoxFuture<'static, ()> {
             assert!(ogg.starts_with(b"OggS"));
@@ -437,7 +453,10 @@ mod tests {
             listened: Duration::from_secs(1),
             speech: Duration::from_millis(500),
         };
-        Box::pin(async move { Ok(phrase) })
+        Spot {
+            phrase: Box::pin(async move { Ok(phrase) }),
+            audio: mpsc::unbounded_channel().1,
+        }
     }
 
     async fn settle() {

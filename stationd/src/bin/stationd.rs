@@ -552,6 +552,7 @@ async fn serve(
                             let job = request::handle(
                                 brain.clone(),
                                 local.clone(),
+                                None,
                                 capture.clone(),
                                 req,
                                 progress_tx.clone(),
