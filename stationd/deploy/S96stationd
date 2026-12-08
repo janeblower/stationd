@@ -36,6 +36,7 @@ supervise() {
 		t0=$(date +%s)
 		"$bin" "$conf" >>"$errlog" 2>&1 </dev/null
 		rc=$?
+		unblock
 		[ $(($(date +%s) - t0)) -ge 60 ] && delay=1
 		echo "supervisor: stationd exited ($rc), restart in ${delay}s" >>"$log"
 		sleep $delay
@@ -53,6 +54,13 @@ stop() {
 	kill -KILL -"$pid" 2>/dev/null
 	rm -f "$pidfile"
 	unalice
+	unblock
+}
+
+# voice.mode "own" blocks aliced's voice requests; without stationd
+# that would leave the wake word unanswered.
+unblock() {
+	"$bin" --unblock >/dev/null 2>&1 </dev/null
 }
 
 # The Alice provider's firewall exception lives only while stationd runs.
