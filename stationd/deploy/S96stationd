@@ -53,6 +53,8 @@ stop() {
 	kill -KILL -"$pid" 2>/dev/null
 	rm -f "$pidfile"
 	unalice
+	# unalice fails when the Alice chain was never set up; stopped is still success.
+	return 0
 }
 
 # The Alice provider's firewall exception lives only while stationd runs.
