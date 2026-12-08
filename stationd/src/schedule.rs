@@ -7,7 +7,7 @@
 //! aliced. A sleep timer stops the speaker's player.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use anyhow::{Context, bail};
@@ -18,8 +18,9 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
 use crate::device::{
-    AlarmDays, alarm_add_directive, alarm_cancel_directive, audio_stop_directive, say_directive,
-    timer_cancel_directive, timer_pause_directive, timer_resume_directive, timer_set_directive,
+    AlarmDays, SAY_ACTION, alarm_add_directive, alarm_cancel_directive, audio_stop_directive,
+    say_directive, timer_cancel_directive, timer_pause_directive, timer_resume_directive,
+    timer_set_directive,
 };
 use crate::proto::Directive;
 
@@ -61,6 +62,8 @@ pub struct Schedule {
     push: broadcast::Sender<Vec<Directive>>,
     /// Unix seconds of the last alarm that came due.
     last_alarm: AtomicI64,
+    /// Receivers of `push` that are stationd's own, not aliced.
+    local: AtomicUsize,
 }
 
 impl Schedule {
@@ -80,12 +83,24 @@ impl Schedule {
             entries: Mutex::new(entries),
             push: broadcast::channel(PUSH_BACKLOG).0,
             last_alarm: AtomicI64::new(0),
+            local: AtomicUsize::new(0),
         })
     }
 
     /// Directives for the connected aliced.
     pub fn subscribe(&self) -> broadcast::Receiver<Vec<Directive>> {
         self.push.subscribe()
+    }
+
+    /// Directives for stationd's own voice, which speaks the reminders; it
+    /// lives as long as stationd, so it is never counted off.
+    pub fn subscribe_local(&self) -> broadcast::Receiver<Vec<Directive>> {
+        self.local.fetch_add(1, Ordering::Relaxed);
+        self.push.subscribe()
+    }
+
+    fn aliced(&self) -> bool {
+        self.push.receiver_count() > self.local.load(Ordering::Relaxed)
     }
 
     /// Starts a speaker timer of `seconds`.
@@ -289,11 +304,15 @@ impl Schedule {
     /// day. What needs aliced waits while none is connected; timers and
     /// alarms ring on the speaker anyway.
     pub fn fire_due(&self, now: Timestamp) -> anyhow::Result<Vec<Entry>> {
-        let connected = self.push.receiver_count() > 0;
+        let (aliced, spoken) = (self.aliced(), self.push.receiver_count() > 0);
         let mut entries = self.entries();
         let (due, mut kept): (Vec<Entry>, Vec<Entry>) = entries.iter().cloned().partition(|e| {
-            let on_speaker = matches!(e.kind, Kind::Timer | Kind::Alarm);
-            e.at <= now.as_second() && e.paused_left.is_none() && (connected || on_speaker)
+            let ready = match e.kind {
+                Kind::Timer | Kind::Alarm => true,
+                Kind::Reminder => spoken,
+                Kind::Stop => aliced,
+            };
+            e.at <= now.as_second() && e.paused_left.is_none() && ready
         });
         if due.is_empty() {
             return Ok(due);
@@ -342,8 +361,12 @@ impl Schedule {
         &self.tz
     }
 
-    /// Pushes `directives` to the connected aliced.
+    /// Pushes `directives` to the connected aliced; a reminder may go to
+    /// stationd's own voice alone.
     pub(crate) fn send(&self, directives: Vec<Directive>) -> anyhow::Result<()> {
+        if !self.aliced() && directives.iter().any(|d| d.name != SAY_ACTION) {
+            bail!("the speaker is not connected");
+        }
         self.push
             .send(directives)
             .map(drop)
@@ -658,6 +681,26 @@ mod tests {
         s.add_stop(now(), 10, "").unwrap();
         s.clear_stop().unwrap();
         assert!(s.list().is_empty());
+    }
+
+    #[test]
+    fn own_voice_speaks_reminders_but_the_player_waits_for_aliced() {
+        let s = schedule(None);
+        let mut voice = s.subscribe_local();
+        s.add_reminder(now(), "2026-12-02T23:01", "чай").unwrap();
+        s.add_stop(now(), 2, "дождь").unwrap();
+        let later = now() + jiff::SignedDuration::from_secs(180);
+        let fired = s.fire_due(later).unwrap();
+        assert_eq!(
+            fired.iter().map(|e| e.kind).collect::<Vec<_>>(),
+            [Kind::Reminder]
+        );
+        assert_eq!(voice.try_recv().unwrap()[0].name, SAY_ACTION);
+        let err = s.send(vec![audio_stop_directive()]).unwrap_err();
+        assert_eq!(err.to_string(), "the speaker is not connected");
+        let mut aliced = s.subscribe();
+        assert_eq!(s.fire_due(later).unwrap()[0].kind, Kind::Stop);
+        assert_eq!(aliced.try_recv().unwrap()[0].name, "audio_stop");
     }
 
     #[test]

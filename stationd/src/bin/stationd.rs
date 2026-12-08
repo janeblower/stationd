@@ -150,7 +150,8 @@ async fn main() -> anyhow::Result<()> {
                 brain: brain.clone(),
                 capture: capture.clone(),
             });
-            tokio::spawn(stationd::voice::run(speaker, heard, schedule.subscribe()));
+            let pushes = schedule.subscribe_local();
+            tokio::spawn(stationd::voice::run(speaker, heard, pushes));
             Some(Listener::Own(spots))
         }
     };
