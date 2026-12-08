@@ -502,9 +502,10 @@ static void serve(void) {
     double t0 = clock_ms(CLOCK_MONOTONIC);
     char words[2048], reply[2100];
     rec_finish(words, sizeof words);
-    // Below min_score the reply is empty, so stationd asks the next route.
+    // Below min_score the reply is empty, so stationd asks the next route;
+    // the score lets stationd judge the rest by its local_asr thresholds.
     int confident = rec.score >= min_score;
-    snprintf(reply, sizeof reply, "{\"text\": \"%s\"}", confident ? words : "");
+    snprintf(reply, sizeof reply, "{\"text\": \"%s\", \"score\": %.3f}", confident ? words : "", rec.score);
     send_frame(1, reply, strlen(reply));
     send_frame(8, "\x03\xe8", 2);
     fprintf(stderr, "asr-golos: %.2f s audio, %.0f ms after eof, score %.2f%s\n", rec.samples / (double)RATE,
