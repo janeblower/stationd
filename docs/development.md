@@ -30,6 +30,7 @@ stationd/
     local_asr.rs          чтение фраз офлайн-распознавателя из maind.log
     maind/                сокеты maind: споттер (:9875), микрофон (:9850), кадры IPC, режим shadow
     eou.rs                конец фразы после слова активации по энергии vqe_gain
+    playback.rs           свой вывод речи: Ogg/Opus → PCM → aplay (dmix maind)
     device.rs             директивы колонке: таймеры, будильники, громкость, плеер
     schedule.rs           таймеры, напоминания, будильники, schedule.json, канал пушей
     config.rs             конфиг, умолчания и проверка

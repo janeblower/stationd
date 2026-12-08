@@ -3,6 +3,8 @@
 //! the key file's token as a bearer token (`-` for none), and exits.
 //! `stationd --voice-features FILE.ogg...`: prints each utterance's
 //! measurements and how long they took.
+//! `stationd --say CONFIG.json TEXT...`: speaks the text through the
+//! configured voices on the speaker itself and exits.
 //!
 //! Local Uniproxy replacement: answers aliced's voice requests with the
 //! STT → LLM → TTS cascade described in the config.
@@ -19,6 +21,7 @@ use stationd::capture::Capture;
 use stationd::config::{self, Config, VoiceMode};
 use stationd::journal::log;
 use stationd::local_asr::{self, LocalAsr};
+use stationd::playback::Player;
 use stationd::proto::Directive;
 use stationd::providers::http_client;
 use stationd::request::{self, Local, Progress};
@@ -65,9 +68,14 @@ async fn main() -> anyhow::Result<()> {
     {
         return ask(Path::new(config_path), phrases).await;
     }
+    if let [_, flag, config_path, words @ ..] = args.as_slice()
+        && flag == "--say"
+    {
+        return say(Path::new(config_path), &words.join(" ")).await;
+    }
     let [_, config_path] = args.as_slice() else {
         bail!(
-            "usage: stationd CONFIG.json | stationd --mcp-tools URL KEY_FILE |              stationd --ask CONFIG.json PHRASE..."
+            "usage: stationd CONFIG.json | stationd --mcp-tools URL KEY_FILE |              stationd --ask CONFIG.json PHRASE... | stationd --say CONFIG.json TEXT..."
         );
     };
     stationd::journal::to_file_from_env().context("STATIOND_LOG")?;
@@ -377,6 +385,44 @@ async fn ask(config_path: &Path, phrases: &[String]) -> anyhow::Result<()> {
             Err(err) => println!("  failed: {err}"),
         }
     }
+    Ok(())
+}
+
+async fn say(config_path: &Path, text: &str) -> anyhow::Result<()> {
+    let config = Config::load(config_path)?;
+    let keys = config.load_keys()?;
+    let brain = Brain::new(config, keys, http_client()?);
+    let mut player = Player::spawn()?;
+    let started = Instant::now();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let brain = &brain;
+    let speaking = async move {
+        let sentence = futures_util::stream::iter([text.to_owned()]);
+        let spoken = brain
+            .voice_stream(sentence, &Style::default(), |piece| {
+                let _ = tx.send(piece.audio);
+            })
+            .await;
+        drop(tx);
+        spoken
+    };
+    let playing = async move {
+        let mut first = true;
+        while let Some(ogg) = rx.recv().await {
+            if first && !ogg.is_empty() {
+                first = false;
+                log(format_args!(
+                    "first audio after {} ms",
+                    started.elapsed().as_millis()
+                ));
+            }
+            player.push(&ogg).await?;
+        }
+        player.finish().await
+    };
+    let (spoken, played) = tokio::join!(speaking, playing);
+    spoken?;
+    played?;
     Ok(())
 }
 

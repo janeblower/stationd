@@ -103,6 +103,14 @@ $SSH 'grep "first audio" /tmp/stationd/stationd.log | tail'
 $SSH '/etc/init.d/S96stationd status; netstat -tn | grep 8443; ps w | grep stationd'
 ```
 
+Голос и вывод звука без `aliced` — фраза синтезируется цепочкой `tts` и
+играет через `aplay -D speakers` (dmix под громкостью maind, поверх радио);
+работающему `stationd` не мешает:
+
+```sh
+$SSH '/data/opt/stationd/bin/stationd --say /data/opt/stationd/config.json Проверка связи'
+```
+
 ## Обновление
 
 Новый бинарник кладётся рядом, старый остаётся как `stationd.prev`:
