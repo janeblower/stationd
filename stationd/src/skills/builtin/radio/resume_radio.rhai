@@ -7,6 +7,10 @@ if last == () {
 let player = device_player();
 let ours = player != () && player.stream_id == last.id;
 if ours && (player.state == "playing" || player.state == "buffering") {
+    // «Включи радио» while it plays: nothing to do.
+    if args.if_paused != true {
+        return #{ playing: last.name };
+    }
     throw "the radio already plays";
 }
 // A bare «продолжи» may be about anything else.

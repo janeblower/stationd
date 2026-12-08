@@ -257,7 +257,10 @@ fn default_routes() -> BTreeMap<String, Route> {
 
 const PAUSE: &str =
     r"^(пауза|стоп|на паузу|поставь на паузу|(поставь )?(радио|музыку|песню|трек) на паузу)$";
-const RESUME: &str = r"^(продолжи|продолжай|продолжи играть|играй дальше|сними с паузы)$";
+const RESUME: &str =
+    r"^(продолжи|продолжить|продолжай|продолжи играть|играй дальше|сними с паузы)$";
+
+const RADIO: &str = r"^(включи|поставь|запусти) радио$";
 
 fn if_paused(rule: Rule) -> Rule {
     Rule {
@@ -302,7 +305,7 @@ pub fn player_rules() -> Vec<Rule> {
             "Поставила на паузу.",
         ),
         direct(
-            r"^(продолжи|включи снова) музыку$",
+            r"^(продолжи|продолжить|включи снова) музыку$",
             "resume_music",
             "Продолжаю.",
         ),
@@ -314,10 +317,13 @@ pub fn player_rules() -> Vec<Rule> {
         if_paused(direct(RESUME, "resume_music", "Продолжаю.")),
         if_paused(direct(RESUME, "resume_radio", "Продолжаю.")),
         direct(
-            r"^(продолжи|включи снова) радио$",
+            r"^(продолжи|продолжить|включи снова) радио$",
             "resume_radio",
             "Продолжаю.",
         ),
+        // The station played last, else the default one.
+        direct(RADIO, "resume_radio", "Включаю радио."),
+        direct(RADIO, "play_radio", "Включаю радио."),
     ]
 }
 
@@ -704,6 +710,7 @@ mod tests {
         assert_eq!(tool("Выпиши радио."), None);
         for bare in [
             "Продолжи.",
+            "Продолжить",
             "Играй дальше",
             "продолжи играть",
             "Сними с паузы",
@@ -733,6 +740,17 @@ mod tests {
         assert_eq!(tools, ["pause_music", "pause_radio"]);
         let (_, radio) = rules.find("Продолжи радио").unwrap();
         assert_eq!(radio.tool.as_deref(), Some("resume_radio"));
+        assert_eq!(tool("Продолжить радио.").as_deref(), Some("resume_radio"));
+        let tools: Vec<_> = rules
+            .matching("Включи радио.")
+            .filter_map(|(_, r)| r.tool.clone())
+            .collect();
+        assert_eq!(tools, ["resume_radio", "play_radio"]);
+        assert_eq!(
+            route("Включи радио Рекорд"),
+            None,
+            "a named station is the model's"
+        );
         assert_eq!(route("Стоп-кран"), None);
         assert_eq!(route("Продолжи рассказ"), None);
     }

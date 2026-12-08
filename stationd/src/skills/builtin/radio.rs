@@ -143,6 +143,12 @@ async fn pause_and_resume_the_station_live() {
         run("resume_radio", paused.clone()).await.unwrap_err(),
         "the radio already plays"
     );
+    assert_eq!(
+        run("resume_radio", json!({})).await.unwrap(),
+        json!({"playing": "DFM"}),
+        "«включи радио» while it plays"
+    );
+    assert!(rx.try_recv().is_err(), "and the stream goes on");
     player("paused", "someone-else");
     assert_eq!(
         run("resume_radio", paused.clone()).await.unwrap_err(),
