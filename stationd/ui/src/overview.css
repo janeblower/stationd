@@ -134,3 +134,20 @@ a.phrase-row:hover { background: var(--sunk); text-decoration: none; }
   .ov-conns { grid-template-columns: minmax(0, 1fr); }
 }
 .step .alt { margin-top: 2px; font-size: 13.5px; color: var(--warn); overflow-wrap: anywhere; }
+
+/* Load of the speaker */
+.load-row { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 20px; }
+.load-card { gap: 8px; padding: 16px 18px 14px; }
+.load-card.cpu { --series: var(--model); }
+.load-card.ram { --series: var(--route); }
+.load-card.npu { --series: var(--hear); }
+.load-head { display: flex; align-items: baseline; gap: 6px; }
+.load-head h2 { flex: 1; font-size: 15px; }
+.load-head b { font-size: 22px; font-weight: 700; font-variant-numeric: tabular-nums; }
+.spark { display: block; width: 100%; height: 60px; border-bottom: 1px solid var(--rule-soft); }
+.spark .line { fill: none; stroke: var(--series); stroke-width: 1.5; vector-effect: non-scaling-stroke; stroke-linejoin: round; }
+.spark .area { fill: color-mix(in srgb, var(--series) 14%, transparent); }
+.load-empty { height: 60px; display: grid; place-items: center; }
+@media (max-width: 860px) {
+  .load-row { grid-template-columns: minmax(0, 1fr); gap: 12px; }
+}

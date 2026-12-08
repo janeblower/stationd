@@ -3,6 +3,7 @@ import "./overview.css";
 import { api } from "./api.js";
 import { POLICY_MODES } from "./chains.jsx";
 import { ProviderLimits, freeLow } from "./limits.jsx";
+import { LoadCharts } from "./load.jsx";
 import { CONNECTION_STATES, all, connectionState, health, healthError, loadHealth, skillState, toolsUsing } from "./model.js";
 import { href } from "./nav.js";
 import { cfg } from "./state.js";
@@ -160,6 +161,8 @@ export function Overview(props) {
           </span>
         </button>
       </div>
+
+      <LoadCharts />
 
       <Show when={alerts().length}>
         <section class="alerts" aria-label="Требует внимания">
