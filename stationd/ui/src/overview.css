@@ -144,10 +144,25 @@ a.phrase-row:hover { background: var(--sunk); text-decoration: none; }
 .load-head { display: flex; align-items: baseline; gap: 6px; }
 .load-head h2 { flex: 1; font-size: 15px; }
 .load-head b { font-size: 22px; font-weight: 700; font-variant-numeric: tabular-nums; }
-.spark { display: block; width: 100%; height: 60px; border-bottom: 1px solid var(--rule-soft); }
-.spark .line { fill: none; stroke: var(--series); stroke-width: 1.5; vector-effect: non-scaling-stroke; stroke-linejoin: round; }
-.spark .area { fill: color-mix(in srgb, var(--series) 14%, transparent); }
-.load-empty { height: 60px; display: grid; place-items: center; }
+.load-head .of { color: var(--muted); font-size: 15px; font-weight: 600; }
+.load-plot { display: grid; grid-template-columns: 26px minmax(0, 1fr); column-gap: 6px; margin-top: 6px; font-size: 11px; line-height: 1; color: var(--muted); }
+.load-plot .y { position: relative; height: 80px; }
+.load-plot .y span { position: absolute; right: 0; transform: translateY(-50%); white-space: nowrap; }
+.load-plot .area { position: relative; height: 80px; min-width: 0; cursor: crosshair; }
+.load-plot .x { display: flex; justify-content: space-between; padding-top: 5px; }
+.spark { display: block; width: 100%; height: 80px; box-sizing: border-box; border-left: 1px solid var(--line); border-bottom: 1px solid var(--line); }
+.spark line, .spark .line { vector-effect: non-scaling-stroke; }
+.spark .grid { stroke: var(--rule-soft); stroke-width: 1; }
+.spark .grid.mid { stroke-dasharray: 3 3; }
+.spark .line { fill: none; stroke: var(--series); stroke-width: 1.5; stroke-linejoin: round; }
+.spark .fill { fill: color-mix(in srgb, var(--series) 14%, transparent); }
+.load-empty { position: absolute; inset: 0; display: grid; place-items: center; }
+.load-plot .cursor, .load-plot .point, .load-plot .tip { position: absolute; pointer-events: none; }
+.load-plot .cursor { top: 0; bottom: 0; border-left: 1px solid var(--faint); }
+.load-plot .point { width: 9px; height: 9px; margin: -4.5px 0 0 -4.5px; box-sizing: border-box; border-radius: 50%; border: 2px solid var(--surface); background: var(--series); box-shadow: 0 0 0 1px var(--series); }
+.load-plot .tip { top: 4px; z-index: 1; display: flex; flex-direction: column; gap: 3px; padding: 5px 8px; border-radius: 6px; background: var(--rail); color: #fff; font-size: 11.5px; line-height: 1.2; white-space: nowrap; }
+.load-plot .tip span { color: var(--rail-ink); }
+.load-plot .tip b { font-weight: 600; }
 @media (max-width: 860px) {
   .load-row { grid-template-columns: minmax(0, 1fr); gap: 12px; }
 }
