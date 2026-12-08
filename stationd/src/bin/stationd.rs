@@ -122,6 +122,7 @@ async fn main() -> anyhow::Result<()> {
     tokio::spawn(fire_schedule(schedule.clone()));
     tokio::spawn(stationd::skills::sounds::serve(sounds));
     tokio::spawn(keep_night(brain.clone(), schedule.clone()));
+    tokio::spawn(stationd::sysload::watch());
     let restart = Arc::new(Notify::new());
     if let Some(settings) = ui_settings {
         let path = PathBuf::from(config_path);

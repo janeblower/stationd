@@ -17,6 +17,7 @@ pub mod sentences;
 pub mod session;
 pub mod skills;
 pub mod speech;
+pub mod sysload;
 pub mod tap;
 pub mod ui;
 pub mod voice_features;
