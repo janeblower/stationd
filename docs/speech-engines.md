@@ -138,6 +138,59 @@ sherpa-onnx-offline-websocket-server --port=6006 \
 Оба протокола шлют отсчёты как 32-битные float; `sample_rate` по
 умолчанию 16000.
 
+## Golos на самой колонке (`asr-golos`)
+
+`asr-golos` — маленький сервер с протоколом Vosk, который распознаёт
+нашей моделью Golos (RNN-T, TFLite) прямо на колонке через её же
+`libtflite.so`. Сеть ему не нужна. В режиме `own` офлайн-распознаватель
+maind не работает, и без `asr-golos` каждая фраза идёт в облако.
+
+Сборка — [development.md](development.md#офлайн-распознаватель-asr-golos).
+Модель — папка `1-combined-qat` релиза моделей `asr-distill`
+(2026-12-08). Модель maind на колонке
+(`/data/quasar/data/custom_asr_lingware_models/<id>`) не подходит: в
+ней encoder для NPU (`encoder_npu.nb`), а `encoder_fp32_opt_pc.tflite`
+нет. Decoder, joint и словарь у них общие.
+
+```sh
+SSH="ssh -p 2222 -i КЛЮЧ root@АДРЕС_КОЛОНКИ"
+D=/data/opt/stationd/asr-golos
+M=путь/к/1-combined-qat
+$SSH "mkdir -p $D/model && cat >$D/asr-golos && chmod 755 $D/asr-golos" <asr-golos
+tar cf - -C $M rnnt_recognizer/encoder_fp32_opt_pc.tflite \
+  rnnt_recognizer/decoder_fp32_opt_pc.tflite rnnt_recognizer/joint_fp32_opt_pc.tflite \
+  rnnt_recognizer/subword_dict.txt | $SSH "tar xf - -C $D/model"
+$SSH /etc/init.d/S96stationd restart
+```
+
+`S96stationd` запускает `$D/asr-golos -t 2 $D/model 2700`, если файл
+есть, и перезапускает его через 30 с после выхода; вывод — в
+`/tmp/stationd/stderr.log`, строка на запрос:
+`asr-golos: 2.40 s audio, 104 ms after eof, score -0.82`. Старый
+`S96stationd` на колонке обновляет `install.sh`.
+
+```json
+"providers": {"golos": {"kind": "websocket", "url": "ws://127.0.0.1:2700"}},
+"stt": [
+  {"provider": "golos", "timeout_ms": 5000},
+  {"provider": "openrouter", "model": "openai/gpt-4o-mini-transcribe", "language": "ru"}
+]
+```
+
+- Пустой ответ (тишина, шум) — ошибка маршрута без паузы, фраза уходит
+  следующему маршруту. Так же работает порог `-s <оценка>`: ниже него
+  `asr-golos` отвечает пустым текстом. Оценка — сумма логарифмов
+  вероятностей жадного декодера, ближе к нулю — увереннее; по умолчанию
+  порога нет, он не откалиброван.
+- Звук приходит от stationd целиком после конца фразы, поэтому ответ
+  готов через ~0,3 длины фразы (фраза 2,4 с — ~0,65 с при `-t 2`). Сам
+  `asr-golos` распознаёт по мере прихода звука: после последнего кадра
+  остаётся ~0,1 с.
+- Только 16 кГц, один запрос за раз, слова без цифр и знаков.
+- Смещение скрытого конструктора в `libtflite.so` зашито под сборку
+  прошивки (sha256 `a288d60d…7203`). На другой сборке `asr-golos`
+  выходит с `unknown libtflite.so build`, и всё распознаёт облако.
+
 ## whisper.cpp
 
 Встроенный сервер whisper.cpp (`whisper-server`) принимает файл формой:

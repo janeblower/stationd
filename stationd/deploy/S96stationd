@@ -12,6 +12,8 @@ errlog=$logdir/stderr.log
 maxerr=262144
 export STATIOND_LOG=$log STATIOND_LOG_KB=4096
 pidfile=/tmp/stationd-supervisor.pid
+# Optional offline recognizer for the stt chain (docs/speech-engines.md).
+asr=$dir/asr-golos
 
 listening() { grep -q ':20FB 00000000:0000 0A' /proc/net/tcp; }
 
@@ -30,6 +32,9 @@ supervise() {
 	cd "$dir" || exit 1
 	mkdir -p "$logdir"
 	while sleep 60; do rotate; done &
+	if [ -x "$asr/asr-golos" ]; then
+		while :; do "$asr/asr-golos" -t 2 "$asr/model" 2700 >>"$errlog" 2>&1 </dev/null; sleep 30; done &
+	fi
 	delay=1
 	while :; do
 		rotate
