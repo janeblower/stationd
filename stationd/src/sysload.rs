@@ -12,16 +12,19 @@ use std::time::Duration;
 const INTERVAL: Duration = Duration::from_secs(2);
 /// Ten minutes of samples.
 const KEPT: usize = 300;
+/// NPU time of one network run: an encoder pass of speech recognition takes
+/// 57–59 ms. The wake word check takes ~8 ms and is overestimated.
+const NPU_RUN: Duration = Duration::from_millis(60);
 
 static HISTORY: Mutex<VecDeque<Sample>> = Mutex::new(VecDeque::new());
-static MEM_TOTAL_KB: Mutex<Option<u64>> = Mutex::new(None);
+static MEM_TOTAL_MB: Mutex<Option<u64>> = Mutex::new(None);
 
 #[derive(Clone, Copy)]
 struct Sample {
     /// Percent of all cores busy.
     cpu: Option<f64>,
-    /// Percent of RAM not available to new programs.
-    ram: Option<f64>,
+    /// MB of RAM not available to new programs.
+    ram_mb: Option<u64>,
     /// NPU network runs per second.
     npu: Option<f64>,
 }
@@ -66,6 +69,15 @@ fn parse_interrupts(text: &str) -> Option<u64> {
     Some(counts.map_while(|f| f.parse::<u64>().ok()).sum())
 }
 
+fn mb(kb: u64) -> u64 {
+    (kb + 512) / 1024
+}
+
+/// Estimated percent of the NPU busy at `runs` network runs per second.
+fn npu_percent(runs: f64) -> f64 {
+    (runs * NPU_RUN.as_secs_f64() * 1000.0).round().min(1000.0) / 10.0
+}
+
 fn percent(part: u64, whole: u64) -> Option<f64> {
     (whole > 0).then(|| (part as f64 * 1000.0 / whole as f64).round() / 10.0)
 }
@@ -81,7 +93,7 @@ fn sample(before: &Counters, after: &Counters, meminfo: Option<(u64, u64)>, secs
         .and_then(|((b0, t0), (b1, t1))| percent(b1.checked_sub(b0)?, t1.checked_sub(t0)?));
     Sample {
         cpu,
-        ram: meminfo.and_then(|(total, avail)| percent(total.saturating_sub(avail), total)),
+        ram_mb: meminfo.map(|(total, avail)| mb(total.saturating_sub(avail))),
         npu: delta(before.npu, after.npu).map(|n| (n as f64 * 10.0 / secs).round() / 10.0),
     }
 }
@@ -112,7 +124,7 @@ pub async fn watch() {
         let now = tokio::time::Instant::now();
         let meminfo = read("/proc/meminfo").as_deref().and_then(parse_meminfo);
         let s = sample(&before, &after, meminfo, (now - at).as_secs_f64());
-        *MEM_TOTAL_KB.lock().unwrap_or_else(PoisonError::into_inner) = meminfo.map(|m| m.0);
+        *MEM_TOTAL_MB.lock().unwrap_or_else(PoisonError::into_inner) = meminfo.map(|m| mb(m.0));
         let mut history = HISTORY.lock().unwrap_or_else(PoisonError::into_inner);
         if history.len() == KEPT {
             history.pop_front();
@@ -130,10 +142,11 @@ pub fn view() -> serde_json::Value {
     serde_json::json!({
         "interval_s": INTERVAL.as_secs(),
         "kept": KEPT,
-        "mem_total_kb": *MEM_TOTAL_KB.lock().unwrap_or_else(PoisonError::into_inner),
+        "mem_total_mb": *MEM_TOTAL_MB.lock().unwrap_or_else(PoisonError::into_inner),
         "cpu": column(|s| s.cpu),
-        "ram": column(|s| s.ram),
-        "npu": column(|s| s.npu),
+        "ram_mb": history.iter().map(|s| s.ram_mb).collect::<Vec<_>>(),
+        "npu": column(|s| s.npu.map(npu_percent)),
+        "npu_runs": column(|s| s.npu),
     })
 }
 
@@ -170,9 +183,9 @@ mod tests {
             cpu: Some((350, 2000)),
             npu: Some(55),
         };
-        let s = sample(&before, &after, Some((1000, 600)), 2.0);
+        let s = sample(&before, &after, Some((997788, 591804)), 2.0);
         assert_eq!(s.cpu, Some(25.0));
-        assert_eq!(s.ram, Some(40.0));
+        assert_eq!(s.ram_mb, Some(396));
         assert_eq!(s.npu, Some(2.5));
     }
 
@@ -183,12 +196,21 @@ mod tests {
             npu: Some(50),
         };
         let s = sample(&before, &Counters::default(), None, 2.0);
-        assert_eq!((s.cpu, s.ram, s.npu), (None, None, None));
+        assert_eq!((s.cpu, s.ram_mb, s.npu), (None, None, None));
         let reset = Counters {
             cpu: Some((100, 1000)),
             npu: Some(3),
         };
         assert_eq!(sample(&before, &reset, None, 2.0).npu, None);
         assert_eq!(sample(&before, &before, None, 2.0).cpu, None);
+    }
+
+    #[test]
+    fn estimates_npu_busy_from_runs() {
+        assert_eq!(npu_percent(0.0), 0.0);
+        assert_eq!(npu_percent(2.5), 15.0);
+        assert_eq!(npu_percent(16.0), 96.0);
+        assert_eq!(npu_percent(40.0), 100.0);
+        assert_eq!(mb(997788), 974);
     }
 }
