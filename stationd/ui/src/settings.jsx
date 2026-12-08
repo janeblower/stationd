@@ -1,7 +1,7 @@
 import { createSignal, For, Match, Show, Switch, onSettled } from "solid-js";
 import "./system.css";
 import { api } from "./api.js";
-import { Area, Check, Lines, Num, Pairs, Text } from "./fields.jsx";
+import { Area, Check, Lines, Num, Pairs, Pick, Text } from "./fields.jsx";
 import { cfg, changes, edit, getPath, prune, savedValue, setPath } from "./state.js";
 import { THEMES, THEME_NAMES, setTheme, theme } from "./theme.js";
 
@@ -15,6 +15,15 @@ const GROUPS = [
       { path: "assistant.system_prompt", kind: "area", rows: 6, label: "Инструкция для модели", help: "получает перед каждым разговором" },
       { path: "assistant.error_phrase", label: "Фраза при сбое", help: "если ни одна модель не ответила" },
       { path: "assistant.no_balance_phrase", label: "Фраза, когда кончились деньги", help: "если у провайдера нулевой баланс" },
+      {
+        path: "voice.mode",
+        kind: "pick",
+        options: ["uniproxy", "shadow", "own"],
+        labels: { uniproxy: "Через Алису", shadow: "Через Алису, stationd слушает рядом", own: "Сам stationd" },
+        fallback: "uniproxy",
+        label: "Кто слушает «Алиса»",
+        help: "«Сам stationd» глушит Алису; без интернета колонка молчит",
+      },
       { path: "assistant.phrases_dir", label: "Папка готовых фраз", placeholder: "phrases", help: "служебные фразы звучат из неё без сети" },
     ],
   ],
@@ -199,6 +208,9 @@ export function Row(props) {
         </Match>
         <Match when={s.kind === "section"}>
           <Check label={value() ? "Включено" : "Выключено"} value={!!value()} onValue={toggle} />
+        </Match>
+        <Match when={s.kind === "pick"}>
+          <Pick class="bare" label={s.label} options={s.options} labels={s.labels} value={value() ?? s.fallback} onValue={set} />
         </Match>
         <Match when={s.kind === "num"}>
           <Num class="bare short" label={s.label} value={value()} placeholder={s.placeholder} onValue={set} />
