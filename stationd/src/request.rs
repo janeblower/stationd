@@ -70,7 +70,7 @@ pub async fn handle(
             "{id}: player {} {} at {} ms",
             p.state, p.stream_id, p.offset_ms
         )),
-        None => log(format_args!("{id}: player not reported")),
+        None => log(format_args!("{id}: no player")),
     }
     brain.set_player(req.player);
     let report = |p| {
