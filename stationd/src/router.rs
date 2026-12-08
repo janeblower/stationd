@@ -292,6 +292,11 @@ pub fn player_rules() -> Vec<Rule> {
     vec![
         direct(r"^(выключи|останови) музыку$", "stop_music", "Выключила."),
         direct(
+            r"^(выключи|останови|отключи) (радио|звук)$",
+            "stop_radio",
+            "Выключила.",
+        ),
+        direct(
             r"^(поставь музыку на паузу|пауза музыки|останови музыку на паузу)$",
             "pause_music",
             "Поставила на паузу.",
@@ -692,6 +697,11 @@ mod tests {
         let route = |text: &str| rules.find(text).map(|(_, r)| r.route.clone());
         let tool = |text: &str| rules.find(text).and_then(|(_, r)| r.tool.clone());
         assert_eq!(tool("Выключи музыку!").as_deref(), Some("stop_music"));
+        for stop in ["Выключи радио.", "Останови радио", "Останови звук"]
+        {
+            assert_eq!(tool(stop).as_deref(), Some("stop_radio"), "{stop}");
+        }
+        assert_eq!(tool("Выпиши радио."), None);
         for bare in [
             "Продолжи.",
             "Играй дальше",
