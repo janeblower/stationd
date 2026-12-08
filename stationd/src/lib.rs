@@ -5,6 +5,7 @@ pub mod capture;
 pub mod config;
 pub mod device;
 pub mod dialog;
+pub mod duck;
 pub mod eou;
 pub mod fallback;
 pub mod fillers;

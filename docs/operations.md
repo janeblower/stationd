@@ -87,6 +87,8 @@ $SSH 'grep "first audio" /tmp/stationd/stationd.log | tail'
 | `own: silence (N ms)` / `own: no phrase: …` | `own`: после слова нет речи / поток микрофона оборвался |
 | `own: cut off by the wake word` | `own`: новое «Алиса» оборвало текущий ответ |
 | `own: cannot start aplay: …` / `own: player exited: …` | `own`: вывод звука не запустился или упал |
+| `own: earcon: …` | `own`: звук «слушаю» не сыгран |
+| `duck: …` | `own`: громкость плеера не опущена или не возвращена (`amixer`) |
 
 ## Диагностика
 
@@ -103,6 +105,7 @@ $SSH 'grep "first audio" /tmp/stationd/stationd.log | tail'
 | Короткую команду поняли неверно | `stt … via local asr, score …`; поднимите `local_asr.command_min_score` к −2 |
 | Wi-Fi переподключается, колонка перезагружается | Сначала `/etc/init.d/S71netblock stop`, см. [device.md](device.md#сетевая-блокировка-яндекса) |
 | Панель не открывается | `ui off: …` в журнале: нет файла пароля, он пуст или порт занят |
+| `own`: радио осталось тихим | stationd упал посреди ответа и ещё не перезапущен. `$SSH /data/opt/stationd/bin/stationd --unblock` возвращает громкость из `/tmp/stationd-ducked`; без файла — любая смена громкости кнопкой |
 | `own`: Алиса молчит совсем | `stationd` не запущен или упал, а блок остался. `$SSH /data/opt/stationd/bin/stationd --unblock` (или `S96stationd stop`); если и это не помогло — `kill` процесса `maind --platformd`, launcher поднимет его за 5–10 с без блока |
 
 Состояние процессов:

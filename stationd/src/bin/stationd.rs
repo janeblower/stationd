@@ -22,6 +22,7 @@ use stationd::brain::{Brain, Phrase};
 use stationd::capture::Capture;
 use stationd::config::{self, Config, VoiceMode};
 use stationd::device::SAY_ACTION;
+use stationd::duck::Ducker;
 use stationd::journal::log;
 use stationd::local_asr::{self, LocalAsr};
 use stationd::maind::Listener;
@@ -81,6 +82,7 @@ async fn main() -> anyhow::Result<()> {
     if let [_, flag] = args.as_slice()
         && flag == "--unblock"
     {
+        put_back_duck(&Ducker::speaker());
         return stationd::maind::unblock().await.context("unblock");
     }
     let [_, config_path] = args.as_slice() else {
@@ -138,6 +140,8 @@ async fn main() -> anyhow::Result<()> {
     tokio::spawn(stationd::skills::sounds::serve(sounds));
     tokio::spawn(keep_night(brain.clone(), schedule.clone()));
     tokio::spawn(stationd::sysload::watch());
+    let ducker = Arc::new(Ducker::speaker());
+    put_back_duck(&ducker);
     let wake = match voice_mode {
         VoiceMode::Uniproxy => None,
         VoiceMode::Shadow => Some(Listener::Shadow {
@@ -149,6 +153,7 @@ async fn main() -> anyhow::Result<()> {
             let speaker = Arc::new(Speaker {
                 brain: brain.clone(),
                 capture: capture.clone(),
+                ducker: ducker.clone(),
             });
             let pushes = schedule.subscribe_local();
             tokio::spawn(stationd::voice::run(speaker, heard, pushes));
@@ -177,6 +182,13 @@ async fn main() -> anyhow::Result<()> {
     tokio::select! {
         result = accept(listener, brain, schedule, local, capture, voice_mode) => result,
         () = restart.notified() => Err(reexec()),
+    }
+}
+
+/// A stationd that died while answering left maind's player turned down.
+fn put_back_duck(ducker: &Ducker) {
+    if let Err(err) = ducker.restore_left() {
+        log(format_args!("duck: {err}"));
     }
 }
 
@@ -429,7 +441,7 @@ async fn say(config_path: &Path, text: &str) -> anyhow::Result<()> {
     let config = Config::load(config_path)?;
     let keys = config.load_keys()?;
     let brain = Brain::new(config, keys, http_client()?);
-    let mut player = Player::spawn()?;
+    let mut player = Player::spawn(None)?;
     let started = Instant::now();
     let (tx, mut rx) = mpsc::unbounded_channel();
     let brain = &brain;

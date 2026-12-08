@@ -1,7 +1,9 @@
 //! `voice.mode = "own"`: stationd answers the wake word on the speaker
 //! itself. One answer at a time: a new wake word cuts the current one off,
 //! speech and all. Reminders are spoken here too, since aliced, blocked,
-//! would not ask for them.
+//! would not ask for them. As with aliced, the wake word is answered by
+//! aliced's «listening» sound and maind's player is turned down until the
+//! answer ends.
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -15,6 +17,7 @@ use crate::audio::encode_ogg_opus;
 use crate::brain::Brain;
 use crate::capture::Capture;
 use crate::device::{Player, said_text};
+use crate::duck::{self, Duck, Ducker};
 use crate::eou::End;
 use crate::journal::log;
 use crate::maind::{Spot, mic};
@@ -39,12 +42,25 @@ pub trait Mouth: Send + Sync + 'static {
     ) -> BoxFuture<'static, ()>;
     /// Plays the Ogg/Opus pieces until `audio` closes.
     fn play(&self, audio: mpsc::UnboundedReceiver<Vec<u8>>) -> BoxFuture<'static, ()>;
+    /// Plays the «listening» sound.
+    fn earcon(&self) -> BoxFuture<'static, ()>;
+    /// Turns maind's player down until the result is dropped.
+    fn duck(&self) -> Duck;
 }
 
 /// The request path of [`request::handle`] and the speaker's `aplay`.
 pub struct Speaker {
     pub brain: Arc<Brain>,
     pub capture: Option<Arc<Capture>>,
+    pub ducker: Arc<Ducker>,
+}
+
+/// A player at the volume maind's own player has, ducked or not.
+fn player(ducker: &Ducker) -> Option<playback::Player> {
+    let gain = ducker.level().map(duck::gain);
+    playback::Player::spawn(gain)
+        .map_err(|err| log(format_args!("own: {err}")))
+        .ok()
 }
 
 impl Mouth for Speaker {
@@ -76,13 +92,13 @@ impl Mouth for Speaker {
     }
 
     fn play(&self, mut audio: mpsc::UnboundedReceiver<Vec<u8>>) -> BoxFuture<'static, ()> {
+        let ducker = self.ducker.clone();
         Box::pin(async move {
             let Some(first) = audio.recv().await else {
                 return;
             };
-            let mut player = match playback::Player::spawn() {
-                Ok(player) => player,
-                Err(err) => return log(format_args!("own: {err}")),
+            let Some(mut player) = player(&ducker) else {
+                return;
             };
             let mut next = Some(first);
             while let Some(ogg) = next {
@@ -95,6 +111,28 @@ impl Mouth for Speaker {
                 log(format_args!("own: {err}"));
             }
         })
+    }
+
+    fn earcon(&self) -> BoxFuture<'static, ()> {
+        let Some(sound) = playback::earcon() else {
+            return Box::pin(async {});
+        };
+        let ducker = self.ducker.clone();
+        Box::pin(async move {
+            let Some(mut player) = player(&ducker) else {
+                return;
+            };
+            if let Err(err) = player.pcm(sound).await {
+                return log(format_args!("own: earcon: {err}"));
+            }
+            if let Err(err) = player.finish().await {
+                log(format_args!("own: earcon: {err}"));
+            }
+        })
+    }
+
+    fn duck(&self) -> Duck {
+        self.ducker.hold()
     }
 }
 
@@ -145,7 +183,9 @@ async fn answer<M: Mouth>(
     spot: Spot,
     player: Option<Player>,
 ) {
-    let phrase = match spot.await {
+    let _duck = mouth.duck();
+    let (phrase, ()) = tokio::join!(spot, mouth.earcon());
+    let phrase = match phrase {
         Ok(phrase) => phrase,
         Err(err) => return log(format_args!("own: no phrase: {err}")),
     };
@@ -180,6 +220,7 @@ async fn answer<M: Mouth>(
 
 async fn say<M: Mouth>(mouth: Arc<M>, speaking: Arc<Mutex<()>>, text: String) {
     let _turn = speaking.lock().await;
+    let _duck = mouth.duck();
     let (progress, heard) = mpsc::unbounded_channel();
     let (audio, played) = mpsc::unbounded_channel();
     tokio::join!(
@@ -270,6 +311,7 @@ fn stream_field<'a>(d: &'a Directive, key: &str) -> Option<&'a Kind> {
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex as StdMutex;
+    use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
     use std::time::Duration;
 
     use super::*;
@@ -278,11 +320,26 @@ mod tests {
     use crate::session::Reply;
 
     /// Records what it is asked; `hang` keeps the first playback going
-    /// until it is dropped.
-    #[derive(Default)]
+    /// until it is dropped. Answers find maind's player turned down.
     struct Fake {
         seen: Arc<StdMutex<Vec<String>>>,
         hang: bool,
+        earcons: AtomicUsize,
+        ducker: Arc<Ducker>,
+        master: Arc<AtomicU8>,
+    }
+
+    impl Default for Fake {
+        fn default() -> Self {
+            let (ducker, master, _) = duck::tests::ducker(82);
+            Self {
+                seen: Arc::default(),
+                hang: false,
+                earcons: AtomicUsize::new(0),
+                ducker,
+                master,
+            }
+        }
     }
 
     struct Noted(Arc<StdMutex<Vec<String>>>, &'static str);
@@ -296,6 +353,10 @@ mod tests {
     impl Fake {
         fn seen(&self) -> Vec<String> {
             self.seen.lock().unwrap().clone()
+        }
+
+        fn master(&self) -> u8 {
+            self.master.load(Ordering::SeqCst)
         }
     }
 
@@ -316,6 +377,7 @@ mod tests {
             progress: mpsc::UnboundedSender<Progress>,
         ) -> BoxFuture<'static, ()> {
             assert!(ogg.starts_with(b"OggS"));
+            assert_eq!(self.master(), 18, "ducked while answering");
             let state = player.map_or("none", |p| p.state);
             self.seen.lock().unwrap().push(format!("answer, {state}"));
             reply(&progress, "answer");
@@ -344,6 +406,15 @@ mod tests {
                     std::future::pending::<()>().await;
                 }
             })
+        }
+
+        fn earcon(&self) -> BoxFuture<'static, ()> {
+            self.earcons.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async {})
+        }
+
+        fn duck(&self) -> Duck {
+            self.ducker.hold()
         }
     }
 
@@ -376,6 +447,7 @@ mod tests {
         spots.send(spot(End::Spoken)).unwrap();
         settle().await;
         assert_eq!(mouth.seen(), ["answer, none", "play answer"]);
+        assert_eq!(mouth.master(), 18, "ducked while the answer plays");
         spots.send(spot(End::Spoken)).unwrap();
         settle().await;
         assert_eq!(
@@ -389,6 +461,8 @@ mod tests {
                 "play over"
             ]
         );
+        assert_eq!(mouth.earcons.load(Ordering::SeqCst), 2);
+        assert_eq!(mouth.master(), 82);
         drop(spots);
         running.await.unwrap();
     }
@@ -402,6 +476,8 @@ mod tests {
         spots.send(spot(End::Silent)).unwrap();
         settle().await;
         assert!(mouth.seen().is_empty());
+        assert_eq!(mouth.earcons.load(Ordering::SeqCst), 1);
+        assert_eq!(mouth.master(), 82);
         drop(spots);
         running.await.unwrap();
     }
