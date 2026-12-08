@@ -182,7 +182,7 @@ pub async fn run<M: Mouth>(
         tokio::select! {
             spot = spots.recv() => {
                 let Some(spot) = spot else { break };
-                if !jobs.is_empty() {
+                if busy(&jobs) {
                     log(format_args!("own: cut off by the wake word"));
                 }
                 jobs.drain(..).for_each(|j| j.abort());
@@ -207,6 +207,12 @@ pub async fn run<M: Mouth>(
         }
     }
     jobs.iter().for_each(JoinHandle::abort);
+}
+
+/// Whether a job still runs: the list is pruned only when the loop wakes,
+/// so an answer that ended since then is still in it.
+fn busy(jobs: &[JoinHandle<()>]) -> bool {
+    jobs.iter().any(|j| !j.is_finished())
 }
 
 async fn answer<M: Mouth>(
@@ -526,6 +532,15 @@ mod tests {
         assert_eq!(mouth.master(), 82);
         drop(spots);
         running.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_ended_is_not_cut_off() {
+        let ended = tokio::spawn(async {});
+        settle().await;
+        assert!(!busy(&[ended]));
+        let running = tokio::spawn(std::future::pending::<()>());
+        assert!(busy(&[running]));
     }
 
     #[tokio::test]
