@@ -5,6 +5,8 @@
 //! measurements and how long they took.
 //! `stationd --say CONFIG.json TEXT...`: speaks the text through the
 //! configured voices on the speaker itself and exits.
+//! `stationd --unblock`: lets aliced answer the wake word again after
+//! `voice.mode = "own"` and exits.
 //!
 //! Local Uniproxy replacement: answers aliced's voice requests with the
 //! STT → LLM → TTS cascade described in the config.
@@ -19,8 +21,10 @@ use futures_util::{Sink, SinkExt, StreamExt};
 use stationd::brain::{Brain, Phrase};
 use stationd::capture::Capture;
 use stationd::config::{self, Config, VoiceMode};
+use stationd::device::SAY_ACTION;
 use stationd::journal::log;
 use stationd::local_asr::{self, LocalAsr};
+use stationd::maind::Listener;
 use stationd::playback::Player;
 use stationd::proto::Directive;
 use stationd::providers::http_client;
@@ -28,6 +32,7 @@ use stationd::request::{self, Local, Progress};
 use stationd::schedule::Schedule;
 use stationd::session::{Effect, Outbound, Session, UuidIds};
 use stationd::ui;
+use stationd::voice::Speaker;
 use stationd::voice_features::{self, Style};
 use stationd::wire::{audio_frame, decode_client, encode_server};
 use tokio::net::{TcpListener, TcpStream};
@@ -73,9 +78,14 @@ async fn main() -> anyhow::Result<()> {
     {
         return say(Path::new(config_path), &words.join(" ")).await;
     }
+    if let [_, flag] = args.as_slice()
+        && flag == "--unblock"
+    {
+        return stationd::maind::unblock().await.context("unblock");
+    }
     let [_, config_path] = args.as_slice() else {
         bail!(
-            "usage: stationd CONFIG.json | stationd --mcp-tools URL KEY_FILE |              stationd --ask CONFIG.json PHRASE... | stationd --say CONFIG.json TEXT..."
+            "usage: stationd CONFIG.json | stationd --mcp-tools URL KEY_FILE |              stationd --ask CONFIG.json PHRASE... | stationd --say CONFIG.json TEXT... | stationd --unblock"
         );
     };
     stationd::journal::to_file_from_env().context("STATIOND_LOG")?;
@@ -128,8 +138,33 @@ async fn main() -> anyhow::Result<()> {
     tokio::spawn(stationd::skills::sounds::serve(sounds));
     tokio::spawn(keep_night(brain.clone(), schedule.clone()));
     tokio::spawn(stationd::sysload::watch());
-    if voice_mode == VoiceMode::Shadow {
-        tokio::spawn(stationd::maind::run(brain.clone(), capture.clone()));
+    let wake = match voice_mode {
+        VoiceMode::Uniproxy => None,
+        VoiceMode::Shadow => Some(Listener::Shadow {
+            brain: brain.clone(),
+            capture: capture.clone(),
+        }),
+        VoiceMode::Own => {
+            let (spots, heard) = mpsc::unbounded_channel();
+            let speaker = Arc::new(Speaker {
+                brain: brain.clone(),
+                capture: capture.clone(),
+            });
+            tokio::spawn(stationd::voice::run(speaker, heard, schedule.subscribe()));
+            Some(Listener::Own(spots))
+        }
+    };
+    if voice_mode != VoiceMode::Own {
+        // A block left by `own` before a switch back would keep Alice silent.
+        tokio::spawn(async {
+            match stationd::maind::unblock().await {
+                Ok(()) => log(format_args!("aliced unblocked")),
+                Err(err) => log(format_args!("unblock: {err}")),
+            }
+        });
+    }
+    if let Some(wake) = wake {
+        tokio::spawn(stationd::maind::run(wake));
     }
     let restart = Arc::new(Notify::new());
     if let Some(settings) = ui_settings {
@@ -139,7 +174,7 @@ async fn main() -> anyhow::Result<()> {
         }
     }
     tokio::select! {
-        result = accept(listener, brain, schedule, local, capture) => result,
+        result = accept(listener, brain, schedule, local, capture, voice_mode) => result,
         () = restart.notified() => Err(reexec()),
     }
 }
@@ -150,6 +185,7 @@ async fn accept(
     schedule: Arc<Schedule>,
     local: Option<Local>,
     capture: Option<Arc<Capture>>,
+    mode: VoiceMode,
 ) -> anyhow::Result<()> {
     loop {
         let (stream, peer) = listener.accept().await.context("accept")?;
@@ -158,7 +194,7 @@ async fn accept(
         let capture = capture.clone();
         let pushes = schedule.subscribe();
         tokio::spawn(async move {
-            match serve(stream, brain, pushes, local, capture).await {
+            match serve(stream, brain, pushes, local, capture, mode).await {
                 Ok(()) => log(format_args!("{peer}: closed")),
                 Err(err) => log(format_args!("{peer}: {err:#}")),
             }
@@ -457,6 +493,7 @@ async fn serve(
     mut pushes: broadcast::Receiver<Vec<Directive>>,
     local: Option<Local>,
     capture: Option<Arc<Capture>>,
+    mode: VoiceMode,
 ) -> anyhow::Result<()> {
     let alice = brain.alice_on();
     let keep_credentials = |req: &tokio_tungstenite::tungstenite::handshake::server::Request,
@@ -515,7 +552,14 @@ async fn serve(
                     }
                 }
             }
-            Ok(directives) = pushes.recv() => {
+            Ok(mut directives) = pushes.recv() => {
+                if mode == VoiceMode::Own {
+                    // Spoken by stationd itself: a blocked aliced cannot ask for it.
+                    directives.retain(|d| d.name != SAY_ACTION);
+                    if directives.is_empty() {
+                        continue;
+                    }
+                }
                 let names: Vec<&str> = directives.iter().map(|d| d.name.as_str()).collect();
                 log(format_args!("push {}", names.join(", ")));
                 send(&mut tx, session.push(directives)).await?;

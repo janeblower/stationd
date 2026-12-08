@@ -4,10 +4,8 @@
 //! and timeout, and its errors are only logged.
 
 use std::future::Future;
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
-
-use regex::Regex;
 
 use super::{Phrase, mic};
 use crate::audio::encode_ogg_opus;
@@ -15,15 +13,11 @@ use crate::brain::Brain;
 use crate::capture::{Capture, Utterance};
 use crate::eou::End;
 use crate::journal::log;
+use crate::request::without_wake_word;
 
 const STT_TIMEOUT: Duration = Duration::from_secs(20);
 /// The Uniproxy request of the same word is recognized well within this.
 const REAL_WAIT: Duration = Duration::from_secs(30);
-
-/// The phrase starts a little before the wake event, so the word's tail
-/// may be heard too.
-static WAKE_WORD: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)^\W*алиса\b\W*").expect("valid pattern"));
 
 struct Heard {
     text: String,
@@ -102,21 +96,4 @@ async fn transcribe(brain: &Brain, pcm: Vec<i16>) -> Result<Heard, String> {
         route: heard.route,
         ogg,
     })
-}
-
-fn without_wake_word(text: &str) -> &str {
-    WAKE_WORD.find(text).map_or(text, |m| &text[m.end()..])
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn drops_the_wake_word() {
-        assert_eq!(without_wake_word("Алиса, какая погода?"), "какая погода?");
-        assert_eq!(without_wake_word("алиса"), "");
-        assert_eq!(without_wake_word("Какая погода"), "Какая погода");
-        assert_eq!(without_wake_word("Алисам привет"), "Алисам привет");
-    }
 }

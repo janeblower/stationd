@@ -24,6 +24,7 @@ pub mod speech;
 pub mod sysload;
 pub mod tap;
 pub mod ui;
+pub mod voice;
 pub mod voice_features;
 pub mod voices;
 pub mod wire;

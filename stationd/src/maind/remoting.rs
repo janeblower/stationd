@@ -6,12 +6,17 @@
 
 use prost::Message;
 
-use super::frame::Envelope;
+use super::frame::{self, Envelope};
 
 /// `QuasarMessage.Type` of a Remoting payload.
 pub const TYPE_REMOTING: i32 = 210;
 /// `SpotterCapabilityListenerMethod.Method.ON_PHRASE_SPOTTED`.
 const ON_PHRASE_SPOTTED: i32 = 2;
+/// `AliceCapabilityMethod.Method.BLOCK` and `UNBLOCK`.
+const BLOCK: i32 = 7;
+const UNBLOCK: i32 = 8;
+/// The blocker's name; maind keeps one block per source.
+const SOURCE: &str = "stationd";
 
 #[derive(Clone, PartialEq, Message)]
 struct Remoting {
@@ -27,6 +32,45 @@ struct SpotterListener {
     method: i32,
     #[prost(string, tag = "3")]
     spotted_phrase: String,
+}
+
+/// Only what stationd sends: kept apart from [`Remoting`] so that reading
+/// never decodes AliceCapability fields.
+#[derive(Clone, PartialEq, Message)]
+struct AliceCommand {
+    #[prost(string, tag = "7")]
+    remote_object_id: String,
+    #[prost(message, optional, tag = "8")]
+    alice_capability_method: Option<AliceMethod>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct AliceMethod {
+    #[prost(int32, tag = "1")]
+    method: i32,
+    #[prost(string, tag = "4")]
+    source_id: String,
+}
+
+/// Keeps aliced from starting voice requests; it holds after the
+/// connection closes, until [`unblock`] or a restart of maind.
+pub fn block() -> Vec<u8> {
+    alice_method(BLOCK)
+}
+
+pub fn unblock() -> Vec<u8> {
+    alice_method(UNBLOCK)
+}
+
+fn alice_method(method: i32) -> Vec<u8> {
+    let cmd = AliceCommand {
+        remote_object_id: "AliceCapability".into(),
+        alice_capability_method: Some(AliceMethod {
+            method,
+            source_id: SOURCE.into(),
+        }),
+    };
+    frame::encode(TYPE_REMOTING, &cmd.encode_to_vec())
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -95,6 +139,19 @@ mod tests {
         assert_eq!(event, Event::Other("AliceCapability".into()));
         let line = format!("{event:?} {env:?}");
         assert!(!line.contains("fake-oauth-token"), "{line}");
+    }
+
+    #[test]
+    fn block_and_unblock_match_the_tested_frames() {
+        // silence-aliced, as sent on the speaker.
+        let frame = |m: &str| {
+            hex::decode(format!(
+                "26000000e20f1f3a0f416c6963654361706162696c697479420c08{m}220873746174696f6e64e80fd201"
+            ))
+            .unwrap()
+        };
+        assert_eq!(block(), frame("07"));
+        assert_eq!(unblock(), frame("08"));
     }
 
     #[test]

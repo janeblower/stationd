@@ -115,6 +115,9 @@ pub enum VoiceMode {
     /// As `uniproxy`, and stationd also follows maind's spotter and
     /// microphone and logs what it would have heard.
     Shadow,
+    /// stationd hears and answers on the speaker itself; aliced is blocked
+    /// from voice requests and only carries out pushes.
+    Own,
 }
 
 /// Home Assistant domains that must never be callable by voice, whatever
@@ -563,6 +566,8 @@ mod tests {
             VoiceMode::Shadow
         );
         let text = SAMPLE.replacen('{', r#"{"voice": {"mode": "own"},"#, 1);
+        assert_eq!(Config::from_json(&text).unwrap().voice.mode, VoiceMode::Own);
+        let text = SAMPLE.replacen('{', r#"{"voice": {"mode": "loud"},"#, 1);
         assert!(Config::from_json(&text).is_err());
     }
 

@@ -2,11 +2,12 @@
 //! `Progress` to whoever plays it.
 
 use std::collections::HashSet;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
+use regex::Regex;
 use tokio::sync::mpsc;
 
 use crate::brain::{Brain, Phrase, RULE_ROUTE};
@@ -22,6 +23,11 @@ use crate::voice_features::{self, Style};
 /// Shown as the recognized text when speech recognition itself failed.
 const UNHEARD: &str = "…";
 const LOCAL_ROUTE: &str = "local asr";
+
+/// stationd's own phrase starts a little before the wake event, so the
+/// word's tail may be heard too.
+static WAKE_WORD: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)^\W*алиса\b\W*").expect("valid pattern"));
 
 /// Progress of one voice request, reported back to its connection.
 pub enum Progress {
@@ -84,7 +90,8 @@ pub async fn handle(
                     t.prompt, t.completion
                 ));
             }
-            (ok.value.text.clone(), ok.route.starts_with(LOCAL_ROUTE))
+            let text = without_wake_word(&ok.value.text).to_owned();
+            (text, ok.route.starts_with(LOCAL_ROUTE))
         }
         Err(err) => {
             log(format_args!("{id}: stt failed: {err}"));
@@ -413,4 +420,21 @@ fn log_stage<T>(id: &str, stage: &str, took: Duration, ok: &Success<T>, what: &s
             format!(" after [{}]", skipped.join("; "))
         },
     ));
+}
+
+pub(crate) fn without_wake_word(text: &str) -> &str {
+    WAKE_WORD.find(text).map_or(text, |m| &text[m.end()..])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drops_the_wake_word() {
+        assert_eq!(without_wake_word("Алиса, какая погода?"), "какая погода?");
+        assert_eq!(without_wake_word("алиса"), "");
+        assert_eq!(without_wake_word("Какая погода"), "Какая погода");
+        assert_eq!(without_wake_word("Алисам привет"), "Алисам привет");
+    }
 }
