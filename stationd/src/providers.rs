@@ -202,6 +202,10 @@ impl From<String> for Transcript {
     }
 }
 
+/// Sent when there is no hint: `language` alone did not stop
+/// gpt-4o-mini-transcribe from writing «выключи радио» in Polish.
+const RUSSIAN_PROMPT: &str = "Команда умной колонке на русском языке.";
+
 pub async fn transcribe(
     http: &Client,
     ep: Endpoint<'_>,
@@ -221,10 +225,7 @@ pub async fn transcribe(
         Some(lang) => form.text("language", lang.clone()),
         None => form,
     };
-    let form = match prompt {
-        Some(prompt) => form.text("prompt", prompt.to_owned()),
-        None => form,
-    };
+    let form = form.text("prompt", prompt.unwrap_or(RUSSIAN_PROMPT).to_owned());
     let req = ep.post(http, "audio/transcriptions", route.timeout_ms);
     let body = json_body(send(req.multipart(form)).await?).await?;
     let text = body
@@ -909,7 +910,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn transcribe_sends_the_hint_as_prompt_only_when_given() {
+    async fn transcribe_sends_the_hint_or_a_russian_prompt() {
         let server = MockServer::start().await;
         Mock::given(path("/v1/audio/transcriptions"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({"text": "да"})))
@@ -937,7 +938,8 @@ mod tests {
             .collect();
         assert!(bodies[0].contains("name=\"prompt\""), "{}", bodies[0]);
         assert!(bodies[0].contains("включи кино группа крови"));
-        assert!(!bodies[1].contains("name=\"prompt\""), "{}", bodies[1]);
+        assert!(!bodies[0].contains(RUSSIAN_PROMPT));
+        assert!(bodies[1].contains(RUSSIAN_PROMPT), "{}", bodies[1]);
     }
 
     #[tokio::test]
