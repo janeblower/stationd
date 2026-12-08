@@ -14,7 +14,7 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async_with_conf
 use super::MAX_TEXT_BYTES;
 use super::convert::{float_bytes, pcm_bytes};
 use crate::config::{WebsocketProvider, WsProtocol};
-use crate::providers::ProviderError;
+use crate::providers::{self, ProviderError};
 
 /// 0.2 s of audio per frame at 16 kHz.
 const FRAME_SAMPLES: usize = 3_200;
@@ -83,10 +83,12 @@ fn tail(protocol: WsProtocol) -> Message {
 /// Final text gathered from the server's results: Vosk sends one final
 /// `text` per utterance among `partial`s; sherpa-onnx resends the whole
 /// current `segment` each time; a plain string is a final result.
+/// asr-golos adds its `score` to the final result.
 #[derive(Default)]
 struct Transcript {
     finals: Vec<String>,
     segments: BTreeMap<u64, String>,
+    score: Option<f64>,
 }
 
 impl Transcript {
@@ -100,7 +102,10 @@ impl Transcript {
             Some(segment) => {
                 self.segments.insert(segment, text.to_owned());
             }
-            None if value.get("text").is_some() => self.finals.push(text.to_owned()),
+            None if value.get("text").is_some() => {
+                self.finals.push(text.to_owned());
+                self.score = value["score"].as_f64().or(self.score);
+            }
             None if value.is_string() => self
                 .finals
                 .push(value.as_str().unwrap_or_default().trim().to_owned()),
@@ -108,14 +113,17 @@ impl Transcript {
         }
     }
 
-    fn text(self) -> String {
+    fn text(self) -> providers::Transcript {
         let parts: Vec<String> = self
             .finals
             .into_iter()
             .chain(self.segments.into_values())
             .filter(|t| !t.is_empty())
             .collect();
-        parts.join(" ")
+        providers::Transcript {
+            score: self.score,
+            ..parts.join(" ").into()
+        }
     }
 }
 
@@ -123,7 +131,9 @@ impl Transcript {
 /// bounds the time.
 pub async fn transcribe(p: &WebsocketProvider, pcm: &[i16]) -> Result<String, ProviderError> {
     let messages = requests(p.protocol, p.sample_rate, pcm);
-    exchange(p, futures_util::stream::iter(messages)).await
+    Ok(exchange(p, futures_util::stream::iter(messages))
+        .await?
+        .text)
 }
 
 /// Whether `p` takes speech at `rate` while it is said.
@@ -136,7 +146,7 @@ pub fn streams(p: &WebsocketProvider, rate: u32) -> bool {
 pub async fn transcribe_live(
     p: &WebsocketProvider,
     mut audio: mpsc::UnboundedReceiver<Arc<[i16]>>,
-) -> Result<String, ProviderError> {
+) -> Result<providers::Transcript, ProviderError> {
     let protocol = p.protocol;
     let frames = futures_util::stream::poll_fn(move |cx| audio.poll_recv(cx))
         .map(move |block| frame(protocol, &block));
@@ -149,7 +159,7 @@ pub async fn transcribe_live(
 async fn exchange(
     p: &WebsocketProvider,
     messages: impl Stream<Item = Message>,
-) -> Result<String, ProviderError> {
+) -> Result<providers::Transcript, ProviderError> {
     let socket = connect(&p.url).await?;
     let (mut tx, mut rx) = socket.split();
     let send = async {

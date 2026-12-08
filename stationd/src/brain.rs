@@ -1,6 +1,6 @@
 //! The STT → LLM → TTS cascade behind every voice request.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -18,6 +18,7 @@ use crate::config::{AliceProvider, Config, LlmRoute, Provider, Secret, SttRoute,
 use crate::dialog::{Dialog, speakable, system_prompt, time_note};
 use crate::fallback::{self, ChainError, Cooldowns, Success};
 use crate::fillers::{Category, Store};
+use crate::local_asr::{self, Heard};
 use crate::providers::{
     self, ChatMessage, Completion, Endpoint, FunctionCall, ProviderError, Role, Speech, ToolCall,
 };
@@ -135,6 +136,8 @@ pub struct Brain {
     heard: Tracker,
     /// The text of the last voice request, for the shadow path to compare.
     recognized: watch::Sender<Option<Recognized>>,
+    /// The offline recognizer's command words, read at the first scored phrase.
+    commands: std::sync::OnceLock<HashSet<String>>,
 }
 
 /// What a voice request was recognized as, and when.
@@ -180,18 +183,23 @@ impl Brain {
             error_phrase: OnceCell::new(),
             no_balance_phrase: OnceCell::new(),
             recognized: watch::Sender::new(None),
+            commands: std::sync::OnceLock::new(),
         }
     }
 
     /// Recognizes `ogg` along the STT chain; `hint` is the offline
     /// recognizer's untrusted phrase, given to the engines that take a prompt.
-    /// `live`, from [`Self::listen_live`], stands for the first route.
+    /// `live`, from [`Self::listen_live`], stands for the first route. Also
+    /// returns the phrase of a route that scores it, as asr-golos does.
     pub async fn transcribe(
         &self,
         ogg: &[u8],
         hint: Option<&str>,
         live: Option<speech::Live>,
-    ) -> Result<Success<providers::Transcript>, ChainError> {
+    ) -> (
+        Result<Success<providers::Transcript>, ChainError>,
+        Option<Heard>,
+    ) {
         self.transcribe_with(ogg, hint, &self.cooldowns, live).await
     }
 
@@ -203,25 +211,92 @@ impl Brain {
     ) -> Result<Success<providers::Transcript>, ChainError> {
         self.transcribe_with(ogg, None, &Cooldowns::default(), None)
             .await
+            .0
     }
 
+    /// A scored phrase below the `local_asr` thresholds is passed over, as
+    /// maind's offline phrases are: the next routes get it as their hint,
+    /// and it is the answer only when they all fail.
     async fn transcribe_with(
         &self,
         ogg: &[u8],
         hint: Option<&str>,
         cooldowns: &Cooldowns,
         mut live: Option<speech::Live>,
-    ) -> Result<Success<providers::Transcript>, ChainError> {
-        fallback::run(&self.config.stt, stt_label, cooldowns, |route| {
+    ) -> (
+        Result<Success<providers::Transcript>, ChainError>,
+        Option<Heard>,
+    ) {
+        let scored: Mutex<Option<(&SttRoute, providers::Transcript)>> = Mutex::new(None);
+        let result = fallback::run(&self.config.stt, stt_label, cooldowns, |route| {
             let live = live.take_if(|_| std::ptr::eq(route, &self.config.stt[0]));
+            let scored = &scored;
             async move {
-                match live {
-                    Some(live) => live.result(route).await.map(Into::into),
-                    None => self.hear(&self.config, route, ogg, hint).await,
+                let unsure = lock(scored).as_ref().map(|(_, t)| t.text.clone());
+                let hint = unsure.as_deref().or(hint);
+                let heard = match live {
+                    Some(live) => live.result(route).await?,
+                    None => self.hear(&self.config, route, ogg, hint).await?,
+                };
+                let Some(score) = heard.score else {
+                    return Ok(heard);
+                };
+                let trusted = self.trusts(&heard.text, score);
+                *lock(scored) = Some((route, heard.clone()));
+                if trusted {
+                    return Ok(heard);
                 }
+                Err(ProviderError::BadResponse(format!(
+                    "local phrase [{}] score {score:.3} not used",
+                    heard.text
+                )))
             }
         })
-        .await
+        .await;
+        let scored = scored.into_inner().unwrap_or_else(PoisonError::into_inner);
+        let local = scored.as_ref().map(|(_, t)| Heard {
+            text: t.text.clone(),
+            score: t.score,
+        });
+        let label = |route: &SttRoute, score: Option<f64>| {
+            let score = score.unwrap_or_default();
+            format!("{} {}, score {score:.3}", local_asr::ROUTE, route.provider)
+        };
+        let result = match (result, scored) {
+            (Ok(mut ok), Some((route, _))) if ok.route == stt_label(route) => {
+                ok.route = label(route, ok.value.score);
+                Ok(ok)
+            }
+            (Err(ChainError(failures)), Some((route, heard))) => Ok(Success {
+                route: format!("unsure {}", label(route, heard.score)),
+                value: heard,
+                failures,
+            }),
+            (result, _) => result,
+        };
+        (result, local)
+    }
+
+    /// Whether a scored phrase is sure enough to skip the next routes.
+    fn trusts(&self, text: &str, score: f64) -> bool {
+        let settings = self.config.local_asr.clone().unwrap_or_default();
+        let commands = self.commands.get_or_init(|| {
+            std::fs::read_to_string(&settings.command_words)
+                .map(|words| local_asr::command_words(&words))
+                .unwrap_or_else(|err| {
+                    crate::journal::log(format_args!(
+                        "command words {}: {err}",
+                        settings.command_words
+                    ));
+                    HashSet::new()
+                })
+        });
+        let heard = Heard {
+            text: text.to_owned(),
+            score: Some(score),
+        };
+        let thresholds = (settings.golos_min_score, settings.golos_command_min_score);
+        local_asr::accepts(&heard, thresholds, commands)
     }
 
     /// Tells the shadow path what request `id` was recognized as.
@@ -1835,7 +1910,7 @@ mod tests {
             .await;
         let b = brain(&server);
 
-        let heard = b.transcribe(b"ogg", None, None).await.unwrap();
+        let heard = b.transcribe(b"ogg", None, None).await.0.unwrap();
         assert_eq!(heard.value.text, "Привет");
         let (said, answer) = think(&b, &heard.value.text).await;
         let answer = answer.unwrap();
@@ -1897,7 +1972,7 @@ mod tests {
         assert_eq!(balances.len(), 1, "only providers with balance_check");
         assert_eq!(balances[0].1, Ok(0.0));
 
-        let err = b.transcribe(b"ogg", None, None).await.unwrap_err();
+        let err = b.transcribe(b"ogg", None, None).await.0.unwrap_err();
         assert_eq!(err.0[0].error, ProviderError::NoCredits);
         assert_eq!(Phrase::for_failure(&err), Phrase::NoBalance);
         assert!(b.voice("free model still works").await.is_ok());
@@ -2018,6 +2093,7 @@ mod tests {
         let heard = b
             .transcribe(crate::speech::TEST_CLIP, None, None)
             .await
+            .0
             .unwrap();
         assert!(
             heard.value.text.ends_with("samples"),
@@ -2034,8 +2110,23 @@ mod tests {
     #[tokio::test]
     async fn a_live_recognition_stands_for_the_first_route() {
         let server = MockServer::start().await;
+        let cloud = |text: &str| ResponseTemplate::new(200).set_body_json(json!({"text": text}));
         Mock::given(path("/paid/audio/transcriptions"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"text": "облако"})))
+            .and(body_string_contains("когда были четверг"))
+            .respond_with(cloud("когда будет четверг"))
+            .with_priority(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(path("/paid/audio/transcriptions"))
+            .and(body_string_contains("яркость столи"))
+            .respond_with(ResponseTemplate::new(400))
+            .with_priority(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(path("/paid/audio/transcriptions"))
+            .respond_with(cloud("облако"))
             .expect(1)
             .mount(&server)
             .await;
@@ -2057,19 +2148,57 @@ mod tests {
         cfg.stt.insert(0, golos);
         cfg.validate().unwrap();
         let b = brain_with(cfg);
-        let live = |text: &'static str| {
-            Some(speech::Live(tokio::spawn(
-                async move { Ok(text.to_owned()) },
-            )))
+        let live = |text: &'static str, score: Option<f64>| {
+            let heard = providers::Transcript {
+                score,
+                ..text.to_owned().into()
+            };
+            Some(speech::Live(tokio::spawn(async move { Ok(heard) })))
         };
-        let heard = b.transcribe(b"ogg", None, live("стоп")).await.unwrap();
+        let (heard, local) = b.transcribe(b"ogg", None, live("стоп", None)).await;
+        let heard = heard.unwrap();
         assert_eq!(
             (heard.value.text.as_str(), heard.route.as_str()),
             ("стоп", "stt golos/")
         );
-        let heard = b.transcribe(b"ogg", None, live("")).await.unwrap();
+        assert_eq!(local, None);
+        let heard = b.transcribe(b"ogg", None, live("", None)).await.0.unwrap();
         assert_eq!(heard.value.text, "облако");
         assert_eq!(heard.failures[0].route, "stt golos/");
+
+        let (heard, local) = b
+            .transcribe(b"ogg", None, live("включи свет", Some(-0.5)))
+            .await;
+        let heard = heard.unwrap();
+        assert_eq!(heard.route, "local asr golos, score -0.500");
+        assert_eq!(local.unwrap().score, Some(-0.5));
+
+        let (heard, local) = b
+            .transcribe(b"ogg", None, live("когда были четверг", Some(-2.5)))
+            .await;
+        let heard = heard.unwrap();
+        assert_eq!(heard.value.text, "когда будет четверг", "the cloud, hinted");
+        assert_eq!(
+            heard.failures[0].error,
+            ProviderError::BadResponse(
+                "local phrase [когда были четверг] score -2.500 not used".into()
+            )
+        );
+        assert_eq!(
+            local.unwrap().text,
+            "когда были четверг",
+            "kept for capture"
+        );
+
+        let (heard, _) = b
+            .transcribe(b"ogg", None, live("яркость столи", Some(-2.459)))
+            .await;
+        let heard = heard.unwrap();
+        assert_eq!(
+            heard.value.text, "яркость столи",
+            "better than nothing offline"
+        );
+        assert_eq!(heard.route, "unsure local asr golos, score -2.459");
         let (_audio, rx) = mpsc::unbounded_channel();
         assert!(b.listen_live(rx, 16_000).is_some());
         let (_audio, rx) = mpsc::unbounded_channel();

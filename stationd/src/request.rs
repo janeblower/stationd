@@ -23,7 +23,6 @@ use crate::voice_features::{self, Style};
 
 /// Shown as the recognized text when speech recognition itself failed.
 const UNHEARD: &str = "…";
-const LOCAL_ROUTE: &str = "local asr";
 
 /// stationd's own phrase starts a little before the wake event, so the
 /// word's tail may be heard too.
@@ -94,7 +93,7 @@ pub async fn handle(
                 ));
             }
             let text = without_wake_word(&ok.value.text).to_owned();
-            (text, ok.route.starts_with(LOCAL_ROUTE))
+            (text, ok.route.starts_with(local_asr::ROUTE))
         }
         Err(err) => {
             log(format_args!("{id}: stt failed: {err}"));
@@ -217,11 +216,17 @@ async fn hear(
     {
         let wait = Duration::from_millis(settings.wait_ms);
         match asr.take(id, wait).await {
-            Some(h) if local_asr::accepts(&h, settings, commands) => {
+            Some(h)
+                if local_asr::accepts(
+                    &h,
+                    (settings.min_score, settings.command_min_score),
+                    commands,
+                ) =>
+            {
                 let score = h.score.map_or("?".into(), |s| format!("{s:.3}"));
                 let ok = Success {
                     value: h.text.clone().into(),
-                    route: format!("{LOCAL_ROUTE}, score {score}"),
+                    route: format!("{}, score {score}", local_asr::ROUTE),
                     failures: Vec::new(),
                 };
                 return (Ok(ok), Some(h));
@@ -237,7 +242,8 @@ async fn hear(
         }
     }
     let hint = heard.as_ref().map(|h| h.text.as_str());
-    (brain.transcribe(audio, hint, live).await, heard)
+    let (result, scored) = brain.transcribe(audio, hint, live).await;
+    (result, heard.or(scored))
 }
 
 /// Speaks the answer sentence by sentence while the model is still writing it.

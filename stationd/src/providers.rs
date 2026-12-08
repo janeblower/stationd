@@ -190,15 +190,21 @@ const TOOL_ROUND_MAX_TOKENS: u32 = 1_024;
 /// Transcribes one Ogg/Opus utterance; `prompt` is what was probably said,
 /// to bias the recognition.
 /// What recognition heard, and the tokens it spent when the provider says.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Transcript {
     pub text: String,
     pub usage: Option<Usage>,
+    /// An offline recognizer's confidence: closer to zero is surer.
+    pub score: Option<f64>,
 }
 
 impl From<String> for Transcript {
     fn from(text: String) -> Self {
-        Transcript { text, usage: None }
+        Transcript {
+            text,
+            usage: None,
+            score: None,
+        }
     }
 }
 
@@ -236,6 +242,7 @@ pub async fn transcribe(
     Ok(Transcript {
         text,
         usage: transcription_usage(&body),
+        score: None,
     })
 }
 

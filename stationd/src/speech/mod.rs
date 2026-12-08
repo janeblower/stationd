@@ -7,7 +7,7 @@ use reqwest::Client;
 use tokio::time::Instant;
 
 use crate::config::{Config, Provider, SttRoute, TtsRoute};
-use crate::providers::{ProviderError, Speech};
+use crate::providers::{ProviderError, Speech, Transcript};
 
 pub mod convert;
 pub mod home_assistant;
@@ -76,7 +76,7 @@ pub async fn transcribe(
 
 /// Recognition on a streaming route, fed while the phrase is said; see
 /// [`websocket::transcribe_live`]. Dropping it ends the recognition.
-pub struct Live(pub tokio::task::JoinHandle<Result<String, ProviderError>>);
+pub struct Live(pub tokio::task::JoinHandle<Result<Transcript, ProviderError>>);
 
 impl Drop for Live {
     fn drop(&mut self) {
@@ -86,15 +86,15 @@ impl Drop for Live {
 
 impl Live {
     /// The text once the phrase has ended, within `route.timeout_ms`.
-    pub async fn result(mut self, route: &SttRoute) -> Result<String, ProviderError> {
+    pub async fn result(mut self, route: &SttRoute) -> Result<Transcript, ProviderError> {
         let by = Instant::now() + Duration::from_millis(route.timeout_ms);
-        let text = timeout_at(by, &mut self.0)
+        let heard = timeout_at(by, &mut self.0)
             .await?
             .map_err(|e| ProviderError::Transport(e.to_string()))??;
-        if text.is_empty() {
+        if heard.text.is_empty() {
             return Err(ProviderError::BadResponse("empty transcript".into()));
         }
-        Ok(text)
+        Ok(heard)
     }
 }
 

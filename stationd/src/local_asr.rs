@@ -28,12 +28,12 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::Notify;
 
-use crate::config;
-
 const PHRASE: &str = "LocalRecognizedPhrase: [";
 const SCORE: &str = "\"acoustic_score\":";
 const REQUEST: &str = "Vins.VoiceInput, messageId=";
 const ANSWERED: &str = "Response directives=[";
+/// How a phrase recognized on the speaker shows in the log.
+pub const ROUTE: &str = "local asr";
 /// Phrases nobody asked for are dropped after this.
 const KEEP: Duration = Duration::from_secs(60);
 const POLL: Duration = Duration::from_millis(30);
@@ -107,16 +107,21 @@ pub fn command_words(list: &str) -> HashSet<String> {
         .collect()
 }
 
-/// Whether `heard` is trustworthy enough to skip cloud recognition.
-pub fn accepts(heard: &Heard, settings: &config::LocalAsr, commands: &HashSet<String>) -> bool {
+/// Whether `heard` is trustworthy enough to skip cloud recognition: it
+/// scores at least `min_score`, or `command_min_score` if it is two or more
+/// command words.
+pub fn accepts(
+    heard: &Heard,
+    (min_score, command_min_score): (f64, f64),
+    commands: &HashSet<String>,
+) -> bool {
     let Some(score) = heard.score else {
         return !heard.text.is_empty();
     };
     let words: Vec<&str> = heard.text.split_whitespace().collect();
     // A lone word at a low score is too often a fragment, such as «включи».
     let command = words.len() >= 2 && words.iter().all(|w| commands.contains(*w));
-    !words.is_empty()
-        && (score >= settings.min_score || command && score >= settings.command_min_score)
+    !words.is_empty() && (score >= min_score || command && score >= command_min_score)
 }
 
 fn after<'a>(line: &'a str, marker: &str) -> Option<&'a str> {
@@ -288,13 +293,7 @@ mod tests {
 
     #[test]
     fn short_commands_of_two_words_are_trusted_at_a_lower_score() {
-        let settings = crate::config::LocalAsr {
-            log: String::new(),
-            min_score: -0.8,
-            command_words: String::new(),
-            command_min_score: -3.5,
-            wait_ms: 0,
-        };
+        let settings = crate::config::LocalAsr::default();
         let commands = command_words(
             "SIL 0
 стоп 12
@@ -304,7 +303,8 @@ SIL 22
 ",
         );
         assert_eq!(commands.len(), 3);
-        let accepts = |text, score| accepts(&heard(text, score), &settings, &commands);
+        let thresholds = (settings.min_score, settings.command_min_score);
+        let accepts = |text, score| accepts(&heard(text, score), thresholds, &commands);
         assert!(accepts("выключи все выключатели света в доме", Some(-0.77)));
         assert!(!accepts(
             "поставь всем светильником красный цвет",

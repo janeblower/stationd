@@ -77,7 +77,10 @@ async fn vosk_finals_are_joined_and_partials_ignored() {
 async fn live_speech_goes_out_as_it_is_said() {
     let (p, mut seen) = server(|_, m| match m {
         Message::Text(t) if t.as_str().contains("eof") => {
-            vec![r#"{"text": "стоп"}"#.into(), "<close>".into()]
+            vec![
+                r#"{"text": "стоп", "score": -1.35}"#.into(),
+                "<close>".into(),
+            ]
         }
         _ => vec![],
     })
@@ -94,7 +97,8 @@ async fn live_speech_goes_out_as_it_is_said() {
     );
     audio.send(Arc::from(vec![2i16; 512])).unwrap();
     drop(audio);
-    assert_eq!(live.await.unwrap().unwrap(), "стоп");
+    let heard = live.await.unwrap().unwrap();
+    assert_eq!((heard.text.as_str(), heard.score), ("стоп", Some(-1.35)));
     let rest = all(&mut seen).await;
     assert_eq!(rest.len(), 2, "the second block and eof");
 }
@@ -160,7 +164,7 @@ fn plain_text_results_count_as_final() {
     t.add(" ответ ");
     t.add(r#"{"partial": "x"}"#);
     t.add(r#""ещё""#);
-    assert_eq!(t.text(), "ответ ещё");
+    assert_eq!(t.text().text, "ответ ещё");
 }
 
 #[tokio::test]

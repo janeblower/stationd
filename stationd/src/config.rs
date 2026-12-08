@@ -195,6 +195,26 @@ pub struct LocalAsr {
     /// How long to wait for the phrase once aliced asks for the answer.
     #[serde(default = "default_local_wait")]
     pub wait_ms: u64,
+    /// `min_score` for a streamed route that scores its phrase, as
+    /// asr-golos does: its scores run lower than maind's.
+    #[serde(default = "default_golos_min_score")]
+    pub golos_min_score: f64,
+    #[serde(default = "default_command_min_score")]
+    pub golos_command_min_score: f64,
+}
+
+impl Default for LocalAsr {
+    fn default() -> Self {
+        Self {
+            log: default_maind_log(),
+            min_score: default_min_score(),
+            command_words: default_command_words(),
+            command_min_score: default_command_min_score(),
+            wait_ms: default_local_wait(),
+            golos_min_score: default_golos_min_score(),
+            golos_command_min_score: default_command_min_score(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -291,6 +311,10 @@ fn default_maind_log() -> String {
 
 fn default_min_score() -> f64 {
     -0.8
+}
+
+fn default_golos_min_score() -> f64 {
+    -1.8
 }
 
 fn default_command_words() -> String {
@@ -547,6 +571,11 @@ mod tests {
         assert_eq!(local.log, "/data/quasar/daemons_logs/maind.log");
         assert_eq!((local.min_score, local.wait_ms), (-0.8, 150));
         assert_eq!(local.command_min_score, -3.5);
+        assert_eq!(
+            (local.golos_min_score, local.golos_command_min_score),
+            (-1.8, -3.5)
+        );
+        assert_eq!(local, &LocalAsr::default());
         assert!(local.command_words.ends_with("command/words.txt"));
     }
 

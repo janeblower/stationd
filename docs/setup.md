@@ -389,6 +389,12 @@ $SSH 'sh -s -- --archive /data/opt/tmp/stationd-0.1.0-aarch64.tar.gz' <install-s
 | `command_words` | `/system/vendor/quasar/spotter_models/command/words.txt` | Словарь споттера команд |
 | `command_min_score` | −3.5 | Порог для фраз только из слов споттера |
 | `wait_ms` | 150 | Сколько ждать фразу в журнале |
+| `golos_min_score` | −1.8 | То же, что `min_score`, для [`asr-golos`](speech-engines.md#golos-на-самой-колонке-asr-golos): его оценки ниже, чем у maind |
+| `golos_command_min_score` | −3.5 | То же, что `command_min_score`, для `asr-golos` |
+
+Пороги `golos_*` и словарь `command_words` действуют и без раздела
+`local_asr`: тогда со значениями по умолчанию. Журнал maind читается,
+только если раздел есть.
 
 ### `assistant`
 

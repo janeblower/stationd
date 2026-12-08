@@ -103,7 +103,7 @@ $SSH 'grep "first audio" /tmp/stationd/stationd.log | tail'
 | Модель не видит инструмент | Страница «Инструменты»: выключен навык, подключение не настроено или недоступно (страница «Подключения», `connection …: down` в журнале), нет токена HA |
 | Таймер или радио: «колонка не подключена» | `aliced` не подключён к `stationd` в этот момент |
 | Радио не играет | Ссылка не HLS: в `/data/quasar/daemons_logs/maind.log` будет `Missing decoder: ICY` |
-| Короткую команду поняли неверно | `stt … via local asr, score …`; поднимите `local_asr.command_min_score` к −2 |
+| Короткую команду поняли неверно | `stt … via local asr, score …`; поднимите `local_asr.command_min_score` к −2 (для `asr-golos` — `golos_min_score`, `golos_command_min_score`) |
 | Wi-Fi переподключается, колонка перезагружается | Сначала `/etc/init.d/S71netblock stop`, см. [device.md](device.md#сетевая-блокировка-яндекса) |
 | Панель не открывается | `ui off: …` в журнале: нет файла пароля, он пуст или порт занят |
 | `own`: радио осталось тихим | stationd упал посреди ответа и ещё не перезапущен. `$SSH /data/opt/stationd/bin/stationd --unblock` возвращает громкость из `/tmp/stationd-ducked`; без файла — любая смена громкости кнопкой |
