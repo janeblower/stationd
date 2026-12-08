@@ -166,6 +166,7 @@ impl Server {
             // The log view polls this; /api/status would query every balance each time.
             ("GET", "/api/log") => log_view(&req.path),
             ("GET", "/api/talks") => talks_view(&req.path),
+            ("GET", "/api/load") => Response::json(200, &crate::sysload::view()),
             ("GET", "/api/tools") => {
                 Response::json(200, &json!({ "tools": self.brain.tools().await }))
             }
