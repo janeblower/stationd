@@ -81,7 +81,7 @@ async fn a_rule_decides_without_asking_the_backends() {
     let b = routed(&server, routes());
     let d = b.route("Новости спорта?").await.unwrap();
     assert_eq!((d.route.as_str(), d.by.as_str()), ("news", "rule 2"));
-    assert!(d.rule.is_none());
+    assert!(d.rules.is_empty());
 }
 
 #[tokio::test]
@@ -544,6 +544,26 @@ async fn the_router_model_is_not_offered_routes_without_a_skill_on_offer() {
 }
 
 #[tokio::test]
+async fn a_rule_that_cannot_answer_hands_over_to_the_next_one_with_the_same_words() {
+    let server = MockServer::start().await;
+    rss(&server, 200).await;
+    let mut router = routes();
+    // Not on offer here: no device skills.
+    router["rules"].as_array_mut().unwrap().insert(
+        0,
+        json!({"pattern": "^прочитай новости$", "route": "chat", "tool": "whisper_mode",
+               "args": {"on": true}, "say": "Буду шептать."}),
+    );
+    let b = routed(&server, router);
+    let (d, said, thought) = think_routed(&b, "Прочитай новости").await;
+    let d = d.unwrap();
+    assert_eq!((d.route.as_str(), d.rules.len()), ("chat", 2));
+    assert_eq!(said, ["Вот новости."]);
+    assert!(thought.tools[0].starts_with("get_news"));
+    assert!(llm_bodies(&server).await.is_empty());
+}
+
+#[tokio::test]
 async fn volume_commands_skip_the_rules_and_the_backends() {
     let server = MockServer::start().await;
     Mock::given(path("/decide"))
@@ -554,7 +574,9 @@ async fn volume_commands_skip_the_rules_and_the_backends() {
     let b = routed(&server, routes());
     let d = b.route("Сделай потише").await.unwrap();
     assert_eq!((d.route.as_str(), d.by.as_str()), ("device", "volume"));
-    let rule = d.rule.unwrap();
+    let [rule] = d.rules.as_slice() else {
+        panic!("{:?}", d.rules)
+    };
     assert_eq!(rule.tool.as_deref(), Some("set_volume"));
     assert_eq!(rule.args["change"], -1);
 }

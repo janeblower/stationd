@@ -337,10 +337,10 @@ impl Brain {
             .local
             .whisper_once
             .store(false, std::sync::atomic::Ordering::Relaxed);
-        if let Some(rule) = decision.and_then(|d| d.rule.as_ref())
-            && let Some(done) = self.direct(user, rule, sentences, &used).await
-        {
-            return Ok(done);
+        for rule in decision.map_or(&[][..], |d| &d.rules) {
+            if let Some(done) = self.direct(user, rule, sentences, &used).await {
+                return Ok(done);
+            }
         }
         // A whisper is not interrupted by a filler in the normal voice.
         let mouth = Mouth::new(sentences, self.whispering(style));
@@ -583,18 +583,27 @@ impl Brain {
         self.router()?;
         let started = Instant::now();
         let found = crate::router::volume::rule(text)
-            .map(|rule| ("volume".to_owned(), rule))
+            .map(|rule| ("volume".to_owned(), rule, Vec::new()))
             .or_else(|| {
-                let (n, rule) = self.rules.find(text)?;
-                Some((format!("rule {n}"), rule.clone()))
+                let mut matching = self.rules.matching(text);
+                let (n, first) = matching.next()?;
+                // Same words, other tools: for when the first one fails.
+                let rest = matching
+                    .map(|(_, r)| r.clone())
+                    .filter(|r| r.tool.is_some());
+                Some((format!("rule {n}"), first.clone(), rest.collect()))
             });
-        if let Some((by, rule)) = found {
+        if let Some((by, first, rest)) = found {
+            let rules = match first.tool {
+                Some(_) => std::iter::once(first.clone()).chain(rest).collect(),
+                None => Vec::new(),
+            };
             return Some(Decision {
-                route: rule.route.clone(),
+                route: first.route,
                 by,
                 confidence: None,
                 took: started.elapsed(),
-                rule: rule.tool.is_some().then(|| rule.clone()),
+                rules,
                 tokens: None,
                 fallback: false,
                 blend: Vec::new(),
@@ -673,7 +682,7 @@ impl Brain {
                                 by: s.route,
                                 confidence: Some(confidence),
                                 took,
-                                rule: None,
+                                rules: Vec::new(),
                                 tokens: None,
                                 fallback: false,
                                 blend,
@@ -691,7 +700,7 @@ impl Brain {
                         by: s.route,
                         confidence: Some(confidence),
                         took,
-                        rule: None,
+                        rules: Vec::new(),
                         tokens: None,
                         fallback: false,
                         blend: Vec::new(),
