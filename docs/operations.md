@@ -76,6 +76,10 @@ $SSH 'grep "first audio" /tmp/stationd/stationd.log | tail'
 | `ha: entity registry: …` | Реестр сущностей HA не прочитан; служебные сущности скрываются только по id |
 | `… phrase not ready yet` | Фраза ошибки ещё не синтезирована (нет сети или ключа при запуске) |
 | `command words …: …` | Не прочитан словарь споттера, короткие команды не получат пониженный порог |
+| `spotted «алиса», pre-roll N ms` | `voice.mode = "shadow"`: maind услышал слово активации; N — звук до слова в буфере |
+| `shadow: «…» (eou N ms, speech M ms) vs real «…»` | Что stationd услышал сам и что услышал запрос `aliced` на то же слово; `vs no request` — запроса за 30 с не было |
+| `shadow: silence (N ms)` / `cut at N ms` | После слова нет речи 5 с / фраза длиннее 15 с |
+| `shadow: stt failed (…): …` / `no phrase: …` | Своё распознавание не удалось / поток микрофона оборвался посреди фразы |
 
 ## Диагностика
 

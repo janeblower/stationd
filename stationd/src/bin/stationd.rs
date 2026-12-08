@@ -121,7 +121,7 @@ async fn main() -> anyhow::Result<()> {
     tokio::spawn(keep_night(brain.clone(), schedule.clone()));
     tokio::spawn(stationd::sysload::watch());
     if voice_mode == VoiceMode::Shadow {
-        tokio::spawn(stationd::maind::run());
+        tokio::spawn(stationd::maind::run(brain.clone(), capture.clone()));
     }
     let restart = Arc::new(Notify::new());
     if let Some(settings) = ui_settings {

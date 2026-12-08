@@ -8,7 +8,8 @@ use std::time::Duration;
 
 use futures_util::future::join_all;
 use reqwest::Client;
-use tokio::sync::{Notify, OnceCell, mpsc};
+use tokio::sync::{Notify, OnceCell, mpsc, watch};
+
 use tokio::time::Instant;
 
 use crate::alice::{self, Verdict};
@@ -131,6 +132,16 @@ pub struct Brain {
     making: Mutex<fill::Making>,
     /// The user's voice: medians of normal speech and the last utterances.
     heard: Tracker,
+    /// The text of the last voice request, for the shadow path to compare.
+    recognized: watch::Sender<Option<Recognized>>,
+}
+
+/// What a voice request was recognized as, and when.
+#[derive(Debug, Clone)]
+pub struct Recognized {
+    pub at: std::time::Instant,
+    pub id: String,
+    pub text: String,
 }
 
 impl Brain {
@@ -166,6 +177,7 @@ impl Brain {
             conversation_seed: AtomicU64::new(random_u64()),
             error_phrase: OnceCell::new(),
             no_balance_phrase: OnceCell::new(),
+            recognized: watch::Sender::new(None),
         }
     }
 
@@ -176,11 +188,43 @@ impl Brain {
         ogg: &[u8],
         hint: Option<&str>,
     ) -> Result<Success<providers::Transcript>, ChainError> {
+        self.transcribe_with(ogg, hint, &self.cooldowns).await
+    }
+
+    /// Recognizes `ogg` beside the voice requests: its failures put no
+    /// route on cooldown for them.
+    pub async fn transcribe_aside(
+        &self,
+        ogg: &[u8],
+    ) -> Result<Success<providers::Transcript>, ChainError> {
+        self.transcribe_with(ogg, None, &Cooldowns::default()).await
+    }
+
+    async fn transcribe_with(
+        &self,
+        ogg: &[u8],
+        hint: Option<&str>,
+        cooldowns: &Cooldowns,
+    ) -> Result<Success<providers::Transcript>, ChainError> {
         let label = |r: &SttRoute| format!("stt {}/{}", r.provider, r.model);
-        fallback::run(&self.config.stt, label, &self.cooldowns, |route| {
+        fallback::run(&self.config.stt, label, cooldowns, |route| {
             self.hear(&self.config, route, ogg, hint)
         })
         .await
+    }
+
+    /// Tells the shadow path what request `id` was recognized as.
+    pub fn note_recognized(&self, id: &str, text: &str) {
+        self.recognized.send_replace(Some(Recognized {
+            at: std::time::Instant::now(),
+            id: id.to_owned(),
+            text: text.to_owned(),
+        }));
+    }
+
+    /// Follows what the voice requests are recognized as.
+    pub fn recognized(&self) -> watch::Receiver<Option<Recognized>> {
+        self.recognized.subscribe()
     }
 
     /// Offers the timer and reminder tools over `schedule`.

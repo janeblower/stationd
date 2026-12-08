@@ -16,7 +16,7 @@ const TYPE_IO_AUDIO_CHANNELS_DATA: i32 = 158;
 /// Blocks come every 32 ms; a longer pause (the mute button, a maind
 /// restart) means the kept audio no longer ends now.
 const MAX_GAP: Duration = Duration::from_millis(200);
-const KEEP: Duration = Duration::from_secs(2);
+pub const KEEP: Duration = Duration::from_secs(2);
 
 /// `IOChannelRequest{request_all: {}}`.
 pub fn subscribe() -> Vec<u8> {

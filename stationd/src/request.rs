@@ -91,6 +91,7 @@ pub async fn handle(
             (UNHEARD.to_owned(), false)
         }
     };
+    brain.note_recognized(&id, &text);
     if let Some(capture) = &capture {
         let ok = heard.as_ref().ok();
         capture.keep(
