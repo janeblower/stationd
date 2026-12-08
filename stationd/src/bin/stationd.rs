@@ -30,6 +30,7 @@ use stationd::playback::Player;
 use stationd::proto::Directive;
 use stationd::providers::http_client;
 use stationd::request::{self, Local, Progress};
+use stationd::ring::{self, Ring};
 use stationd::schedule::Schedule;
 use stationd::session::{Effect, Outbound, Session, UuidIds};
 use stationd::ui;
@@ -83,6 +84,7 @@ async fn main() -> anyhow::Result<()> {
         && flag == "--unblock"
     {
         put_back_duck(&Ducker::speaker());
+        put_back_ring();
         return stationd::maind::unblock().await.context("unblock");
     }
     let [_, config_path] = args.as_slice() else {
@@ -142,6 +144,9 @@ async fn main() -> anyhow::Result<()> {
     tokio::spawn(stationd::sysload::watch());
     let ducker = Arc::new(Ducker::speaker());
     put_back_duck(&ducker);
+    if voice_mode != VoiceMode::Own {
+        put_back_ring();
+    }
     let wake = match voice_mode {
         VoiceMode::Uniproxy => None,
         VoiceMode::Shadow => Some(Listener::Shadow {
@@ -154,6 +159,7 @@ async fn main() -> anyhow::Result<()> {
                 brain: brain.clone(),
                 capture: capture.clone(),
                 ducker: ducker.clone(),
+                ring: Ring::speaker(),
             });
             let pushes = schedule.subscribe_local();
             let playing = Arc::default();
@@ -195,6 +201,14 @@ async fn main() -> anyhow::Result<()> {
 fn put_back_duck(ducker: &Ducker) {
     if let Err(err) = ducker.restore_left() {
         log(format_args!("duck: {err}"));
+    }
+}
+
+/// A stationd that died while answering left the ring lit.
+fn put_back_ring() {
+    let (fb, left) = (Path::new(ring::FB), Path::new(ring::LEFT));
+    if let Err(err) = ring::restore_left(fb, left) {
+        log(format_args!("ring: {err}"));
     }
 }
 

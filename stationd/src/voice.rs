@@ -2,7 +2,7 @@
 //! itself. One answer at a time: a new wake word cuts the current one off,
 //! speech and all. Reminders are spoken here too, since aliced, blocked,
 //! would not ask for them. As with aliced, the wake word is answered by
-//! aliced's «listening» sound and maind's player is turned down until the
+//! aliced's «listening» sound and ring, and maind's player is turned down until the
 //! answer ends.
 
 use std::sync::Arc;
@@ -25,6 +25,7 @@ use crate::maind::{Spot, mic};
 use crate::playback;
 use crate::proto::Directive;
 use crate::request::{self, Progress};
+use crate::ring::{self, Ring};
 use crate::session::VoiceRequest;
 use crate::speech::Live;
 
@@ -52,6 +53,10 @@ pub trait Mouth: Send + Sync + 'static {
     fn earcon(&self) -> BoxFuture<'static, ()>;
     /// Turns maind's player down until the result is dropped.
     fn duck(&self) -> Duck;
+    /// Lights the ring, «listening», until the result is dropped.
+    fn ring(&self) -> Option<ring::Hold> {
+        None
+    }
 }
 
 /// The request path of [`request::handle`] and the speaker's `aplay`.
@@ -59,6 +64,7 @@ pub struct Speaker {
     pub brain: Arc<Brain>,
     pub capture: Option<Arc<Capture>>,
     pub ducker: Arc<Ducker>,
+    pub ring: Arc<Ring>,
 }
 
 /// A player at the volume maind's own player has, ducked or not, also
@@ -152,6 +158,10 @@ impl Mouth for Speaker {
     fn duck(&self) -> Duck {
         self.ducker.hold()
     }
+
+    fn ring(&self) -> Option<ring::Hold> {
+        Some(self.ring.hold())
+    }
 }
 
 /// Answers each wake word from `spots` and speaks the reminders among
@@ -206,6 +216,7 @@ async fn answer<M: Mouth>(
     player: Option<Player>,
 ) {
     let _duck = mouth.duck();
+    let ring = mouth.ring();
     let live = mouth.listen(spot.audio);
     let (phrase, ()) = tokio::join!(spot.phrase, mouth.earcon());
     let phrase = match phrase {
@@ -221,6 +232,9 @@ async fn answer<M: Mouth>(
         phrase.speech.as_millis(),
         if phrase.end == End::Cut { ", cut" } else { "" }
     ));
+    if let Some(ring) = &ring {
+        ring.think();
+    }
     let serial = uuid::Uuid::new_v4().as_u128() as u32;
     let pcm = phrase.pcm;
     let ogg = tokio::task::spawn_blocking(move || encode_ogg_opus(&pcm, mic::SAMPLE_RATE, serial))
@@ -236,7 +250,7 @@ async fn answer<M: Mouth>(
     let (audio, played) = mpsc::unbounded_channel();
     tokio::join!(
         mouth.answer(ogg, player, live, progress),
-        forward(heard, audio),
+        forward(heard, audio, ring),
         mouth.play(played)
     );
 }
@@ -248,15 +262,17 @@ async fn say<M: Mouth>(mouth: Arc<M>, speaking: Arc<Mutex<()>>, text: String) {
     let (audio, played) = mpsc::unbounded_channel();
     tokio::join!(
         mouth.say(text, progress),
-        forward(heard, audio),
+        forward(heard, audio, None),
         mouth.play(played)
     );
 }
 
-/// Passes on the speech of a request's progress.
+/// Passes on the speech of a request's progress; the ring goes out as it
+/// starts.
 async fn forward(
     mut progress: mpsc::UnboundedReceiver<Progress>,
     audio: mpsc::UnboundedSender<Vec<u8>>,
+    mut ring: Option<ring::Hold>,
 ) {
     while let Some(p) = progress.recv().await {
         let piece = match p {
@@ -267,6 +283,7 @@ async fn forward(
                 continue;
             }
         };
+        drop(ring.take());
         let _ = audio.send(piece);
     }
 }
@@ -340,6 +357,7 @@ mod tests {
     use super::*;
     use crate::device::{audio_play_directive, audio_stop_directive, player_pause_directives};
     use crate::maind::Phrase;
+    use crate::ring::Show;
     use crate::session::Reply;
 
     /// Records what it is asked; `hang` keeps the first playback going
@@ -350,12 +368,17 @@ mod tests {
         earcons: AtomicUsize,
         ducker: Arc<Ducker>,
         master: Arc<AtomicU8>,
+        ring: Arc<Ring>,
+        shown: tokio::sync::watch::Receiver<(u64, Show)>,
     }
 
     impl Default for Fake {
         fn default() -> Self {
             let (ducker, master, _) = duck::tests::ducker(82);
+            let (ring, shown) = Ring::idle();
             Self {
+                ring,
+                shown,
                 seen: Arc::default(),
                 hang: false,
                 earcons: AtomicUsize::new(0),
@@ -406,6 +429,7 @@ mod tests {
         ) -> BoxFuture<'static, ()> {
             assert!(ogg.starts_with(b"OggS"));
             assert_eq!(self.master(), 18, "ducked while answering");
+            assert_eq!(self.shown.borrow().1, Show::Thinking);
             let state = player.map_or("none", |p| p.state);
             self.seen.lock().unwrap().push(format!("answer, {state}"));
             reply(&progress, "answer");
@@ -424,9 +448,11 @@ mod tests {
         fn play(&self, mut audio: mpsc::UnboundedReceiver<Vec<u8>>) -> BoxFuture<'static, ()> {
             let seen = self.seen.clone();
             let hang = self.hang && seen.lock().unwrap().len() == 1;
+            let shown = self.shown.clone();
             Box::pin(async move {
                 let _cut = Noted(seen.clone(), "play over");
                 while let Some(piece) = audio.recv().await {
+                    assert_eq!(shown.borrow().1, Show::Off, "dark once the answer sounds");
                     let piece = String::from_utf8(piece).unwrap();
                     seen.lock().unwrap().push(format!("play {piece}"));
                 }
@@ -443,6 +469,10 @@ mod tests {
 
         fn duck(&self) -> Duck {
             self.ducker.hold()
+        }
+
+        fn ring(&self) -> Option<ring::Hold> {
+            Some(self.ring.hold())
         }
     }
 
@@ -507,6 +537,7 @@ mod tests {
         spots.send(spot(End::Silent)).unwrap();
         settle().await;
         assert!(mouth.seen().is_empty());
+        assert_eq!(mouth.shown.borrow().1, Show::Off);
         assert_eq!(mouth.earcons.load(Ordering::SeqCst), 1);
         assert_eq!(mouth.master(), 82);
         drop(spots);

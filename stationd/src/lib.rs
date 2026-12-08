@@ -16,6 +16,7 @@ pub mod playback;
 pub mod proto;
 pub mod providers;
 pub mod request;
+pub mod ring;
 pub mod router;
 pub mod schedule;
 pub mod sentences;
