@@ -92,7 +92,12 @@ impl Live {
             .await?
             .map_err(|e| ProviderError::Transport(e.to_string()))??;
         if heard.text.is_empty() {
-            return Err(ProviderError::BadResponse("empty transcript".into()));
+            // asr-golos hears nothing at all in some phrases, scoring them near zero.
+            let score = heard.score.map(|s| format!(", score {s:.3}"));
+            return Err(ProviderError::BadResponse(format!(
+                "empty transcript{}",
+                score.unwrap_or_default()
+            )));
         }
         Ok(heard)
     }
@@ -274,6 +279,21 @@ mod tests {
         let pcm = convert::ogg_to_pcm(TEST_CLIP, convert::STT_RATE).unwrap();
         let seconds = pcm.len() as f64 / f64::from(convert::STT_RATE);
         assert!((1.0..4.0).contains(&seconds), "{seconds}");
+    }
+
+    #[tokio::test]
+    async fn an_empty_live_phrase_keeps_its_score() {
+        let heard = Transcript {
+            score: Some(-0.57),
+            ..String::new().into()
+        };
+        let live = Live(tokio::spawn(async move { Ok(heard) }));
+        let route: SttRoute =
+            serde_json::from_value(serde_json::json!({"provider": "golos"})).unwrap();
+        assert_eq!(
+            live.result(&route).await.unwrap_err(),
+            ProviderError::BadResponse("empty transcript, score -0.570".into())
+        );
     }
 
     #[tokio::test]
