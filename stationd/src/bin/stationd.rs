@@ -16,7 +16,7 @@ use anyhow::{Context, bail};
 use futures_util::{Sink, SinkExt, StreamExt};
 use stationd::brain::{Brain, Phrase};
 use stationd::capture::Capture;
-use stationd::config::{self, Config};
+use stationd::config::{self, Config, VoiceMode};
 use stationd::journal::log;
 use stationd::local_asr::{self, LocalAsr};
 use stationd::proto::Directive;
@@ -76,6 +76,7 @@ async fn main() -> anyhow::Result<()> {
     let keys = config.load_keys()?;
     let listen = config.listen.clone();
     let ui_settings = config.ui.clone();
+    let voice_mode = config.voice.mode;
     let local = config.local_asr.clone().map(|settings| {
         let words = std::fs::read_to_string(&settings.command_words).unwrap_or_else(|err| {
             log(format_args!(
@@ -119,6 +120,9 @@ async fn main() -> anyhow::Result<()> {
     tokio::spawn(stationd::skills::sounds::serve(sounds));
     tokio::spawn(keep_night(brain.clone(), schedule.clone()));
     tokio::spawn(stationd::sysload::watch());
+    if voice_mode == VoiceMode::Shadow {
+        tokio::spawn(stationd::maind::run());
+    }
     let restart = Arc::new(Notify::new());
     if let Some(settings) = ui_settings {
         let path = PathBuf::from(config_path);

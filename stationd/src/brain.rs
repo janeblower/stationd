@@ -1354,6 +1354,7 @@ mod tests {
             router: None,
             fillers: None,
             user_voice: None,
+            voice: Default::default(),
             ui: None,
             dir: Default::default(),
         }

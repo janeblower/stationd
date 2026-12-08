@@ -81,6 +81,9 @@ pub struct Config {
     /// without it, the defaults.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_voice: Option<crate::voice_features::Settings>,
+    /// Who listens for the activation phrase; by default aliced alone.
+    #[serde(default, skip_serializing_if = "Voice::is_default")]
+    pub voice: Voice,
     /// The web UI for editing this config; without it the UI is off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ui: Option<Ui>,
@@ -88,6 +91,30 @@ pub struct Config {
     /// `keys/`, so a plugin cannot point them at another file.
     #[serde(skip)]
     pub dir: PathBuf,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Voice {
+    #[serde(default)]
+    pub mode: VoiceMode,
+}
+
+impl Voice {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VoiceMode {
+    /// aliced listens and asks stationd over Uniproxy.
+    #[default]
+    Uniproxy,
+    /// As `uniproxy`, and stationd also follows maind's spotter and
+    /// microphone and logs what it would have heard.
+    Shadow,
 }
 
 /// Home Assistant domains that must never be callable by voice, whatever
@@ -525,6 +552,18 @@ mod tests {
         let c = sample();
         let back: Config = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
         assert_eq!(back, c);
+    }
+
+    #[test]
+    fn reads_the_voice_mode() {
+        assert_eq!(sample().voice.mode, VoiceMode::Uniproxy);
+        let text = SAMPLE.replacen('{', r#"{"voice": {"mode": "shadow"},"#, 1);
+        assert_eq!(
+            Config::from_json(&text).unwrap().voice.mode,
+            VoiceMode::Shadow
+        );
+        let text = SAMPLE.replacen('{', r#"{"voice": {"mode": "own"},"#, 1);
+        assert!(Config::from_json(&text).is_err());
     }
 
     #[test]
