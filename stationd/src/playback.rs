@@ -20,6 +20,9 @@ const MIXER_RATE: u32 = 96_000;
 const MIXER_CHANNELS: usize = 4;
 /// aliced's sound for «listening» (`playStartVoiceInputEarcon`).
 const EARCON: &str = "/system/vendor/quasar/sounds/common/spotter_start.mp3";
+/// Speech between two looks at the gain: a volume change mid-answer is
+/// heard within about this much.
+const GAIN_EVERY: usize = OPUS_RATE as usize / 4;
 const OGG_HEADER: usize = 27;
 const LACING_END: u8 = 255;
 
@@ -42,16 +45,20 @@ pub struct Player {
     direct: Option<Direct>,
 }
 
+/// The gain speech is played at, asked again as it plays.
+pub type Gain = Box<dyn FnMut() -> f32 + Send>;
+
 /// Speech taken to the dmix's own format, past maind's softvol.
 struct Direct {
-    gain: f32,
+    gain: Gain,
+    last: f32,
     up: Resampler,
 }
 
 impl Player {
     /// Starts `aplay` for 48 kHz mono speech: through maind's volume, or
     /// with `gain` instead of it.
-    pub fn spawn(gain: Option<f32>) -> Result<Self, PlaybackError> {
+    pub fn spawn(gain: Option<Gain>) -> Result<Self, PlaybackError> {
         let Some(gain) = gain else {
             let rate = OPUS_RATE.to_string();
             let args = [
@@ -77,10 +84,14 @@ impl Player {
         Ok(Self::spawn_with(APLAY, &args)?.direct(gain))
     }
 
-    fn direct(self, gain: f32) -> Self {
+    fn direct(self, gain: Gain) -> Self {
         let up = Resampler::new(OPUS_RATE, MIXER_RATE);
         Self {
-            direct: Some(Direct { gain, up }),
+            direct: Some(Direct {
+                gain,
+                last: 0.0,
+                up,
+            }),
             ..self
         }
     }
@@ -122,11 +133,19 @@ impl Player {
 
     /// Plays 48 kHz mono samples.
     pub async fn pcm(&mut self, pcm: &[i16]) -> Result<(), PlaybackError> {
-        let bytes = match &mut self.direct {
-            Some(direct) => frames(direct.gain, &direct.up.push(pcm)),
-            None => pcm_bytes(pcm).collect(),
-        };
-        self.write(&bytes).await
+        if self.direct.is_none() {
+            let bytes: Vec<u8> = pcm_bytes(pcm).collect();
+            return self.write(&bytes).await;
+        }
+        for chunk in pcm.chunks(GAIN_EVERY) {
+            let Some(direct) = &mut self.direct else {
+                break;
+            };
+            direct.last = (direct.gain)();
+            let bytes = frames(direct.last, &direct.up.push(chunk));
+            self.write(&bytes).await?;
+        }
+        Ok(())
     }
 
     async fn write(&mut self, bytes: &[u8]) -> Result<(), PlaybackError> {
@@ -142,8 +161,8 @@ impl Player {
 
     /// Waits until everything pushed has been played.
     pub async fn finish(mut self) -> Result<(), PlaybackError> {
-        if let Some(Direct { gain, up }) = self.direct.take() {
-            self.write(&frames(gain, &up.finish())).await?;
+        if let Some(Direct { last, up, .. }) = self.direct.take() {
+            self.write(&frames(last, &up.finish())).await?;
         }
         drop(self.stdin.take());
         match self.child.wait().await {
@@ -324,6 +343,34 @@ mod tests {
         let frame = &played[9_600 * MIXER_CHANNELS..][..MIXER_CHANNELS];
         assert!(frame.iter().all(|&s| s == frame[0]), "{frame:?}");
         assert!((i32::from(frame[0]) - 4_000).abs() < 50, "{frame:?}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn direct_speech_follows_a_gain_changed_while_it_plays() {
+        let dir = std::env::temp_dir().join(format!("stationd-gain-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("pcm");
+        let script = format!("cat > '{}'", out.display());
+        let mut asked = 0;
+        let gain: Gain = Box::new(move || {
+            asked += 1;
+            if asked == 1 { 0.5 } else { 0.25 }
+        });
+        let mut player = Player::spawn_with("sh", &["-c", &script])
+            .unwrap()
+            .direct(gain);
+        player.pcm(&[8_000; 2 * GAIN_EVERY]).await.unwrap();
+        player.finish().await.unwrap();
+        let played = crate::audio::pcm_from_le_bytes(&std::fs::read(&out).unwrap());
+        std::fs::remove_dir_all(&dir).unwrap();
+        let at = |s: usize| i32::from(played[s * 2 * MIXER_CHANNELS]);
+        assert!(
+            (at(GAIN_EVERY / 2) - 4_000).abs() < 50,
+            "{}",
+            at(GAIN_EVERY / 2)
+        );
+        assert!((at(GAIN_EVERY * 3 / 2) - 2_000).abs() < 50);
     }
 
     #[test]

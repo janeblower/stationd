@@ -125,11 +125,27 @@ impl Ducker {
     }
 
     /// Master as maind set it, also while lowered; `None` if unreadable.
+    /// A volume set while lowered, as by «громкость шесть», becomes the
+    /// level and is lowered in turn.
     pub fn level(&self) -> Option<u8> {
-        if let Some((before, _)) = self.lock().levels {
-            return Some(before);
+        let mut held = self.lock();
+        let now = self.mixer.get().ok();
+        let Some((before, after)) = held.levels else {
+            return now;
+        };
+        match now {
+            Some(now) if now != after => {
+                held.levels = self.lower().unwrap_or_else(|err| {
+                    log(format_args!("duck: {err}"));
+                    None
+                });
+                if held.levels.is_none() {
+                    let _ = remove(&self.left);
+                }
+                Some(now)
+            }
+            _ => Some(before),
         }
-        self.mixer.get().ok()
     }
 
     /// Puts back the volume a stopped stationd left lowered.
@@ -262,6 +278,24 @@ pub(crate) mod tests {
         master.store(200, Ordering::SeqCst);
         drop(duck);
         assert_eq!(master.load(Ordering::SeqCst), 200);
+        assert!(!left.exists());
+    }
+
+    #[test]
+    fn a_volume_set_while_lowered_becomes_the_level() {
+        let (ducker, master, left) = ducker(82);
+        let duck = ducker.hold();
+        master.store(168, Ordering::SeqCst);
+        assert_eq!(ducker.level(), Some(168));
+        assert_eq!(master.load(Ordering::SeqCst), 104);
+        assert_eq!(
+            std::fs::read_to_string(&left).unwrap(),
+            "168 104
+"
+        );
+        assert_eq!(ducker.level(), Some(168));
+        drop(duck);
+        assert_eq!(master.load(Ordering::SeqCst), 168);
         assert!(!left.exists());
     }
 

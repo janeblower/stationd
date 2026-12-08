@@ -55,9 +55,16 @@ pub struct Speaker {
     pub ducker: Arc<Ducker>,
 }
 
-/// A player at the volume maind's own player has, ducked or not.
-fn player(ducker: &Ducker) -> Option<playback::Player> {
-    let gain = ducker.level().map(duck::gain);
+/// A player at the volume maind's own player has, ducked or not, also
+/// when the volume changes while it plays.
+fn player(ducker: &Arc<Ducker>) -> Option<playback::Player> {
+    let gain = ducker.level().map(|level| {
+        let (ducker, mut last) = (ducker.clone(), duck::gain(level));
+        Box::new(move || {
+            last = ducker.level().map_or(last, duck::gain);
+            last
+        }) as playback::Gain
+    });
     playback::Player::spawn(gain)
         .map_err(|err| log(format_args!("own: {err}")))
         .ok()
