@@ -5,6 +5,7 @@
 ```
 README.md
 docs/                     документация
+asr-golos/asr-golos.c     офлайн-распознаватель на колонке (C, 32-битный ARM)
 stationd/
   Cargo.toml, Cargo.lock
   src/
@@ -80,6 +81,27 @@ zig служит компоновщиком и C-компилятором для
 
 Для запуска на компьютере достаточно `cargo build`; `stationd` принимает
 один аргумент — путь к конфигу.
+
+### Офлайн-распознаватель asr-golos
+
+`asr-golos` загружает `libtflite.so` колонки (её же берёт maind), а это
+32-битная библиотека под glibc. Поэтому он, в отличие от `stationd`,
+собирается динамически под `arm-linux-gnueabihf` с glibc не новее
+колоночной (2.36):
+
+```sh
+zig cc -target arm-linux-gnueabihf.2.36 -O2 -s -o asr-golos asr-golos/asr-golos.c -ldl -lm
+```
+
+Подойдёт и zig из pip: `python -m ziglang cc …`. Проверка на колонке
+без stationd — распознать WAV (16 кГц, моно, 16 бит), на строку файла:
+имя, секунды звука, мс, мс CPU, оценка, текст:
+
+```sh
+asr-golos [-t потоки] /data/opt/stationd/asr-golos/model -f фраза.wav
+```
+
+Установка и конфиг — [speech-engines.md](speech-engines.md#golos-на-самой-колонке-asr-golos).
 
 ## Тесты
 
