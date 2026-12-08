@@ -3,6 +3,7 @@
 //! mode: BLOCK while it hears the microphone itself, UNBLOCK otherwise.
 
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -53,8 +54,9 @@ pub enum Listener {
         capture: Option<Arc<Capture>>,
     },
     /// Handed over to be answered; aliced is blocked while the microphone
-    /// is heard.
-    Own(mpsc::UnboundedSender<Spot>),
+    /// is heard. The flag says maind's player plays: it is turned down for
+    /// the phrase.
+    Own(mpsc::UnboundedSender<Spot>, Arc<AtomicBool>),
 }
 
 /// What was said after the wake word.
@@ -149,7 +151,7 @@ async fn spot(
         Ok(())
     };
     match *listener {
-        Listener::Own(_) => tokio::select! {
+        Listener::Own(..) => tokio::select! {
             r = reading => r,
             r = hold_block(wr, heard) => r,
         },
@@ -195,17 +197,26 @@ fn take(env: &frame::Envelope, mic: &Shared, listener: &Listener) {
             m.live.subscribe(),
         )
     };
+    let mut eou = eou::Detector::new(&before);
+    if let Listener::Own(_, playing) = listener
+        && playing.load(Ordering::Relaxed)
+    {
+        eou = eou.ducked();
+    }
     let ms = pre_roll.as_millis();
-    log(format_args!("spotted «{word}», pre-roll {ms} ms"));
+    let room = eou.room();
+    log(format_args!(
+        "spotted «{word}», pre-roll {ms} ms, room {room:.0} dB"
+    ));
     if pre_roll.is_zero() {
         return;
     }
-    let phrase = utterance(before, live);
+    let phrase = utterance(before, eou, live);
     match listener {
         Listener::Shadow { brain, capture } => {
             tokio::spawn(shadow::compare(brain.clone(), capture.clone(), at, phrase));
         }
-        Listener::Own(spots) => {
+        Listener::Own(spots, _) => {
             // Closed only when stationd is going down.
             let _ = spots.send(Box::pin(phrase));
         }
@@ -216,9 +227,9 @@ fn take(env: &frame::Envelope, mic: &Shared, listener: &Listener) {
 /// the word, and `live` up to the end of speech.
 async fn utterance(
     before: Vec<i16>,
+    mut eou: eou::Detector,
     mut live: broadcast::Receiver<Arc<[i16]>>,
 ) -> Result<Phrase, String> {
-    let mut eou = eou::Detector::new(&before);
     let start = before.len().saturating_sub(eou::samples(PRE_ROLL));
     let mut pcm = before[start..].to_vec();
     loop {
@@ -282,7 +293,8 @@ mod tests {
         let pcm = ogg_to_pcm(ogg, mic::SAMPLE_RATE).unwrap();
         let (before, after) = pcm.split_at(eou::samples(mic::KEEP));
         let (tx, rx) = broadcast::channel(LIVE_BLOCKS);
-        let phrase = tokio::spawn(utterance(before.to_vec(), rx));
+        let eou = eou::Detector::new(before);
+        let phrase = tokio::spawn(utterance(before.to_vec(), eou, rx));
         for block in after.chunks(512) {
             let _ = tx.send(Arc::from(block));
             tokio::task::yield_now().await;
@@ -342,7 +354,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_stalled_stream_ends_the_phrase() {
         let (tx, rx) = broadcast::channel(LIVE_BLOCKS);
-        let phrase = utterance(vec![0; 32_000], rx).await;
+        let phrase = utterance(vec![0; 32_000], eou::Detector::new(&[]), rx).await;
         assert_eq!(phrase.err().as_deref(), Some("stream stalled"));
         drop(tx);
     }

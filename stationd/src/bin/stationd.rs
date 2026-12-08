@@ -156,8 +156,14 @@ async fn main() -> anyhow::Result<()> {
                 ducker: ducker.clone(),
             });
             let pushes = schedule.subscribe_local();
-            tokio::spawn(stationd::voice::run(speaker, heard, pushes));
-            Some(Listener::Own(spots))
+            let playing = Arc::default();
+            tokio::spawn(stationd::voice::run(
+                speaker,
+                heard,
+                pushes,
+                Arc::clone(&playing),
+            ));
+            Some(Listener::Own(spots, playing))
         }
     };
     if voice_mode != VoiceMode::Own {

@@ -17,6 +17,10 @@ const RISE_DB: f32 = 15.0;
 /// The room is the quiet tenth of the audio before the wake word, which
 /// holds the word itself.
 const NOISE_PERCENTILE: f32 = 0.1;
+/// The loudest room assumed while maind's player is turned down: the echo
+/// of a loud radio before the word would set the threshold above the
+/// voice after it. A quiet room is about -57 dB.
+const DUCKED_ROOM_DB: f32 = -50.0;
 /// Less speech than this is clicks and bumps, not a word.
 const MIN_SPEECH: Duration = Duration::from_millis(200);
 /// Silence that ends the phrase.
@@ -64,6 +68,20 @@ impl Detector {
             first: None,
             last: 0,
         }
+    }
+
+    /// For a phrase said while maind's player is turned down, which leaves
+    /// the room quieter than it was before the word.
+    pub fn ducked(self) -> Self {
+        Self {
+            threshold: self.threshold.min(DUCKED_ROOM_DB + RISE_DB),
+            ..self
+        }
+    }
+
+    /// The level of the room, in dB.
+    pub fn room(&self) -> f32 {
+        self.threshold - RISE_DB
     }
 
     /// Takes the next audio; `Some` once the phrase is over.
@@ -169,6 +187,30 @@ mod tests {
         let (end, eou) = run(include_bytes!("eou/fixtures/radio_command.ogg"));
         assert_eq!(end, Some(End::Spoken));
         ends_near(&eou, 1400);
+    }
+
+    #[test]
+    fn hears_a_command_after_a_loud_radio_is_ducked() {
+        // The radio before the word 30 dB louder, as at a high volume; the
+        // command after it as recorded.
+        let pcm = ogg_to_pcm(
+            include_bytes!("eou/fixtures/radio_command.ogg"),
+            RATE as u32,
+        )
+        .unwrap();
+        let (before, after) = pcm.split_at(samples(Duration::from_secs(2)));
+        let loud: Vec<i16> = before
+            .iter()
+            .map(|&s| (f32::from(s) * 31.6).clamp(-32_768.0, 32_767.0) as i16)
+            .collect();
+        let run = |mut eou: Detector| (after.chunks(512).find_map(|b| eou.push(b)), eou);
+        let (end, _) = run(Detector::new(&loud));
+        assert_eq!(end, Some(End::Silent), "the threshold the radio set");
+        let (end, eou) = run(Detector::new(&loud).ducked());
+        assert_eq!(end, Some(End::Spoken));
+        ends_near(&eou, 1400);
+        let (_, quiet) = run(Detector::new(before).ducked());
+        assert_eq!(quiet.listened(), run(Detector::new(before)).1.listened());
     }
 
     #[test]

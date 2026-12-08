@@ -6,6 +6,7 @@
 //! answer ends.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use futures_util::future::BoxFuture;
@@ -144,11 +145,13 @@ impl Mouth for Speaker {
 }
 
 /// Answers each wake word from `spots` and speaks the reminders among
-/// `pushes`, until `spots` closes.
+/// `pushes`, until `spots` closes. Keeps `playing` set while maind's
+/// player plays.
 pub async fn run<M: Mouth>(
     mouth: Arc<M>,
     mut spots: mpsc::UnboundedReceiver<Spot>,
     mut pushes: broadcast::Receiver<Vec<Directive>>,
+    playing: Arc<AtomicBool>,
 ) {
     // A reminder waits for the answer before it, and the other way round.
     let speaking = Arc::new(Mutex::new(()));
@@ -169,6 +172,8 @@ pub async fn run<M: Mouth>(
             pushed = pushes.recv() => match pushed {
                 Ok(directives) => {
                     player.follow(&directives, Instant::now());
+                    let now = player.now(Instant::now());
+                    playing.store(now.is_some_and(|p| p.state == "playing"), Ordering::Relaxed);
                     for text in directives.iter().filter_map(|d| said_text(d.payload.as_ref())) {
                         let job = say(mouth.clone(), speaking.clone(), text.to_owned());
                         jobs.push(tokio::spawn(job));
@@ -450,7 +455,7 @@ mod tests {
         });
         let (spots, rx) = mpsc::unbounded_channel();
         let (_push, pushes) = broadcast::channel(4);
-        let running = tokio::spawn(run(mouth.clone(), rx, pushes));
+        let running = tokio::spawn(run(mouth.clone(), rx, pushes, Arc::default()));
         spots.send(spot(End::Spoken)).unwrap();
         settle().await;
         assert_eq!(mouth.seen(), ["answer, none", "play answer"]);
@@ -479,7 +484,7 @@ mod tests {
         let mouth = Arc::new(Fake::default());
         let (spots, rx) = mpsc::unbounded_channel();
         let (_push, pushes) = broadcast::channel(4);
-        let running = tokio::spawn(run(mouth.clone(), rx, pushes));
+        let running = tokio::spawn(run(mouth.clone(), rx, pushes, Arc::default()));
         spots.send(spot(End::Silent)).unwrap();
         settle().await;
         assert!(mouth.seen().is_empty());
@@ -494,7 +499,7 @@ mod tests {
         let mouth = Arc::new(Fake::default());
         let (spots, rx) = mpsc::unbounded_channel();
         let (push, pushes) = broadcast::channel(4);
-        let running = tokio::spawn(run(mouth.clone(), rx, pushes));
+        let running = tokio::spawn(run(mouth.clone(), rx, pushes, Arc::default()));
         push.send(vec![crate::device::say_directive("Напоминаю: чай")])
             .unwrap();
         push.send(vec![audio_play_directive("s1", "http://x/a.mp3", "", 0)])
