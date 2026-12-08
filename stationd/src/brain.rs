@@ -122,6 +122,7 @@ pub struct Brain {
     /// Key or subscription limits by provider, as last polled.
     limits: Mutex<BTreeMap<String, serde_json::Value>>,
     rules: Rules,
+    player_rules: Rules,
     conversation_seed: AtomicU64,
     error_phrase: OnceCell<Reply>,
     no_balance_phrase: OnceCell<Reply>,
@@ -167,6 +168,7 @@ impl Brain {
             heard: Tracker::load(config.dir.join("voice_baseline.json")),
             skills,
             rules,
+            player_rules: Rules::new(&crate::router::player_rules()),
             limits: Mutex::new(BTreeMap::new()),
             config,
             keys,
@@ -582,17 +584,19 @@ impl Brain {
     pub async fn route(&self, text: &str) -> Option<Decision> {
         self.router()?;
         let started = Instant::now();
+        let matched = |rules: &Rules, by: &str| {
+            let mut matching = rules.matching(text);
+            let (n, first) = matching.next()?;
+            // Same words, other tools: for when the first one fails.
+            let rest = matching
+                .map(|(_, r)| r.clone())
+                .filter(|r| r.tool.is_some());
+            Some((format!("{by} {n}"), first.clone(), rest.collect()))
+        };
         let found = crate::router::volume::rule(text)
             .map(|rule| ("volume".to_owned(), rule, Vec::new()))
-            .or_else(|| {
-                let mut matching = self.rules.matching(text);
-                let (n, first) = matching.next()?;
-                // Same words, other tools: for when the first one fails.
-                let rest = matching
-                    .map(|(_, r)| r.clone())
-                    .filter(|r| r.tool.is_some());
-                Some((format!("rule {n}"), first.clone(), rest.collect()))
-            });
+            .or_else(|| matched(&self.player_rules, "player"))
+            .or_else(|| matched(&self.rules, "rule"));
         if let Some((by, first, rest)) = found {
             let rules = match first.tool {
                 Some(_) => std::iter::once(first.clone()).chain(rest).collect(),

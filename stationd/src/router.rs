@@ -268,19 +268,55 @@ fn if_paused(rule: Rule) -> Rule {
     }
 }
 
-fn default_rules() -> Vec<Rule> {
-    let rule = |pattern: &str, route: &str| Rule {
+fn rule(pattern: &str, route: &str) -> Rule {
+    Rule {
         pattern: pattern.into(),
         route: route.into(),
         tool: None,
         args: Map::new(),
         say: None,
-    };
-    let direct = |pattern: &str, tool: &str, say: &str| Rule {
+    }
+}
+
+fn direct(pattern: &str, tool: &str, say: &str) -> Rule {
+    Rule {
         tool: Some(tool.into()),
         say: Some(say.into()),
         ..rule(pattern, "music")
-    };
+    }
+}
+
+/// Player commands, tried before the config's rules: a config saved from
+/// the panel keeps the default rules of its day, and these must reach it.
+pub fn player_rules() -> Vec<Rule> {
+    vec![
+        direct(r"^(выключи|останови) музыку$", "stop_music", "Выключила."),
+        direct(
+            r"^(поставь музыку на паузу|пауза музыки|останови музыку на паузу)$",
+            "pause_music",
+            "Поставила на паузу.",
+        ),
+        direct(
+            r"^(продолжи|включи снова) музыку$",
+            "resume_music",
+            "Продолжаю.",
+        ),
+        // Whatever plays, as aliced's «пауза» and «стоп» did; with nothing
+        // playing the model decides.
+        direct(PAUSE, "pause_radio", "Поставила на паузу."),
+        // Only while the speaker holds our track or station paused; else
+        // the model decides.
+        if_paused(direct(RESUME, "resume_music", "Продолжаю.")),
+        if_paused(direct(RESUME, "resume_radio", "Продолжаю.")),
+        direct(
+            r"^(продолжи|включи снова) радио$",
+            "resume_radio",
+            "Продолжаю.",
+        ),
+    ]
+}
+
+fn default_rules() -> Vec<Rule> {
     let whisper = |pattern: &str, on: bool, say: &str| Rule {
         tool: Some("whisper_mode".into()),
         args: [("on".to_owned(), Value::Bool(on))].into_iter().collect(),
@@ -310,29 +346,6 @@ fn default_rules() -> Vec<Rule> {
         rule(
             r"^(сколько (сейчас )?времени|сколько время|который (сейчас )?час|какое сегодня число|какой сегодня день)",
             "chat",
-        ),
-        direct(r"^(выключи|останови) музыку$", "stop_music", "Выключила."),
-        direct(
-            r"^(поставь музыку на паузу|пауза музыки|останови музыку на паузу)$",
-            "pause_music",
-            "Поставила на паузу.",
-        ),
-        direct(
-            r"^(продолжи|включи снова) музыку$",
-            "resume_music",
-            "Продолжаю.",
-        ),
-        // Whatever plays, as aliced's «пауза» and «стоп» did; with nothing
-        // playing the model decides.
-        direct(PAUSE, "pause_radio", "Поставила на паузу."),
-        // Only while the speaker holds our track or station paused; else
-        // the model decides.
-        if_paused(direct(RESUME, "resume_music", "Продолжаю.")),
-        if_paused(direct(RESUME, "resume_radio", "Продолжаю.")),
-        direct(
-            r"^(продолжи|включи снова) радио$",
-            "resume_radio",
-            "Продолжаю.",
         ),
         whisper(
             r"^(говори|отвечай|разговаривай) шепотом$|^включи (режим )?шепот",
@@ -663,8 +676,22 @@ mod tests {
             route("Перестань говорить шёпотом").as_deref(),
             Some("device")
         );
-        let (_, stop) = rules.find("Выключи музыку!").unwrap();
-        assert_eq!(stop.tool.as_deref(), Some("stop_music"));
+        assert_eq!(route("Стоп"), None, "a player rule");
+        for alice in [
+            "Спроси у Алисы, когда будет ноябрь",
+            "Узнай у Алисы про пробки",
+            "Спроси Алису о погоде",
+        ] {
+            assert_eq!(route(alice).as_deref(), Some("alice"), "{alice}");
+        }
+    }
+
+    #[test]
+    fn player_rules_pause_stop_and_resume() {
+        let rules = Rules::new(&player_rules());
+        let route = |text: &str| rules.find(text).map(|(_, r)| r.route.clone());
+        let tool = |text: &str| rules.find(text).and_then(|(_, r)| r.tool.clone());
+        assert_eq!(tool("Выключи музыку!").as_deref(), Some("stop_music"));
         for bare in [
             "Продолжи.",
             "Играй дальше",
@@ -698,13 +725,6 @@ mod tests {
         assert_eq!(radio.tool.as_deref(), Some("resume_radio"));
         assert_eq!(route("Стоп-кран"), None);
         assert_eq!(route("Продолжи рассказ"), None);
-        for alice in [
-            "Спроси у Алисы, когда будет ноябрь",
-            "Узнай у Алисы про пробки",
-            "Спроси Алису о погоде",
-        ] {
-            assert_eq!(route(alice).as_deref(), Some("alice"), "{alice}");
-        }
     }
 
     #[test]
