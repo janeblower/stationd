@@ -19,6 +19,8 @@ root=${NOMAIND_ROOT:-}
 dir=$root/data/opt/stationd
 flag=$dir/no-maind
 launch=$dir/nomaind/launch.json
+# S96stationd runs stationd with it while the flag is on.
+conf=$dir/nomaind/config.json
 log=$dir/nomaind.log
 vqe=$dir/vqe-capture/vqe-capture
 quasar=$root/system/vendor/quasar
@@ -75,6 +77,8 @@ rollback() {
 	rm -f "$flag"
 	sync
 	killall vqe-capture 2>/dev/null
+	# Its supervisor restarts it with config.json, without platform.own.
+	killall stationd 2>/dev/null
 	stop_quasar
 	if mounted && ! umount "$stock" && ! umount -l "$stock"; then
 		say "rollback: cannot unmount $stock, reboot"
@@ -144,6 +148,12 @@ start() {
 	running && return 0
 	if [ ! -f "$launch" ] || [ ! -x "$vqe" ]; then
 		say "missing $launch or $vqe, stock mode"
+		rm -f "$flag"
+		return 0
+	fi
+	# Without platform.own nothing would hear the wake word.
+	if ! grep -q '"own"[[:space:]]*:[[:space:]]*true' "$conf" 2>/dev/null; then
+		say "no platform.own in $conf, stock mode"
 		rm -f "$flag"
 		return 0
 	fi
