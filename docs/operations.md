@@ -279,3 +279,100 @@ $SSH 'tail -n 5 /tmp/stationd/stationd.log'
 После отката: `S95nomaind status` — `flag: off`, `launch.json: stock`,
 `maind --platformd: running`; дальше — проверки из
 [«После перезагрузки»](#после-перезагрузки).
+
+## Финальная проверка: сборка без maind
+
+Одна сессия у колонки: деплой сборки со всеми частями режима без maind,
+проверки при работающем maind, включение режима без maind, проверки в
+нём и откат. Записывать результат каждого пункта; при сбое — откат
+(шаг 5) и разбор по журналам.
+
+### 1. Деплой (maind работает)
+
+Сборка — [development.md](development.md): `stationd` (zigbuild
+aarch64-musl), `asr-golos` и `vqe-capture` (`zig cc`, 32-битный ARM).
+
+```sh
+$SSH 'cp /data/opt/stationd/config.json /data/opt/stationd/config.json.before-all'
+sh stationd/deploy/install.sh -p 2222 -i station_ed25519 root@192.168.x.x
+# stationd — как в «Обновлении» (старый остаётся stationd.prev)
+$SSH 'mkdir -p /data/opt/stationd/asr-golos && cat >/data/opt/stationd/asr-golos/asr-golos.new && chmod 755 /data/opt/stationd/asr-golos/asr-golos.new \
+  && mv /data/opt/stationd/asr-golos/asr-golos.new /data/opt/stationd/asr-golos/asr-golos' <asr-golos
+$SSH 'mkdir -p /data/opt/stationd/vqe-capture && cat >/data/opt/stationd/vqe-capture/vqe-capture \
+  && chmod 755 /data/opt/stationd/vqe-capture/vqe-capture' <vqe-capture
+```
+
+Модель `asr-golos` — [speech-engines.md](speech-engines.md#golos-на-самой-колонке-asr-golos),
+если её ещё нет. В `config.json`: `voice.mode = "own"`, `"wake_shadow": ["alisa"]` в
+`voice`, `platform.own` нет или `false`. Затем
+`$SSH /etc/init.d/S96stationd restart` и проверки из
+[«Обновления»](#обновление); `S95nomaind status` — `flag: off`,
+`launch.json: stock`, `maind --platformd: running`.
+
+### 2. Проверки с maind
+
+1. Слово активации: 5–10 раз «Алиса, …»; `grep "wake: «"
+   /tmp/stationd/stationd.log` — строки `both` (задержка `own … after
+   maind`), `maind only` (пропуск своего), `own only` (лишнее своё).
+2. Радио и музыка: «включи радио», «пауза», «продолжи», «выключи»,
+   «включи <трек>»; «Алиса» во время радио — радио приглушается.
+3. Громкость и mute: «громче», «тише», «громкость 5», «выключи звук»;
+   ночной потолок (`night.max_level`, в окне `night`); «выключи радио
+   через минуту».
+4. Таймеры: «таймер на минуту» — звонит `timer.wav`, обрывается словом
+   «Алиса»; будильник через 2–3 минуты — громкость растёт 1→7 за 2 минуты.
+5. Кнопки рядом с maind: `$SSH 'hexdump -C /dev/input/event3 | head'` и
+   нажатие громкости, то же для `event2` и кнопки микрофонов. Есть байты —
+   maind не захватывает устройство (`EVIOCGRAB`).
+6. Кнопка микрофонов: выключить микрофоны, запустить
+   `$SSH '/data/opt/stationd/bin/stationd --wake-shadow alisa'` и сказать
+   «Алиса». `own only` — микрофоны пишут дальше, кнопка только флаг;
+   тишина — выключены аппаратно (или maind не отдаёт звук: повторить в
+   режиме без maind, шаг 4.3). Включить микрофоны.
+
+### 3. Включение режима без maind
+
+Конфиг режима (копия `config.json` с `"platform": {"own": true}`) — шаг 1
+[«Включения»](#включение), затем шаги 3–4 там же: флаг, перезагрузка,
+`S95nomaind status`, процессы, `vqe-capture.log`. В журнале `stationd`:
+`wake: own spotter: [алиса…]`, `volume N`, без `supervisor: … exited`.
+Сторож откатит сам через 10 минут без пульса — пульс идёт, пока
+`stationd` слышит `vqe-capture`.
+
+### 4. Проверки без maind
+
+1. Помощник захвата: ошибки `read:` (xrun) и `lib E:` в
+   `/tmp/stationd/vqe-capture.log`, нагрузка `top -b -n 1 | grep
+   vqe-capture` (ожидается 27–37 % ядра). Каналы: при играющем радио
+   `killall vqe-capture; arecord -D hw:0,2 -c 8 -r 96000 -f S16_LE -d 4
+   /tmp/ch.wav` (цикл `S95nomaind` поднимет `vqe-capture` через 5 с),
+   забрать файл: каналы 0–3 — микрофоны, 4 молчит, 5 повторяет радио.
+2. Слово активации и подавление эха: «Алиса, …» 10 раз в тишине и 5 раз
+   под радио; во время ответа, звонка и радио в журнале
+   `wake: «алиса» confirmed`/`not confirmed` — проверка `asr-golos`.
+   Собственный ответ колонку не будит.
+3. Кнопки: громкость ±, «действие» в покое — слушание, во время ответа —
+   стоп; микрофоны выключены — `wake word ignored: microphones off`;
+   после пункта 1 — тот же `arecord` при выключенных микрофонах: каналы
+   0–3 с шумом комнаты — кнопка только флаг.
+4. Свой плеер: 6 станций по очереди и трек на слух; приглушение на
+   «Алиса»; нет ли хрипа на громких местах; `top` — нагрузка `stationd`;
+   «выключи радио через минуту».
+5. Громкость и таймеры без maind: пункты 3–4 из шага 2.
+6. Часы: время и пояс, ведущий ноль (`09:05`), яркость как при maind;
+   строки `clock: …` в журнале.
+7. Связь: `$SSH 'nc -z -w 3 1.1.1.1 443 && echo ok'` — проверка Wi-Fi
+   в `stationd` видит интернет; в журнале нет `wifi: offline`.
+
+### 5. Откат
+
+```sh
+$SSH /etc/init.d/S95nomaind rollback
+$SSH '/etc/init.d/S95nomaind status; tail -n 3 /tmp/stationd/stationd.log'
+# flag: off, launch.json: stock, maind --platformd: running;
+# stationd перезапущен с config.json
+```
+
+Дальше — [«После перезагрузки»](#после-перезагрузки). Вернуть прежнюю
+сборку: `stationd.prev` и `config.json.before-all` на место,
+`S96stationd restart`; остальное — [setup.md](setup.md#откат).
