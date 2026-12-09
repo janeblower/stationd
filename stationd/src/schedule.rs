@@ -819,7 +819,8 @@ mod tests {
                 .unwrap();
             s.add_stop(now(), 30, "").unwrap();
         };
-        let cases: [(&str, &dyn Fn(&Schedule)); 7] = [
+        type Stop<'a> = &'a dyn Fn(&Schedule);
+        let cases: [(&str, Stop); 7] = [
             ("the action button", &|s| {
                 s.send(vec![stop_directive(), audio_stop_directive()])
                     .unwrap();
