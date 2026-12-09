@@ -60,6 +60,8 @@ stop() {
 	rm -f "$pidfile"
 	unalice
 	unblock
+	# unalice and unblock fail when there is nothing to undo; stopped is still success.
+	return 0
 }
 
 # voice.mode "own" blocks aliced's voice requests; without stationd
