@@ -644,7 +644,9 @@ stationd упал посреди ответа, громкость возвращ
 идут под «говорю» (`alice_speaking.led`), звонок таймера и будильника — под
 `timer.led`, тишина после слова — `alice_listening_out.led` и звук
 `sounds/common/spotter_cancel.mp3`; смена громкости (кнопкой и голосом)
-и кнопка микрофонов — `volume.led` и `mute.led`/`unmute.led`
+и кнопка микрофонов — `volume.led` (и уровень на часах) и `mute.led`/`unmute.led`
+(логотип красный, пока микрофоны выключены; слушание и ответ логотип
+показывает узорами `ledpatterns/oknix`)
 ([architecture.md](architecture.md#без-maind-platformown)). Строки
 `no_size_optimization` и `smooth N` в начале узора — подсказки загрузчику
 maind, не кадры.

@@ -200,7 +200,8 @@ async fn main() -> anyhow::Result<()> {
             let pushes = schedule.subscribe_local();
             let sounding: Arc<Sounding> = Arc::default();
             let (heard, own) = if own_platform.own {
-                let cue = platform::volume_cue(ring.clone());
+                let (numbers, clock) = mpsc::unbounded_channel();
+                let cue = platform::volume_cue(ring.clone(), numbers);
                 let volume = Arc::new(Volume::speaker().with_cue(cue));
                 let mute = Arc::new(MicMute::default());
                 let (button, listen) = mpsc::unbounded_channel();
@@ -210,9 +211,9 @@ async fn main() -> anyhow::Result<()> {
                     schedule.clone(),
                     Arc::clone(&sounding),
                     button,
-                    tz,
                     ring,
                 );
+                tokio::spawn(platform::clock::run(tz, clock));
                 let player = Arc::new(platform::Player::new(schedule.clone())?);
                 let commands = command_model(&own_platform).map(|model| {
                     let (words, heard) = mpsc::unbounded_channel();
@@ -292,11 +293,12 @@ fn put_back_duck(ducker: &Ducker) {
     }
 }
 
-/// A stationd that died while answering left the ring lit.
+/// A stationd that died while answering left the ring or the logo lit.
 fn put_back_ring() {
-    let (fb, left) = (Path::new(ring::FB), Path::new(ring::LEFT));
-    if let Err(err) = ring::restore_left(fb, left) {
-        log(format_args!("ring: {err}"));
+    for (fb, left) in [(ring::FB, ring::LEFT), (ring::LOGO_FB, ring::LOGO_LEFT)] {
+        if let Err(err) = ring::restore_left(Path::new(fb), Path::new(left)) {
+            log(format_args!("ring: {err}"));
+        }
     }
 }
 

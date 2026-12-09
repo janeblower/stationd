@@ -2,7 +2,9 @@
 //! maind's `leds.clock` (quasar.cfg). Digits sit at positions 1–4, the colon
 //! is `p3` and `q3`; the rest of the 45 LEDs stay dark. The brightness is the
 //! chips' current: it starts from maind's saved clock settings and then
-//! follows the light sensor, together with the ring's backlight.
+//! follows the light sensor, together with the ring's backlight. A volume
+//! change shows its level for a while instead, as maind's
+//! `sc_led_number_animation` does.
 
 use std::collections::BTreeSet;
 use std::time::Duration;
@@ -10,6 +12,7 @@ use std::time::Duration;
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use serde::Deserialize;
+use tokio::sync::mpsc;
 
 use crate::journal::log;
 
@@ -23,6 +26,8 @@ static CURRENTS: [&str; 2] = [
 const SETTINGS: &str = "/data/quasar/data/clock_display_settings.dat";
 const ON: &str = "255";
 const OFF: &str = "0";
+/// How long a number stays before the time comes back.
+const NUMBER_HOLD: Duration = Duration::from_secs(2);
 
 const LOCATIONS: [&str; 45] = [
     "a1", "b1", "c1", "d1", "e1", "f1", "g1", "a2", "b2", "c2", "d2", "e2", "f2", "g2", "a3", "b3",
@@ -66,9 +71,22 @@ pub fn lit(time: &str) -> BTreeSet<String> {
     on
 }
 
-/// Draws the time every minute; leaves the clock alone when maind's
-/// settings turned it off.
-pub async fn run(tz: TimeZone) {
+/// The LEDs lit for `n`, right-aligned and without the colon.
+pub fn number(n: u32) -> BTreeSet<String> {
+    let mut on = BTreeSet::new();
+    for (position, digit) in format!("{n:>4}").chars().enumerate() {
+        on.extend(
+            segments(digit)
+                .chars()
+                .map(|s| format!("{s}{}", position + 1)),
+        );
+    }
+    on
+}
+
+/// Draws the time every minute, and each of `numbers` for a while; leaves
+/// the clock alone when maind's settings turned it off.
+pub async fn run(tz: TimeZone, mut numbers: mpsc::UnboundedReceiver<u32>) {
     let settings = std::fs::read(SETTINGS)
         .ok()
         .and_then(|s| serde_json::from_slice::<Settings>(&s).ok());
@@ -86,28 +104,53 @@ pub async fn run(tz: TimeZone) {
         }
     }
     tokio::spawn(light::run(Some((&CURRENTS, current))));
-    let mut shown = None;
-    let mut failing = false;
+    let mut face = Face::default();
     loop {
         let now = Timestamp::now().to_zoned_datetime(tz.clone());
-        let on = lit(&now.strftime("%H:%M").to_string());
-        if shown.as_ref() != Some(&on) {
-            match draw(&on, shown.as_ref()) {
-                Ok(()) => {
-                    shown = Some(on);
-                    failing = false;
-                }
-                Err(err) => {
-                    if !failing {
-                        log(format_args!("clock: {err}"));
-                    }
-                    failing = true;
-                    shown = None;
-                }
+        face.show(lit(&now.strftime("%H:%M").to_string()));
+        let past = u64::try_from(now.second()).unwrap_or(0);
+        let minute = tokio::time::sleep(Duration::from_secs(60 - past.min(59)));
+        let Some(mut n) = (tokio::select! {
+            () = minute => None,
+            Some(n) = numbers.recv() => Some(n),
+        }) else {
+            continue;
+        };
+        loop {
+            face.show(number(n));
+            match tokio::time::timeout(NUMBER_HOLD, numbers.recv()).await {
+                Ok(Some(next)) => n = next,
+                _ => break,
             }
         }
-        let past = u64::try_from(now.second()).unwrap_or(0);
-        tokio::time::sleep(Duration::from_secs(60 - past.min(59))).await;
+    }
+}
+
+/// What the clock shows.
+#[derive(Default)]
+struct Face {
+    shown: Option<BTreeSet<String>>,
+    failing: bool,
+}
+
+impl Face {
+    fn show(&mut self, on: BTreeSet<String>) {
+        if self.shown.as_ref() == Some(&on) {
+            return;
+        }
+        match draw(&on, self.shown.as_ref()) {
+            Ok(()) => {
+                self.shown = Some(on);
+                self.failing = false;
+            }
+            Err(err) => {
+                if !self.failing {
+                    log(format_args!("clock: {err}"));
+                }
+                self.failing = true;
+                self.shown = None;
+            }
+        }
     }
 }
 
@@ -143,6 +186,13 @@ mod tests {
         );
         assert_eq!(lit("08:27").len(), 6 + 7 + 5 + 3 + 2);
         assert!(lit("00:00").iter().all(|l| LOCATIONS.contains(&l.as_str())));
+    }
+
+    #[test]
+    fn a_number_is_right_aligned_without_the_colon() {
+        assert_eq!(number(40), set("b3 c3 f3 g3 a4 b4 c4 d4 e4 f4"));
+        assert_eq!(number(0), set("a4 b4 c4 d4 e4 f4"));
+        assert_eq!(number(100).len(), 2 + 6 + 6);
     }
 
     #[test]

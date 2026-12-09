@@ -40,14 +40,14 @@ const VOLUME_STEP: i8 = 1;
 
 /// Starts everything. `sounding.playing` says the player plays: the action button
 /// stops it, and otherwise asks for a phrase on `listen`, as the stock
-/// speaker does. The microphone button shows on `ring`.
+/// speaker does. The microphone button shows on `ring`. The clock is
+/// [`clock::run`].
 pub fn start(
     volume: Arc<Volume>,
     mute: Arc<MicMute>,
     schedule: Arc<Schedule>,
     sounding: Arc<Sounding>,
     listen: mpsc::UnboundedSender<()>,
-    tz: jiff::tz::TimeZone,
     ring: Arc<Ring>,
 ) {
     match volume.restore() {
@@ -63,7 +63,6 @@ pub fn start(
     tokio::spawn(wifi::watch());
     tokio::spawn(keep_monotonic_time());
     let muted = mute.clone();
-    tokio::spawn(clock::run(tz));
     let held = Arc::new(AtomicU64::new(0));
     buttons::follow(
         buttons::KEYS,
@@ -105,25 +104,32 @@ pub fn start(
     buttons::follow(
         buttons::MUTE,
         move |press| {
+            if press == buttons::Press::MuteRead {
+                return ring.mute(follower.muted());
+            }
             if let Some(muted) = follower.follow(press) {
                 log(format_args!(
                     "microphones {}",
                     if muted { "off" } else { "on" }
                 ));
                 ring.flash(if muted { Flash::Mute } else { Flash::Unmute });
+                ring.mute(muted);
             }
         },
         Some(mute),
     );
 }
 
-/// A volume change shown on `ring` and heard at the new volume, as maind's.
-pub fn volume_cue(ring: Arc<Ring>) -> volume::Cue {
+/// A volume change shown on `ring` and the clock, and heard at the new
+/// volume, as maind's.
+pub fn volume_cue(ring: Arc<Ring>, clock: mpsc::UnboundedSender<u32>) -> volume::Cue {
     let rt = tokio::runtime::Handle::current();
     // A held button does not pile its sounds up.
     let chiming = Arc::new(AtomicBool::new(false));
     Box::new(move |level| {
         ring.flash(Flash::Volume(level));
+        // maind shows level 4 as 40; a clock turned off takes none.
+        let _ = clock.send(u32::from(level) * 10);
         if chiming.swap(true, Ordering::SeqCst) {
             return;
         }
