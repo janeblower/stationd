@@ -203,6 +203,7 @@ async fn main() -> anyhow::Result<()> {
                     Arc::clone(&sounding),
                     button,
                     tz,
+                    ring,
                 );
                 let player = Arc::new(platform::Player::new(schedule.clone())?);
                 own_wake = Some(OwnWake {
