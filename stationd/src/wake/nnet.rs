@@ -65,6 +65,15 @@ impl Nnet {
         Ok(Self { layers, input })
     }
 
+    /// A net that passes its input through, for tests.
+    #[cfg(test)]
+    pub fn identity(input: usize) -> Self {
+        Self {
+            layers: Vec::new(),
+            input,
+        }
+    }
+
     /// The outputs for the next frames; convolutions remember the frames
     /// before them. Each weight is read once for all `frames`: the weights
     /// do not fit the speaker's cache, so this is most of the cost.

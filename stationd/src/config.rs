@@ -115,13 +115,39 @@ impl Voice {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Platform {
     /// stationd keeps Wi-Fi up, sets and keeps the volume, reads the
     /// buttons and the clock file itself: the speaker runs without maind.
     #[serde(default)]
     pub own: bool,
+    /// The stock activation models stationd hears the wake word with when
+    /// `own`, in place of maind's spotter.
+    #[serde(default = "default_wake")]
+    pub wake: Vec<PathBuf>,
+    /// The models of `wake` whose word asr-golos must hear too: «яндекс»
+    /// takes «Джарвис» for itself.
+    #[serde(default = "default_wake_confirm")]
+    pub wake_confirm: Vec<PathBuf>,
+}
+
+impl Default for Platform {
+    fn default() -> Self {
+        Self {
+            own: false,
+            wake: default_wake(),
+            wake_confirm: default_wake_confirm(),
+        }
+    }
+}
+
+fn default_wake() -> Vec<PathBuf> {
+    vec!["alisa".into()]
+}
+
+fn default_wake_confirm() -> Vec<PathBuf> {
+    vec!["yandex".into()]
 }
 
 impl Platform {
@@ -643,6 +669,8 @@ mod tests {
         );
         let config = Config::from_json(&text).unwrap();
         assert!(config.platform.own);
+        assert_eq!(config.platform.wake, [PathBuf::from("alisa")]);
+        assert_eq!(config.platform.wake_confirm, [PathBuf::from("yandex")]);
         config.validate().unwrap();
     }
 

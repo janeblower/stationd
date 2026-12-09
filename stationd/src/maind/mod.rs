@@ -52,6 +52,23 @@ pub struct Spot {
     pub phrase: BoxFuture<'static, Result<Phrase, String>>,
     /// The audio of [`Phrase::pcm`] as it comes.
     pub audio: mpsc::UnboundedReceiver<Arc<[i16]>>,
+    /// The word asr-golos must find in the audio that ends with it before
+    /// the phrase is taken.
+    pub confirm: Option<(String, Vec<i16>)>,
+}
+
+/// `platform.own`: the wake words stationd hears itself in place of
+/// maind's spotter.
+pub struct OwnWake {
+    /// Each model with whether its word needs confirming.
+    pub models: Vec<(wake::Model, bool)>,
+    pub mute: Arc<crate::platform::MicMute>,
+}
+
+/// What started a spot.
+enum Cause {
+    Maind(String),
+    Own(wake::Heard),
 }
 
 /// What becomes of each wake word.
@@ -83,8 +100,8 @@ pub struct Phrase {
 type Spotted = Option<std::sync::mpsc::Sender<(String, Instant)>>;
 
 /// Follows both sockets for good; `wake` models only log how they agree
-/// with maind's spotter.
-pub async fn run(listener: Listener, wake: Vec<wake::Model>) {
+/// with maind's spotter. With `own`, maind's spots are left aside.
+pub async fn run(listener: Listener, wake: Vec<wake::Model>, own: Option<OwnWake>) {
     let mic = Arc::new(Mutex::new(Mic {
         ring: mic::Ring::default(),
         live: broadcast::channel(LIVE_BLOCKS).0,
@@ -93,6 +110,10 @@ pub async fn run(listener: Listener, wake: Vec<wake::Model>) {
         (!wake.is_empty()).then(|| wake::shadow(wake, lock(&mic).live.subscribe()));
     let listener = Arc::new(listener);
     let heard = Arc::new(watch::Sender::new(false));
+    let maind_spots = own.is_none();
+    if let Some(own) = own {
+        tokio::spawn(own_spots(own, mic.clone(), listener.clone()));
+    }
     tokio::join!(
         keep_connected(MIC, |s| hear(s, mic.clone(), heard.clone())),
         keep_connected(REMOTING, |s| spot(
@@ -101,6 +122,7 @@ pub async fn run(listener: Listener, wake: Vec<wake::Model>) {
             listener.clone(),
             heard.subscribe(),
             spotted.clone(),
+            maind_spots,
         )),
     );
 }
@@ -213,11 +235,21 @@ async fn spot(
     listener: Arc<Listener>,
     heard: watch::Receiver<bool>,
     spotted: Spotted,
+    take_spots: bool,
 ) -> std::io::Result<()> {
     let (mut rd, wr) = stream.into_split();
     let reading = async {
         while let Some(env) = frame::read(&mut rd).await? {
-            take(&env, &mic, &listener, spotted.as_ref());
+            let remoting::Event::Spotted(word) = remoting::parse(&env) else {
+                continue;
+            };
+            if let Some(spotted) = &spotted {
+                // Closed only if the wake thread could not start; that was logged.
+                let _ = spotted.send((word.clone(), Instant::now()));
+            }
+            if take_spots {
+                take(Cause::Maind(word), &mic, &listener);
+            }
         }
         Ok(())
     };
@@ -255,20 +287,18 @@ async fn hold_block(
     }
 }
 
-fn take(
-    env: &frame::Envelope,
-    mic: &Shared,
-    listener: &Listener,
-    spotted: Option<&std::sync::mpsc::Sender<(String, Instant)>>,
-) {
-    let remoting::Event::Spotted(word) = remoting::parse(env) else {
-        return;
-    };
-    let at = Instant::now();
-    if let Some(spotted) = spotted {
-        // Closed only if the wake thread could not start; that was logged.
-        let _ = spotted.send((word.clone(), at));
+/// Hands the own detector's words over as spots.
+async fn own_spots(own: OwnWake, mic: Shared, listener: Arc<Listener>) {
+    let OwnWake { models, mute } = own;
+    let live = lock(&mic).live.subscribe();
+    let mut heard = wake::listen(models, live, move || mute.muted());
+    while let Some(word) = heard.recv().await {
+        take(Cause::Own(word), &mic, &listener);
     }
+}
+
+fn take(cause: Cause, mic: &Shared, listener: &Listener) {
+    let at = Instant::now();
     if let Listener::Watch = listener {
         return;
     }
@@ -288,12 +318,18 @@ fn take(
     }
     let ms = pre_roll.as_millis();
     let room = eou.room();
-    log(format_args!(
-        "spotted «{word}», pre-roll {ms} ms, room {room:.0} dB"
-    ));
+    let what = match &cause {
+        Cause::Maind(word) => format!("spotted «{word}»"),
+        Cause::Own(heard) => format!("heard «{}»", heard.word),
+    };
+    log(format_args!("{what}, pre-roll {ms} ms, room {room:.0} dB"));
     if pre_roll.is_zero() {
         return;
     }
+    let confirm = match &cause {
+        Cause::Own(heard) if heard.confirm => Some((heard.word.clone(), before.clone())),
+        _ => None,
+    };
     let (tap, audio) = mpsc::unbounded_channel();
     let phrase = utterance(before, eou, live, tap);
     match listener {
@@ -306,6 +342,7 @@ fn take(
             let _ = spots.send(Spot {
                 phrase: Box::pin(phrase),
                 audio,
+                confirm,
             });
         }
     }

@@ -580,6 +580,7 @@ mod tests {
         Spot {
             phrase: Box::pin(async move { Ok(phrase) }),
             audio: mpsc::unbounded_channel().1,
+            confirm: None,
         }
     }
 
