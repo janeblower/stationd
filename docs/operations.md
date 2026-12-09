@@ -80,6 +80,9 @@ $SSH 'grep "first audio" /tmp/stationd/stationd.log | tail'
 | `shadow: «…» (eou N ms, speech M ms) vs real «…»` | Что stationd услышал сам и что услышал запрос `aliced` на то же слово; `vs no request` — запроса за 30 с не было |
 | `shadow: silence (N ms)` / `cut at N ms` | После слова нет речи 5 с / фраза длиннее 15 с |
 | `shadow: stt failed (…): …` / `no phrase: …` | Своё распознавание не удалось / поток микрофона оборвался посреди фразы |
+| `wake: «…» both, own N ms after/before maind, score S` | [`voice.wake_shadow`](setup.md#wake_shadow-своё-слово-активации-рядом-со-споттером-maind): своя модель и maind услышали слово |
+| `wake: «…» own only, score S` / `maind only, own peak P` | `wake_shadow`: слово услышала только своя модель / только maind (P — лучший свой балл за 3 с) |
+| `wake: …: No such file …` | `wake_shadow`: модель не прочитана, сравнение без неё |
 | `maind 127.0.0.1:9875: aliced blocked, stationd answers` | `own`: BLOCK отправлен, на «Алиса» отвечает stationd |
 | `maind 127.0.0.1:9875: aliced unblocked, no microphone` | `own`: потока :9850 нет, Алиса отвечает через `aliced` |
 | `aliced unblocked` / `unblock: …` | `uniproxy`, `shadow`: UNBLOCK при запуске отправлен / maind недоступен |

@@ -19,6 +19,7 @@ use crate::device::is_stationd_action;
 use crate::eou;
 use crate::journal::log;
 use crate::proto::Directive;
+use crate::wake;
 
 pub mod frame;
 pub mod mic;
@@ -64,6 +65,8 @@ pub enum Listener {
     /// is heard. The flag says maind's player plays: it is turned down for
     /// the phrase.
     Own(mpsc::UnboundedSender<Spot>, Arc<AtomicBool>),
+    /// Only passed to the own spotters (`stationd --wake-shadow`).
+    Watch,
 }
 
 /// What was said after the wake word.
@@ -76,12 +79,18 @@ pub struct Phrase {
     pub speech: Duration,
 }
 
-/// Follows both sockets for good.
-pub async fn run(listener: Listener) {
+/// maind's spots for the own spotters of `voice.wake_shadow`.
+type Spotted = Option<std::sync::mpsc::Sender<(String, Instant)>>;
+
+/// Follows both sockets for good; `wake` models only log how they agree
+/// with maind's spotter.
+pub async fn run(listener: Listener, wake: Vec<wake::Model>) {
     let mic = Arc::new(Mutex::new(Mic {
         ring: mic::Ring::default(),
         live: broadcast::channel(LIVE_BLOCKS).0,
     }));
+    let spotted: Spotted =
+        (!wake.is_empty()).then(|| wake::shadow(wake, lock(&mic).live.subscribe()));
     let listener = Arc::new(listener);
     let heard = Arc::new(watch::Sender::new(false));
     tokio::join!(
@@ -90,7 +99,8 @@ pub async fn run(listener: Listener) {
             s,
             mic.clone(),
             listener.clone(),
-            heard.subscribe()
+            heard.subscribe(),
+            spotted.clone(),
         )),
     );
 }
@@ -202,11 +212,12 @@ async fn spot(
     mic: Shared,
     listener: Arc<Listener>,
     heard: watch::Receiver<bool>,
+    spotted: Spotted,
 ) -> std::io::Result<()> {
     let (mut rd, wr) = stream.into_split();
     let reading = async {
         while let Some(env) = frame::read(&mut rd).await? {
-            take(&env, &mic, &listener);
+            take(&env, &mic, &listener, spotted.as_ref());
         }
         Ok(())
     };
@@ -215,7 +226,7 @@ async fn spot(
             r = reading => r,
             r = hold_block(wr, heard) => r,
         },
-        Listener::Shadow { .. } => reading.await,
+        Listener::Shadow { .. } | Listener::Watch => reading.await,
     }
 }
 
@@ -244,11 +255,23 @@ async fn hold_block(
     }
 }
 
-fn take(env: &frame::Envelope, mic: &Shared, listener: &Listener) {
+fn take(
+    env: &frame::Envelope,
+    mic: &Shared,
+    listener: &Listener,
+    spotted: Option<&std::sync::mpsc::Sender<(String, Instant)>>,
+) {
     let remoting::Event::Spotted(word) = remoting::parse(env) else {
         return;
     };
     let at = Instant::now();
+    if let Some(spotted) = spotted {
+        // Closed only if the wake thread could not start; that was logged.
+        let _ = spotted.send((word.clone(), at));
+    }
+    if let Listener::Watch = listener {
+        return;
+    }
     let (pre_roll, before, live) = {
         let m = lock(mic);
         (
@@ -277,6 +300,7 @@ fn take(env: &frame::Envelope, mic: &Shared, listener: &Listener) {
         Listener::Shadow { brain, capture } => {
             tokio::spawn(shadow::compare(brain.clone(), capture.clone(), at, phrase));
         }
+        Listener::Watch => {}
         Listener::Own(spots, _) => {
             // Closed only when stationd is going down.
             let _ = spots.send(Spot {
