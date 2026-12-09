@@ -103,7 +103,8 @@ PID надзирателя — в `/tmp/stationd-supervisor.pid`.
 
 Пробный режим без `maind --platformd`/`--mediad` со сторожем отката:
 включается файлом `/data/opt/stationd/no-maind` при загрузке, без него
-ничего не делает. Порядок включения и отката —
+ничего не делает. Пока флаг стоит, `S96stationd` запускает `stationd` с
+`/data/opt/stationd/nomaind/config.json` (`platform.own`). Порядок включения и отката —
 [docs/operations.md](../../docs/operations.md#режим-без-maind-проба).
 
 ```sh

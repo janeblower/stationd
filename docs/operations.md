@@ -193,8 +193,11 @@ $SSH 'tail -n 5 /tmp/stationd/stationd.log'
 запускает `vqe-capture` и сторожа. Без флага скрипт ничего не делает —
 загрузка штатная.
 
-Пока режим не доделан, в нём нет слова активации maind, плеера `mediad`,
-громкости и кнопок maind, восстановления Wi-Fi `wifid`.
+Пока флаг стоит, `S96stationd` запускает `stationd` с
+`/data/opt/stationd/nomaind/config.json` — копией `config.json` с
+`"platform": {"own": true}`: слово активации, кнопки, громкость, плеер,
+часы и восстановление Wi-Fi берёт на себя `stationd`. Без этого файла
+(или без `platform.own` в нём) `S95nomaind` снимает флаг и грузится штатно.
 
 Сторож возвращает штатный режим, если:
 
@@ -206,7 +209,8 @@ $SSH 'tail -n 5 /tmp/stationd/stationd.log'
   `unbound`;
 - флаг удалён.
 
-Откат: флаг удаляется, `vqe-capture` и Quasar останавливаются, штатный
+Откат: флаг удаляется, `vqe-capture` и Quasar останавливаются, `stationd`
+перезапускается со штатным `config.json`, штатный
 `launch.json` размонтируется, Quasar запускается заново со штатным
 списком. Если `maind --platformd` не поднялся за минуту или размонтировать
 не удалось — перезагрузка, она уже без флага. Сроки — переменные в начале
@@ -218,11 +222,15 @@ $SSH 'tail -n 5 /tmp/stationd/stationd.log'
 
 1. Установлены `S95nomaind` и `nomaind-launch.json` (`install.sh`),
    `stationd` с пульсом, `vqe-capture` собран и лежит в
-   `/data/opt/stationd/vqe-capture/vqe-capture`:
+   `/data/opt/stationd/vqe-capture/vqe-capture`, конфиг режима — рядом
+   с `launch.json`:
 
    ```sh
    $SSH 'mkdir -p /data/opt/stationd/vqe-capture && cat >/data/opt/stationd/vqe-capture/vqe-capture \
      && chmod 755 /data/opt/stationd/vqe-capture/vqe-capture' <vqe-capture
+   $SSH 'cat /data/opt/stationd/config.json' >nomaind-config.json
+   # в nomaind-config.json: "platform": {"own": true}, voice.mode = "own"
+   $SSH 'cat >/data/opt/stationd/nomaind/config.json' <nomaind-config.json
    ```
 
 2. Штатное состояние перед включением:
