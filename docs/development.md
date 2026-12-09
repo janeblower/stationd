@@ -6,6 +6,7 @@
 README.md
 docs/                     документация
 asr-golos/asr-golos.c     офлайн-распознаватель на колонке (C, 32-битный ARM)
+vqe-capture/vqe-capture.c микрофон с подавлением эха без maind (C, 32-битный ARM)
 stationd/
   Cargo.toml, Cargo.lock
   src/
@@ -102,6 +103,26 @@ asr-golos [-t потоки] /data/opt/stationd/asr-golos/model -f фраза.wav
 ```
 
 Установка и конфиг — [speech-engines.md](speech-engines.md#golos-на-самой-колонке-asr-golos).
+
+### Микрофон без maind: vqe-capture
+
+`vqe-capture` читает `hw:0,2` (S16, 96 кГц, 8 каналов: микрофоны 0–3,
+эталон динамиков 4–7), пропускает через `libyandex_evil.so` колонки с
+пресетом maind `cucumber` и отдаёт `vqe_gain` на `127.0.0.1:9850` в тех же
+кадрах, что maind, — stationd подключается к нему без изменений. Устройство
+держит только одна программа, поэтому запускать его можно лишь при
+остановленном maind. Сборка — как у asr-golos:
+
+```sh
+zig cc -target arm-linux-gnueabihf.2.36 -O2 -s -o vqe-capture vqe-capture/vqe-capture.c -ldl
+```
+
+Проверка без устройства: тот же поток из WAV той же раскладки. Программа
+ждёт первого клиента, отдаёт файл целиком и завершается:
+
+```sh
+vqe-capture -f запись.wav -p 19851
+```
 
 ## Тесты
 
