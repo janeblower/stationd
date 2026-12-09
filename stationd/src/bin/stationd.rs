@@ -200,7 +200,8 @@ async fn main() -> anyhow::Result<()> {
             let pushes = schedule.subscribe_local();
             let sounding: Arc<Sounding> = Arc::default();
             let (heard, own) = if own_platform.own {
-                let volume = Arc::new(Volume::speaker());
+                let cue = platform::volume_cue(ring.clone());
+                let volume = Arc::new(Volume::speaker().with_cue(cue));
                 let mute = Arc::new(MicMute::default());
                 let (button, listen) = mpsc::unbounded_channel();
                 platform::start(

@@ -643,8 +643,8 @@ stationd упал посреди ответа, громкость возвращ
 `platform.own` (maind нет, рисовать больше некому) ответ и напоминание
 идут под «говорю» (`alice_speaking.led`), звонок таймера и будильника — под
 `timer.led`, тишина после слова — `alice_listening_out.led` и звук
-`sounds/common/spotter_cancel.mp3`; кнопки громкости и микрофонов
-показывают `volume.led` и `mute.led`/`unmute.led`
+`sounds/common/spotter_cancel.mp3`; смена громкости (кнопкой и голосом)
+и кнопка микрофонов — `volume.led` и `mute.led`/`unmute.led`
 ([architecture.md](architecture.md#без-maind-platformown)). Строки
 `no_size_optimization` и `smooth N` в начале узора — подсказки загрузчику
 maind, не кадры.
