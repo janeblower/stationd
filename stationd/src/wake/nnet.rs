@@ -1,0 +1,431 @@
+//! The stock spotters' Kaldi nnet3 files, run frame by frame. Only what
+//! their activation models use: a chain of affine (float or Q16), causal
+//! depthwise convolution, scale, bias, ReLU and softmax components.
+
+use std::collections::HashMap;
+
+use anyhow::{Context, Result, anyhow, bail, ensure};
+
+enum Layer {
+    Affine {
+        /// `[out][input]`.
+        w: Vec<f32>,
+        b: Vec<f32>,
+    },
+    /// Each channel convolved with its own kernel over the last `k` frames.
+    Conv {
+        /// `[k][channels]`, oldest frame first.
+        w: Vec<f32>,
+        b: Vec<f32>,
+        k: usize,
+        history: Vec<f32>,
+        head: usize,
+    },
+    Bias(Vec<f32>),
+    Scale(Vec<f32>),
+    Relu,
+    Softmax,
+}
+
+pub struct Nnet {
+    layers: Vec<Layer>,
+    input: usize,
+}
+
+impl Nnet {
+    pub fn parse(bytes: &[u8]) -> Result<Self> {
+        let mut r = Reader { b: bytes, p: 0 };
+        ensure!(bytes.starts_with(b"\0B"), "not a binary nnet3");
+        r.p = 2;
+        ensure!(r.token()? == "<Nnet3>", "not an nnet3");
+        let start = r.p;
+        let end = find(bytes, b"<NumComponents>").context("no <NumComponents>")?;
+        let config = std::str::from_utf8(&bytes[start..end])?;
+        r.p = end;
+        r.token()?;
+        let n = r.int()?;
+        let mut components = HashMap::new();
+        for _ in 0..n {
+            ensure!(r.token()? == "<ComponentName>", "bad component at {}", r.p);
+            let name = r.token()?.to_owned();
+            let kind = r.token()?.trim_matches(['<', '>']).to_owned();
+            components.insert(name, (kind.clone(), r.fields(&kind)?));
+        }
+        let (chain, input) = chain(config)?;
+        let mut layers = Vec::with_capacity(chain.len());
+        let mut dim = input;
+        for name in chain {
+            let (kind, fields) = components
+                .remove(&name)
+                .with_context(|| format!("no component {name}"))?;
+            let layer = layer(&kind, fields).with_context(|| format!("{name} ({kind})"))?;
+            dim = check(&layer, dim).with_context(|| format!("{name}: dimensions"))?;
+            layers.push(layer);
+        }
+        Ok(Self { layers, input })
+    }
+
+    /// The outputs for the next frames; convolutions remember the frames
+    /// before them. Each weight is read once for all `frames`: the weights
+    /// do not fit the speaker's cache, so this is most of the cost.
+    pub fn run(&mut self, frames: Vec<Vec<f32>>) -> Vec<Vec<f32>> {
+        debug_assert!(frames.iter().all(|f| f.len() == self.input));
+        let mut xs = frames;
+        for layer in &mut self.layers {
+            xs = match layer {
+                Layer::Affine { w, b } => {
+                    let Some(n) = xs.first().map(Vec::len) else {
+                        return xs;
+                    };
+                    let mut ys = vec![b.clone(); xs.len()];
+                    for (o, row) in w.chunks_exact(n).enumerate() {
+                        for (y, x) in ys.iter_mut().zip(&xs) {
+                            y[o] += dot(row, x);
+                        }
+                    }
+                    ys
+                }
+                Layer::Conv {
+                    w,
+                    b,
+                    k,
+                    history,
+                    head,
+                } => xs
+                    .iter()
+                    .map(|x| {
+                        let c = b.len();
+                        history[*head * c..][..c].copy_from_slice(x);
+                        *head = (*head + 1) % *k;
+                        let mut y = b.clone();
+                        for (i, taps) in w.chunks_exact(c).enumerate() {
+                            let past = &history[(*head + i) % *k * c..][..c];
+                            for ((y, t), p) in y.iter_mut().zip(taps).zip(past) {
+                                *y += t * p;
+                            }
+                        }
+                        y
+                    })
+                    .collect(),
+                Layer::Bias(b) => each(xs, |x| {
+                    x.iter_mut().zip(b.iter()).for_each(|(x, b)| *x += b)
+                }),
+                Layer::Scale(s) => each(xs, |x| {
+                    x.iter_mut().zip(s.iter()).for_each(|(x, s)| *x *= s)
+                }),
+                Layer::Relu => each(xs, |x| x.iter_mut().for_each(|v| *v = v.max(0.0))),
+                Layer::Softmax => each(xs, |x| {
+                    let max = x.iter().copied().fold(f32::MIN, f32::max);
+                    x.iter_mut().for_each(|v| *v = (*v - max).exp());
+                    let sum: f32 = x.iter().sum();
+                    x.iter_mut().for_each(|v| *v /= sum);
+                }),
+            };
+        }
+        xs
+    }
+
+    pub fn reset(&mut self) {
+        for layer in &mut self.layers {
+            if let Layer::Conv { history, .. } = layer {
+                history.fill(0.0);
+            }
+        }
+    }
+}
+
+fn each(mut xs: Vec<Vec<f32>>, f: impl Fn(&mut Vec<f32>)) -> Vec<Vec<f32>> {
+    xs.iter_mut().for_each(f);
+    xs
+}
+
+/// Sixteen lanes so that the sum vectorizes into independent chains.
+fn dot(a: &[f32], b: &[f32]) -> f32 {
+    let mut acc = [0f32; 16];
+    let (ac, ar) = a.as_chunks::<16>();
+    let (bc, br) = b.as_chunks::<16>();
+    for (x, y) in ac.iter().zip(bc) {
+        for i in 0..16 {
+            acc[i] += x[i] * y[i];
+        }
+    }
+    acc.iter().sum::<f32>() + ar.iter().zip(br).map(|(x, y)| x * y).sum::<f32>()
+}
+
+/// The components from the input to the output, in order. A
+/// `MultichannelAttention(scores, values)` over one channel passes the
+/// values on unchanged.
+fn chain(config: &str) -> Result<(Vec<String>, usize)> {
+    let mut nodes: HashMap<&str, (Option<&str>, &str)> = HashMap::new();
+    let (mut output, mut input) = (None, None);
+    for line in config.lines() {
+        let mut words = line.split_whitespace();
+        let Some(kind) = words.next() else { continue };
+        let attrs: HashMap<&str, &str> = words.filter_map(|w| w.split_once('=')).collect();
+        // `input=` may hold spaces: take the rest of the line after it.
+        let source = line.find(" input=").map(|i| {
+            line[i + 7..]
+                .split(" objective=")
+                .next()
+                .unwrap_or("")
+                .trim()
+        });
+        match kind {
+            "input-node" => {
+                input = Some((attrs.get("name").copied(), attrs.get("dim").copied()));
+            }
+            "output-node" => output = source,
+            "component-node" => {
+                let name = attrs.get("name").context("node without name")?;
+                let source = source.context("node without input")?;
+                nodes.insert(name, (attrs.get("component").copied(), source));
+            }
+            _ => bail!("unsupported config line: {line}"),
+        }
+    }
+    let (Some(name), Some(dim)) = input.context("no input node")? else {
+        bail!("bad input node");
+    };
+    let mut at = output.context("no output node")?;
+    let mut chain = Vec::new();
+    while at != name {
+        if let Some(args) = at
+            .strip_prefix("MultichannelAttention(")
+            .and_then(|a| a.strip_suffix(')'))
+        {
+            let (_, values) = args.split_once(',').context("bad MultichannelAttention")?;
+            at = values.trim();
+            continue;
+        }
+        let (component, source) = nodes.get(at).with_context(|| format!("no node {at}"))?;
+        chain.push(component.context("node without component")?.to_owned());
+        at = source;
+        ensure!(chain.len() <= nodes.len(), "a cycle at {at}");
+    }
+    chain.reverse();
+    Ok((chain, dim.parse()?))
+}
+
+fn layer(kind: &str, mut f: HashMap<String, Value>) -> Result<Layer> {
+    let mut take = |k: &str| f.remove(k).with_context(|| format!("no <{k}>"));
+    Ok(match kind {
+        "FixedAffineComponent" | "Q16FixedAffineComponent" => {
+            let scale = if kind.starts_with("Q16") {
+                take("S")?.float()?
+            } else {
+                1.0
+            };
+            let (_, cols, w) = take("LinearParams")?.matrix(scale)?;
+            let b = take("BiasParams")?.vector()?;
+            ensure!(w.len() == b.len() * cols, "weights and bias differ");
+            Layer::Affine { w, b }
+        }
+        "GroupConvCorouComponent" | "Q16GroupConvCorouComponent" => {
+            let scale = if kind.starts_with("Q16") {
+                take("S")?.float()?
+            } else {
+                1.0
+            };
+            let (rows, k, w) = take("LinearParams")?.matrix(scale)?;
+            let b = take("BiasParams")?.vector()?;
+            ensure!(rows == b.len() && k > 0, "weights and bias differ");
+            let mut t = vec![0f32; w.len()];
+            for (c, taps) in w.chunks_exact(k).enumerate() {
+                for (i, v) in taps.iter().enumerate() {
+                    t[i * rows + c] = *v;
+                }
+            }
+            Layer::Conv {
+                w: t,
+                k,
+                history: vec![0.0; rows * k],
+                head: 0,
+                b,
+            }
+        }
+        "FixedBiasComponent" => Layer::Bias(take("Bias")?.vector()?),
+        "FixedScaleComponent" => Layer::Scale(take("Scales")?.vector()?),
+        "RectifiedLinearComponent" => Layer::Relu,
+        "SoftmaxComponent" => Layer::Softmax,
+        _ => bail!("unsupported component"),
+    })
+}
+
+/// The output dimension of `layer` fed `dim` values.
+fn check(layer: &Layer, dim: usize) -> Result<usize> {
+    let (want, out) = match layer {
+        Layer::Affine { w, b } => (w.len() / b.len(), b.len()),
+        Layer::Conv { b, .. } | Layer::Bias(b) | Layer::Scale(b) => (b.len(), b.len()),
+        Layer::Relu | Layer::Softmax => (dim, dim),
+    };
+    ensure!(want == dim, "takes {want}, given {dim}");
+    Ok(out)
+}
+
+enum Value {
+    Matrix(usize, usize, Vec<f32>),
+    Q16Matrix(usize, usize, Vec<i16>),
+    Vector(Vec<f32>),
+    Raw(Vec<u8>),
+    Other,
+}
+
+impl Value {
+    fn float(self) -> Result<f32> {
+        match self {
+            Value::Raw(b) if b.len() == 4 => {
+                Ok(f32::from_le_bytes(b.try_into().unwrap_or_default()))
+            }
+            _ => bail!("not a float"),
+        }
+    }
+
+    fn vector(self) -> Result<Vec<f32>> {
+        match self {
+            Value::Vector(v) => Ok(v),
+            _ => bail!("not a float vector"),
+        }
+    }
+
+    fn matrix(self, scale: f32) -> Result<(usize, usize, Vec<f32>)> {
+        match self {
+            Value::Matrix(r, c, m) => Ok((r, c, m)),
+            Value::Q16Matrix(r, c, m) => {
+                Ok((r, c, m.into_iter().map(|v| f32::from(v) * scale).collect()))
+            }
+            _ => bail!("not a matrix"),
+        }
+    }
+}
+
+struct Reader<'a> {
+    b: &'a [u8],
+    p: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn skip_space(&mut self) {
+        while self.b.get(self.p).is_some_and(|c| b" \n\t".contains(c)) {
+            self.p += 1;
+        }
+    }
+
+    fn token(&mut self) -> Result<&'a str> {
+        self.skip_space();
+        let start = self.p;
+        while self.b.get(self.p).is_some_and(|c| !b" \n\t".contains(c)) {
+            self.p += 1;
+        }
+        std::str::from_utf8(&self.b[start..self.p]).map_err(|_| anyhow!("binary at {start}"))
+    }
+
+    fn bytes(&mut self, n: usize) -> Result<&'a [u8]> {
+        let s = self.b.get(self.p..self.p + n).context("truncated")?;
+        self.p += n;
+        Ok(s)
+    }
+
+    fn int(&mut self) -> Result<usize> {
+        self.skip_space();
+        ensure!(self.bytes(1)? == [4], "no int32 at {}", self.p);
+        let v = i32::from_le_bytes(self.bytes(4)?.try_into()?);
+        usize::try_from(v).context("negative size")
+    }
+
+    fn floats(&mut self, n: usize) -> Result<Vec<f32>> {
+        let raw = self.bytes(n.checked_mul(4).context("too big")?)?;
+        Ok(raw
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| f32::from_le_bytes(*b))
+            .collect())
+    }
+
+    fn shorts(&mut self, n: usize) -> Result<Vec<i16>> {
+        let raw = self.bytes(n.checked_mul(2).context("too big")?)?;
+        Ok(raw
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|b| i16::from_le_bytes(*b))
+            .collect())
+    }
+
+    fn fields(&mut self, kind: &str) -> Result<HashMap<String, Value>> {
+        let end = format!("</{kind}>");
+        let mut fields = HashMap::new();
+        loop {
+            let tag = self.token()?;
+            if tag == end {
+                return Ok(fields);
+            }
+            ensure!(tag.starts_with('<'), "bad tag {tag:?} at {}", self.p);
+            let tag = tag.trim_matches(['<', '>']).to_owned();
+            self.skip_space();
+            let value = match self.b.get(self.p) {
+                Some(4 | 8) => {
+                    let n = usize::from(self.b[self.p]);
+                    self.p += 1;
+                    Value::Raw(self.bytes(n)?.to_vec())
+                }
+                Some(b'<') => Value::Other,
+                None => bail!("truncated"),
+                Some(_) => match self.token()? {
+                    "FM" => {
+                        let (r, c) = (self.int()?, self.int()?);
+                        Value::Matrix(r, c, self.floats(r * c)?)
+                    }
+                    "SIM" => {
+                        let (r, c) = (self.int()?, self.int()?);
+                        Value::Q16Matrix(r, c, self.shorts(r * c)?)
+                    }
+                    "FV" => {
+                        let n = self.int()?;
+                        Value::Vector(self.floats(n)?)
+                    }
+                    "DM" | "DV" | "SIV" => bail!("unsupported matrix in <{tag}>"),
+                    _ => Value::Other,
+                },
+            };
+            fields.insert(tag, value);
+        }
+    }
+}
+
+fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    hay.windows(needle.len()).position(|w| w == needle)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A random net in the stock layout, with the outputs of the PyTorch
+    /// reference the stock models were checked with.
+    #[test]
+    fn runs_like_the_reference() {
+        let mut net = Nnet::parse(include_bytes!("fixtures/tiny.nnet")).unwrap();
+        let (input, want): (&[[f32; 4]], &[[f32; 2]]) = include!("fixtures/tiny.in");
+        let frames = |r: std::ops::Range<usize>| input[r].iter().map(|x| x.to_vec()).collect();
+        let mut got = net.run(frames(0..3));
+        got.extend(net.run(frames(3..input.len())));
+        assert_eq!(got.len(), want.len());
+        for (t, (got, want)) in got.iter().zip(want).enumerate() {
+            for (g, w) in got.iter().zip(want) {
+                assert!((g - w).abs() < 1e-4, "frame {t}: {got:?} vs {want:?}");
+            }
+        }
+        net.reset();
+        let again = net.run(frames(0..1));
+        assert!((again[0][0] - want[0][0]).abs() < 1e-4);
+    }
+
+    #[test]
+    fn rejects_what_it_cannot_run() {
+        assert!(Nnet::parse(b"\0B<Nnet3> ").is_err());
+        let mut bytes = include_bytes!("fixtures/tiny.nnet").to_vec();
+        bytes.truncate(bytes.len() / 2);
+        assert!(Nnet::parse(&bytes).is_err());
+    }
+}

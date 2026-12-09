@@ -29,6 +29,7 @@ pub mod ui;
 pub mod voice;
 pub mod voice_features;
 pub mod voices;
+pub mod wake;
 pub mod wire;
 
 #[cfg(test)]

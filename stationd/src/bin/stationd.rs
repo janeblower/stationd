@@ -3,6 +3,11 @@
 //! the key file's token as a bearer token (`-` for none), and exits.
 //! `stationd --voice-features FILE.ogg...`: prints each utterance's
 //! measurements and how long they took.
+//! `stationd --wake MODEL FILE.wav...`: prints where a stock activation
+//! model (a directory, or its name under `spotter_models/activation`)
+//! hears its word in each 16 kHz recording.
+//! `stationd --wake-shadow MODEL...`: runs the models on maind's microphone
+//! beside its spotter and logs how they agree, sending nothing to maind.
 //! `stationd --say CONFIG.json TEXT...`: speaks the text through the
 //! configured voices on the speaker itself and exits.
 //! `stationd --unblock`: lets aliced answer the wake word again after
@@ -36,6 +41,7 @@ use stationd::session::{Effect, Outbound, Session, UuidIds};
 use stationd::ui;
 use stationd::voice::Speaker;
 use stationd::voice_features::{self, Style};
+use stationd::wake;
 use stationd::wire::{audio_frame, decode_client, encode_server};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, broadcast, mpsc};
@@ -70,6 +76,20 @@ async fn main() -> anyhow::Result<()> {
     {
         return measure(files);
     }
+    if let [_, flag, model, files @ ..] = args.as_slice()
+        && flag == "--wake"
+    {
+        return spot(Path::new(model), files);
+    }
+    if let [_, flag, models @ ..] = args.as_slice()
+        && flag == "--wake-shadow"
+    {
+        let models: Vec<PathBuf> = models.iter().map(PathBuf::from).collect();
+        let models = wake::load(&models);
+        anyhow::ensure!(!models.is_empty(), "no model to run");
+        stationd::maind::run(Listener::Watch, models).await;
+        return Ok(());
+    }
     if let [_, flag, config_path, phrases @ ..] = args.as_slice()
         && flag == "--ask"
     {
@@ -89,7 +109,7 @@ async fn main() -> anyhow::Result<()> {
     }
     let [_, config_path] = args.as_slice() else {
         bail!(
-            "usage: stationd CONFIG.json | stationd --mcp-tools URL KEY_FILE |              stationd --ask CONFIG.json PHRASE... | stationd --say CONFIG.json TEXT... | stationd --unblock"
+            "usage: stationd CONFIG.json | stationd --mcp-tools URL KEY_FILE |              stationd --ask CONFIG.json PHRASE... | stationd --say CONFIG.json TEXT... | stationd --wake MODEL FILE.wav... | stationd --wake-shadow MODEL... |              stationd --unblock"
         );
     };
     stationd::journal::to_file_from_env().context("STATIOND_LOG")?;
@@ -99,6 +119,7 @@ async fn main() -> anyhow::Result<()> {
     let listen = config.listen.clone();
     let ui_settings = config.ui.clone();
     let voice_mode = config.voice.mode;
+    let wake_shadow = config.voice.wake_shadow.clone();
     let local = config.local_asr.clone().map(|settings| {
         let words = std::fs::read_to_string(&settings.command_words).unwrap_or_else(|err| {
             log(format_args!(
@@ -181,8 +202,8 @@ async fn main() -> anyhow::Result<()> {
             }
         });
     }
-    if let Some(wake) = wake {
-        tokio::spawn(stationd::maind::run(wake));
+    if let Some(listener) = wake {
+        tokio::spawn(stationd::maind::run(listener, wake::load(&wake_shadow)));
     }
     let restart = Arc::new(Notify::new());
     if let Some(settings) = ui_settings {
@@ -515,6 +536,33 @@ fn measure(files: &[String]) -> anyhow::Result<()> {
             serde_json::to_string(&features)?,
             decoded.as_millis(),
             (started.elapsed() - decoded).as_millis()
+        );
+    }
+    Ok(())
+}
+
+fn spot(model: &Path, files: &[String]) -> anyhow::Result<()> {
+    for file in files {
+        let wav = std::fs::read(file).with_context(|| format!("read {file}"))?;
+        let speech = stationd::speech::convert::parse_wav(&wav)?;
+        anyhow::ensure!(speech.rate == 16_000, "{file}: {} Hz", speech.rate);
+        let mut detector = wake::Detector::new(wake::Model::load(model)?);
+        let started = Instant::now();
+        for block in speech.pcm.chunks(512) {
+            for hit in detector.push(block) {
+                let at = hit.frame as f64 / 100.0;
+                println!(
+                    "{file}: «{}» at {at:.2} s, score {:.2}",
+                    detector.word(),
+                    hit.score
+                );
+            }
+        }
+        let audio = speech.pcm.len() as f64 / 16_000.0;
+        let took = started.elapsed().as_secs_f64();
+        println!(
+            "{file}: {audio:.0} s in {took:.1} s, {:.1}% of a core",
+            100.0 * took / audio
         );
     }
     Ok(())
