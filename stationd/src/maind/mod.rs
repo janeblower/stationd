@@ -55,20 +55,24 @@ pub struct Spot {
     /// The word asr-golos must find in the audio that ends with it before
     /// the phrase is taken.
     pub confirm: Option<(String, Vec<i16>)>,
+    /// Started by the action button: while busy, it stops instead.
+    pub button: bool,
 }
 
-/// `platform.own`: the wake words stationd hears itself in place of
-/// maind's spotter.
+/// `platform.own`: the wake words stationd hears itself, and the action
+/// button, in place of maind's spotter.
 pub struct OwnWake {
     /// Each model with whether its word needs confirming.
     pub models: Vec<(wake::Model, bool)>,
     pub mute: Arc<crate::platform::MicMute>,
+    pub button: mpsc::UnboundedReceiver<()>,
 }
 
 /// What started a spot.
 enum Cause {
     Maind(String),
     Own(wake::Heard),
+    Button,
 }
 
 /// What becomes of each wake word.
@@ -287,13 +291,22 @@ async fn hold_block(
     }
 }
 
-/// Hands the own detector's words over as spots.
+/// Hands the own detector's words and the action button over as spots.
 async fn own_spots(own: OwnWake, mic: Shared, listener: Arc<Listener>) {
-    let OwnWake { models, mute } = own;
+    let OwnWake {
+        models,
+        mute,
+        mut button,
+    } = own;
     let live = lock(&mic).live.subscribe();
     let mut heard = wake::listen(models, live, move || mute.muted());
-    while let Some(word) = heard.recv().await {
-        take(Cause::Own(word), &mic, &listener);
+    loop {
+        let cause = tokio::select! {
+            Some(word) = heard.recv() => Cause::Own(word),
+            Some(()) = button.recv() => Cause::Button,
+            else => return,
+        };
+        take(cause, &mic, &listener);
     }
 }
 
@@ -321,6 +334,7 @@ fn take(cause: Cause, mic: &Shared, listener: &Listener) {
     let what = match &cause {
         Cause::Maind(word) => format!("spotted «{word}»"),
         Cause::Own(heard) => format!("heard «{}»", heard.word),
+        Cause::Button => "action button".into(),
     };
     log(format_args!("{what}, pre-roll {ms} ms, room {room:.0} dB"));
     if pre_roll.is_zero() {
@@ -343,6 +357,7 @@ fn take(cause: Cause, mic: &Shared, listener: &Listener) {
                 phrase: Box::pin(phrase),
                 audio,
                 confirm,
+                button: matches!(cause, Cause::Button),
             });
         }
     }
