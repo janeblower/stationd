@@ -4,9 +4,10 @@
 //! framebuffer, which the kernel's `ledfb-ring` trigger copies to the LEDs.
 //! Writing an LED's brightness instead would detach it from that trigger.
 //!
-//! maind's animator may draw too (a volume change, a ringing timer): a
-//! frame stationd did not draw makes it wait until maind's has settled,
-//! and the ring is put back only while it still shows stationd's frame.
+//! maind's animator may draw too (a volume change, the player's
+//! spectrogram): a frame stationd did not draw gives the ring to maind
+//! until the hold ends, and maind's animations put the ring out themselves.
+//! stationd puts back what was before only while it still shows its own.
 //! What the ring showed before outlives a crash in a file, put back by the
 //! next start and by `--unblock`.
 //!
@@ -18,7 +19,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use tokio::sync::watch;
 
@@ -37,8 +38,6 @@ const LOGO_LEDS: usize = 6;
 const FRAME_BYTES: usize = LEDS * 3;
 /// The logo while the microphones are off; the framebuffer's order.
 const LOGO_MUTED: [u8; 3] = [0, 0, 0xff];
-/// How long a frame of maind's must stay unchanged before it is drawn over.
-const SETTLE: Duration = Duration::from_millis(500);
 /// How long the volume stays on the ring after a change.
 const VOLUME_HOLD: Duration = Duration::from_millis(1500);
 /// The level that shows `volume.led`'s last frame.
@@ -254,7 +253,7 @@ impl Ring {
             if let Err(err) = restore_left(fb, left) {
                 log(format_args!("ring: {err}"));
             }
-            let screen = Screen::new(fb.into(), left.into(), SETTLE, leds);
+            let screen = Screen::new(fb.into(), left.into(), leds);
             let (rx, flashed, mute) = (rx.clone(), flashed.clone(), mute.clone());
             // Each fb0 read and write waits for the LEDs' I2C, 3 to 15 ms: on
             // the runtime they held up the player, and a busy runtime froze the ring.
@@ -411,27 +410,27 @@ struct Screen {
     path: PathBuf,
     bytes: usize,
     left: PathBuf,
-    settle: Duration,
     file: Option<File>,
     /// What the ring showed before stationd drew: put back when done.
     under: Option<Frame>,
     drawn: Option<Frame>,
-    /// A frame stationd did not draw, and since when it is there.
-    foreign: Option<(Frame, Instant)>,
+    /// maind drew during this hold: the ring is its own until the end. Taking
+    /// it back once maind's frame stood still put a frame of maind's back
+    /// later, as the volume, held 1.5 s before it fades.
+    yielded: bool,
     failed: bool,
 }
 
 impl Screen {
-    fn new(path: PathBuf, left: PathBuf, settle: Duration, leds: usize) -> Self {
+    fn new(path: PathBuf, left: PathBuf, leds: usize) -> Self {
         Self {
             path,
             bytes: leds * 3,
             left,
-            settle,
             file: None,
             under: None,
             drawn: None,
-            foreign: None,
+            yielded: false,
             failed: false,
         }
     }
@@ -443,6 +442,9 @@ impl Screen {
     }
 
     fn try_show(&mut self, frame: &[u8]) -> io::Result<()> {
+        if self.yielded {
+            return Ok(());
+        }
         let now = self.read()?;
         if self.under.is_none() {
             // Written first: a crash right after drawing still finds it.
@@ -451,47 +453,30 @@ impl Screen {
             self.drawn = Some(now.clone());
         }
         if self.drawn.as_ref() != Some(&now) {
-            match &self.foreign {
-                Some((seen, since)) if *seen == now && since.elapsed() >= self.settle => {
-                    // maind's animation is over; what it left is to be put back.
-                    std::fs::write(&self.left, &now)?;
-                    self.under = Some(now);
-                }
-                Some((seen, _)) if *seen == now => return Ok(()),
-                _ => {
-                    if self.foreign.is_none() {
-                        log(format_args!("ring: someone else drew, waiting"));
-                    }
-                    self.foreign = Some((now, Instant::now()));
-                    return Ok(());
-                }
-            }
+            log(format_args!("ring: someone else drew, giving way"));
+            self.yielded = true;
+            return Ok(());
         }
         self.write(frame)?;
         self.drawn = Some(frame.to_vec());
-        self.foreign = None;
         Ok(())
     }
 
     fn release(&mut self) {
+        let yielded = std::mem::take(&mut self.yielded);
         let Some(under) = self.under.take() else {
             return;
         };
-        // Waiting on a frame we took for maind's must not leave the ring lit:
-        // a frozen ring is worse than cutting one of maind's animations short.
-        // But maind's animations end dark, and what the ring showed before
-        // may be a frame of one, such as the player's spectrogram since stopped.
-        let now = self.read().ok();
-        let dark = now.as_ref().is_some_and(|f| f.iter().all(|b| *b == 0));
-        let ours = now == self.drawn || (self.foreign.is_some() && !dark);
-        if ours && let Err(err) = self.write(&under) {
+        if !yielded
+            && self.read().ok() == self.drawn
+            && let Err(err) = self.write(&under)
+        {
             self.fail(&err);
         }
         if let Err(err) = remove(&self.left) {
             self.fail(&err);
         }
         self.drawn = None;
-        self.foreign = None;
     }
 
     fn file(&mut self) -> io::Result<&mut File> {
@@ -546,6 +531,7 @@ fn remove(path: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
 
     fn line(colour: &str, ms: u32) -> String {
         format!("{} {ms}\n", vec![colour; LEDS].join(" "))
@@ -588,7 +574,7 @@ mod tests {
         let (fb, left) = (dir.join("fb"), dir.join("left"));
         let before = [7; FRAME_BYTES];
         std::fs::write(&fb, before).unwrap();
-        let mut screen = Screen::new(fb.clone(), left.clone(), Duration::ZERO, LEDS);
+        let mut screen = Screen::new(fb.clone(), left.clone(), LEDS);
         screen.show(&[1; FRAME_BYTES]);
         assert_eq!(std::fs::read(&fb).unwrap(), [1; FRAME_BYTES]);
         assert_eq!(std::fs::read(&left).unwrap(), before, "kept for a crash");
@@ -596,49 +582,36 @@ mod tests {
         assert_eq!(std::fs::read(&fb).unwrap(), before);
         assert!(!left.exists());
 
+        // The volume: held, then faded out by maind.
         screen.show(&[1; FRAME_BYTES]);
-        let maind = [9; FRAME_BYTES];
-        std::fs::write(&fb, maind).unwrap();
+        let volume = [9; FRAME_BYTES];
+        std::fs::write(&fb, volume).unwrap();
         screen.show(&[2; FRAME_BYTES]);
-        assert_eq!(
-            std::fs::read(&fb).unwrap(),
-            maind,
-            "maind's frame is left alone"
-        );
-        screen.release();
-        assert_eq!(
-            std::fs::read(&fb).unwrap(),
-            before,
-            "but the ring is not left lit while waiting"
-        );
-
-        screen.show(&[1; FRAME_BYTES]);
-        std::fs::write(&fb, maind).unwrap();
         screen.show(&[2; FRAME_BYTES]);
-        screen.show(&[3; FRAME_BYTES]);
-        assert_eq!(
-            std::fs::read(&fb).unwrap(),
-            [3; FRAME_BYTES],
-            "drawn once maind settled"
-        );
-        screen.release();
-        assert_eq!(
-            std::fs::read(&fb).unwrap(),
-            maind,
-            "what maind left comes back"
-        );
-
-        screen.show(&[1; FRAME_BYTES]);
-        std::fs::write(&fb, maind).unwrap();
-        screen.show(&[2; FRAME_BYTES]);
+        assert_eq!(std::fs::read(&fb).unwrap(), volume, "maind's frame stays");
         std::fs::write(&fb, [0; FRAME_BYTES]).unwrap();
         screen.show(&[2; FRAME_BYTES]);
+        assert_eq!(
+            std::fs::read(&fb).unwrap(),
+            [0; FRAME_BYTES],
+            "not drawn over once maind is done"
+        );
         screen.release();
         assert_eq!(
             std::fs::read(&fb).unwrap(),
             [0; FRAME_BYTES],
-            "maind put the ring out: a frame of its older animation stays away"
+            "nor put back from before it"
         );
+        assert!(!left.exists());
+
+        screen.show(&[1; FRAME_BYTES]);
+        assert_eq!(
+            std::fs::read(&fb).unwrap(),
+            [1; FRAME_BYTES],
+            "the next hold draws"
+        );
+        screen.release();
+        assert_eq!(std::fs::read(&fb).unwrap(), [0; FRAME_BYTES]);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -647,7 +620,7 @@ mod tests {
         let dir = temp();
         let (fb, left) = (dir.join("fb"), dir.join("left"));
         std::fs::write(&fb, [5; FRAME_BYTES]).unwrap();
-        let mut screen = Screen::new(fb.clone(), left.clone(), SETTLE, LEDS);
+        let mut screen = Screen::new(fb.clone(), left.clone(), LEDS);
         screen.show(&[1; FRAME_BYTES]);
         drop(screen);
         restore_left(&fb, &left).unwrap();
