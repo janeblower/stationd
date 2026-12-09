@@ -34,6 +34,7 @@ const VOLUME_HOLD: Duration = Duration::from_millis(1500);
 const VOLUME_MAX: usize = 10;
 
 type Frame = [u8; FRAME_BYTES];
+const DARK: Frame = [0; FRAME_BYTES];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Show {
@@ -404,7 +405,10 @@ impl Screen {
         };
         // Waiting on a frame we took for maind's must not leave the ring lit:
         // a frozen ring is worse than cutting one of maind's animations short.
-        let ours = self.read().ok() == self.drawn || self.foreign.is_some();
+        // But maind's animations end dark, and what the ring showed before
+        // may be a frame of one, such as the player's spectrogram since stopped.
+        let now = self.read().ok();
+        let ours = now == self.drawn || (self.foreign.is_some() && now != Some(DARK));
         if ours && let Err(err) = self.write(&under) {
             self.fail(&err);
         }
@@ -547,6 +551,18 @@ mod tests {
             std::fs::read(&fb).unwrap(),
             maind,
             "what maind left comes back"
+        );
+
+        screen.show(&[1; FRAME_BYTES]);
+        std::fs::write(&fb, maind).unwrap();
+        screen.show(&[2; FRAME_BYTES]);
+        std::fs::write(&fb, DARK).unwrap();
+        screen.show(&[2; FRAME_BYTES]);
+        screen.release();
+        assert_eq!(
+            std::fs::read(&fb).unwrap(),
+            DARK,
+            "maind put the ring out: a frame of its older animation stays away"
         );
         std::fs::remove_dir_all(dir).unwrap();
     }
