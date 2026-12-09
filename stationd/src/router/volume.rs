@@ -141,7 +141,7 @@ fn relative(words: &[&str]) -> Option<Call> {
 }
 
 /// A whole number in digits or in words up to «сто девяносто девять».
-fn number(words: &[&str]) -> Option<i64> {
+pub(super) fn number(words: &[&str]) -> Option<i64> {
     if let [w] = words
         && let Ok(n) = w.parse()
     {

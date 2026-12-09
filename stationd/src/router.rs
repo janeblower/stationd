@@ -13,6 +13,7 @@ use serde_json::{Map, Value};
 use crate::config::{OpenAiProvider, Provider};
 use crate::fillers::Category;
 
+pub mod sleep;
 pub mod volume;
 
 /// The route of a request no backend could place; without a `chat` route
