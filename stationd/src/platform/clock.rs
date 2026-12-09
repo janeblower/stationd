@@ -1,7 +1,8 @@
 //! The segment clock: `HH:MM` with a steady colon, drawn LED by LED like
 //! maind's `leds.clock` (quasar.cfg). Digits sit at positions 1–4, the colon
 //! is `p3` and `q3`; the rest of the 45 LEDs stay dark. The brightness is the
-//! chips' current, taken from maind's saved clock settings.
+//! chips' current: it starts from maind's saved clock settings and then
+//! follows the light sensor, together with the ring's backlight.
 
 use std::collections::BTreeSet;
 use std::time::Duration;
@@ -12,8 +13,10 @@ use serde::Deserialize;
 
 use crate::journal::log;
 
+mod light;
+
 const LED: &str = "/sys/class/leds/cucumber:white:clock-";
-const CURRENTS: [&str; 2] = [
+static CURRENTS: [&str; 2] = [
     "/sys/bus/i2c/devices/3-0037/current",
     "/sys/bus/i2c/devices/3-0021/current",
 ];
@@ -63,24 +66,26 @@ pub fn lit(time: &str) -> BTreeSet<String> {
     on
 }
 
-/// Draws the time every minute; does nothing when maind's settings turned
-/// the clock off.
+/// Draws the time every minute; leaves the clock alone when maind's
+/// settings turned it off.
 pub async fn run(tz: TimeZone) {
     let settings = std::fs::read(SETTINGS)
         .ok()
         .and_then(|s| serde_json::from_slice::<Settings>(&s).ok());
-    if let Some(s) = &settings {
-        if !s.clock_enabled {
-            log(format_args!("clock: off in {SETTINGS}"));
-            return;
-        }
-        let current = (s.brightness.clamp(0.0, 1.0) * 255.0).round().to_string();
+    if settings.as_ref().is_some_and(|s| !s.clock_enabled) {
+        log(format_args!("clock: off in {SETTINGS}"));
+        tokio::spawn(light::run(None));
+        return;
+    }
+    let current = settings.map(|s| (s.brightness.clamp(0.0, 1.0) * 255.0).round() as u32);
+    if let Some(current) = current {
         for path in CURRENTS {
-            if let Err(err) = std::fs::write(path, &current) {
+            if let Err(err) = std::fs::write(path, current.to_string()) {
                 log(format_args!("clock: {path}: {err}"));
             }
         }
     }
+    tokio::spawn(light::run(Some((&CURRENTS, current))));
     let mut shown = None;
     let mut failing = false;
     loop {
