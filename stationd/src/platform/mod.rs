@@ -6,7 +6,7 @@
 use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::mpsc;
@@ -14,6 +14,8 @@ use tokio::sync::mpsc;
 use crate::device::{audio_stop_directive, stop_directive};
 use crate::journal::log;
 use crate::maind::Spot;
+use crate::playback;
+use crate::ring::{Flash, Ring};
 use crate::schedule::Schedule;
 use crate::voice::Sounding;
 
@@ -37,7 +39,7 @@ const VOLUME_STEP: i8 = 1;
 
 /// Starts everything. `sounding.playing` says the player plays: the action button
 /// stops it, and otherwise asks for a phrase on `listen`, as the stock
-/// speaker does.
+/// speaker does. The buttons show on `ring` and sound as maind's do.
 pub fn start(
     volume: Arc<Volume>,
     mute: Arc<MicMute>,
@@ -45,6 +47,7 @@ pub fn start(
     sounding: Arc<Sounding>,
     listen: mpsc::UnboundedSender<()>,
     tz: jiff::tz::TimeZone,
+    ring: Arc<Ring>,
 ) {
     match volume.restore() {
         Ok((level, muted)) => log(format_args!(
@@ -60,11 +63,29 @@ pub fn start(
     tokio::spawn(keep_monotonic_time());
     let muted = mute.clone();
     tokio::spawn(clock::run(tz));
+    let stepper = Stepper {
+        volume,
+        ring: ring.clone(),
+        rt: tokio::runtime::Handle::current(),
+        chiming: Arc::default(),
+    };
+    let held = Arc::new(AtomicU64::new(0));
     buttons::follow(
         buttons::KEYS,
         move |press| match press {
-            buttons::Press::VolumeUp => step(&volume, VOLUME_STEP),
-            buttons::Press::VolumeDown => step(&volume, -VOLUME_STEP),
+            buttons::Press::VolumeUp | buttons::Press::VolumeDown => {
+                let delta = if press == buttons::Press::VolumeUp {
+                    VOLUME_STEP
+                } else {
+                    -VOLUME_STEP
+                };
+                let stepper = stepper.clone();
+                let (delay, every) = (buttons::REPEAT_DELAY, buttons::REPEAT_EVERY);
+                buttons::repeat(&held, delay, every, move || stepper.step(delta));
+            }
+            buttons::Press::VolumeReleased => {
+                held.fetch_add(1, Ordering::SeqCst);
+            }
             buttons::Press::Action => {
                 // Closed only when stationd is going down.
                 if !muted.muted()
@@ -94,16 +115,39 @@ pub fn start(
                     "microphones {}",
                     if muted { "off" } else { "on" }
                 ));
+                ring.flash(if muted { Flash::Mute } else { Flash::Unmute });
             }
         },
         Some(mute),
     );
 }
 
-fn step(volume: &Volume, delta: i8) {
-    match volume.step(delta) {
-        Ok(level) => log(format_args!("buttons: volume {level}")),
-        Err(err) => log(format_args!("buttons: volume: {err:#}")),
+/// A volume button's step, shown on the ring and heard at the new volume.
+#[derive(Clone)]
+struct Stepper {
+    volume: Arc<Volume>,
+    ring: Arc<Ring>,
+    rt: tokio::runtime::Handle,
+    /// A held button does not pile its sounds up.
+    chiming: Arc<AtomicBool>,
+}
+
+impl Stepper {
+    fn step(&self, delta: i8) {
+        let level = match self.volume.step(delta) {
+            Ok(level) => level,
+            Err(err) => return log(format_args!("buttons: volume: {err:#}")),
+        };
+        log(format_args!("buttons: volume {level}"));
+        self.ring.flash(Flash::Volume(level));
+        if self.chiming.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let chiming = self.chiming.clone();
+        self.rt.spawn(async move {
+            playback::play_stock(playback::VOLUME).await;
+            chiming.store(false, Ordering::SeqCst);
+        });
     }
 }
 

@@ -4,7 +4,8 @@
 use std::fs::File;
 use std::io::{self, Read};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
 
 use crate::journal::log;
 
@@ -19,6 +20,13 @@ const KEY_VOLUMEUP: u16 = 115;
 const KEY_VOICECOMMAND: u16 = 582;
 const SW_MUTE_DEVICE: u16 = 14;
 const PRESSED: i32 = 1;
+const RELEASED: i32 = 0;
+/// A held volume key repeats after this, then every [`REPEAT_EVERY`];
+/// maind's own timings are not in its config.
+pub const REPEAT_DELAY: Duration = Duration::from_millis(400);
+pub const REPEAT_EVERY: Duration = Duration::from_millis(150);
+/// Enough to go from silent to loudest; a lost release stops there.
+const REPEATS: usize = 10;
 /// `struct input_event` on aarch64: a 16-byte timeval, type, code, value.
 const EVENT_SIZE: usize = 24;
 
@@ -30,6 +38,8 @@ pub enum Press {
     /// The microphone button; the switch, when it reports, says the state.
     MuteKey,
     MuteSwitch(bool),
+    /// A volume key let go.
+    VolumeReleased,
 }
 
 /// The press in one `input_event`, if it is one of ours.
@@ -39,6 +49,7 @@ pub fn press(event: &[u8; EVENT_SIZE]) -> Option<Press> {
     let value = i32::from_ne_bytes([event[20], event[21], event[22], event[23]]);
     match (kind, code) {
         (EV_SW, SW_MUTE_DEVICE) => Some(Press::MuteSwitch(value != 0)),
+        (EV_KEY, KEY_VOLUMEUP | KEY_VOLUMEDOWN) if value == RELEASED => Some(Press::VolumeReleased),
         (EV_KEY, _) if value != PRESSED => None,
         (EV_KEY, KEY_VOLUMEUP) => Some(Press::VolumeUp),
         (EV_KEY, KEY_VOLUMEDOWN) => Some(Press::VolumeDown),
@@ -105,6 +116,34 @@ fn switch_on(_: &File) -> io::Result<bool> {
     Err(io::Error::from(io::ErrorKind::Unsupported))
 }
 
+/// Does `act` at once and, until `held` moves on (the key is let go), again
+/// after `delay` and every `every`.
+pub fn repeat(
+    held: &Arc<AtomicU64>,
+    delay: Duration,
+    every: Duration,
+    act: impl Fn() + Send + 'static,
+) {
+    let press = held.fetch_add(1, Ordering::SeqCst) + 1;
+    let held = held.clone();
+    let spawned = std::thread::Builder::new()
+        .name("buttons repeat".into())
+        .spawn(move || {
+            act();
+            std::thread::sleep(delay);
+            for _ in 0..REPEATS {
+                if held.load(Ordering::SeqCst) != press {
+                    return;
+                }
+                act();
+                std::thread::sleep(every);
+            }
+        });
+    if let Err(err) = spawned {
+        log(format_args!("buttons: {err}"));
+    }
+}
+
 /// Hands each press on `device` to `on_press` until the device fails.
 pub fn read(mut device: File, mut on_press: impl FnMut(Press)) -> io::Result<()> {
     let mut event = [0u8; EVENT_SIZE];
@@ -159,11 +198,34 @@ mod tests {
         assert_eq!(press(&event(EV_KEY, 114, 1)), Some(Press::VolumeDown));
         assert_eq!(press(&event(EV_KEY, 582, 1)), Some(Press::Action));
         assert_eq!(press(&event(EV_KEY, 113, 1)), Some(Press::MuteKey));
-        assert_eq!(press(&event(EV_KEY, 115, 0)), None);
+        assert_eq!(press(&event(EV_KEY, 115, 0)), Some(Press::VolumeReleased));
+        assert_eq!(press(&event(EV_KEY, 582, 0)), None);
         assert_eq!(press(&event(EV_KEY, 115, 2)), None);
         assert_eq!(press(&event(EV_SW, 14, 1)), Some(Press::MuteSwitch(true)));
         assert_eq!(press(&event(EV_SW, 14, 0)), Some(Press::MuteSwitch(false)));
         assert_eq!(press(&event(0, 0, 0)), None);
+    }
+
+    #[test]
+    fn a_held_key_repeats_until_let_go() {
+        let held = Arc::new(AtomicU64::new(0));
+        let count = Arc::new(AtomicU64::new(0));
+        let counted = count.clone();
+        let ms = Duration::from_millis;
+        repeat(&held, ms(40), ms(10), move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+        });
+        std::thread::sleep(ms(20));
+        assert_eq!(count.load(Ordering::SeqCst), 1, "once, then a pause");
+        std::thread::sleep(ms(60));
+        held.fetch_add(1, Ordering::SeqCst);
+        let after = count.load(Ordering::SeqCst);
+        assert!(after >= 3, "repeated: {after}");
+        std::thread::sleep(ms(40));
+        assert!(
+            count.load(Ordering::SeqCst) <= after + 1,
+            "stops when let go"
+        );
     }
 
     #[test]
@@ -190,7 +252,10 @@ mod tests {
         let mut seen = Vec::new();
         let end = read(File::open(&path).unwrap(), |p| seen.push(p)).unwrap_err();
         assert_eq!(end.kind(), io::ErrorKind::UnexpectedEof);
-        assert_eq!(seen, [Press::VolumeUp, Press::Action]);
+        assert_eq!(
+            seen,
+            [Press::VolumeUp, Press::VolumeReleased, Press::Action]
+        );
         let _ = std::fs::remove_file(path);
     }
 }
