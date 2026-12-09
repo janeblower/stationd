@@ -15,6 +15,7 @@
 //! maind would: the patterns of the same names on its framebuffer, and red
 //! while the microphones are off.
 
+use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -189,6 +190,26 @@ impl Patterns {
         }
     }
 
+    /// Every lit frame stationd may leave on the screen.
+    fn lit(&self) -> HashSet<Frame> {
+        let all = [
+            &self.listening,
+            &self.thinking,
+            &self.speaking,
+            &self.ringing,
+            &self.volume,
+            &self.mute,
+            &self.unmute,
+            &self.cancel,
+        ];
+        all.into_iter()
+            .flatten()
+            .flat_map(|p| p.frames.iter().map(|(f, _)| f.clone()))
+            .chain(self.muted.clone())
+            .filter(|f| !is_dark(f))
+            .collect()
+    }
+
     fn show(&self, show: Show) -> Option<&Pattern> {
         match show {
             Show::Off => None,
@@ -253,7 +274,8 @@ impl Ring {
             if let Err(err) = restore_left(fb, left) {
                 log(format_args!("ring: {err}"));
             }
-            let screen = Screen::new(fb.into(), left.into(), leds);
+            let mut screen = Screen::new(fb.into(), left.into(), leds);
+            screen.ours = shows.lit();
             let (rx, flashed, mute) = (rx.clone(), flashed.clone(), mute.clone());
             // Each fb0 read and write waits for the LEDs' I2C, 3 to 15 ms: on
             // the runtime they held up the player, and a busy runtime froze the ring.
@@ -418,6 +440,9 @@ struct Screen {
     /// it back once maind's frame stood still put a frame of maind's back
     /// later, as the volume, held 1.5 s before it fades.
     yielded: bool,
+    /// Frames of stationd's patterns: found on the screen at the end, they
+    /// are stationd's leftovers whoever seemed to draw.
+    ours: HashSet<Frame>,
     failed: bool,
 }
 
@@ -431,6 +456,7 @@ impl Screen {
             under: None,
             drawn: None,
             yielded: false,
+            ours: HashSet::new(),
             failed: false,
         }
     }
@@ -467,11 +493,16 @@ impl Screen {
         let Some(under) = self.under.take() else {
             return;
         };
-        if !yielded
-            && self.read().ok() == self.drawn
-            && let Err(err) = self.write(&under)
-        {
-            self.fail(&err);
+        let now = self.read().ok();
+        let left_ours = now == self.drawn || now.as_ref().is_some_and(|f| self.ours.contains(f));
+        if left_ours {
+            // After maind drew, what was before may be one of its frames.
+            let back = if yielded { vec![0; self.bytes] } else { under };
+            if let Err(err) = self.write(&back) {
+                self.fail(&err);
+            }
+        } else if now.as_ref().is_some_and(|f| !is_dark(f)) {
+            log(format_args!("ring: left lit by someone else"));
         }
         if let Err(err) = remove(&self.left) {
             self.fail(&err);
@@ -506,6 +537,10 @@ impl Screen {
             log(format_args!("ring: {}: {err}", self.path.display()));
         }
     }
+}
+
+fn is_dark(frame: &[u8]) -> bool {
+    frame.iter().all(|b| *b == 0)
 }
 
 /// Puts back what the ring showed before a stopped stationd drew on it.
@@ -603,6 +638,19 @@ mod tests {
             "nor put back from before it"
         );
         assert!(!left.exists());
+
+        // A frame of stationd's own, though not the last it drew.
+        screen.ours = [vec![4; FRAME_BYTES]].into();
+        screen.show(&[1; FRAME_BYTES]);
+        std::fs::write(&fb, [9; FRAME_BYTES]).unwrap();
+        screen.show(&[2; FRAME_BYTES]);
+        std::fs::write(&fb, [4; FRAME_BYTES]).unwrap();
+        screen.release();
+        assert_eq!(
+            std::fs::read(&fb).unwrap(),
+            [0; FRAME_BYTES],
+            "stationd's leftover is put out"
+        );
 
         screen.show(&[1; FRAME_BYTES]);
         assert_eq!(
