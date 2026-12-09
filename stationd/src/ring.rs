@@ -28,6 +28,10 @@ const LEDS: usize = 24;
 const FRAME_BYTES: usize = LEDS * 3;
 /// How long a frame of maind's must stay unchanged before it is drawn over.
 const SETTLE: Duration = Duration::from_millis(500);
+/// How long the volume stays on the ring after a change.
+const VOLUME_HOLD: Duration = Duration::from_millis(1500);
+/// The level that shows `volume.led`'s last frame.
+const VOLUME_MAX: usize = 10;
 
 type Frame = [u8; FRAME_BYTES];
 
@@ -36,6 +40,19 @@ pub enum Show {
     Off,
     Listening,
     Thinking,
+    Speaking,
+    Ringing,
+}
+
+/// Shown once over whatever is shown, then the ring goes back to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Flash {
+    /// `volume.led` holds a frame per volume, quiet to loud.
+    Volume(u8),
+    Mute,
+    Unmute,
+    /// The wake word heard, then no phrase.
+    Cancel,
 }
 
 /// A `.led` file: a line per frame of 24 `RRGGBB` colours and its length in
@@ -51,6 +68,10 @@ impl Pattern {
         let mut frames = Vec::new();
         let mut looped = None;
         for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            // Hints to maind's loader, not frames.
+            if line == "no_size_optimization" || line.starts_with("smooth ") {
+                continue;
+            }
             if line == "loop" {
                 looped = Some(frames.len());
                 continue;
@@ -97,10 +118,68 @@ impl Pattern {
 
 /// What is shown now, with the hold that asked for it.
 type Wanted = (u64, Show);
+/// The latest flash, numbered so that the same one twice is seen twice.
+type Flashed = (u64, Option<Flash>);
 
 /// The ring, drawn by a task of its own.
 pub struct Ring {
     wanted: watch::Sender<Wanted>,
+    flashes: watch::Sender<Flashed>,
+}
+
+/// The stock patterns stationd draws; `None` where it draws nothing.
+#[derive(Default)]
+struct Patterns {
+    listening: Option<Pattern>,
+    thinking: Option<Pattern>,
+    speaking: Option<Pattern>,
+    ringing: Option<Pattern>,
+    volume: Option<Pattern>,
+    mute: Option<Pattern>,
+    unmute: Option<Pattern>,
+    cancel: Option<Pattern>,
+}
+
+impl Patterns {
+    /// Without `platform.own` maind draws all but «listening» and «thinking».
+    fn load(dir: &Path, own: bool) -> Self {
+        let load = |name| Pattern::load(dir, name);
+        let own_load = |name| own.then(|| load(name)).flatten();
+        Self {
+            listening: load("alice_listening"),
+            thinking: load("alice_thinking"),
+            speaking: own_load("alice_speaking"),
+            ringing: own_load("timer"),
+            volume: own_load("volume"),
+            mute: own_load("mute"),
+            unmute: own_load("unmute"),
+            cancel: own_load("alice_listening_out"),
+        }
+    }
+
+    fn show(&self, show: Show) -> Option<&Pattern> {
+        match show {
+            Show::Off => None,
+            Show::Listening => self.listening.as_ref(),
+            Show::Thinking => self.thinking.as_ref(),
+            Show::Speaking => self.speaking.as_ref(),
+            Show::Ringing => self.ringing.as_ref(),
+        }
+    }
+
+    /// The frames of a flash, each with how long it stays.
+    fn flash(&self, flash: Flash) -> Vec<(Frame, Duration)> {
+        let once = |p: &Option<Pattern>| p.as_ref().map_or(Vec::new(), |p| p.frames.clone());
+        match flash {
+            Flash::Volume(level) => self.volume.as_ref().map_or(Vec::new(), |p| {
+                let at = usize::from(level).min(VOLUME_MAX) * (p.frames.len() - 1) / VOLUME_MAX;
+                vec![(p.frames[at].0, VOLUME_HOLD)]
+            }),
+            Flash::Mute => once(&self.mute),
+            Flash::Unmute => once(&self.unmute),
+            Flash::Cancel => once(&self.cancel),
+        }
+    }
 }
 
 /// Keeps the ring lit until dropped, unless a newer hold took it over.
@@ -111,16 +190,15 @@ pub struct Hold {
 
 impl Ring {
     /// Puts back what a stopped stationd left on the ring, then draws the
-    /// stock patterns from `patterns` into `fb`.
-    pub fn spawn(fb: &Path, patterns: &Path, left: &Path) -> Arc<Self> {
+    /// stock patterns from `patterns` into `fb`; all of them with `own`,
+    /// `platform.own`.
+    pub fn spawn(fb: &Path, patterns: &Path, left: &Path, own: bool) -> Arc<Self> {
         if let Err(err) = restore_left(fb, left) {
             log(format_args!("ring: {err}"));
         }
         let (wanted, rx) = watch::channel((0, Show::Off));
-        let shows = [
-            Pattern::load(patterns, "alice_listening"),
-            Pattern::load(patterns, "alice_thinking"),
-        ];
+        let (flashes, flashed) = watch::channel((0, None));
+        let shows = Patterns::load(patterns, own);
         let screen = Screen::new(fb.into(), left.into(), SETTLE);
         // Each fb0 read and write waits for the LEDs' I2C, 3 to 15 ms: on
         // the runtime they held up the player, and a busy runtime froze the ring.
@@ -129,27 +207,27 @@ impl Ring {
                 .enable_time()
                 .build()
             {
-                Ok(rt) => rt.block_on(draw(screen, shows, rx)),
+                Ok(rt) => rt.block_on(draw(screen, shows, rx, flashed)),
                 Err(err) => log(format_args!("ring: {err}")),
             }
         });
         if let Err(err) = drawn {
             log(format_args!("ring: {err}"));
         }
-        Arc::new(Self { wanted })
+        Arc::new(Self { wanted, flashes })
     }
 
-    pub fn speaker() -> Arc<Self> {
-        Self::spawn(Path::new(FB), Path::new(PATTERNS), Path::new(LEFT))
+    pub fn speaker(own: bool) -> Arc<Self> {
+        Self::spawn(Path::new(FB), Path::new(PATTERNS), Path::new(LEFT), own)
     }
 
-    /// «Listening» until [`Hold::think`] or the drop.
-    pub fn hold(self: &Arc<Self>) -> Hold {
+    /// `show` until another hold takes over or the drop.
+    pub fn show(self: &Arc<Self>, show: Show) -> Hold {
         let mut id = 0;
-        self.wanted.send_modify(|(last, show)| {
+        self.wanted.send_modify(|(last, shown)| {
             *last += 1;
             id = *last;
-            *show = Show::Listening;
+            *shown = show;
         });
         Hold {
             ring: self.clone(),
@@ -157,11 +235,25 @@ impl Ring {
         }
     }
 
+    /// «Listening» until [`Hold::think`] or the drop.
+    pub fn hold(self: &Arc<Self>) -> Hold {
+        self.show(Show::Listening)
+    }
+
+    /// Plays `flash` once over what is shown; a newer flash cuts it short.
+    pub fn flash(&self, flash: Flash) {
+        self.flashes.send_modify(|(n, last)| {
+            *n += 1;
+            *last = Some(flash);
+        });
+    }
+
     /// A ring nothing draws, and what it would show.
     #[cfg(test)]
     pub(crate) fn idle() -> (Arc<Self>, watch::Receiver<(u64, Show)>) {
         let (wanted, rx) = watch::channel((0, Show::Off));
-        (Arc::new(Self { wanted }), rx)
+        let (flashes, _) = watch::channel((0, None));
+        (Arc::new(Self { wanted, flashes }), rx)
     }
 
     fn set(&self, id: u64, to: Show) {
@@ -179,6 +271,10 @@ impl Hold {
     pub fn think(&self) {
         self.ring.set(self.id, Show::Thinking);
     }
+
+    pub fn speak(&self) {
+        self.ring.set(self.id, Show::Speaking);
+    }
 }
 
 impl Drop for Hold {
@@ -189,35 +285,50 @@ impl Drop for Hold {
 
 async fn draw(
     mut screen: Screen,
-    shows: [Option<Pattern>; 2],
+    patterns: Patterns,
     mut wanted: watch::Receiver<Wanted>,
+    mut flashes: watch::Receiver<Flashed>,
 ) {
+    let mut flashed = 0;
     loop {
-        let pattern = match wanted.borrow_and_update().1 {
-            Show::Off => None,
-            Show::Listening => shows[0].as_ref(),
-            Show::Thinking => shows[1].as_ref(),
-        };
-        let Some(pattern) = pattern else {
+        let (n, flash) = *flashes.borrow_and_update();
+        if n != flashed {
+            flashed = n;
+            let frames = flash.map_or(Vec::new(), |f| patterns.flash(f));
+            for (frame, lasts) in &frames {
+                screen.show(frame);
+                tokio::select! {
+                    () = tokio::time::sleep(*lasts) => {}
+                    changed = flashes.changed() => {
+                        if changed.is_err() {
+                            return screen.release();
+                        }
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        let Some(pattern) = patterns.show(wanted.borrow_and_update().1) else {
             screen.release();
-            if wanted.changed().await.is_err() {
-                return;
+            tokio::select! {
+                changed = wanted.changed() => if changed.is_err() { return },
+                changed = flashes.changed() => if changed.is_err() { return },
             }
             continue;
         };
         for n in 0.. {
             let (frame, lasts) = pattern.frame(n);
             screen.show(frame);
-            tokio::select! {
-                () = tokio::time::sleep(*lasts) => {}
-                changed = wanted.changed() => {
-                    if changed.is_err() {
-                        screen.release();
-                        return;
-                    }
-                    break;
-                }
+            let changed = tokio::select! {
+                () = tokio::time::sleep(*lasts) => continue,
+                changed = wanted.changed() => changed,
+                changed = flashes.changed() => changed,
+            };
+            if changed.is_err() {
+                return screen.release();
             }
+            break;
         }
     }
 }
@@ -475,7 +586,7 @@ mod tests {
         std::fs::write(&fb, before).unwrap();
         std::fs::write(dir.join("alice_listening.led"), line("010101", 20)).unwrap();
         std::fs::write(dir.join("alice_thinking.led"), line("020202", 20)).unwrap();
-        let ring = Ring::spawn(&fb, &dir, &left);
+        let ring = Ring::spawn(&fb, &dir, &left, false);
         let hold = ring.hold();
         hold.think();
         let read = || std::fs::read(&fb).unwrap();
@@ -483,6 +594,62 @@ mod tests {
         drop(hold);
         assert!(block_until(|| read() == before && !left.exists()), "out");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_flash_plays_over_the_show_and_gives_it_back() {
+        let dir = temp();
+        let (fb, left) = (dir.join("fb"), dir.join("left"));
+        std::fs::write(&fb, [7; FRAME_BYTES]).unwrap();
+        std::fs::write(dir.join("alice_speaking.led"), line("010101", 20)).unwrap();
+        std::fs::write(dir.join("mute.led"), line("050505", 300)).unwrap();
+        let ring = Ring::spawn(&fb, &dir, &left, true);
+        let read = || std::fs::read(&fb).unwrap();
+        let hold = ring.show(Show::Speaking);
+        assert!(block_until(|| read() == [1; FRAME_BYTES]), "speaking");
+        ring.flash(Flash::Mute);
+        assert!(block_until(|| read() == [5; FRAME_BYTES]), "mute");
+        assert!(block_until(|| read() == [1; FRAME_BYTES]), "speaking again");
+        drop(hold);
+        ring.flash(Flash::Mute);
+        assert!(
+            block_until(|| read() == [5; FRAME_BYTES]),
+            "the same flash twice"
+        );
+        assert!(block_until(|| read() == [7; FRAME_BYTES]), "out");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn without_platform_own_only_listening_and_thinking_are_drawn() {
+        let dir = temp();
+        for name in ["alice_listening", "alice_speaking", "mute"] {
+            std::fs::write(dir.join(format!("{name}.led")), line("010101", 20)).unwrap();
+        }
+        let stock = Patterns::load(&dir, false);
+        assert!(stock.show(Show::Listening).is_some());
+        assert!(stock.show(Show::Speaking).is_none());
+        assert!(stock.flash(Flash::Mute).is_empty());
+        assert!(Patterns::load(&dir, true).show(Show::Speaking).is_some());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_volume_shows_its_frame_of_volume_led() {
+        let mut text = "no_size_optimization\n".to_owned();
+        for n in 0..=200 {
+            text += &line(&format!("{n:06x}"), 20);
+        }
+        let volume = Pattern::parse(&text);
+        assert_eq!(volume.as_ref().map(|p| p.frames.len()), Some(201));
+        let patterns = Patterns {
+            volume,
+            ..Patterns::default()
+        };
+        let blue = |level| patterns.flash(Flash::Volume(level))[0].0[0];
+        assert_eq!((blue(0), blue(5), blue(10), blue(20)), (0, 100, 200, 200));
+        assert_eq!(patterns.flash(Flash::Volume(3))[0].1, VOLUME_HOLD);
+        assert!(Pattern::parse(&format!("smooth 1\n{}", line("010203", 20))).is_some());
     }
 
     #[test]
