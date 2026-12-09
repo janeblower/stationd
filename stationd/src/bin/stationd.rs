@@ -23,6 +23,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, bail};
 use futures_util::{Sink, SinkExt, StreamExt};
+use stationd::audio::encode_ogg_opus;
 use stationd::brain::{Brain, Phrase};
 use stationd::capture::Capture;
 use stationd::config::{self, Config, VoiceMode};
@@ -30,7 +31,7 @@ use stationd::device::RING_ACTION;
 use stationd::duck::Ducker;
 use stationd::journal::log;
 use stationd::local_asr::{self, LocalAsr};
-use stationd::maind::Listener;
+use stationd::maind::{Listener, OwnWake, mic};
 use stationd::platform::{self, MicMute, Volume};
 use stationd::playback::Player;
 use stationd::proto::Directive;
@@ -88,7 +89,7 @@ async fn main() -> anyhow::Result<()> {
         let models: Vec<PathBuf> = models.iter().map(PathBuf::from).collect();
         let models = wake::load(&models);
         anyhow::ensure!(!models.is_empty(), "no model to run");
-        stationd::maind::run(Listener::Watch, models).await;
+        stationd::maind::run(Listener::Watch, models, None).await;
         return Ok(());
     }
     if let [_, flag, config_path, phrases @ ..] = args.as_slice()
@@ -120,7 +121,7 @@ async fn main() -> anyhow::Result<()> {
     let listen = config.listen.clone();
     let ui_settings = config.ui.clone();
     let voice_mode = config.voice.mode;
-    let own_platform = config.platform.own;
+    let own_platform = config.platform.clone();
     let wake_shadow = config.voice.wake_shadow.clone();
     let local = config.local_asr.clone().map(|settings| {
         let words = std::fs::read_to_string(&settings.command_words).unwrap_or_else(|err| {
@@ -172,6 +173,7 @@ async fn main() -> anyhow::Result<()> {
     if voice_mode != VoiceMode::Own {
         put_back_ring();
     }
+    let mut own_wake = None;
     let wake = match voice_mode {
         VoiceMode::Uniproxy => None,
         VoiceMode::Shadow => Some(Listener::Shadow {
@@ -188,7 +190,7 @@ async fn main() -> anyhow::Result<()> {
             });
             let pushes = schedule.subscribe_local();
             let playing = Arc::default();
-            let (heard, own) = if own_platform {
+            let (heard, own) = if own_platform.own {
                 let volume = Arc::new(Volume::speaker());
                 let mute = Arc::new(MicMute::default());
                 platform::start(
@@ -198,7 +200,21 @@ async fn main() -> anyhow::Result<()> {
                     Arc::clone(&playing),
                 );
                 let player = Arc::new(platform::Player::new(schedule.clone())?);
-                (platform::gate(heard, mute), Some((volume, player)))
+                own_wake = Some(OwnWake {
+                    models: own_wake_models(&own_platform),
+                    mute: mute.clone(),
+                });
+                let brain = brain.clone();
+                let hear = move |pcm: Vec<i16>| {
+                    let brain = brain.clone();
+                    async move {
+                        let serial = uuid::Uuid::new_v4().as_u128() as u32;
+                        let ogg = encode_ogg_opus(&pcm, mic::SAMPLE_RATE, serial)
+                            .map_err(|e| e.to_string())?;
+                        brain.hear_first(&ogg).await
+                    }
+                };
+                (platform::gate(heard, mute, hear), Some((volume, player)))
             } else {
                 (heard, None)
             };
@@ -222,7 +238,13 @@ async fn main() -> anyhow::Result<()> {
         });
     }
     if let Some(listener) = wake {
-        tokio::spawn(stationd::maind::run(listener, wake::load(&wake_shadow)));
+        // maind's spots are what the shadow models are held against.
+        let shadow = if own_wake.is_some() {
+            Vec::new()
+        } else {
+            wake::load(&wake_shadow)
+        };
+        tokio::spawn(stationd::maind::run(listener, shadow, own_wake));
     }
     let restart = Arc::new(Notify::new());
     if let Some(settings) = ui_settings {
@@ -558,6 +580,26 @@ fn measure(files: &[String]) -> anyhow::Result<()> {
         );
     }
     Ok(())
+}
+
+/// The models of `platform.wake` that load, each with whether its word
+/// needs confirming.
+fn own_wake_models(platform: &config::Platform) -> Vec<(wake::Model, bool)> {
+    let models: Vec<_> = platform
+        .wake
+        .iter()
+        .filter_map(|name| match wake::Model::load(name) {
+            Ok(model) => Some((model, platform.wake_confirm.contains(name))),
+            Err(err) => {
+                log(format_args!("wake: {err:#}"));
+                None
+            }
+        })
+        .collect();
+    if models.is_empty() {
+        log(format_args!("wake: no model, nothing hears the wake word"));
+    }
+    models
 }
 
 fn spot(model: &Path, files: &[String]) -> anyhow::Result<()> {

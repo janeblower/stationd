@@ -214,6 +214,16 @@ impl Brain {
             .0
     }
 
+    /// Recognizes `ogg` with the first STT route alone, sure or not: the
+    /// wake word asr-golos is asked to confirm.
+    pub async fn hear_first(&self, ogg: &[u8]) -> Result<String, String> {
+        let route = self.config.stt.first().ok_or("no stt route")?;
+        self.hear(&self.config, route, ogg, None)
+            .await
+            .map(|t| t.text)
+            .map_err(|e| e.to_string())
+    }
+
     /// A scored phrase below the `local_asr` thresholds is passed over, as
     /// maind's offline phrases are: the next routes get it as their hint,
     /// and it is the answer only when they all fail.

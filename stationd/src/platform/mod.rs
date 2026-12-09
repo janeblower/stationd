@@ -3,6 +3,7 @@
 //! clock file and the TCP congestion control; and the player of
 //! `maind --mediad`.
 
+use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -92,17 +93,38 @@ fn step(volume: &Volume, delta: i8) {
     }
 }
 
-/// `spots` without the ones heard while the microphones are off.
-pub fn gate(
+/// `spots` without the ones heard while the microphones are off, nor
+/// those whose word `hear` does not find in their audio.
+pub fn gate<F, Fut>(
     mut spots: mpsc::UnboundedReceiver<Spot>,
     mute: Arc<MicMute>,
-) -> mpsc::UnboundedReceiver<Spot> {
+    hear: F,
+) -> mpsc::UnboundedReceiver<Spot>
+where
+    F: Fn(Vec<i16>) -> Fut + Send + 'static,
+    Fut: Future<Output = Result<String, String>> + Send,
+{
     let (tx, rx) = mpsc::unbounded_channel();
     tokio::spawn(async move {
-        while let Some(spot) = spots.recv().await {
+        while let Some(mut spot) = spots.recv().await {
             if mute.muted() {
                 log(format_args!("wake word ignored: microphones off"));
                 continue;
+            }
+            if let Some((word, pcm)) = spot.confirm.take() {
+                match hear(pcm).await {
+                    Ok(text) if crate::wake::confirms(&text, &word) => {
+                        log(format_args!("wake: «{word}» confirmed: [{text}]"));
+                    }
+                    Ok(text) => {
+                        log(format_args!("wake: «{word}» not confirmed: [{text}]"));
+                        continue;
+                    }
+                    Err(err) => {
+                        log(format_args!("wake: «{word}» not confirmed: {err}"));
+                        continue;
+                    }
+                }
             }
             if tx.send(spot).is_err() {
                 return;
@@ -138,6 +160,34 @@ fn save_time(path: &Path, now: SystemTime) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn spot(confirm: Option<&str>) -> Spot {
+        Spot {
+            phrase: Box::pin(async { Err("none".to_owned()) }),
+            audio: mpsc::unbounded_channel().1,
+            confirm: confirm.map(|w| (w.to_owned(), vec![0; 4])),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_gate_passes_confirmed_words_and_open_microphones() {
+        let mute = Arc::new(MicMute::default());
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut out = gate(rx, mute.clone(), |pcm: Vec<i16>| async move {
+            assert_eq!(pcm.len(), 4);
+            Ok::<_, String>("джарвис".to_owned())
+        });
+        tx.send(spot(Some("яндекс"))).unwrap();
+        tx.send(spot(Some("джарвис"))).unwrap();
+        tx.send(spot(None)).unwrap();
+        for _ in 0..2 {
+            assert!(out.recv().await.unwrap().confirm.is_none());
+        }
+        mute.follow(buttons::Press::MuteKey);
+        tx.send(spot(None)).unwrap();
+        drop(tx);
+        assert!(out.recv().await.is_none());
+    }
 
     #[test]
     fn the_time_file_only_moves_forward() {

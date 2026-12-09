@@ -3,7 +3,7 @@
 //! threshold. The models are read from the speaker, never shipped.
 //!
 //! `voice.wake_shadow` runs them beside maind's spotter and only logs how
-//! the two agree.
+//! the two agree; with `platform.own` they take its place.
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, mpsc};
 
 use crate::journal::log;
 
@@ -176,6 +176,99 @@ impl Detector {
         self.net.reset();
         self.scorer.reset();
     }
+}
+
+/// A word heard by [`listen`]; `confirm` says asr-golos must hear it too.
+#[derive(Debug, PartialEq)]
+pub struct Heard {
+    pub word: String,
+    pub confirm: bool,
+}
+
+/// Runs `models` on the microphone `live` in place of maind's spotter,
+/// skipping the blocks heard while `muted`. Each model comes with whether
+/// its word needs confirming.
+pub fn listen(
+    models: Vec<(Model, bool)>,
+    mut live: broadcast::Receiver<Arc<[i16]>>,
+    muted: impl Fn() -> bool + Send + 'static,
+) -> mpsc::UnboundedReceiver<Heard> {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let mut detectors: Vec<(Detector, bool)> = models
+        .into_iter()
+        .map(|(m, confirm)| (Detector::new(m), confirm))
+        .collect();
+    let words: Vec<&str> = detectors.iter().map(|(d, _)| d.word()).collect();
+    log(format_args!("wake: own spotter: {words:?}"));
+    let run = move || {
+        let mut was_muted = false;
+        loop {
+            let block = match live.blocking_recv() {
+                Ok(block) => block,
+                Err(broadcast::error::RecvError::Lagged(n)) => {
+                    log(format_args!("wake: {n} blocks behind, starting over"));
+                    detectors.iter_mut().for_each(|(d, _)| d.reset());
+                    continue;
+                }
+                Err(broadcast::error::RecvError::Closed) => return,
+            };
+            if muted() {
+                if !was_muted {
+                    detectors.iter_mut().for_each(|(d, _)| d.reset());
+                }
+                was_muted = true;
+                continue;
+            }
+            was_muted = false;
+            for (d, confirm) in &mut detectors {
+                for hit in d.push(&block) {
+                    log(format_args!(
+                        "wake: «{}» heard, score {:.2}",
+                        d.word(),
+                        hit.score
+                    ));
+                    let heard = Heard {
+                        word: d.word().to_owned(),
+                        confirm: *confirm,
+                    };
+                    if tx.send(heard).is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    };
+    if let Err(err) = std::thread::Builder::new().name("wake".into()).spawn(run) {
+        log(format_args!("wake: {err}"));
+    }
+    rx
+}
+
+/// Whether asr-golos's `text` holds `word`: one of its words is at most a
+/// third of the letters away from it.
+pub fn confirms(text: &str, word: &str) -> bool {
+    let plain = |s: &str| s.to_lowercase().replace('ё', "е");
+    let word: Vec<char> = plain(word).chars().collect();
+    plain(text)
+        .split(|c: char| !c.is_alphabetic())
+        .any(|w| distance(&w.chars().collect::<Vec<_>>(), &word) <= word.len() / 3)
+}
+
+/// Levenshtein distance.
+fn distance(a: &[char], b: &[char]) -> usize {
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.iter().enumerate() {
+        let mut diag = row[0];
+        row[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let next = (diag + usize::from(ca != cb))
+                .min(row[j] + 1)
+                .min(row[j + 1] + 1);
+            diag = row[j + 1];
+            row[j + 1] = next;
+        }
+    }
+    row[b.len()]
 }
 
 /// Loads the models named in `voice.wake_shadow`, logging those that fail.
@@ -346,6 +439,56 @@ mod tests {
             ]
         );
         assert!(c.expire(t + MATCH * 2, |_| None).is_empty());
+    }
+
+    #[test]
+    fn asr_confirms_the_word_not_its_lookalikes() {
+        for text in ["алиса", "алисе включи радио", "ну Алиса", "яндекс"]
+        {
+            let word = if text.contains("ндекс") {
+                "яндекс"
+            } else {
+                "алиса"
+            };
+            assert!(confirms(text, word), "{text}");
+        }
+        for text in ["джарвис", "шарвис", "жарвис", "джаровис", "шавис", ""]
+        {
+            assert!(!confirms(text, "яндекс"), "{text}");
+        }
+        assert!(!confirms("харис харис", "алиса"));
+    }
+
+    /// Hears the "word" in every recording: the net passes the fbank
+    /// through and any score is over the threshold.
+    fn hears_all() -> Model {
+        Model {
+            word: "алиса".into(),
+            net: nnet::Nnet::identity(fbank::BINS),
+            threshold: f32::MIN,
+            smooth: 1,
+            dither: 0.0,
+        }
+    }
+
+    fn heard(muted: impl Fn() -> bool + Send + 'static) -> Vec<Heard> {
+        let (tx, rx) = broadcast::channel(64);
+        let mut heard = listen(vec![(hears_all(), true)], rx, muted);
+        for _ in 0..20 {
+            tx.send(Arc::from(vec![1000i16; 512])).unwrap();
+        }
+        drop(tx);
+        std::iter::from_fn(|| heard.blocking_recv()).collect()
+    }
+
+    #[test]
+    fn hears_the_word_unless_the_microphones_are_off() {
+        let word = Heard {
+            word: "алиса".into(),
+            confirm: true,
+        };
+        assert_eq!(heard(|| false), [word]);
+        assert_eq!(heard(|| true), []);
     }
 
     #[test]
