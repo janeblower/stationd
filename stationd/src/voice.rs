@@ -219,17 +219,31 @@ fn ring_floor(alarm: bool, rung: Duration) -> f32 {
     10f32.powf(db / 20.0)
 }
 
+/// What stationd itself makes heard: its wake word may come back from
+/// the speaker.
+#[derive(Default)]
+pub struct Sounding {
+    pub playing: AtomicBool,
+    /// Held while an answer, a reminder or a ring is heard; a reminder
+    /// waits for the answer before it, and the other way round.
+    speaking: Mutex<()>,
+}
+
+impl Sounding {
+    pub fn now(&self) -> bool {
+        self.playing.load(Ordering::Relaxed) || self.speaking.try_lock().is_err()
+    }
+}
+
 /// Answers each wake word from `spots` and speaks the reminders among
-/// `pushes`, until `spots` closes. Keeps `playing` set while maind's
+/// `pushes`, until `spots` closes. Keeps `sounding.playing` set while the
 /// player plays.
 pub async fn run<M: Mouth>(
     mouth: Arc<M>,
     mut spots: mpsc::UnboundedReceiver<Spot>,
     mut pushes: broadcast::Receiver<Vec<Directive>>,
-    playing: Arc<AtomicBool>,
+    sounding: Arc<Sounding>,
 ) {
-    // A reminder waits for the answer before it, and the other way round.
-    let speaking = Arc::new(Mutex::new(()));
     let mut jobs: Vec<JoinHandle<()>> = Vec::new();
     let mut player = Tracked::default();
     loop {
@@ -246,7 +260,7 @@ pub async fn run<M: Mouth>(
                     log(format_args!("own: cut off by the wake word"));
                 }
                 jobs.drain(..).for_each(|j| j.abort());
-                let job = answer(mouth.clone(), speaking.clone(), spot, player.now(Instant::now()));
+                let job = answer(mouth.clone(), sounding.clone(), spot, player.now(Instant::now()));
                 jobs.push(tokio::spawn(job));
             }
             pushed = pushes.recv() => match pushed {
@@ -259,13 +273,13 @@ pub async fn run<M: Mouth>(
                     }
                     player.follow(&directives, Instant::now());
                     let now = player.now(Instant::now());
-                    playing.store(now.is_some_and(|p| p.state == "playing"), Ordering::Relaxed);
+                    sounding.playing.store(now.is_some_and(|p| p.state == "playing"), Ordering::Relaxed);
                     for text in directives.iter().filter_map(|d| said_text(d.payload.as_ref())) {
-                        let job = say(mouth.clone(), speaking.clone(), text.to_owned());
+                        let job = say(mouth.clone(), sounding.clone(), text.to_owned());
                         jobs.push(tokio::spawn(job));
                     }
                     for alarm in directives.iter().filter_map(rings_alarm) {
-                        jobs.push(tokio::spawn(ring_out(mouth.clone(), speaking.clone(), alarm)));
+                        jobs.push(tokio::spawn(ring_out(mouth.clone(), sounding.clone(), alarm)));
                     }
                 }
                 Err(broadcast::error::RecvError::Lagged(n)) => {
@@ -286,7 +300,7 @@ fn busy(jobs: &[JoinHandle<()>]) -> bool {
 
 async fn answer<M: Mouth>(
     mouth: Arc<M>,
-    speaking: Arc<Mutex<()>>,
+    sounding: Arc<Sounding>,
     spot: Spot,
     player: Option<Player>,
 ) {
@@ -320,7 +334,7 @@ async fn answer<M: Mouth>(
         Ok(ogg) => ogg,
         Err(err) => return log(format_args!("own: cannot encode the phrase: {err}")),
     };
-    let _turn = speaking.lock().await;
+    let _turn = sounding.speaking.lock().await;
     let (progress, heard) = mpsc::unbounded_channel();
     let (audio, played) = mpsc::unbounded_channel();
     tokio::join!(
@@ -330,8 +344,8 @@ async fn answer<M: Mouth>(
     );
 }
 
-async fn say<M: Mouth>(mouth: Arc<M>, speaking: Arc<Mutex<()>>, text: String) {
-    let _turn = speaking.lock().await;
+async fn say<M: Mouth>(mouth: Arc<M>, sounding: Arc<Sounding>, text: String) {
+    let _turn = sounding.speaking.lock().await;
     let _duck = mouth.duck();
     let (progress, heard) = mpsc::unbounded_channel();
     let (audio, played) = mpsc::unbounded_channel();
@@ -343,8 +357,8 @@ async fn say<M: Mouth>(mouth: Arc<M>, speaking: Arc<Mutex<()>>, text: String) {
 }
 
 /// Rings with maind's player turned down until the wake word cuts it off.
-async fn ring_out<M: Mouth>(mouth: Arc<M>, speaking: Arc<Mutex<()>>, alarm: bool) {
-    let _turn = speaking.lock().await;
+async fn ring_out<M: Mouth>(mouth: Arc<M>, sounding: Arc<Sounding>, alarm: bool) {
+    let _turn = sounding.speaking.lock().await;
     let _duck = mouth.duck();
     let what = if alarm { "an alarm" } else { "a timer" };
     log(format_args!("own: ringing {what}"));
@@ -802,5 +816,16 @@ mod tests {
         assert_eq!(tracked.now(t0).unwrap().state, "playing");
         tracked.follow(&[played_directive("s2")], t0);
         assert_eq!(tracked.now(t0).unwrap().state, "finished");
+    }
+
+    #[tokio::test]
+    async fn sounds_while_it_speaks_or_plays() {
+        let sounding = Sounding::default();
+        assert!(!sounding.now());
+        let turn = sounding.speaking.lock().await;
+        assert!(sounding.now());
+        drop(turn);
+        sounding.playing.store(true, Ordering::Relaxed);
+        assert!(sounding.now());
     }
 }

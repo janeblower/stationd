@@ -113,7 +113,7 @@ $SSH 'grep "first audio" /tmp/stationd/stationd.log | tail'
 | `platform.own`: радио или музыка не играют | Строки `player: …` в журнале: ошибка HTTP, `no audio variant`, `encrypted HLS`, `unsupported …` (кодек, например HE-AAC без варианта AAC-LC), `cannot start aplay`; `player: <id> ended` — поток кончился или оборвался |
 | `platform.own`: колонка не слышит слово | `wake word ignored: microphones off` — выключены микрофоны кнопкой; `wake: own spotter: […]` при старте — какие модели загружены, `wake: no model, only the action button listens` — ни одной |
 | `wake: «…» heard, score S` / `heard «…», pre-roll …` | `platform.own`: свой детектор услышал слово |
-| `wake: «…» confirmed: […]` / `not confirmed: […]` | `platform.wake_confirm`: что распознал `asr-golos` перед ответом; без подтверждения слово отброшено |
+| `wake: «…» confirmed: […]` / `not confirmed: […]` | `platform.wake_confirm` или stationd сам говорит, звонит, играет: что распознал `asr-golos` перед ответом; без подтверждения слово отброшено |
 | `action button, pre-roll …` / `own: stopped by the button` | `platform.own`: «действие» запустило слушание / оборвало ответ или звонок |
 | `platform.own`: часы не идут или не в том поясе | Строки `clock: …` в журнале; `timezone` в конфиге |
 | `platform.own`: пропадает связь | Строки `wifi: offline` и шаги восстановления `wifi: wpa_cli …`, `wifi: ip link …`, `wifi: /etc/init.d/S41dhcpcd …` |

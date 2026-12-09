@@ -41,7 +41,7 @@ use stationd::ring::{self, Ring};
 use stationd::schedule::Schedule;
 use stationd::session::{Effect, Outbound, Session, UuidIds};
 use stationd::ui;
-use stationd::voice::Speaker;
+use stationd::voice::{Sounding, Speaker};
 use stationd::voice_features::{self, Style};
 use stationd::wake;
 use stationd::wire::{audio_frame, decode_client, encode_server};
@@ -189,7 +189,7 @@ async fn main() -> anyhow::Result<()> {
                 ring: Ring::speaker(),
             });
             let pushes = schedule.subscribe_local();
-            let playing = Arc::default();
+            let sounding: Arc<Sounding> = Arc::default();
             let (heard, own) = if own_platform.own {
                 let volume = Arc::new(Volume::speaker());
                 let mute = Arc::new(MicMute::default());
@@ -198,7 +198,7 @@ async fn main() -> anyhow::Result<()> {
                     volume.clone(),
                     mute.clone(),
                     schedule.clone(),
-                    Arc::clone(&playing),
+                    Arc::clone(&sounding),
                     button,
                     tz,
                 );
@@ -227,9 +227,9 @@ async fn main() -> anyhow::Result<()> {
                 speaker,
                 heard,
                 pushes,
-                Arc::clone(&playing),
+                Arc::clone(&sounding),
             ));
-            Some(Listener::Own(spots, playing))
+            Some(Listener::Own(spots, sounding))
         }
     };
     if voice_mode != VoiceMode::Own {

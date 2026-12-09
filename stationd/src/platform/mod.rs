@@ -6,7 +6,7 @@
 use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::mpsc;
@@ -15,6 +15,7 @@ use crate::device::{audio_stop_directive, stop_directive};
 use crate::journal::log;
 use crate::maind::Spot;
 use crate::schedule::Schedule;
+use crate::voice::Sounding;
 
 pub mod buttons;
 pub mod clock;
@@ -34,14 +35,14 @@ const MONOTONIC_EVERY: Duration = Duration::from_secs(3600);
 const CONGESTION: &str = "/proc/sys/net/ipv4/tcp_congestion_control";
 const VOLUME_STEP: i8 = 1;
 
-/// Starts everything. `playing` says the player plays: the action button
+/// Starts everything. `sounding.playing` says the player plays: the action button
 /// stops it, and otherwise asks for a phrase on `listen`, as the stock
 /// speaker does.
 pub fn start(
     volume: Arc<Volume>,
     mute: Arc<MicMute>,
     schedule: Arc<Schedule>,
-    playing: Arc<AtomicBool>,
+    sounding: Arc<Sounding>,
     listen: mpsc::UnboundedSender<()>,
     tz: jiff::tz::TimeZone,
 ) {
@@ -66,11 +67,14 @@ pub fn start(
             buttons::Press::VolumeDown => step(&volume, -VOLUME_STEP),
             buttons::Press::Action => {
                 // Closed only when stationd is going down.
-                if !muted.muted() && !playing.load(Ordering::Relaxed) && listen.send(()).is_ok() {
+                if !muted.muted()
+                    && !sounding.playing.load(Ordering::Relaxed)
+                    && listen.send(()).is_ok()
+                {
                     return;
                 }
                 let mut stop = vec![stop_directive()];
-                if playing.load(Ordering::Relaxed) {
+                if sounding.playing.load(Ordering::Relaxed) {
                     stop.push(audio_stop_directive());
                 }
                 if let Err(err) = schedule.send(stop) {
