@@ -17,7 +17,7 @@ use tokio::task::JoinHandle;
 use crate::audio::encode_ogg_opus;
 use crate::brain::Brain;
 use crate::capture::Capture;
-use crate::device::{Player, rings_alarm, said_text};
+use crate::device::{Player, STOP_ACTION, rings_alarm, said_text};
 use crate::duck::{self, Duck, Ducker};
 use crate::eou::End;
 use crate::journal::log;
@@ -244,6 +244,12 @@ pub async fn run<M: Mouth>(
             }
             pushed = pushes.recv() => match pushed {
                 Ok(directives) => {
+                    if directives.iter().any(|d| d.name == STOP_ACTION) {
+                        if busy(&jobs) {
+                            log(format_args!("own: stopped by the button"));
+                        }
+                        jobs.drain(..).for_each(|j| j.abort());
+                    }
                     player.follow(&directives, Instant::now());
                     let now = player.now(Instant::now());
                     playing.store(now.is_some_and(|p| p.state == "playing"), Ordering::Relaxed);
@@ -701,6 +707,22 @@ mod tests {
                 "play over"
             ]
         );
+        drop(spots);
+        running.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_action_button_stops_a_ring() {
+        let mouth = Arc::new(Fake::default());
+        let (spots, rx) = mpsc::unbounded_channel();
+        let (push, pushes) = broadcast::channel(4);
+        let running = tokio::spawn(run(mouth.clone(), rx, pushes, Arc::default()));
+        push.send(vec![crate::device::ring_directive(false, "")])
+            .unwrap();
+        until(|| !mouth.seen().is_empty()).await;
+        push.send(vec![crate::device::stop_directive()]).unwrap();
+        until(|| mouth.seen().len() >= 2 && mouth.master() == 82).await;
+        assert_eq!(mouth.seen(), ["ring timer", "ring over"]);
         drop(spots);
         running.await.unwrap();
     }
