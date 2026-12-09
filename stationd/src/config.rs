@@ -130,6 +130,10 @@ pub struct Platform {
     /// takes «Джарвис» for itself.
     #[serde(default = "default_wake_confirm")]
     pub wake_confirm: Vec<PathBuf>,
+    /// The words of the stock command model heard without the wake word
+    /// while the player plays or an alarm rings, when `own`.
+    #[serde(default = "default_commands")]
+    pub commands: Vec<String>,
 }
 
 impl Default for Platform {
@@ -138,6 +142,7 @@ impl Default for Platform {
             own: false,
             wake: default_wake(),
             wake_confirm: default_wake_confirm(),
+            commands: default_commands(),
         }
     }
 }
@@ -148,6 +153,20 @@ fn default_wake() -> Vec<PathBuf> {
 
 fn default_wake_confirm() -> Vec<PathBuf> {
     vec!["yandex".into()]
+}
+
+fn default_commands() -> Vec<String> {
+    [
+        "стоп",
+        "хватит",
+        "пауза",
+        "тише",
+        "громче",
+        "дальше",
+        "следующий",
+    ]
+    .map(String::from)
+    .to_vec()
 }
 
 impl Platform {
@@ -680,6 +699,7 @@ mod tests {
         assert!(config.platform.own);
         assert_eq!(config.platform.wake, [PathBuf::from("alisa")]);
         assert_eq!(config.platform.wake_confirm, [PathBuf::from("yandex")]);
+        assert!(config.platform.commands.iter().any(|w| w == "стоп"));
         config.validate().unwrap();
     }
 

@@ -1,11 +1,11 @@
-//! The speaker's own activation spotters (`spotter_models/activation/*`)
-//! run by stationd: fbank, the nnet, then the stock smoothing and
-//! threshold. The models are read from the speaker, never shipped.
+//! The speaker's own spotters (`spotter_models/activation/*` and
+//! `command`) run by stationd: fbank, the nnet, then the stock smoothing
+//! and thresholds. The models are read from the speaker, never shipped.
 //!
 //! `voice.wake_shadow` runs them beside maind's spotter and only logs how
 //! the two agree; with `platform.own` they take its place.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -19,6 +19,8 @@ mod fbank;
 mod nnet;
 
 pub const ACTIVATION: &str = "/system/vendor/quasar/spotter_models/activation";
+/// The stock words heard without the wake word: «стоп», «тише», ...
+pub const COMMAND: &str = "/system/vendor/quasar/spotter_models/command";
 /// Frames per second of the spotters.
 const FPS: usize = 100;
 /// How long after a hit the word is not heard again.
@@ -28,13 +30,22 @@ const RECENT: usize = 3 * FPS;
 /// A hit and maind's spot this close apart are the same word.
 const MATCH: Duration = Duration::from_millis(1500);
 
-/// A stock activation model and the settings of its `flags.txt`.
+/// A stock spotter model and the settings of its `flags.txt`.
 pub struct Model {
-    pub word: String,
+    words: Vec<Word>,
     net: nnet::Nnet,
-    threshold: f32,
     smooth: usize,
     dither: f32,
+    /// Every word's smoothing starts over after any hit.
+    zero_after_hit: bool,
+}
+
+/// A word of a model: its output of the net and its threshold.
+#[derive(Debug, Clone, PartialEq)]
+struct Word {
+    name: String,
+    output: usize,
+    threshold: f32,
 }
 
 impl Model {
@@ -52,30 +63,73 @@ impl Model {
         let net = nnet::Nnet::parse(&read("acoustic_model.nnet")?)
             .with_context(|| format!("{}", dir.display()))?;
         let flags = String::from_utf8_lossy(&read("flags.txt")?).into_owned();
-        let words = String::from_utf8_lossy(&read("words.txt")?).into_owned();
         let flag = |key: &str| {
             flags
                 .lines()
                 .find_map(|l| l.strip_prefix(key)?.strip_prefix(' '))
-                .and_then(|v| v.split(':').next()?.trim().parse::<f32>().ok())
+                .map(str::trim)
         };
+        let number = |key: &str| flag(key).and_then(|v| v.split(':').next()?.parse::<f32>().ok());
+        let words = words(
+            &String::from_utf8_lossy(&read("words.txt")?),
+            flag("commands").unwrap_or("1"),
+            flag("thresholds").context("no thresholds in flags.txt")?,
+        )?;
         Ok(Self {
-            word: words
-                .lines()
-                .find_map(|l| l.strip_suffix(" 1"))
-                .context("no word 1 in words.txt")?
-                .to_owned(),
+            words,
             net,
-            threshold: flag("thresholds").context("no thresholds in flags.txt")?,
-            smooth: flag("w-smooth").map_or(1, |w| (w as usize).max(1)),
-            dither: flag("dither").unwrap_or(0.0),
+            smooth: number("w-smooth").map_or(1, |w| (w as usize).max(1)),
+            dither: number("dither").unwrap_or(0.0),
+            zero_after_hit: flag("zeroing-confidence-buffer-after-hit") == Some("true"),
         })
+    }
+
+    /// The model with only the words in `keep`.
+    pub fn only(mut self, keep: &[&str]) -> Self {
+        self.words.retain(|w| keep.contains(&w.name.as_str()));
+        self
+    }
+
+    pub fn words(&self) -> impl Iterator<Item = &str> {
+        self.words.iter().map(|w| w.name.as_str())
     }
 }
 
-/// A word heard: its smoothed score, on the frame count of the stream.
+/// The one-word commands of `flags.txt`'s `commands` (word numbers of
+/// `words.txt`, phrases joined by commas), each with its threshold.
+/// Phrases of several words are left out.
+fn words(names: &str, commands: &str, thresholds: &str) -> Result<Vec<Word>> {
+    let names: HashMap<usize, &str> = names
+        .lines()
+        .filter_map(|l| {
+            let (name, n) = l.trim().rsplit_once(' ')?;
+            Some((n.parse().ok()?, name))
+        })
+        .collect();
+    let thresholds = thresholds.split(':');
+    let mut words = Vec::new();
+    for (command, threshold) in commands.split(':').zip(thresholds) {
+        let Ok(output) = command.parse::<usize>() else {
+            continue;
+        };
+        let name = names
+            .get(&output)
+            .with_context(|| format!("no word {output} in words.txt"))?;
+        words.push(Word {
+            name: (*name).to_owned(),
+            output,
+            threshold: threshold.parse().context("bad threshold")?,
+        });
+    }
+    anyhow::ensure!(!words.is_empty(), "no word in flags.txt");
+    Ok(words)
+}
+
+/// A word heard: which of the detector's words, its smoothed score, on
+/// the frame count of the stream.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Hit {
+    pub word: usize,
     pub frame: usize,
     pub score: f32,
 }
@@ -103,7 +157,8 @@ impl Scorer {
         }
     }
 
-    fn frame(&mut self, posterior: f32) -> Option<Hit> {
+    /// The frame's hit, as a score.
+    fn frame(&mut self, posterior: f32) -> Option<f32> {
         self.posteriors.pop_front();
         self.posteriors.push_back(posterior);
         let score = self.posteriors.iter().sum::<f32>() / self.posteriors.len() as f32;
@@ -121,37 +176,55 @@ impl Scorer {
         }
         self.armed = false;
         self.since_hit = 0;
-        Some(Hit {
-            frame: self.frames,
-            score,
-        })
+        Some(score)
+    }
+
+    fn zero(&mut self) {
+        self.posteriors.iter_mut().for_each(|p| *p = 0.0);
     }
 
     fn reset(&mut self) {
-        self.posteriors.iter_mut().for_each(|p| *p = 0.0);
+        self.zero();
         self.recent.clear();
     }
 }
 
 pub struct Detector {
-    word: String,
+    words: Vec<(Word, Scorer)>,
     net: nnet::Nnet,
     fbank: fbank::Fbank,
-    scorer: Scorer,
+    zero_after_hit: bool,
 }
 
 impl Detector {
     pub fn new(model: Model) -> Self {
+        let smooth = model.smooth;
         Self {
             fbank: fbank::Fbank::new(model.dither),
-            scorer: Scorer::new(model.threshold, model.smooth),
+            words: model
+                .words
+                .into_iter()
+                .map(|w| {
+                    let scorer = Scorer::new(w.threshold, smooth);
+                    (w, scorer)
+                })
+                .collect(),
             net: model.net,
-            word: model.word,
+            zero_after_hit: model.zero_after_hit,
         }
     }
 
+    /// The first word: an activation model has only one.
     pub fn word(&self) -> &str {
-        &self.word
+        self.name(0)
+    }
+
+    pub fn name(&self, word: usize) -> &str {
+        self.words.get(word).map_or("", |(w, _)| w.name.as_str())
+    }
+
+    pub fn words(&self) -> impl Iterator<Item = &str> {
+        self.words.iter().map(|(w, _)| w.name.as_str())
     }
 
     /// Feeds 16 kHz audio; the hits in it.
@@ -161,20 +234,36 @@ impl Detector {
         if frames.is_empty() {
             return Vec::new();
         }
-        let out = self.net.run(frames);
-        out.iter()
-            .filter_map(|p| self.scorer.frame(p.get(1).copied().unwrap_or(0.0)))
-            .collect()
+        let mut hits = Vec::new();
+        for out in self.net.run(frames) {
+            let before = hits.len();
+            for (i, (word, scorer)) in self.words.iter_mut().enumerate() {
+                let posterior = out.get(word.output).copied().unwrap_or(0.0);
+                if let Some(score) = scorer.frame(posterior) {
+                    hits.push(Hit {
+                        word: i,
+                        frame: scorer.frames,
+                        score,
+                    });
+                }
+            }
+            if self.zero_after_hit && hits.len() > before {
+                self.words.iter_mut().for_each(|(_, s)| s.zero());
+            }
+        }
+        hits
     }
 
-    /// The highest score of the last three seconds.
+    /// The highest score of the first word in the last three seconds.
     pub fn peak(&self) -> f32 {
-        self.scorer.recent.iter().copied().fold(0.0, f32::max)
+        self.words
+            .first()
+            .map_or(0.0, |(_, s)| s.recent.iter().copied().fold(0.0, f32::max))
     }
 
     pub fn reset(&mut self) {
         self.net.reset();
-        self.scorer.reset();
+        self.words.iter_mut().for_each(|(_, s)| s.reset());
     }
 }
 
@@ -198,7 +287,7 @@ pub fn listen(
         .into_iter()
         .map(|(m, confirm)| (Detector::new(m), confirm))
         .collect();
-    let words: Vec<&str> = detectors.iter().map(|(d, _)| d.word()).collect();
+    let words: Vec<&str> = detectors.iter().flat_map(|(d, _)| d.words()).collect();
     log(format_args!("wake: own spotter: {words:?}"));
     let run = move || {
         let mut was_muted = false;
@@ -222,13 +311,10 @@ pub fn listen(
             was_muted = false;
             for (d, confirm) in &mut detectors {
                 for hit in d.push(&block) {
-                    log(format_args!(
-                        "wake: «{}» heard, score {:.2}",
-                        d.word(),
-                        hit.score
-                    ));
+                    let word = d.name(hit.word);
+                    log(format_args!("wake: «{word}» heard, score {:.2}", hit.score));
                     let heard = Heard {
-                        word: d.word().to_owned(),
+                        word: word.to_owned(),
                         confirm: *confirm,
                     };
                     if tx.send(heard).is_err() {
@@ -361,7 +447,7 @@ pub fn shadow(
 ) -> std::sync::mpsc::Sender<(String, Instant)> {
     let (spots, spotted) = std::sync::mpsc::channel::<(String, Instant)>();
     let mut detectors: Vec<Detector> = models.into_iter().map(Detector::new).collect();
-    let words: Vec<String> = detectors.iter().map(|d| d.word().to_owned()).collect();
+    let words: Vec<&str> = detectors.iter().flat_map(|d| d.words()).collect();
     log(format_args!("wake: shadow of maind's spotter: {words:?}"));
     let run = move || {
         let mut compare = Compare::default();
@@ -378,7 +464,7 @@ pub fn shadow(
             let mut lines = Vec::new();
             for d in &mut detectors {
                 for hit in d.push(&block) {
-                    lines.extend(compare.own(d.word(), Instant::now(), hit.score));
+                    lines.extend(compare.own(d.name(hit.word), Instant::now(), hit.score));
                 }
             }
             for (word, at) in spotted.try_iter() {
@@ -403,11 +489,15 @@ impl Model {
     /// through and any score is over the threshold.
     pub(crate) fn hears_all() -> Self {
         Self {
-            word: "алиса".into(),
+            words: vec![Word {
+                name: "алиса".into(),
+                output: 1,
+                threshold: f32::MIN,
+            }],
             net: nnet::Nnet::identity(fbank::BINS),
-            threshold: f32::MIN,
             smooth: 1,
             dither: 0.0,
+            zero_after_hit: false,
         }
     }
 }
@@ -495,6 +585,23 @@ mod tests {
     }
 
     #[test]
+    fn reads_the_one_word_commands() {
+        let names = "SIL 0\nдальше 1\nназад 2\nвключи 3\nсвет 4\n";
+        let got = words(names, "1:2:3,4", "0.4:0.5:0.9").unwrap();
+        let want = |name: &str, output, threshold| Word {
+            name: name.into(),
+            output,
+            threshold,
+        };
+        assert_eq!(got, [want("дальше", 1, 0.4), want("назад", 2, 0.5)]);
+        assert_eq!(
+            words("алиса 1\n", "1", "0.74").unwrap(),
+            [want("алиса", 1, 0.74)]
+        );
+        assert!(words(names, "7", "0.5").is_err());
+    }
+
+    #[test]
     fn hits_once_per_crossing() {
         let mut s = Scorer::new(0.5, 2);
         let mut hits = Vec::new();
@@ -504,10 +611,8 @@ mod tests {
             .chain([0.0; REFRACTORY])
             .chain([1.0; 3])
         {
-            hits.extend(s.frame(p));
+            hits.extend(s.frame(p).map(|score| (s.frames, score)));
         }
-        let frames: Vec<usize> = hits.iter().map(|h| h.frame).collect();
-        assert_eq!(frames, [2, REFRACTORY + 9]);
-        assert_eq!(hits[0].score, 0.5);
+        assert_eq!(hits, [(2, 0.5), (REFRACTORY + 9, 0.5)]);
     }
 }

@@ -114,6 +114,7 @@ $SSH 'grep "first audio" /tmp/stationd/stationd.log | tail'
 | `platform.own`: колонка не слышит слово | `wake word ignored: microphones off` — выключены микрофоны кнопкой; `wake: own spotter: […]` при старте — какие модели загружены, `wake: no model, only the action button listens` — ни одной |
 | `wake: «…» heard, score S` / `heard «…», pre-roll …` | `platform.own`: свой детектор услышал слово |
 | `wake: «…» confirmed: […]` / `not confirmed: […]` | `platform.wake_confirm` или stationd сам говорит, звонит, играет: что распознал `asr-golos` перед ответом; без подтверждения слово отброшено |
+| `commands: «…» over Ring/Player`, `commands: «…», volume N` | `platform.commands`: слово без «Алисы» оборвало звонок, поставило плеер на паузу или сменило громкость; `does nothing over …` — слову нечего делать (например, «дальше»); `commands: …: No such file` при старте — модели нет, команд не будет |
 | `action button, pre-roll …` / `own: stopped by the button` | `platform.own`: «действие» запустило слушание / оборвало ответ или звонок |
 | `platform.own`: часы не идут или не в том поясе | Строки `clock: …` в журнале; `timezone` в конфиге |
 | `platform.own`: пропадает связь | Строки `wifi: offline` и шаги восстановления `wifi: wpa_cli …`, `wifi: ip link …`, `wifi: /etc/init.d/S41dhcpcd …` |
@@ -366,10 +367,13 @@ $SSH 'mkdir -p /data/opt/stationd/vqe-capture && cat >/data/opt/stationd/vqe-cap
    «Алиса»; нет ли хрипа на громких местах; несуществующая станция —
    фраза `radio_error`; `top` — нагрузка `stationd`;
    «выключи радио через минуту».
-5. Громкость и таймеры без maind: пункты 3–4 из шага 2.
-6. Часы: время и пояс, ведущий ноль (`09:05`), яркость как при maind;
+5. Команды без «Алисы»: под радио «тише», «громче», «стоп» (с 1–3 м);
+   таймер на 10 с — «стоп» обрывает звонок. В журнале `commands: «…»`.
+   Полчаса радио без команд — ни одной строки `commands:`.
+6. Громкость и таймеры без maind: пункты 3–4 из шага 2.
+7. Часы: время и пояс, ведущий ноль (`09:05`), яркость как при maind;
    строки `clock: …` в журнале.
-7. Связь: `$SSH 'nc -z -w 3 1.1.1.1 443 && echo ok'` — проверка Wi-Fi
+8. Связь: `$SSH 'nc -z -w 3 1.1.1.1 443 && echo ok'` — проверка Wi-Fi
    в `stationd` видит интернет; в журнале нет `wifi: offline`.
 
 ### 5. Откат
