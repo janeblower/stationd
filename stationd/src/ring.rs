@@ -39,6 +39,8 @@ const LOGO_LEDS: usize = 6;
 const FRAME_BYTES: usize = LEDS * 3;
 /// The logo while the microphones are off; the framebuffer's order.
 const LOGO_MUTED: [u8; 3] = [0, 0, 0xff];
+/// After the last frame of a hold, when it is written once more.
+const SETTLE_AFTER: Duration = Duration::from_millis(150);
 /// How long the volume stays on the ring after a change.
 const VOLUME_HOLD: Duration = Duration::from_millis(1500);
 /// The level that shows `volume.led`'s last frame.
@@ -443,6 +445,7 @@ struct Screen {
     /// Frames of stationd's patterns: found on the screen at the end, they
     /// are stationd's leftovers whoever seemed to draw.
     ours: HashSet<Frame>,
+    settle_after: Duration,
     failed: bool,
 }
 
@@ -457,6 +460,7 @@ impl Screen {
             drawn: None,
             yielded: false,
             ours: HashSet::new(),
+            settle_after: SETTLE_AFTER,
             failed: false,
         }
     }
@@ -498,7 +502,7 @@ impl Screen {
         if left_ours {
             // After maind drew, what was before may be one of its frames.
             let back = if yielded { vec![0; self.bytes] } else { under };
-            if let Err(err) = self.write(&back) {
+            if let Err(err) = self.write(&back).and_then(|()| self.settle(&back)) {
                 self.fail(&err);
             }
         } else if now.as_ref().is_some_and(|f| !is_dark(f)) {
@@ -508,6 +512,20 @@ impl Screen {
             self.fail(&err);
         }
         self.drawn = None;
+    }
+
+    /// Writes `last` again a moment later, through a frame a step brighter so
+    /// that every LED changes. The last of a quick run of frames sometimes
+    /// never reaches the LEDs, while fb0 and the LEDs' brightness in sysfs
+    /// both say it did: the ring stayed lit on a frame of «thinking».
+    fn settle(&mut self, last: &[u8]) -> io::Result<()> {
+        std::thread::sleep(self.settle_after);
+        if self.read()? != last {
+            return Ok(());
+        }
+        let nudged: Vec<u8> = last.iter().map(|b| b.saturating_add(1)).collect();
+        self.write(&nudged)?;
+        self.write(last)
     }
 
     fn file(&mut self) -> io::Result<&mut File> {
@@ -660,6 +678,35 @@ mod tests {
         );
         screen.release();
         assert_eq!(std::fs::read(&fb).unwrap(), [0; FRAME_BYTES]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_last_frame_is_written_again_unless_maind_drew_meanwhile() {
+        let dir = temp();
+        let (fb, left) = (dir.join("fb"), dir.join("left"));
+        std::fs::write(&fb, [0; FRAME_BYTES]).unwrap();
+        let mut screen = Screen::new(fb.clone(), left.clone(), LEDS);
+        screen.settle_after = Duration::from_millis(200);
+        screen.show(&[3; FRAME_BYTES]);
+        screen.release();
+        assert_eq!(std::fs::read(&fb).unwrap(), [0; FRAME_BYTES]);
+
+        screen.show(&[3; FRAME_BYTES]);
+        let maind = std::thread::spawn({
+            let fb = fb.clone();
+            move || {
+                std::thread::sleep(Duration::from_millis(50));
+                std::fs::write(&fb, [9; FRAME_BYTES]).unwrap();
+            }
+        });
+        screen.release();
+        maind.join().unwrap();
+        assert_eq!(
+            std::fs::read(&fb).unwrap(),
+            [9; FRAME_BYTES],
+            "maind's frame stays"
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
