@@ -672,8 +672,8 @@ stationd, поэтому `S96stationd` после каждого выхода st
 ### `platform`
 
 `{"own": true}` — stationd сам делает то, что делал `maind --platformd`:
-громкость при старте и по директивам, кнопки, восстановление Wi-Fi, файл
-времени (см. [architecture.md](architecture.md#без-maind-platformown)).
+громкость при старте и по директивам, кнопки, восстановление Wi-Fi, табло
+часов, файл времени (см. [architecture.md](architecture.md#без-maind-platformown)).
 Нужен `voice.mode = "own"`. По умолчанию выключено: пока работает maind,
 включать незачем — громкость и кнопки достанутся обоим.
 

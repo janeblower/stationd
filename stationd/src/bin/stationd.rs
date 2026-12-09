@@ -122,7 +122,7 @@ async fn main() -> anyhow::Result<()> {
     let schedule_path = Path::new(config_path).with_file_name(SCHEDULE_FILE);
     let tz = jiff::tz::TimeZone::get(&config.timezone).context("timezone")?;
     let schedule = Arc::new(
-        Schedule::load(Some(schedule_path), tz)?.ringing_here(voice_mode == VoiceMode::Own),
+        Schedule::load(Some(schedule_path), tz.clone())?.ringing_here(voice_mode == VoiceMode::Own),
     );
     let sounds = TcpListener::bind("127.0.0.1:0")
         .await
@@ -175,6 +175,7 @@ async fn main() -> anyhow::Result<()> {
                     mute.clone(),
                     schedule.clone(),
                     Arc::clone(&playing),
+                    tz,
                 );
                 (platform::gate(heard, mute), Some(volume))
             } else {
