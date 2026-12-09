@@ -57,6 +57,7 @@ static struct {
   int (*set_params)(P, int, int, unsigned, unsigned, int, unsigned);
   long (*readi)(P, void *, unsigned long);
   int (*recover)(P, int, int);
+  int (*start)(P);
   int (*close)(P);
   const char *(*strerror)(int);
 } alsa;
@@ -132,6 +133,7 @@ static void load_alsa(void) {
   *(P *)&alsa.set_params = sym(l, "snd_pcm_set_params");
   *(P *)&alsa.readi = sym(l, "snd_pcm_readi");
   *(P *)&alsa.recover = sym(l, "snd_pcm_recover");
+  *(P *)&alsa.start = sym(l, "snd_pcm_start");
   *(P *)&alsa.close = sym(l, "snd_pcm_close");
   *(P *)&alsa.strerror = sym(l, "snd_strerror");
 }
@@ -143,6 +145,9 @@ static void open_pcm(void) {
     if (!err) {
       err = alsa.set_params(pcm, SND_PCM_FORMAT_S16_LE, SND_PCM_ACCESS_RW_INTERLEAVED, mics + spks, in_rate, 0,
                             LATENCY_US);
+      // set_params puts the capture start threshold at the whole buffer,
+      // more than one chunk: readi alone would never start the stream.
+      if (!err) err = alsa.start(pcm);
       if (!err) return;
       alsa.close(pcm);
     }
@@ -164,7 +169,7 @@ static int read_chunk(int16_t *buf) {
     }
     fprintf(stderr, "vqe-capture: read: %s\n", alsa.strerror(n));
     got = 0;
-    if (alsa.recover(pcm, n, 1) < 0) {
+    if (alsa.recover(pcm, n, 1) < 0 || alsa.start(pcm) < 0) {
       alsa.close(pcm);
       open_pcm();
     }
