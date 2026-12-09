@@ -21,7 +21,7 @@ use futures_util::{Sink, SinkExt, StreamExt};
 use stationd::brain::{Brain, Phrase};
 use stationd::capture::Capture;
 use stationd::config::{self, Config, VoiceMode};
-use stationd::device::SAY_ACTION;
+use stationd::device::{RING_ACTION, is_stationd_action};
 use stationd::duck::Ducker;
 use stationd::journal::log;
 use stationd::local_asr::{self, LocalAsr};
@@ -119,7 +119,9 @@ async fn main() -> anyhow::Result<()> {
         .map(|settings| Capture::new(settings, &config.dir));
     let schedule_path = Path::new(config_path).with_file_name(SCHEDULE_FILE);
     let tz = jiff::tz::TimeZone::get(&config.timezone).context("timezone")?;
-    let schedule = Arc::new(Schedule::load(Some(schedule_path), tz)?);
+    let schedule = Arc::new(
+        Schedule::load(Some(schedule_path), tz)?.ringing_here(voice_mode == VoiceMode::Own),
+    );
     let sounds = TcpListener::bind("127.0.0.1:0")
         .await
         .context("bind the sleep sound server")?;
@@ -587,12 +589,13 @@ async fn serve(
                 }
             }
             Ok(mut directives) = pushes.recv() => {
-                if mode == VoiceMode::Own {
-                    // Spoken by stationd itself: a blocked aliced cannot ask for it.
-                    directives.retain(|d| d.name != SAY_ACTION);
-                    if directives.is_empty() {
-                        continue;
-                    }
+                // Carried out by stationd itself: a blocked aliced cannot ask for it.
+                directives.retain(|d| match mode {
+                    VoiceMode::Own => !is_stationd_action(d),
+                    _ => d.name != RING_ACTION,
+                });
+                if directives.is_empty() {
+                    continue;
                 }
                 let names: Vec<&str> = directives.iter().map(|d| d.name.as_str()).collect();
                 log(format_args!("push {}", names.join(", ")));

@@ -20,6 +20,9 @@ const MIXER_RATE: u32 = 96_000;
 const MIXER_CHANNELS: usize = 4;
 /// aliced's sound for «listening» (`playStartVoiceInputEarcon`).
 const EARCON: &str = "/system/vendor/quasar/sounds/common/spotter_start.mp3";
+/// The speaker's timer sound, also its alarm sound without the cloud; an
+/// MP3 despite the name.
+const RING: &str = "/system/vendor/quasar/sounds/common/timer.wav";
 /// Speech between two looks at the gain: a volume change mid-answer is
 /// heard within about this much.
 const GAIN_EVERY: usize = OPUS_RATE as usize / 4;
@@ -202,6 +205,15 @@ pub fn earcon() -> Option<&'static [i16]> {
     static EARCON_PCM: OnceLock<Option<Vec<i16>>> = OnceLock::new();
     EARCON_PCM
         .get_or_init(|| mp3_mono(&std::fs::read(EARCON).ok()?))
+        .as_deref()
+}
+
+/// The timer and alarm sound as 48 kHz mono, read once; `None` off the
+/// speaker.
+pub fn ring_sound() -> Option<&'static [i16]> {
+    static RING_PCM: OnceLock<Option<Vec<i16>>> = OnceLock::new();
+    RING_PCM
+        .get_or_init(|| mp3_mono(&std::fs::read(RING).ok()?))
         .as_deref()
 }
 

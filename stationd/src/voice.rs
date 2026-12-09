@@ -1,13 +1,13 @@
 //! `voice.mode = "own"`: stationd answers the wake word on the speaker
 //! itself. One answer at a time: a new wake word cuts the current one off,
 //! speech and all. Reminders are spoken here too, since aliced, blocked,
-//! would not ask for them. As with aliced, the wake word is answered by
-//! aliced's «listening» sound and ring, and maind's player is turned down until the
-//! answer ends.
+//! would not ask for them, and timers and alarms ring here until the wake
+//! word. As with aliced, the wake word is answered by aliced's «listening»
+//! sound and ring, and maind's player is turned down until the answer ends.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use futures_util::future::BoxFuture;
 use prost_types::value::Kind;
@@ -17,7 +17,7 @@ use tokio::task::JoinHandle;
 use crate::audio::encode_ogg_opus;
 use crate::brain::Brain;
 use crate::capture::Capture;
-use crate::device::{Player, said_text};
+use crate::device::{Player, rings_alarm, said_text};
 use crate::duck::{self, Duck, Ducker};
 use crate::eou::End;
 use crate::journal::log;
@@ -51,6 +51,8 @@ pub trait Mouth: Send + Sync + 'static {
     fn play(&self, audio: mpsc::UnboundedReceiver<Vec<u8>>) -> BoxFuture<'static, ()>;
     /// Plays the «listening» sound.
     fn earcon(&self) -> BoxFuture<'static, ()>;
+    /// Rings a timer, or an alarm that grows louder, until dropped.
+    fn chime(&self, alarm: bool) -> BoxFuture<'static, ()>;
     /// Turns maind's player down until the result is dropped.
     fn duck(&self) -> Duck;
     /// Lights the ring, «listening», until the result is dropped.
@@ -58,6 +60,9 @@ pub trait Mouth: Send + Sync + 'static {
         None
     }
 }
+
+/// A ring nobody stops ends by itself after this long.
+const RING_FOR: Duration = Duration::from_secs(10 * 60);
 
 /// The request path of [`request::handle`] and the speaker's `aplay`.
 pub struct Speaker {
@@ -155,6 +160,25 @@ impl Mouth for Speaker {
         })
     }
 
+    fn chime(&self, alarm: bool) -> BoxFuture<'static, ()> {
+        let Some(sound) = playback::ring_sound() else {
+            log(format_args!("own: no ring sound"));
+            return Box::pin(async {});
+        };
+        let gain = ring_gain(self.ducker.clone(), alarm);
+        Box::pin(async move {
+            let mut player = match playback::Player::spawn(Some(gain)) {
+                Ok(player) => player,
+                Err(err) => return log(format_args!("own: ring: {err}")),
+            };
+            loop {
+                if let Err(err) = player.pcm(sound).await {
+                    return log(format_args!("own: ring: {err}"));
+                }
+            }
+        })
+    }
+
     fn duck(&self) -> Duck {
         self.ducker.hold()
     }
@@ -162,6 +186,35 @@ impl Mouth for Speaker {
     fn ring(&self) -> Option<ring::Hold> {
         Some(self.ring.hold())
     }
+}
+
+/// A ring at maind's volume, but never quieter than [`ring_floor`]: it
+/// must wake a speaker turned down.
+fn ring_gain(ducker: Arc<Ducker>, alarm: bool) -> playback::Gain {
+    let start = Instant::now();
+    let mut level = None;
+    Box::new(move || {
+        level = ducker.level().or(level);
+        let floor = ring_floor(alarm, start.elapsed());
+        level.map_or(floor, duck::gain).max(floor)
+    })
+}
+
+/// The quietest gain of a ring. An alarm rises as maind's own does: level 1
+/// to 7, a step every 20 s (`alarmd` in quasar.cfg), in dB of the levels'
+/// `volumeDbLevels` below level 10.
+fn ring_floor(alarm: bool, rung: Duration) -> f32 {
+    const START_DB: f32 = 33.9 - 73.6;
+    const END_DB: f32 = 59.2 - 73.6;
+    const STEP_S: u64 = 20;
+    const STEPS: u64 = 6;
+    let steps = if alarm {
+        (rung.as_secs() / STEP_S).min(STEPS)
+    } else {
+        0
+    };
+    let db = START_DB + (END_DB - START_DB) * steps as f32 / STEPS as f32;
+    10f32.powf(db / 20.0)
 }
 
 /// Answers each wake word from `spots` and speaks the reminders among
@@ -197,6 +250,9 @@ pub async fn run<M: Mouth>(
                     for text in directives.iter().filter_map(|d| said_text(d.payload.as_ref())) {
                         let job = say(mouth.clone(), speaking.clone(), text.to_owned());
                         jobs.push(tokio::spawn(job));
+                    }
+                    for alarm in directives.iter().filter_map(rings_alarm) {
+                        jobs.push(tokio::spawn(ring_out(mouth.clone(), speaking.clone(), alarm)));
                     }
                 }
                 Err(broadcast::error::RecvError::Lagged(n)) => {
@@ -271,6 +327,20 @@ async fn say<M: Mouth>(mouth: Arc<M>, speaking: Arc<Mutex<()>>, text: String) {
         forward(heard, audio, None),
         mouth.play(played)
     );
+}
+
+/// Rings with maind's player turned down until the wake word cuts it off.
+async fn ring_out<M: Mouth>(mouth: Arc<M>, speaking: Arc<Mutex<()>>, alarm: bool) {
+    let _turn = speaking.lock().await;
+    let _duck = mouth.duck();
+    let what = if alarm { "an alarm" } else { "a timer" };
+    log(format_args!("own: ringing {what}"));
+    if tokio::time::timeout(RING_FOR, mouth.chime(alarm))
+        .await
+        .is_err()
+    {
+        log(format_args!("own: {what} rang unanswered"));
+    }
 }
 
 /// Passes on the speech of a request's progress; the ring goes out as it
@@ -473,6 +543,17 @@ mod tests {
             Box::pin(async {})
         }
 
+        fn chime(&self, alarm: bool) -> BoxFuture<'static, ()> {
+            assert_eq!(self.master(), 18, "ducked while ringing");
+            let what = if alarm { "ring alarm" } else { "ring timer" };
+            self.seen.lock().unwrap().push(what.into());
+            let seen = self.seen.clone();
+            Box::pin(async move {
+                let _cut = Noted(seen, "ring over");
+                std::future::pending::<()>().await;
+            })
+        }
+
         fn duck(&self) -> Duck {
             self.ducker.hold()
         }
@@ -594,6 +675,45 @@ mod tests {
         );
         drop(spots);
         running.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_ring_goes_on_until_the_wake_word() {
+        let mouth = Arc::new(Fake::default());
+        let (spots, rx) = mpsc::unbounded_channel();
+        let (push, pushes) = broadcast::channel(4);
+        let running = tokio::spawn(run(mouth.clone(), rx, pushes, Arc::default()));
+        push.send(vec![crate::device::ring_directive(true, "")])
+            .unwrap();
+        until(|| !mouth.seen().is_empty()).await;
+        settle().await;
+        assert_eq!(mouth.seen(), ["ring alarm"]);
+        assert_eq!(mouth.master(), 18);
+        spots.send(spot(End::Spoken)).unwrap();
+        until(|| mouth.seen().len() >= 5).await;
+        assert_eq!(
+            mouth.seen(),
+            [
+                "ring alarm",
+                "ring over",
+                "answer, none",
+                "play answer",
+                "play over"
+            ]
+        );
+        drop(spots);
+        running.await.unwrap();
+    }
+
+    #[test]
+    fn an_alarm_grows_louder_and_a_timer_does_not() {
+        let at = |alarm, s| 20.0 * ring_floor(alarm, Duration::from_secs(s)).log10();
+        assert!((at(true, 0) - -39.7).abs() < 0.01);
+        assert!((at(true, 19) - -39.7).abs() < 0.01);
+        assert!(at(true, 20) > at(true, 19));
+        assert!((at(true, 120) - -14.4).abs() < 0.01);
+        assert_eq!(at(true, 600), at(true, 120));
+        assert_eq!(at(false, 600), at(false, 0));
     }
 
     #[test]
