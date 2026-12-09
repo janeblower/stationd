@@ -639,7 +639,15 @@ stationd упал посреди ответа, громкость возвращ
 
 Кольцо показывает то же, что у Алисы: от слова активации до конца фразы
 — «слушаю» (`alice_listening.led`), дальше «думаю» (`alice_thinking.led`)
-до первого звука ответа, потом гаснет; после тишины гаснет сразу.
+до первого звука ответа, потом гаснет; после тишины гаснет сразу. С
+`platform.own` (maind нет, рисовать больше некому) ответ и напоминание
+идут под «говорю» (`alice_speaking.led`), звонок таймера и будильника — под
+`timer.led`, тишина после слова — `alice_listening_out.led` и звук
+`sounds/common/spotter_cancel.mp3`; кнопки громкости и микрофонов
+показывают `volume.led` и `mute.led`/`unmute.led`
+([architecture.md](architecture.md#без-maind-platformown)). Строки
+`no_size_optimization` и `smooth N` в начале узора — подсказки загрузчику
+maind, не кадры.
 Узоры — штатные из `/system/vendor/quasar/ledpatterns/ring`, кадры
 stationd пишет в буфер кольца `/dev/fb0` (24 точки, порядок байтов BGR),
 откуда их, как и кадры maind, переносит на светодиоды триггер ядра
