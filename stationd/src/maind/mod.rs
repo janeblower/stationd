@@ -3,6 +3,7 @@
 //! mode: BLOCK while it hears the microphone itself, UNBLOCK otherwise.
 
 use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -34,6 +35,9 @@ const STALL: Duration = Duration::from_secs(1);
 /// Blocks of 32 ms a phrase may fall behind the stream by.
 const LIVE_BLOCKS: usize = 64;
 const UNBLOCK_TIMEOUT: Duration = Duration::from_secs(3);
+/// How often `STATIOND_PULSE` is touched while the microphone is heard:
+/// without it the no-maind watchdog (`S95nomaind`) rolls back to maind.
+const PULSE_EVERY: Duration = Duration::from_secs(60);
 
 /// The microphone: its last seconds, and each block as it comes.
 struct Mic {
@@ -268,11 +272,16 @@ async fn hear(
     heard: Arc<watch::Sender<bool>>,
 ) -> std::io::Result<()> {
     stream.write_all(&mic::subscribe()).await?;
+    let pulse_path = std::env::var_os("STATIOND_PULSE").map(PathBuf::from);
+    let mut last_pulse = None;
     let result = async {
         while let Some(env) = frame::read(&mut stream).await? {
             let block = mic::samples(&env).map_err(std::io::Error::other)?;
             if let Some(block) = block {
                 heard.send_if_modified(|h| !std::mem::replace(h, true));
+                if let Some(path) = &pulse_path {
+                    pulse(path, &mut last_pulse, Instant::now());
+                }
                 let mut m = lock(&mic);
                 if m.ring.push(&block, Instant::now()) {
                     log(format_args!("maind {MIC}: stream paused, audio dropped"));
@@ -289,6 +298,16 @@ async fn hear(
     result
 }
 
+fn pulse(path: &Path, last: &mut Option<Instant>, now: Instant) {
+    if last.is_some_and(|t| now.duration_since(t) < PULSE_EVERY) {
+        return;
+    }
+    *last = Some(now);
+    if let Err(err) = std::fs::write(path, b"") {
+        log(format_args!("pulse {}: {err}", path.display()));
+    }
+}
+
 fn lock(mic: &Shared) -> std::sync::MutexGuard<'_, Mic> {
     mic.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -298,6 +317,21 @@ mod tests {
     use super::*;
     use crate::speech::convert::ogg_to_pcm;
     use tokio::io::AsyncReadExt;
+
+    #[test]
+    fn pulses_once_a_minute() {
+        let path = std::env::temp_dir().join(format!("stationd-pulse-{}", uuid::Uuid::new_v4()));
+        let t0 = Instant::now();
+        let mut last = None;
+        pulse(&path, &mut last, t0);
+        assert!(path.exists());
+        std::fs::remove_file(&path).unwrap();
+        pulse(&path, &mut last, t0 + Duration::from_secs(59));
+        assert!(!path.exists());
+        pulse(&path, &mut last, t0 + PULSE_EVERY);
+        assert!(path.exists());
+        std::fs::remove_file(&path).unwrap();
+    }
 
     #[tokio::test]
     async fn takes_the_phrase_from_the_stream() {

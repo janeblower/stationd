@@ -11,6 +11,8 @@ log=$logdir/stationd.log
 errlog=$logdir/stderr.log
 maxerr=262144
 export STATIOND_LOG=$log STATIOND_LOG_KB=4096
+# Touched while the microphone is heard; S95nomaind watches it.
+export STATIOND_PULSE=$logdir/alive
 pidfile=/tmp/stationd-supervisor.pid
 # Optional offline recognizer for the stt chain (docs/speech-engines.md).
 asr=$dir/asr-golos
