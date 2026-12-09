@@ -106,6 +106,9 @@ $SSH 'grep "first audio" /tmp/stationd/stationd.log | tail'
 | Модель не видит инструмент | Страница «Инструменты»: выключен навык, подключение не настроено или недоступно (страница «Подключения», `connection …: down` в журнале), нет токена HA |
 | Таймер или радио: «колонка не подключена» | `aliced` не подключён к `stationd` в этот момент (не в `own`) |
 | `own`: радио или громкость не срабатывают | Строки `maind directives …: <ошибка>` в журнале; в `maind.log` — `addDirectives` и `routeDirective` |
+| `platform.own`: громкость или кнопки не работают | Строки `volume: …`, `buttons …` в журнале; `amixer cget name='Master Playback Volume'` |
+| `platform.own`: колонка не слышит слово | `wake word ignored: microphones off` — выключены микрофоны кнопкой |
+| `platform.own`: пропадает связь | Строки `wifi: offline` и шаги восстановления `wifi: wpa_cli …`, `wifi: ip link …`, `wifi: /etc/init.d/S41dhcpcd …` |
 | Радио не играет | Ссылка не HLS: в `/data/quasar/daemons_logs/maind.log` будет `Missing decoder: ICY` |
 | Короткую команду поняли неверно | `stt … via local asr, score …`; поднимите `local_asr.command_min_score` к −2 (для `asr-golos` — `golos_min_score`, `golos_command_min_score`) |
 | Wi-Fi переподключается, колонка перезагружается | Сначала `/etc/init.d/S71netblock stop`, см. [device.md](device.md#сетевая-блокировка-яндекса) |

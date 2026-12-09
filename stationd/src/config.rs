@@ -84,6 +84,10 @@ pub struct Config {
     /// Who listens for the activation phrase; by default aliced alone.
     #[serde(default, skip_serializing_if = "Voice::is_default")]
     pub voice: Voice,
+    /// What stationd does in place of `maind --platformd`; by default
+    /// nothing, maind does it.
+    #[serde(default, skip_serializing_if = "Platform::is_default")]
+    pub platform: Platform,
     /// The web UI for editing this config; without it the UI is off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ui: Option<Ui>,
@@ -101,6 +105,21 @@ pub struct Voice {
 }
 
 impl Voice {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Platform {
+    /// stationd keeps Wi-Fi up, sets and keeps the volume, reads the
+    /// buttons and the clock file itself: the speaker runs without maind.
+    #[serde(default)]
+    pub own: bool,
+}
+
+impl Platform {
     fn is_default(&self) -> bool {
         *self == Self::default()
     }
@@ -481,6 +500,9 @@ impl Config {
         if let Some(voice) = &self.user_voice {
             voice.validate().map_err(ConfigError::Invalid)?;
         }
+        if self.platform.own && self.voice.mode != VoiceMode::Own {
+            return invalid("platform.own needs voice.mode = own: aliced lives on maind".into());
+        }
         Ok(())
     }
 
@@ -598,6 +620,21 @@ mod tests {
         assert_eq!(Config::from_json(&text).unwrap().voice.mode, VoiceMode::Own);
         let text = SAMPLE.replacen('{', r#"{"voice": {"mode": "loud"},"#, 1);
         assert!(Config::from_json(&text).is_err());
+    }
+
+    #[test]
+    fn an_own_platform_needs_an_own_voice() {
+        assert!(!sample().platform.own);
+        let text = SAMPLE.replacen('{', r#"{"platform": {"own": true},"#, 1);
+        assert!(Config::from_json(&text).unwrap().validate().is_err());
+        let text = SAMPLE.replacen(
+            '{',
+            r#"{"platform": {"own": true}, "voice": {"mode": "own"},"#,
+            1,
+        );
+        let config = Config::from_json(&text).unwrap();
+        assert!(config.platform.own);
+        config.validate().unwrap();
     }
 
     #[test]

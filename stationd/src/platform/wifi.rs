@@ -1,0 +1,127 @@
+//! Wi-Fi recovery as maind's WifiWatcher and InternetWatcher did it:
+//! wpa_supplicant and dhcpcd keep the link up by themselves, but a stuck
+//! driver or lease needs a push. Each step waits [`STEP_GAP`] for its
+//! effect; after the last one the ladder starts over, never rebooting.
+
+use std::time::{Duration, Instant};
+
+use tokio::net::TcpStream;
+use tokio::process::Command;
+
+use crate::journal::log;
+
+const CHECK_EVERY: Duration = Duration::from_secs(30);
+/// maind's `noInternet`.
+const OFFLINE_FOR: Duration = Duration::from_secs(120);
+/// maind's `wifiReseter` runs no more often.
+const STEP_GAP: Duration = Duration::from_secs(120);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+/// By address: DNS may be what is broken.
+const PROBES: [&str; 3] = ["1.1.1.1:443", "8.8.8.8:443", "9.9.9.9:443"];
+
+const STEPS: [&[&[&str]]; 3] = [
+    &[&["wpa_cli", "-i", "wlan0", "reconfigure"]],
+    &[
+        &["ip", "link", "set", "wlan0", "down"],
+        &["ip", "link", "set", "wlan0", "up"],
+    ],
+    &[
+        &["/etc/init.d/S41dhcpcd", "stop"],
+        &["/etc/init.d/S41dhcpcd", "start"],
+    ],
+];
+
+/// Which step is next, and when it may run.
+#[derive(Default)]
+pub struct Ladder {
+    offline_since: Option<Instant>,
+    last_step: Option<Instant>,
+    next: usize,
+}
+
+impl Ladder {
+    /// The step to run now, if any.
+    pub fn tick(&mut self, online: bool, now: Instant) -> Option<usize> {
+        if online {
+            *self = Self::default();
+            return None;
+        }
+        let since = *self.offline_since.get_or_insert(now);
+        let waited = self
+            .last_step
+            .map_or(now - since >= OFFLINE_FOR, |at| now - at >= STEP_GAP);
+        if !waited {
+            return None;
+        }
+        let step = self.next;
+        self.next = (step + 1) % STEPS.len();
+        self.last_step = Some(now);
+        Some(step)
+    }
+}
+
+async fn online() -> bool {
+    for addr in PROBES {
+        if let Ok(Ok(_)) = tokio::time::timeout(PROBE_TIMEOUT, TcpStream::connect(addr)).await {
+            return true;
+        }
+    }
+    false
+}
+
+async fn run_step(step: usize) {
+    for argv in STEPS[step] {
+        let line = argv.join(" ");
+        match Command::new(argv[0]).args(&argv[1..]).status().await {
+            Ok(status) if status.success() => log(format_args!("wifi: {line}")),
+            Ok(status) => log(format_args!("wifi: {line}: {status}")),
+            Err(err) => log(format_args!("wifi: {line}: {err}")),
+        }
+    }
+}
+
+/// Watches the connection for good.
+pub async fn watch() {
+    let mut ladder = Ladder::default();
+    let mut was_online = true;
+    loop {
+        let online = online().await;
+        if online != was_online {
+            log(format_args!(
+                "wifi: {}",
+                if online { "online" } else { "offline" }
+            ));
+            was_online = online;
+        }
+        if let Some(step) = ladder.tick(online, Instant::now()) {
+            run_step(step).await;
+        }
+        tokio::time::sleep(CHECK_EVERY).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn climbs_the_ladder_while_offline_and_starts_over_online() {
+        let t0 = Instant::now();
+        let at = |s| t0 + Duration::from_secs(s);
+        let mut ladder = Ladder::default();
+        assert_eq!(ladder.tick(false, t0), None);
+        assert_eq!(ladder.tick(false, at(119)), None);
+        assert_eq!(ladder.tick(false, at(120)), Some(0));
+        assert_eq!(ladder.tick(false, at(200)), None);
+        assert_eq!(ladder.tick(false, at(240)), Some(1));
+        assert_eq!(ladder.tick(false, at(360)), Some(2));
+        assert_eq!(
+            ladder.tick(false, at(480)),
+            Some(0),
+            "no reboot, over again"
+        );
+        assert_eq!(ladder.tick(true, at(500)), None);
+        assert_eq!(ladder.tick(false, at(510)), None);
+        assert_eq!(ladder.tick(false, at(630)), Some(0));
+    }
+}

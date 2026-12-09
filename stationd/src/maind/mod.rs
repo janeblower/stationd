@@ -102,11 +102,19 @@ pub async fn unblock() -> std::io::Result<()> {
 
 /// Carries out each batch of `pushes` on maind's DirectiveSequencer, which
 /// aliced would do on a Uniproxy push; stationd's own actions are skipped.
-pub async fn execute(pushes: broadcast::Receiver<Vec<Directive>>) {
-    execute_at(REMOTING, pushes).await
+/// With `volume`, stationd sets the volume itself instead.
+pub async fn execute(
+    pushes: broadcast::Receiver<Vec<Directive>>,
+    volume: Option<Arc<crate::platform::Volume>>,
+) {
+    execute_at(REMOTING, pushes, volume).await
 }
 
-async fn execute_at(addr: &str, mut pushes: broadcast::Receiver<Vec<Directive>>) {
+async fn execute_at(
+    addr: &str,
+    mut pushes: broadcast::Receiver<Vec<Directive>>,
+    volume: Option<Arc<crate::platform::Volume>>,
+) {
     loop {
         let mut directives = match pushes.recv().await {
             Ok(directives) => directives,
@@ -117,6 +125,19 @@ async fn execute_at(addr: &str, mut pushes: broadcast::Receiver<Vec<Directive>>)
             Err(broadcast::error::RecvError::Closed) => return,
         };
         directives.retain(|d| !is_stationd_action(d));
+        if let Some(volume) = &volume {
+            directives.retain(|d| match volume.carry_out(d) {
+                None => true,
+                Some(Ok(())) => {
+                    log(format_args!("volume: {}", d.name));
+                    false
+                }
+                Some(Err(err)) => {
+                    log(format_args!("volume: {}: {err:#}", d.name));
+                    false
+                }
+            });
+        }
         if directives.is_empty() {
             continue;
         }
@@ -401,7 +422,7 @@ mod tests {
         push.send(vec![ring_directive(true, ""), sound_set_level_directive(4)])
             .unwrap();
         drop(push);
-        let (_, accepted) = tokio::join!(execute_at(&addr, pushes), maind.accept());
+        let (_, accepted) = tokio::join!(execute_at(&addr, pushes, None), maind.accept());
         let mut got = Vec::new();
         accepted.unwrap().0.read_to_end(&mut got).await.unwrap();
         let env = <frame::Envelope as prost::Message>::decode(&got[4..]).unwrap();

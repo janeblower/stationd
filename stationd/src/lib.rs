@@ -12,6 +12,7 @@ pub mod fillers;
 pub mod journal;
 pub mod local_asr;
 pub mod maind;
+pub mod platform;
 pub mod playback;
 pub mod proto;
 pub mod providers;

@@ -129,6 +129,36 @@ stationd переподключается (до ~2 мин), ему не меша
 DirectiveSequencer maind по :9875 (`maind::execute`), без `aliced`: те же
 директивы, что раньше уходили пушем.
 
+### Без maind: `platform.own`
+
+С `"platform": {"own": true}` (только вместе с `voice.mode = "own"`)
+stationd берёт на себя то, что делал `maind --platformd` (`platform/`):
+
+- **Громкость.** При старте `Master Playback Volume` выставляется из
+  `/data/quasar/data/last_vendor_volume` (шкала maind 0–20, два шага на
+  уровень) и `is_speaker_muted` по таблице maind: 0 → 0, 1 → 49,
+  20 → 255, линейно между. `sound_set_level`, `sound_mute` и
+  `sound_unmute` `maind::execute` не шлёт в maind, а выполняет сам
+  (`platform::Volume`) и сохраняет в те же файлы — их по-прежнему читают
+  `volume_get` и ночной режим. Остальные директивы идут в maind как
+  раньше.
+- **Кнопки.** `/dev/input/event3`: громкость ±1 уровень, «действие» —
+  `stationd_stop` (обрывает звонок и текущий ответ) и `audio_stop`, если
+  играет плеер. `/dev/input/event2`: кнопка микрофонов; пока они
+  выключены, слово активации не слушается. Состояние берётся из
+  переключателя `SW_MUTE_DEVICE`, если он сообщает о себе, иначе
+  `KEY_MUTE` переключает флаг.
+- **Wi-Fi.** Раз в 30 с — TCP к 1.1.1.1/8.8.8.8/9.9.9.9:443. Нет связи
+  2 мин — по очереди, не чаще раза в 2 мин: `wpa_cli reconfigure`,
+  `wlan0 down/up`, перезапуск `S41dhcpcd`; затем сначала. Без
+  перезагрузки; резервные сети и `wpa_supplicant.conf` не трогаются.
+- **Часы.** Раз в час время в `/data/quasar/data/monotonic_time` (только
+  вперёд), как maind: его читает `set_monotonic_time.sh` при загрузке.
+- `tcp_congestion_control = bbr` при старте.
+
+Сторож отката (вернуть maind, если колонка без него потеряла связь) —
+вне stationd.
+
 ## Цепочки и запасные маршруты
 
 Каждая ступень (`stt`, `llm`, `tts`) — упорядоченный список маршрутов

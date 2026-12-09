@@ -1500,6 +1500,7 @@ mod tests {
             fillers: None,
             user_voice: None,
             voice: Default::default(),
+            platform: Default::default(),
             ui: None,
             dir: Default::default(),
         }
