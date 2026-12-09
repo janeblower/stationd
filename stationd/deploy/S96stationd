@@ -3,9 +3,9 @@
 dir=/data/opt/stationd
 bin=$dir/bin/stationd
 conf=$dir/config.json
-# With S95nomaind's flag: the config made by hand, else the one it made.
+# With S95nomaind's flag: this config if made by hand, else config.json
+# with platform.own forced on, so that the panel still edits config.json.
 nomaind_conf=$dir/nomaind/config.json
-made_conf=$dir/config.nomaind.json
 flag=$dir/no-maind
 # In tmpfs: the history outlives a restart of stationd, not a reboot.
 logdir=/tmp/stationd
@@ -48,11 +48,11 @@ supervise() {
 	while :; do
 		rotate
 		t0=$(date +%s)
-		c=$conf
+		c=$conf own=
 		if [ -f "$flag" ]; then
-			if [ -f "$nomaind_conf" ]; then c=$nomaind_conf; elif [ -f "$made_conf" ]; then c=$made_conf; fi
+			if [ -f "$nomaind_conf" ]; then c=$nomaind_conf; else own=1; fi
 		fi
-		"$bin" "$c" >>"$errlog" 2>&1 </dev/null
+		STATIOND_OWN_PLATFORM=$own "$bin" "$c" >>"$errlog" 2>&1 </dev/null
 		rc=$?
 		unblock
 		[ $(($(date +%s) - t0)) -ge 60 ] && delay=1
