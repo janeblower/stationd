@@ -117,13 +117,20 @@ impl Player {
         let stop = Arc::new(AtomicBool::new(false));
         let aplay = Arc::new(Mutex::new(None));
         let (stopped, out, schedule) = (stop.clone(), aplay.clone(), self.schedule.clone());
+        let rt = tokio::runtime::Handle::try_current().ok();
         std::thread::spawn(move || {
             let source = ReadOnlySource::new(Pipe::new(rx));
             let mut output = Output::default();
             let played = decode(source, offset_ms, &stopped, &mut |stereo| {
                 output.write(stereo, &out)
-            })
-            .and_then(|()| output.finish(&out));
+            });
+            let started = output.stdin.is_some();
+            let played = played.and_then(|()| output.finish(&out));
+            let failed = failure_sound(hls, started, stopped.load(Ordering::Relaxed));
+            if let (Some(sound), Some(rt)) = (failed, rt) {
+                log(format_args!("player: {id} did not start"));
+                rt.spawn(crate::playback::play_stock(sound));
+            }
             if let Err(err) = played {
                 if stopped.load(Ordering::Relaxed) {
                     return;
@@ -140,6 +147,12 @@ impl Player {
         *now = Some(Playing { stop, aplay, fetch });
         Ok(())
     }
+}
+
+/// mediad's words for a stream that never played, unless it was stopped.
+fn failure_sound(hls: bool, started: bool, stopped: bool) -> Option<&'static str> {
+    use crate::playback::{PLAYBACK_ERROR, RADIO_ERROR};
+    (!started && !stopped).then_some(if hls { RADIO_ERROR } else { PLAYBACK_ERROR })
 }
 
 /// hostingradio.ru binds a station's session to the headers its playlist
@@ -386,6 +399,19 @@ mod tests {
             assert!(player.carry_out(d).unwrap().is_ok(), "{}", d.name);
         }
         assert!(player.carry_out(&sound_mute_directive(true)).is_none());
+    }
+
+    #[test]
+    fn a_stream_that_never_played_is_told() {
+        use crate::playback::{PLAYBACK_ERROR, RADIO_ERROR};
+        assert_eq!(failure_sound(true, false, false), Some(RADIO_ERROR));
+        assert_eq!(failure_sound(false, false, false), Some(PLAYBACK_ERROR));
+        assert_eq!(failure_sound(true, true, false), None, "it played");
+        assert_eq!(
+            failure_sound(true, false, true),
+            None,
+            "stopped before it began"
+        );
     }
 
     #[test]
