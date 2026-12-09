@@ -1,6 +1,6 @@
 //! `platform.own`: what `maind --platformd` did that the speaker needs
 //! without maind. Wi-Fi recovery, the volume at start, the buttons, the
-//! clock file and the TCP congestion control.
+//! segment clock, the clock file and the TCP congestion control.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -15,6 +15,7 @@ use crate::maind::Spot;
 use crate::schedule::Schedule;
 
 pub mod buttons;
+pub mod clock;
 pub mod volume;
 pub mod wifi;
 
@@ -35,6 +36,7 @@ pub fn start(
     mute: Arc<MicMute>,
     schedule: Arc<Schedule>,
     playing: Arc<AtomicBool>,
+    tz: jiff::tz::TimeZone,
 ) {
     match volume.restore() {
         Ok((level, muted)) => log(format_args!(
@@ -48,6 +50,7 @@ pub fn start(
     }
     tokio::spawn(wifi::watch());
     tokio::spawn(keep_monotonic_time());
+    tokio::spawn(clock::run(tz));
     buttons::follow(
         buttons::KEYS,
         move |press| match press {
