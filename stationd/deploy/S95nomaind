@@ -19,11 +19,9 @@ root=${NOMAIND_ROOT:-}
 dir=$root/data/opt/stationd
 flag=$dir/no-maind
 launch=$dir/nomaind/launch.json
-# S96stationd runs stationd with it while the flag is on; without it, with
-# the one made here from config.json at each boot.
-manual_conf=$dir/nomaind/config.json
-made_conf=$dir/config.nomaind.json
-stationd=$dir/bin/stationd
+# If there, S96stationd runs stationd with it while the flag is on; else
+# with config.json and platform.own forced on.
+conf=$dir/nomaind/config.json
 log=$dir/nomaind.log
 vqe=$dir/vqe-capture/vqe-capture
 quasar=$root/system/vendor/quasar
@@ -155,18 +153,8 @@ start() {
 		rm -f "$flag"
 		return 0
 	fi
-	conf=$manual_conf
-	if [ ! -f "$conf" ]; then
-		conf=$made_conf
-		rm -f "$conf"
-		if ! "$stationd" --own-platform "$dir/config.json" "$conf" >>"$log" 2>&1 </dev/null; then
-			say "cannot make $conf, stock mode"
-			rm -f "$flag"
-			return 0
-		fi
-	fi
 	# Without platform.own nothing would hear the wake word.
-	if ! grep -q '"own"[[:space:]]*:[[:space:]]*true' "$conf" 2>/dev/null; then
+	if [ -f "$conf" ] && ! grep -q '"own"[[:space:]]*:[[:space:]]*true' "$conf" 2>/dev/null; then
 		say "no platform.own in $conf, stock mode"
 		rm -f "$flag"
 		return 0

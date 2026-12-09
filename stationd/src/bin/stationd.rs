@@ -10,8 +10,6 @@
 //! beside its spotter and logs how they agree, sending nothing to maind.
 //! `stationd --say CONFIG.json TEXT...`: speaks the text through the
 //! configured voices on the speaker itself and exits.
-//! `stationd --own-platform CONFIG.json OUT.json`: writes the config for
-//! the speaker without maind, with `platform.own`, and exits.
 //! `stationd --unblock`: lets aliced answer the wake word again after
 //! `voice.mode = "own"` and exits.
 //!
@@ -59,6 +57,7 @@ const CONNECTION_CHECK_INTERVAL: Duration = Duration::from_secs(60);
 const WARM_UP_INTERVAL: Duration = Duration::from_secs(45);
 const SCHEDULE_TICK: Duration = Duration::from_secs(1);
 const SCHEDULE_FILE: &str = "schedule.json";
+const OWN_PLATFORM: &str = "STATIOND_OWN_PLATFORM";
 /// How soon a «громче» past the night cap is taken back.
 const NIGHT_CHECK_INTERVAL: Duration = Duration::from_secs(3);
 /// Filler audio the voice refused, as when rate-limited, is tried again then.
@@ -104,15 +103,6 @@ async fn main() -> anyhow::Result<()> {
     {
         return say(Path::new(config_path), &words.join(" ")).await;
     }
-    if let [_, flag, from, to] = args.as_slice()
-        && flag == "--own-platform"
-    {
-        let text = std::fs::read_to_string(from).with_context(|| format!("read {from}"))?;
-        let own = Config::own_platform(&text)?;
-        let part = format!("{to}.part");
-        std::fs::write(&part, own).with_context(|| format!("write {part}"))?;
-        return std::fs::rename(&part, to).with_context(|| format!("write {to}"));
-    }
     if let [_, flag] = args.as_slice()
         && flag == "--unblock"
     {
@@ -122,11 +112,17 @@ async fn main() -> anyhow::Result<()> {
     }
     let [_, config_path] = args.as_slice() else {
         bail!(
-            "usage: stationd CONFIG.json | stationd --mcp-tools URL KEY_FILE |              stationd --ask CONFIG.json PHRASE... | stationd --say CONFIG.json TEXT... | stationd --wake MODEL FILE.wav... | stationd --wake-shadow MODEL... |              stationd --own-platform CONFIG.json OUT.json | stationd --unblock"
+            "usage: stationd CONFIG.json | stationd --mcp-tools URL KEY_FILE |              stationd --ask CONFIG.json PHRASE... | stationd --say CONFIG.json TEXT... | stationd --wake MODEL FILE.wav... | stationd --wake-shadow MODEL... |              stationd --unblock"
         );
     };
     stationd::journal::to_file_from_env().context("STATIOND_LOG")?;
-    let config = Config::load(Path::new(config_path))?;
+    let mut config = Config::load(Path::new(config_path))?;
+    // Set by S96stationd in the no-maind mode: the file keeps its own mode.
+    if std::env::var(OWN_PLATFORM).is_ok_and(|v| !v.is_empty()) {
+        config = config.with_own_platform();
+        config.validate()?;
+        log(format_args!("{OWN_PLATFORM}: platform.own"));
+    }
     stationd::alice::apply_firewall(config.alice());
     let keys = config.load_keys()?;
     let listen = config.listen.clone();

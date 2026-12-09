@@ -450,26 +450,13 @@ impl Config {
         Ok(serde_json::from_value(value)?)
     }
 
-    /// The config `text` for the speaker without maind: everything as it
-    /// is, but `platform.own` and `voice.mode = own`.
-    pub fn own_platform(text: &str) -> Result<String, ConfigError> {
-        let mut value: serde_json::Value = serde_json::from_str(text)?;
-        let root = value
-            .as_object_mut()
-            .ok_or_else(|| ConfigError::Invalid("not an object".into()))?;
-        for (section, key, set) in [
-            ("voice", "mode", "own".into()),
-            ("platform", "own", true.into()),
-        ] {
-            let section = root.entry(section).or_insert_with(|| serde_json::json!({}));
-            let section = section
-                .as_object_mut()
-                .ok_or_else(|| ConfigError::Invalid("not an object".into()))?;
-            section.insert(key.into(), set);
-        }
-        let own = serde_json::to_string_pretty(&value)?;
-        Self::from_json(&own)?.validate()?;
-        Ok(own)
+    /// The config for the speaker without maind: as it is, but with
+    /// `platform.own` and `voice.mode = own`. Only in memory: the file, which
+    /// the panel edits, stays as it was.
+    pub fn with_own_platform(mut self) -> Self {
+        self.voice.mode = VoiceMode::Own;
+        self.platform.own = true;
+        self
     }
 
     /// The config with plugin `manifest` added, or replacing the user
@@ -698,18 +685,10 @@ mod tests {
 
     #[test]
     fn the_no_maind_config_is_the_config_with_an_own_platform() {
-        let text = SAMPLE.replacen(
-            '{',
-            r#"{"voice": {"mode": "shadow", "wake_shadow": ["x"]},"#,
-            1,
-        );
-        let own = Config::from_json(&Config::own_platform(&text).unwrap()).unwrap();
-        let mut expected = Config::from_json(&text).unwrap();
-        expected.voice.mode = VoiceMode::Own;
-        expected.platform.own = true;
-        assert_eq!(own, expected);
-        assert!(Config::own_platform("[]").is_err());
-        assert!(Config::own_platform(r#"{"platform": 1}"#).is_err());
+        let text = SAMPLE.replacen('{', r#"{"voice": {"mode": "shadow"},"#, 1);
+        let own = Config::from_json(&text).unwrap().with_own_platform();
+        assert_eq!((own.voice.mode, own.platform.own), (VoiceMode::Own, true));
+        own.validate().unwrap();
     }
 
     #[test]

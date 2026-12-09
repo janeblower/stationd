@@ -193,17 +193,16 @@ $SSH 'tail -n 5 /tmp/stationd/stationd.log'
 запускает `vqe-capture` и сторожа. Без флага скрипт ничего не делает —
 загрузка штатная.
 
-Пока флаг стоит, `S96stationd` запускает `stationd` с конфигом, где
-`"platform": {"own": true}` и `voice.mode = "own"`: слово активации,
-кнопки, громкость, плеер, часы и восстановление Wi-Fi берёт на себя
-`stationd`. Конфиг `S95nomaind` при каждой загрузке с флагом делает из
-`config.json` (`stationd --own-platform config.json config.nomaind.json`,
-рядом с ним: те же `schedule.json` и относительные пути). Правки через
-панель в этом режиме попадают в `config.nomaind.json` и до следующей
-загрузки — постоянные вносить в `config.json`. Если есть
-`/data/opt/stationd/nomaind/config.json`, сделанный вручную, берётся он.
-Не удалось сделать конфиг (или в ручном нет `platform.own`) — `S95nomaind`
-снимает флаг и грузится штатно.
+Пока флаг стоит, `S96stationd` запускает `stationd` со штатным
+`config.json` и `STATIOND_OWN_PLATFORM=1`: `platform.own` и
+`voice.mode = "own"` включаются только в памяти (в журнале
+`STATIOND_OWN_PLATFORM: platform.own`), слово активации, кнопки,
+громкость, плеер, часы и восстановление Wi-Fi берёт на себя `stationd`.
+Панель читает и сохраняет тот же `config.json` и этих значений в него не
+пишет; после отката `stationd` перезапускается без переменной. Если есть
+`/data/opt/stationd/nomaind/config.json`, сделанный вручную, берётся он
+(без переменной); без `platform.own` в нём `S95nomaind` снимает флаг и
+грузится штатно.
 
 Сторож возвращает штатный режим, если:
 
@@ -230,13 +229,12 @@ $SSH 'tail -n 5 /tmp/stationd/stationd.log'
 
 1. Установлены `S95nomaind` и `nomaind-launch.json` (`install.sh`),
    `stationd` с пульсом, `vqe-capture` собран и лежит в
-   `/data/opt/stationd/vqe-capture/vqe-capture`. Конфиг режима
-   `S95nomaind` сделает сам; проверить заранее, что он собирается:
+   `/data/opt/stationd/vqe-capture/vqe-capture`. Отдельный конфиг
+   не нужен:
 
    ```sh
    $SSH 'mkdir -p /data/opt/stationd/vqe-capture && cat >/data/opt/stationd/vqe-capture/vqe-capture \
      && chmod 755 /data/opt/stationd/vqe-capture/vqe-capture' <vqe-capture
-   $SSH 'cd /data/opt/stationd && bin/stationd --own-platform config.json /tmp/own.json && grep -c "\"own\": true" /tmp/own.json'
    ```
 
 2. Штатное состояние перед включением:
@@ -338,8 +336,7 @@ $SSH 'mkdir -p /data/opt/stationd/vqe-capture && cat >/data/opt/stationd/vqe-cap
 
 ### 3. Включение режима без maind
 
-Конфиг режима делает `S95nomaind` (шаг 1 [«Включения»](#включение) —
-проверка), затем шаги 3–4 там же: флаг, перезагрузка,
+Шаг 1 [«Включения»](#включение), затем шаги 3–4 там же: флаг, перезагрузка,
 `S95nomaind status`, процессы, `vqe-capture.log`. В журнале `stationd`:
 `wake: own spotter: [алиса…]`, `volume N`, без `supervisor: … exited`.
 Сторож откатит сам через 10 минут без пульса — пульс идёт, пока
