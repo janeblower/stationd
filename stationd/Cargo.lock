@@ -1619,6 +1619,7 @@ dependencies = [
  "hex",
  "httparse",
  "jiff",
+ "libc",
  "nanomp3",
  "ogg",
  "prost",

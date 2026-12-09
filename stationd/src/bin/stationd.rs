@@ -26,6 +26,7 @@ use stationd::duck::Ducker;
 use stationd::journal::log;
 use stationd::local_asr::{self, LocalAsr};
 use stationd::maind::Listener;
+use stationd::platform::{self, MicMute, Volume};
 use stationd::playback::Player;
 use stationd::proto::Directive;
 use stationd::providers::http_client;
@@ -99,6 +100,7 @@ async fn main() -> anyhow::Result<()> {
     let listen = config.listen.clone();
     let ui_settings = config.ui.clone();
     let voice_mode = config.voice.mode;
+    let own_platform = config.platform.own;
     let local = config.local_asr.clone().map(|settings| {
         let words = std::fs::read_to_string(&settings.command_words).unwrap_or_else(|err| {
             log(format_args!(
@@ -164,8 +166,21 @@ async fn main() -> anyhow::Result<()> {
                 ring: Ring::speaker(),
             });
             let pushes = schedule.subscribe_local();
-            tokio::spawn(stationd::maind::execute(schedule.subscribe()));
             let playing = Arc::default();
+            let (heard, volume) = if own_platform {
+                let volume = Arc::new(Volume::speaker());
+                let mute = Arc::new(MicMute::default());
+                platform::start(
+                    volume.clone(),
+                    mute.clone(),
+                    schedule.clone(),
+                    Arc::clone(&playing),
+                );
+                (platform::gate(heard, mute), Some(volume))
+            } else {
+                (heard, None)
+            };
+            tokio::spawn(stationd::maind::execute(schedule.subscribe(), volume));
             tokio::spawn(stationd::voice::run(
                 speaker,
                 heard,
