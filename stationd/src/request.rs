@@ -95,6 +95,10 @@ pub async fn handle(
             let text = without_wake_word(&ok.value.text).to_owned();
             (text, ok.route.starts_with(local_asr::ROUTE))
         }
+        Err(err) if heard_nothing(err) => {
+            log(format_args!("{id}: nothing heard: {err}"));
+            (String::new(), false)
+        }
         Err(err) => {
             log(format_args!("{id}: stt failed: {err}"));
             (UNHEARD.to_owned(), false)
@@ -155,6 +159,16 @@ pub async fn handle(
         started.elapsed().as_millis()
     ));
     report(Progress::Done { id });
+}
+
+/// Every recognizer answered, and none heard words: talk far off or the
+/// room, as after the wake word cut a ring. Nothing to answer or apologize for.
+fn heard_nothing(err: &crate::fallback::ChainError) -> bool {
+    !err.0.is_empty()
+        && err
+            .0
+            .iter()
+            .all(|a| matches!(a.error, crate::providers::ProviderError::BadResponse(_)))
 }
 
 /// Asks the user to repeat a phrase that noise may have garbled.
@@ -446,5 +460,22 @@ mod tests {
         assert_eq!(without_wake_word("алиса"), "");
         assert_eq!(without_wake_word("Какая погода"), "Какая погода");
         assert_eq!(without_wake_word("Алисам привет"), "Алисам привет");
+    }
+
+    #[test]
+    fn nothing_heard_by_every_recognizer_is_no_failure() {
+        use crate::fallback::{Attempt, ChainError};
+        use crate::providers::ProviderError;
+        let attempt = |error| Attempt {
+            route: "stt".into(),
+            error,
+        };
+        let empty = || attempt(ProviderError::BadResponse("empty transcript".into()));
+        assert!(heard_nothing(&ChainError(vec![empty(), empty()])));
+        assert!(!heard_nothing(&ChainError(vec![
+            empty(),
+            attempt(ProviderError::Timeout)
+        ])));
+        assert!(!heard_nothing(&ChainError(Vec::new())));
     }
 }
