@@ -9,14 +9,17 @@ made_conf=$dir/config.nomaind.json
 flag=$dir/no-maind
 # In tmpfs: the history outlives a restart of stationd, not a reboot.
 logdir=/tmp/stationd
+logkb=4096
+# Without maind a rollback may reboot: keep the log on flash, smaller.
+if [ -f "$flag" ]; then logdir=$dir/log logkb=1024; fi
 # stationd writes and rotates this itself: 4 files of STATIOND_LOG_KB at most.
 log=$logdir/stationd.log
 # Panics and whatever is printed before the log opens.
 errlog=$logdir/stderr.log
 maxerr=262144
-export STATIOND_LOG=$log STATIOND_LOG_KB=4096
+export STATIOND_LOG=$log STATIOND_LOG_KB=$logkb
 # Touched while the microphone is heard; S95nomaind watches it.
-export STATIOND_PULSE=$logdir/alive
+export STATIOND_PULSE=/tmp/stationd/alive
 pidfile=/tmp/stationd-supervisor.pid
 # Optional offline recognizer for the stt chain (docs/speech-engines.md).
 asr=$dir/asr-golos
@@ -36,7 +39,7 @@ rotate() {
 
 supervise() {
 	cd "$dir" || exit 1
-	mkdir -p "$logdir"
+	mkdir -p "$logdir" /tmp/stationd
 	while sleep 60; do rotate; done &
 	if [ -x "$asr/asr-golos" ]; then
 		while :; do "$asr/asr-golos" -t 2 "$asr/model" 2700 >>"$errlog" 2>&1 </dev/null; sleep 30; done &
