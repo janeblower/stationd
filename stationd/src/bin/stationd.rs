@@ -182,11 +182,13 @@ async fn main() -> anyhow::Result<()> {
         }),
         VoiceMode::Own => {
             let (spots, heard) = mpsc::unbounded_channel();
+            let ring = Ring::speaker(own_platform.own);
             let speaker = Arc::new(Speaker {
                 brain: brain.clone(),
                 capture: capture.clone(),
                 ducker: ducker.clone(),
-                ring: Ring::speaker(),
+                ring: ring.clone(),
+                own_platform: own_platform.own,
             });
             let pushes = schedule.subscribe_local();
             let sounding: Arc<Sounding> = Arc::default();
