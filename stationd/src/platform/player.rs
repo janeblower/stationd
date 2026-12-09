@@ -415,6 +415,34 @@ mod tests {
     }
 
     #[test]
+    fn resampling_a_loud_track_saturates_instead_of_wrapping() {
+        let square: Vec<i16> = (0..4_410)
+            .map(|i| if i / 50 % 2 == 0 { i16::MAX } else { i16::MIN })
+            .collect();
+        let mut stereo = Stereo::default();
+        let out = stereo.convert(&square, 44_100, 1);
+        assert!(out.len() > 8_000);
+        assert!(
+            out.contains(&i16::MAX) && out.contains(&i16::MIN),
+            "the overshoot is clipped"
+        );
+        // The overshoot next to each edge would wrap to the other sign.
+        for (j, &s) in out
+            .iter()
+            .step_by(CHANNELS)
+            .enumerate()
+            .take(4_000)
+            .skip(100)
+        {
+            let at = j * 44_100 / 48_000;
+            let near = &square[at - 3..=at + 3];
+            if near.iter().all(|&x| x == near[0]) {
+                assert_eq!(s.signum(), near[0].signum(), "sample {j}: {s}");
+            }
+        }
+    }
+
+    #[test]
     fn mono_goes_to_both_sides() {
         let out = Stereo::default().convert(&[1, 2, 3], RATE, 1);
         assert_eq!(out, [1, 1, 2, 2, 3, 3]);
