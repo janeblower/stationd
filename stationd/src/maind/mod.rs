@@ -1,6 +1,7 @@
 //! maind's local sockets: the activation spotter's events on :9875 and the
 //! microphone stream on :9850. stationd sends on :9875 only in `own`
-//! mode: BLOCK while it hears the microphone itself, UNBLOCK otherwise.
+//! mode: BLOCK while it hears the microphone itself, UNBLOCK otherwise, and
+//! the speaker's directives in place of aliced.
 
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,8 +15,10 @@ use tokio::sync::{broadcast, mpsc, watch};
 
 use crate::brain::Brain;
 use crate::capture::Capture;
+use crate::device::is_stationd_action;
 use crate::eou;
 use crate::journal::log;
+use crate::proto::Directive;
 
 pub mod frame;
 pub mod mic;
@@ -33,7 +36,7 @@ const PRE_ROLL: Duration = Duration::from_millis(300);
 const STALL: Duration = Duration::from_secs(1);
 /// Blocks of 32 ms a phrase may fall behind the stream by.
 const LIVE_BLOCKS: usize = 64;
-const UNBLOCK_TIMEOUT: Duration = Duration::from_secs(3);
+const SEND_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// The microphone: its last seconds, and each block as it comes.
 struct Mic {
@@ -94,16 +97,45 @@ pub async fn run(listener: Listener) {
 
 /// Sends UNBLOCK once, so that aliced answers again.
 pub async fn unblock() -> std::io::Result<()> {
-    unblock_at(REMOTING).await
+    send_at(REMOTING, &remoting::unblock()).await
 }
 
-async fn unblock_at(addr: &str) -> std::io::Result<()> {
+/// Carries out each batch of `pushes` on maind's DirectiveSequencer, which
+/// aliced would do on a Uniproxy push; stationd's own actions are skipped.
+pub async fn execute(pushes: broadcast::Receiver<Vec<Directive>>) {
+    execute_at(REMOTING, pushes).await
+}
+
+async fn execute_at(addr: &str, mut pushes: broadcast::Receiver<Vec<Directive>>) {
+    loop {
+        let mut directives = match pushes.recv().await {
+            Ok(directives) => directives,
+            Err(broadcast::error::RecvError::Lagged(n)) => {
+                log(format_args!("maind directives: {n} batches lost"));
+                continue;
+            }
+            Err(broadcast::error::RecvError::Closed) => return,
+        };
+        directives.retain(|d| !is_stationd_action(d));
+        if directives.is_empty() {
+            continue;
+        }
+        let names: Vec<&str> = directives.iter().map(|d| d.name.as_str()).collect();
+        match send_at(addr, &remoting::add_directives(&directives)).await {
+            Ok(()) => log(format_args!("maind directives {}", names.join(", "))),
+            Err(err) => log(format_args!("maind directives {}: {err}", names.join(", "))),
+        }
+    }
+}
+
+/// One frame on a connection of its own.
+async fn send_at(addr: &str, frame: &[u8]) -> std::io::Result<()> {
     let send = async {
         let mut stream = TcpStream::connect(addr).await?;
-        stream.write_all(&remoting::unblock()).await?;
+        stream.write_all(frame).await?;
         stream.shutdown().await
     };
-    tokio::time::timeout(UNBLOCK_TIMEOUT, send)
+    tokio::time::timeout(SEND_TIMEOUT, send)
         .await
         .map_err(|_| std::io::Error::other(format!("{addr}: timed out")))?
 }
@@ -351,11 +383,32 @@ mod tests {
     async fn unblock_sends_one_frame_and_closes() {
         let maind = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = maind.local_addr().unwrap().to_string();
-        let (sent, accepted) = tokio::join!(unblock_at(&addr), maind.accept());
+        let unblock = remoting::unblock();
+        let (sent, accepted) = tokio::join!(send_at(&addr, &unblock), maind.accept());
         sent.unwrap();
         let mut got = Vec::new();
         accepted.unwrap().0.read_to_end(&mut got).await.unwrap();
         assert_eq!(got, remoting::unblock());
+    }
+
+    #[tokio::test]
+    async fn executes_pushes_but_not_stationd_actions() {
+        use crate::device::{ring_directive, sound_set_level_directive};
+        let maind = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = maind.local_addr().unwrap().to_string();
+        let (push, pushes) = broadcast::channel(4);
+        push.send(vec![ring_directive(false, "")]).unwrap();
+        push.send(vec![ring_directive(true, ""), sound_set_level_directive(4)])
+            .unwrap();
+        drop(push);
+        let (_, accepted) = tokio::join!(execute_at(&addr, pushes), maind.accept());
+        let mut got = Vec::new();
+        accepted.unwrap().0.read_to_end(&mut got).await.unwrap();
+        let env = <frame::Envelope as prost::Message>::decode(&got[4..]).unwrap();
+        assert_eq!(env.kind, remoting::TYPE_REMOTING);
+        let payload = String::from_utf8_lossy(&env.payload);
+        assert!(payload.contains("sound_set_level"), "{payload}");
+        assert!(!payload.contains(crate::device::RING_ACTION), "{payload}");
     }
 
     #[tokio::test]
