@@ -23,6 +23,10 @@ const SAY_FIELD: &str = "text";
 pub const RING_ACTION: &str = "stationd_ring";
 const ALARM_FIELD: &str = "alarm";
 
+/// Stops what stationd is ringing or saying, as the speaker's action
+/// button does.
+pub const STOP_ACTION: &str = "stationd_stop";
+
 pub fn say_directive(text: &str) -> Directive {
     server_action(
         SAY_ACTION,
@@ -40,6 +44,10 @@ pub fn ring_directive(alarm: bool, title: &str) -> Directive {
     )
 }
 
+pub fn stop_directive() -> Directive {
+    server_action(STOP_ACTION, [])
+}
+
 /// Whether a [`ring_directive`] rings an alarm, not a timer; `None` for
 /// any other directive.
 pub fn rings_alarm(d: &Directive) -> Option<bool> {
@@ -54,7 +62,7 @@ pub fn rings_alarm(d: &Directive) -> Option<bool> {
 
 /// A directive stationd carries out itself, if its voice is its own.
 pub fn is_stationd_action(d: &Directive) -> bool {
-    d.name == SAY_ACTION || d.name == RING_ACTION
+    [SAY_ACTION, RING_ACTION, STOP_ACTION].contains(&d.name.as_str())
 }
 
 fn server_action<const N: usize>(name: &str, fields: [(&str, Kind); N]) -> Directive {
@@ -371,6 +379,7 @@ mod tests {
         assert_eq!(said_text(ring.payload.as_ref()), None, "never spoken");
         assert!(is_stationd_action(&ring_directive(false, "")));
         assert!(is_stationd_action(&say_directive("Пора")));
+        assert!(is_stationd_action(&stop_directive()));
         assert!(!is_stationd_action(&audio_stop_directive()));
     }
 
