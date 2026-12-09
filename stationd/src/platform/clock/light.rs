@@ -4,11 +4,13 @@
 //! the new value at 60 steps a second.
 
 use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::journal::log;
 
-const SENSOR: &str = "/sys/bus/iio/devices/iio:device1/in_intensity_input";
+const IIO: &str = "/sys/bus/iio/devices";
+const SENSOR_NAME: &str = "ltr308als01";
 const BACKLIGHTS: [&str; 2] = [
     "/sys/class/backlight/fb0/brightness",
     "/sys/class/backlight/fb1/brightness",
@@ -217,6 +219,35 @@ impl Output {
     }
 }
 
+/// The sensor's lux file: its iio number can change between boots.
+fn find_sensor(iio: &Path) -> Option<PathBuf> {
+    std::fs::read_dir(iio)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|dir| {
+            std::fs::read_to_string(dir.join("name")).is_ok_and(|n| n.trim() == SENSOR_NAME)
+        })
+        .map(|dir| dir.join("in_intensity_input"))
+}
+
+fn read_lux(sensor: &mut Option<PathBuf>) -> Result<f32, String> {
+    if sensor.is_none() {
+        *sensor = find_sensor(Path::new(IIO));
+    }
+    let path = sensor
+        .as_ref()
+        .ok_or_else(|| format!("no {SENSOR_NAME} in {IIO}"))?;
+    let lux = std::fs::read_to_string(path)
+        .map_err(|e| e.to_string())
+        .and_then(|s| s.trim().parse::<f32>().map_err(|e| e.to_string()))
+        .map_err(|e| format!("{}: {e}", path.display()));
+    if lux.is_err() {
+        *sensor = None;
+    }
+    lux
+}
+
 /// Follows the sensor forever: the ring always, the clock's currents when
 /// given, starting from the given current or the one they hold.
 pub async fn run(clock: Option<(&'static [&'static str], Option<u32>)>) {
@@ -229,21 +260,19 @@ pub async fn run(clock: Option<(&'static [&'static str], Option<u32>)>) {
     let mut read_at: Option<Duration> = None;
     let mut ticked = start.elapsed();
     let mut unreadable = false;
+    let mut sensor = None;
     loop {
         let now = start.elapsed();
         if read_at.is_none_or(|at| now >= at + READ_EVERY) {
             read_at = Some(now);
-            match std::fs::read_to_string(SENSOR)
-                .map_err(|e| e.to_string())
-                .and_then(|s| s.trim().parse::<f32>().map_err(|e| e.to_string()))
-            {
+            match read_lux(&mut sensor) {
                 Ok(lux) => {
                     estimate.add(now, lux);
                     unreadable = false;
                 }
                 Err(err) => {
                     if !unreadable {
-                        log(format_args!("clock: {SENSOR}: {err}"));
+                        log(format_args!("clock: {err}"));
                     }
                     unreadable = true;
                 }
@@ -335,6 +364,19 @@ mod tests {
             e.add(at(i * 250), 2.0);
         }
         assert_eq!(e.lux(), 2.0);
+    }
+
+    #[test]
+    fn the_sensor_is_found_by_name() {
+        let iio = std::env::temp_dir().join(format!("stationd-iio-{}", uuid::Uuid::new_v4()));
+        for (dir, name) in [("device0", "adc\n"), ("device3", "ltr308als01\n")] {
+            std::fs::create_dir_all(iio.join(dir)).unwrap();
+            std::fs::write(iio.join(dir).join("name"), name).unwrap();
+        }
+        let found = find_sensor(&iio);
+        std::fs::remove_dir_all(&iio).unwrap();
+        assert_eq!(found, Some(iio.join("device3").join("in_intensity_input")));
+        assert_eq!(find_sensor(&iio), None);
     }
 
     #[test]
