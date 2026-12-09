@@ -98,6 +98,11 @@ pub struct Config {
 pub struct Voice {
     #[serde(default)]
     pub mode: VoiceMode,
+    /// Stock activation models (a name under `spotter_models/activation`
+    /// or a directory) run beside maind's spotter in `shadow` and `own`,
+    /// only to log how they agree with it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wake_shadow: Vec<PathBuf>,
 }
 
 impl Voice {
@@ -598,6 +603,10 @@ mod tests {
         assert_eq!(Config::from_json(&text).unwrap().voice.mode, VoiceMode::Own);
         let text = SAMPLE.replacen('{', r#"{"voice": {"mode": "loud"},"#, 1);
         assert!(Config::from_json(&text).is_err());
+        assert!(sample().voice.wake_shadow.is_empty());
+        let text = SAMPLE.replacen('{', r#"{"voice": {"wake_shadow": ["alisa"]},"#, 1);
+        let voice = Config::from_json(&text).unwrap().voice;
+        assert_eq!(voice.wake_shadow, [PathBuf::from("alisa")]);
     }
 
     #[test]
