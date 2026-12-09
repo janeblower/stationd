@@ -7,6 +7,10 @@ use std::time::Duration;
 use anyhow::{Context, bail};
 use mpeg2ts::pes::{PesPacketReader, ReadPesPacket};
 use mpeg2ts::ts::TsPacketReader;
+use quick_m3u8::config::ParsingOptionsBuilder;
+use quick_m3u8::tag::KnownTag;
+use quick_m3u8::tag::hls::{EnumeratedString, Method, Tag};
+use quick_m3u8::{HlsLine, Reader};
 use reqwest::Url;
 use tokio::sync::mpsc;
 
@@ -124,62 +128,59 @@ struct Variant {
 
 impl Playlist {
     fn parse(text: &str) -> Option<Self> {
-        let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
-        if lines.next()?.trim_start_matches('\u{feff}') != "#EXTM3U" {
+        let text = text.trim_start_matches('\u{feff}');
+        let mut lines = Reader::from_str(
+            text,
+            ParsingOptionsBuilder::new()
+                .with_parsing_for_m3u()
+                .with_parsing_for_stream_inf()
+                .with_parsing_for_targetduration()
+                .with_parsing_for_endlist()
+                .with_parsing_for_key()
+                .with_parsing_for_map()
+                .build(),
+        );
+        let Ok(Some(HlsLine::KnownTag(KnownTag::Hls(Tag::M3u(_))))) = lines.read_line() else {
             return None;
-        }
+        };
         let mut p = Self::default();
         let mut variant = None;
-        for line in lines {
-            if let Some(attrs) = line.strip_prefix("#EXT-X-STREAM-INF:") {
-                variant = Some(Variant {
-                    uri: String::new(),
-                    bandwidth: attr(attrs, "BANDWIDTH")
-                        .and_then(|b| b.parse().ok())
-                        .unwrap_or(0),
-                    lc: attr(attrs, "CODECS").is_some_and(|c| c.contains("mp4a.40.2")),
-                });
-            } else if let Some(target) = line.strip_prefix("#EXT-X-TARGETDURATION:") {
-                p.target = target.parse().unwrap_or(0);
-            } else if line == "#EXT-X-ENDLIST" {
-                p.end = true;
-            } else if let Some(attrs) = line.strip_prefix("#EXT-X-KEY:") {
-                if attr(attrs, "METHOD") != Some("NONE") {
-                    p.unsupported = Some("encrypted HLS");
+        // A malformed line is skipped, as unknown tags are.
+        while let Some(line) = lines.read_line().transpose() {
+            match line {
+                Ok(HlsLine::KnownTag(KnownTag::Hls(tag))) => match tag {
+                    Tag::StreamInf(inf) => {
+                        variant = Some(Variant {
+                            uri: String::new(),
+                            bandwidth: inf.bandwidth(),
+                            lc: inf.codecs().is_some_and(|c| c.contains("mp4a.40.2")),
+                        });
+                    }
+                    Tag::Targetduration(t) => p.target = t.target_duration(),
+                    Tag::Endlist(_) => p.end = true,
+                    Tag::Key(key) => {
+                        if key.method() != EnumeratedString::Known(Method::None) {
+                            p.unsupported = Some("encrypted HLS");
+                        }
+                    }
+                    Tag::Map(_) => p.unsupported = Some("fragmented MP4 HLS"),
+                    _ => {}
+                },
+                Ok(HlsLine::Uri(uri)) => {
+                    let uri = uri.trim().to_owned();
+                    match variant.take() {
+                        Some(mut v) => {
+                            v.uri = uri;
+                            p.variants.push(v);
+                        }
+                        None => p.segments.push(uri),
+                    }
                 }
-            } else if line.starts_with("#EXT-X-MAP:") {
-                p.unsupported = Some("fragmented MP4 HLS");
-            } else if line.starts_with('#') {
-                continue;
-            } else if let Some(mut v) = variant.take() {
-                v.uri = line.into();
-                p.variants.push(v);
-            } else {
-                p.segments.push(line.into());
+                _ => {}
             }
         }
         Some(p)
     }
-}
-
-/// The value of `key` in an attribute list such as
-/// `BANDWIDTH=100400,CODECS="mp4a.40.2,avc1.4d401f"`.
-fn attr<'a>(mut list: &'a str, key: &str) -> Option<&'a str> {
-    while !list.is_empty() {
-        let (name, rest) = list.split_once('=')?;
-        let (value, next) = match rest.strip_prefix('"') {
-            Some(quoted) => {
-                let (value, next) = quoted.split_once('"')?;
-                (value, next.strip_prefix(',').unwrap_or(next))
-            }
-            None => rest.split_once(',').unwrap_or((rest, "")),
-        };
-        if name.trim() == key {
-            return Some(value);
-        }
-        list = next;
-    }
-    None
 }
 
 /// The best AAC-LC variant: symphonia decodes no HE-AAC. Without codecs
@@ -272,15 +273,6 @@ mod tests {
         let unnamed =
             parse("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\na\n#EXT-X-STREAM-INF:BANDWIDTH=2\nb\n");
         assert_eq!(pick_variant(&unnamed.variants).unwrap().uri, "b");
-    }
-
-    #[test]
-    fn reads_attribute_lists_with_quoted_commas() {
-        let list = "BANDWIDTH=1,CODECS=\"mp4a.40.2,avc1\",AUDIO=\"a\"";
-        assert_eq!(attr(list, "CODECS"), Some("mp4a.40.2,avc1"));
-        assert_eq!(attr(list, "AUDIO"), Some("a"));
-        assert_eq!(attr(list, "BANDWIDTH"), Some("1"));
-        assert_eq!(attr(list, "NONE"), None);
     }
 
     #[test]
