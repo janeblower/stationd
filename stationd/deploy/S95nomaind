@@ -30,7 +30,8 @@ quasar=$root/system/vendor/quasar
 stock=$quasar/launch.json
 # STATIOND_PULSE in S96stationd.
 pulse=$root/tmp/stationd/alive
-vqelog=$root/tmp/stationd/vqe-capture.log
+# Beside S96stationd's log on flash: it outlives a rollback's reboot.
+vqelog=$dir/log/vqe-capture.log
 pidfile=$root/tmp/nomaind.pid
 maxlog=262144
 
