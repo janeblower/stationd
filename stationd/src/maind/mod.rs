@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use futures_util::future::BoxFuture;
-use tokio::io::{AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{broadcast, mpsc, watch};
 
@@ -210,11 +210,22 @@ async fn send_at(addr: &str, frame: &[u8]) -> std::io::Result<()> {
     let send = async {
         let mut stream = TcpStream::connect(addr).await?;
         stream.write_all(frame).await?;
-        stream.shutdown().await
+        stream.shutdown().await?;
+        Ok::<_, std::io::Error>(stream)
     };
-    tokio::time::timeout(SEND_TIMEOUT, send)
+    let stream = tokio::time::timeout(SEND_TIMEOUT, send)
         .await
-        .map_err(|_| std::io::Error::other(format!("{addr}: timed out")))?
+        .map_err(|_| std::io::Error::other(format!("{addr}: timed out")))??;
+    tokio::spawn(drain(stream));
+    Ok(())
+}
+
+/// Reads maind's replies until it closes. Closed with them unread, the
+/// connection is reset, and maind loses the frame not yet read with it.
+async fn drain(mut stream: TcpStream) {
+    let mut buf = [0; 1024];
+    let read = async { while stream.read(&mut buf).await.is_ok_and(|n| n > 0) {} };
+    let _ = tokio::time::timeout(SEND_TIMEOUT, read).await;
 }
 
 async fn keep_connected<F, Fut>(addr: &str, mut session: F)
@@ -483,7 +494,6 @@ fn lock(mic: &Shared) -> std::sync::MutexGuard<'_, Mic> {
 mod tests {
     use super::*;
     use crate::speech::convert::ogg_to_pcm;
-    use tokio::io::AsyncReadExt;
 
     #[test]
     fn pulses_once_a_minute() {
@@ -710,6 +720,23 @@ mod tests {
         let payload = String::from_utf8_lossy(&env.payload);
         assert!(payload.contains("sound_set_level"), "{payload}");
         assert!(!payload.contains(crate::device::RING_ACTION), "{payload}");
+    }
+
+    #[tokio::test]
+    async fn a_sent_frame_stays_open_for_maind_replies() {
+        let maind = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = maind.local_addr().unwrap().to_string();
+        let (sent, accepted) = tokio::join!(send_at(&addr, b"frame"), maind.accept());
+        sent.unwrap();
+        let mut conn = accepted.unwrap().0;
+        let mut got = Vec::new();
+        conn.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got, b"frame");
+        // A reply to a closed socket resets it; the next write then fails.
+        for _ in 0..3 {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            conn.write_all(b"reply").await.unwrap();
+        }
     }
 
     #[tokio::test]
