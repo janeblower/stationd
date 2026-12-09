@@ -5,6 +5,7 @@
 //! radio playing too; pauses inside a command stay under 0.7 s. The
 //! timings were checked on recordings from the speaker.
 
+use std::collections::VecDeque;
 use std::time::Duration;
 
 use crate::voice_features::{db, percentile};
@@ -28,6 +29,10 @@ const HANGOVER: Duration = Duration::from_millis(700);
 /// Nothing said this long after the wake word: nothing was asked.
 const NO_SPEECH: Duration = Duration::from_secs(5);
 const MAX_LEN: Duration = Duration::from_secs(15);
+/// After a ring the room is measured again on the audio that follows:
+/// the quiet tenth of the last [`ROOM_WINDOW`], once there is [`ROOM_MIN`].
+const ROOM_WINDOW: Duration = Duration::from_millis(1500);
+const ROOM_MIN: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum End {
@@ -48,6 +53,8 @@ pub struct Detector {
     first: Option<usize>,
     /// The frame after the last loud one.
     last: usize,
+    /// Recent levels, when the room is followed as it goes.
+    room: Option<VecDeque<f32>>,
 }
 
 impl Detector {
@@ -67,6 +74,17 @@ impl Detector {
             speech: 0,
             first: None,
             last: 0,
+            room: None,
+        }
+    }
+
+    /// For a phrase that cut a ring short. The room before the word was
+    /// the ring under the echo canceller; after it, the room comes back
+    /// 10 dB louder, and its hum alone would pass for speech.
+    pub fn after_ring(self) -> Self {
+        Self {
+            room: Some(VecDeque::new()),
+            ..self
         }
     }
 
@@ -108,7 +126,18 @@ impl Detector {
     }
 
     fn step(&mut self, level: f32) -> Option<End> {
-        if level > self.threshold {
+        let mut threshold = self.threshold;
+        if let Some(room) = &mut self.room {
+            room.push_back(level);
+            if room.len() > frames(ROOM_WINDOW) {
+                room.pop_front();
+            }
+            if room.len() >= frames(ROOM_MIN) {
+                let levels: Vec<f32> = room.iter().copied().collect();
+                threshold = threshold.max(percentile(&levels, NOISE_PERCENTILE) + RISE_DB);
+            }
+        }
+        if level > threshold {
             self.speech += 1;
             self.first.get_or_insert(self.frames);
             self.last = self.frames + 1;
@@ -187,6 +216,44 @@ mod tests {
         let (end, eou) = run(include_bytes!("eou/fixtures/radio_command.ogg"));
         assert_eq!(end, Some(End::Spoken));
         ends_near(&eou, 1400);
+    }
+
+    /// `ms` of noise around `db`, a frame in five 9 dB up: a room's hum.
+    fn hum(db_level: f32, ms: usize) -> Vec<i16> {
+        let amp = 32_768.0 * 10f32.powf(db_level / 20.0) * 2f32.sqrt();
+        (0..ms * RATE / 1000)
+            .map(|i| {
+                let up = if (i / FRAME).is_multiple_of(5) {
+                    2.8
+                } else {
+                    1.0
+                };
+                (amp * up * (i as f32 * 0.37).sin()) as i16
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_room_after_a_ring_is_no_speech() {
+        let before = hum(-55.0, 2000);
+        let after = hum(-43.0, 8000);
+        let end = |eou: &mut Detector| after.chunks(512).find_map(|b| eou.push(b));
+        let mut fixed = Detector::new(&before);
+        assert_ne!(
+            end(&mut fixed),
+            Some(End::Silent),
+            "the hum passes for speech"
+        );
+        let mut followed = Detector::new(&before).after_ring();
+        assert_eq!(end(&mut followed), Some(End::Silent));
+
+        let mut said = hum(-43.0, 300);
+        said.extend(hum(-20.0, 900));
+        said.extend(hum(-43.0, 2000));
+        let mut followed = Detector::new(&before).after_ring();
+        let end = said.chunks(512).find_map(|b| followed.push(b));
+        assert_eq!(end, Some(End::Spoken));
+        ends_near(&followed, 1200);
     }
 
     #[test]

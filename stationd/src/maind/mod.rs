@@ -377,6 +377,11 @@ fn take(cause: Cause, mic: &Shared, listener: &Listener) {
     {
         eou = eou.ducked();
     }
+    if let Listener::Own(_, sounding) = listener
+        && sounding.heeding() == Some(crate::voice::Heeding::Ring)
+    {
+        eou = eou.after_ring();
+    }
     let ms = pre_roll.as_millis();
     let room = eou.room();
     let what = match &cause {
