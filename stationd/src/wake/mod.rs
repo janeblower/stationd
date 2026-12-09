@@ -398,6 +398,21 @@ pub fn shadow(
 }
 
 #[cfg(test)]
+impl Model {
+    /// Hears the "word" in every recording: the net passes the fbank
+    /// through and any score is over the threshold.
+    pub(crate) fn hears_all() -> Self {
+        Self {
+            word: "алиса".into(),
+            net: nnet::Nnet::identity(fbank::BINS),
+            threshold: f32::MIN,
+            smooth: 1,
+            dither: 0.0,
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -459,21 +474,9 @@ mod tests {
         assert!(!confirms("харис харис", "алиса"));
     }
 
-    /// Hears the "word" in every recording: the net passes the fbank
-    /// through and any score is over the threshold.
-    fn hears_all() -> Model {
-        Model {
-            word: "алиса".into(),
-            net: nnet::Nnet::identity(fbank::BINS),
-            threshold: f32::MIN,
-            smooth: 1,
-            dither: 0.0,
-        }
-    }
-
     fn heard(muted: impl Fn() -> bool + Send + 'static) -> Vec<Heard> {
         let (tx, rx) = broadcast::channel(64);
-        let mut heard = listen(vec![(hears_all(), true)], rx, muted);
+        let mut heard = listen(vec![(Model::hears_all(), true)], rx, muted);
         for _ in 0..20 {
             tx.send(Arc::from(vec![1000i16; 512])).unwrap();
         }
