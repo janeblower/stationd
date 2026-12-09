@@ -373,6 +373,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "fast-float2"
+version = "0.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c6e8948ce679d00a02a94739ea185595dca7118ed04feb991127e443bd3d761f"
+
+[[package]]
 name = "find-msvc-tools"
 version = "0.1.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1178,6 +1184,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "quick-m3u8"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f4d754ddb17dfb1a8ba15f50d745c56e5fbaaf1dcab162dfcbcab6d7739f636f"
+dependencies = [
+ "fast-float2",
+ "memchr",
+]
+
+[[package]]
 name = "quote"
 version = "1.0.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1643,6 +1659,7 @@ dependencies = [
  "ogg",
  "prost",
  "prost-types",
+ "quick-m3u8",
  "rcgen",
  "regex",
  "reqwest",
