@@ -9,6 +9,10 @@
 //! and the ring is put back only while it still shows stationd's frame.
 //! What the ring showed before outlives a crash in a file, put back by the
 //! next start and by `--unblock`.
+//!
+//! With `platform.own` the logo under the action button shows the same as
+//! maind would: the patterns of the same names on its framebuffer, and red
+//! while the microphones are off.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -24,8 +28,15 @@ pub const FB: &str = "/dev/fb0";
 pub const PATTERNS: &str = "/system/vendor/quasar/ledpatterns/ring";
 /// In tmpfs, like the duck: after a reboot maind draws from scratch.
 pub const LEFT: &str = "/tmp/stationd-ring";
+pub const LOGO_FB: &str = "/dev/fb1";
+pub const LOGO_PATTERNS: &str = "/system/vendor/quasar/ledpatterns/oknix";
+pub const LOGO_LEFT: &str = "/tmp/stationd-logo";
 const LEDS: usize = 24;
+const LOGO_LEDS: usize = 6;
+#[cfg(test)]
 const FRAME_BYTES: usize = LEDS * 3;
+/// The logo while the microphones are off; the framebuffer's order.
+const LOGO_MUTED: [u8; 3] = [0, 0, 0xff];
 /// How long a frame of maind's must stay unchanged before it is drawn over.
 const SETTLE: Duration = Duration::from_millis(500);
 /// How long the volume stays on the ring after a change.
@@ -33,8 +44,7 @@ const VOLUME_HOLD: Duration = Duration::from_millis(1500);
 /// The level that shows `volume.led`'s last frame.
 const VOLUME_MAX: usize = 10;
 
-type Frame = [u8; FRAME_BYTES];
-const DARK: Frame = [0; FRAME_BYTES];
+type Frame = Vec<u8>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Show {
@@ -66,6 +76,10 @@ pub struct Pattern {
 
 impl Pattern {
     pub fn parse(text: &str) -> Option<Self> {
+        Self::parse_for(text, LEDS)
+    }
+
+    fn parse_for(text: &str, leds: usize) -> Option<Self> {
         let mut frames = Vec::new();
         let mut looped = None;
         for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
@@ -79,10 +93,10 @@ impl Pattern {
             }
             let words: Vec<&str> = line.split_whitespace().collect();
             let (ms, colours) = words.split_last()?;
-            if colours.len() != LEDS {
+            if colours.len() != leds {
                 return None;
             }
-            let mut frame = [0; FRAME_BYTES];
+            let mut frame = vec![0; leds * 3];
             for (pixel, colour) in frame.as_chunks_mut::<3>().0.iter_mut().zip(colours) {
                 let rgb = u32::from_str_radix(colour, 16).ok()?.to_be_bytes();
                 // The framebuffer holds blue, green, red.
@@ -94,11 +108,11 @@ impl Pattern {
         (!frames.is_empty()).then_some(Self { frames, looped })
     }
 
-    fn load(dir: &Path, name: &str) -> Option<Self> {
+    fn load(dir: &Path, name: &str, leds: usize) -> Option<Self> {
         let path = dir.join(format!("{name}.led"));
         let pattern = std::fs::read_to_string(&path)
             .ok()
-            .and_then(|t| Self::parse(&t));
+            .and_then(|t| Self::parse_for(&t, leds));
         if pattern.is_none() {
             log(format_args!("ring: no pattern in {}", path.display()));
         }
@@ -126,6 +140,7 @@ type Flashed = (u64, Option<Flash>);
 pub struct Ring {
     wanted: watch::Sender<Wanted>,
     flashes: watch::Sender<Flashed>,
+    muted: watch::Sender<bool>,
 }
 
 /// The stock patterns stationd draws; `None` where it draws nothing.
@@ -139,12 +154,14 @@ struct Patterns {
     mute: Option<Pattern>,
     unmute: Option<Pattern>,
     cancel: Option<Pattern>,
+    /// Shown while the microphones are off and nothing else is.
+    muted: Option<Frame>,
 }
 
 impl Patterns {
     /// Without `platform.own` maind draws all but «listening» and «thinking».
     fn load(dir: &Path, own: bool) -> Self {
-        let load = |name| Pattern::load(dir, name);
+        let load = |name| Pattern::load(dir, name, LEDS);
         let own_load = |name| own.then(|| load(name)).flatten();
         Self {
             listening: load("alice_listening"),
@@ -155,6 +172,21 @@ impl Patterns {
             mute: own_load("mute"),
             unmute: own_load("unmute"),
             cancel: own_load("alice_listening_out"),
+            muted: None,
+        }
+    }
+
+    /// The logo's: its volume pattern is dark, and it has no mute ones.
+    fn logo(dir: &Path) -> Self {
+        let load = |name| Pattern::load(dir, name, LOGO_LEDS);
+        Self {
+            listening: load("alice_listening"),
+            thinking: load("alice_thinking"),
+            speaking: load("alice_speaking"),
+            ringing: load("timer"),
+            cancel: load("alice_listening_out"),
+            muted: Some(LOGO_MUTED.repeat(LOGO_LEDS)),
+            ..Self::default()
         }
     }
 
@@ -174,7 +206,7 @@ impl Patterns {
         match flash {
             Flash::Volume(level) => self.volume.as_ref().map_or(Vec::new(), |p| {
                 let at = usize::from(level).min(VOLUME_MAX) * (p.frames.len() - 1) / VOLUME_MAX;
-                vec![(p.frames[at].0, VOLUME_HOLD)]
+                vec![(p.frames[at].0.clone(), VOLUME_HOLD)]
             }),
             Flash::Mute => once(&self.mute),
             Flash::Unmute => once(&self.unmute),
@@ -194,32 +226,56 @@ impl Ring {
     /// stock patterns from `patterns` into `fb`; all of them with `own`,
     /// `platform.own`.
     pub fn spawn(fb: &Path, patterns: &Path, left: &Path, own: bool) -> Arc<Self> {
-        if let Err(err) = restore_left(fb, left) {
-            log(format_args!("ring: {err}"));
-        }
-        let (wanted, rx) = watch::channel((0, Show::Off));
-        let (flashes, flashed) = watch::channel((0, None));
-        let shows = Patterns::load(patterns, own);
-        let screen = Screen::new(fb.into(), left.into(), SETTLE);
-        // Each fb0 read and write waits for the LEDs' I2C, 3 to 15 ms: on
-        // the runtime they held up the player, and a busy runtime froze the ring.
-        let drawn = std::thread::Builder::new().name("ring".into()).spawn(|| {
-            match tokio::runtime::Builder::new_current_thread()
-                .enable_time()
-                .build()
-            {
-                Ok(rt) => rt.block_on(draw(screen, shows, rx, flashed)),
-                Err(err) => log(format_args!("ring: {err}")),
-            }
-        });
-        if let Err(err) = drawn {
-            log(format_args!("ring: {err}"));
-        }
-        Arc::new(Self { wanted, flashes })
+        Self::spawn_on(vec![(fb, left, LEDS, Patterns::load(patterns, own))])
     }
 
+    /// The ring, and the logo with `own`.
     pub fn speaker(own: bool) -> Arc<Self> {
-        Self::spawn(Path::new(FB), Path::new(PATTERNS), Path::new(LEFT), own)
+        let ring = (
+            Path::new(FB),
+            Path::new(LEFT),
+            LEDS,
+            Patterns::load(Path::new(PATTERNS), own),
+        );
+        let logo = (
+            Path::new(LOGO_FB),
+            Path::new(LOGO_LEFT),
+            LOGO_LEDS,
+            Patterns::logo(Path::new(LOGO_PATTERNS)),
+        );
+        Self::spawn_on(if own { vec![ring, logo] } else { vec![ring] })
+    }
+
+    fn spawn_on(screens: Vec<(&Path, &Path, usize, Patterns)>) -> Arc<Self> {
+        let (wanted, rx) = watch::channel((0, Show::Off));
+        let (flashes, flashed) = watch::channel((0, None));
+        let (muted, mute) = watch::channel(false);
+        for (fb, left, leds, shows) in screens {
+            if let Err(err) = restore_left(fb, left) {
+                log(format_args!("ring: {err}"));
+            }
+            let screen = Screen::new(fb.into(), left.into(), SETTLE, leds);
+            let (rx, flashed, mute) = (rx.clone(), flashed.clone(), mute.clone());
+            // Each fb0 read and write waits for the LEDs' I2C, 3 to 15 ms: on
+            // the runtime they held up the player, and a busy runtime froze the ring.
+            let drawn = std::thread::Builder::new().name("ring".into()).spawn(|| {
+                match tokio::runtime::Builder::new_current_thread()
+                    .enable_time()
+                    .build()
+                {
+                    Ok(rt) => rt.block_on(draw(screen, shows, rx, flashed, mute)),
+                    Err(err) => log(format_args!("ring: {err}")),
+                }
+            });
+            if let Err(err) = drawn {
+                log(format_args!("ring: {err}"));
+            }
+        }
+        Arc::new(Self {
+            wanted,
+            flashes,
+            muted,
+        })
     }
 
     /// `show` until another hold takes over or the drop.
@@ -249,12 +305,23 @@ impl Ring {
         });
     }
 
+    /// Whether the microphones are off, for the logo.
+    pub fn mute(&self, muted: bool) {
+        self.muted.send_replace(muted);
+    }
+
     /// A ring nothing draws, and what it would show.
     #[cfg(test)]
     pub(crate) fn idle() -> (Arc<Self>, watch::Receiver<(u64, Show)>) {
         let (wanted, rx) = watch::channel((0, Show::Off));
         let (flashes, _) = watch::channel((0, None));
-        (Arc::new(Self { wanted, flashes }), rx)
+        let (muted, _) = watch::channel(false);
+        let ring = Self {
+            wanted,
+            flashes,
+            muted,
+        };
+        (Arc::new(ring), rx)
     }
 
     fn set(&self, id: u64, to: Show) {
@@ -289,6 +356,7 @@ async fn draw(
     patterns: Patterns,
     mut wanted: watch::Receiver<Wanted>,
     mut flashes: watch::Receiver<Flashed>,
+    mut muted: watch::Receiver<bool>,
 ) {
     let mut flashed = 0;
     loop {
@@ -311,10 +379,14 @@ async fn draw(
             continue;
         }
         let Some(pattern) = patterns.show(wanted.borrow_and_update().1) else {
-            screen.release();
+            match &patterns.muted {
+                Some(frame) if *muted.borrow_and_update() => screen.show(frame),
+                _ => screen.release(),
+            }
             tokio::select! {
                 changed = wanted.changed() => if changed.is_err() { return },
                 changed = flashes.changed() => if changed.is_err() { return },
+                changed = muted.changed() => if changed.is_err() { return },
             }
             continue;
         };
@@ -337,6 +409,7 @@ async fn draw(
 /// The framebuffer, as stationd shares it with maind.
 struct Screen {
     path: PathBuf,
+    bytes: usize,
     left: PathBuf,
     settle: Duration,
     file: Option<File>,
@@ -349,9 +422,10 @@ struct Screen {
 }
 
 impl Screen {
-    fn new(path: PathBuf, left: PathBuf, settle: Duration) -> Self {
+    fn new(path: PathBuf, left: PathBuf, settle: Duration, leds: usize) -> Self {
         Self {
             path,
+            bytes: leds * 3,
             left,
             settle,
             file: None,
@@ -362,28 +436,28 @@ impl Screen {
         }
     }
 
-    fn show(&mut self, frame: &Frame) {
+    fn show(&mut self, frame: &[u8]) {
         if let Err(err) = self.try_show(frame) {
             self.fail(&err);
         }
     }
 
-    fn try_show(&mut self, frame: &Frame) -> io::Result<()> {
+    fn try_show(&mut self, frame: &[u8]) -> io::Result<()> {
         let now = self.read()?;
         if self.under.is_none() {
             // Written first: a crash right after drawing still finds it.
-            std::fs::write(&self.left, now)?;
-            self.under = Some(now);
-            self.drawn = Some(now);
+            std::fs::write(&self.left, &now)?;
+            self.under = Some(now.clone());
+            self.drawn = Some(now.clone());
         }
-        if self.drawn != Some(now) {
-            match self.foreign {
-                Some((seen, since)) if seen == now && since.elapsed() >= self.settle => {
+        if self.drawn.as_ref() != Some(&now) {
+            match &self.foreign {
+                Some((seen, since)) if *seen == now && since.elapsed() >= self.settle => {
                     // maind's animation is over; what it left is to be put back.
-                    std::fs::write(&self.left, now)?;
+                    std::fs::write(&self.left, &now)?;
                     self.under = Some(now);
                 }
-                Some((seen, _)) if seen == now => return Ok(()),
+                Some((seen, _)) if *seen == now => return Ok(()),
                 _ => {
                     if self.foreign.is_none() {
                         log(format_args!("ring: someone else drew, waiting"));
@@ -394,7 +468,7 @@ impl Screen {
             }
         }
         self.write(frame)?;
-        self.drawn = Some(*frame);
+        self.drawn = Some(frame.to_vec());
         self.foreign = None;
         Ok(())
     }
@@ -408,7 +482,8 @@ impl Screen {
         // But maind's animations end dark, and what the ring showed before
         // may be a frame of one, such as the player's spectrogram since stopped.
         let now = self.read().ok();
-        let ours = now == self.drawn || (self.foreign.is_some() && now != Some(DARK));
+        let dark = now.as_ref().is_some_and(|f| f.iter().all(|b| *b == 0));
+        let ours = now == self.drawn || (self.foreign.is_some() && !dark);
         if ours && let Err(err) = self.write(&under) {
             self.fail(&err);
         }
@@ -430,12 +505,12 @@ impl Screen {
     }
 
     fn read(&mut self) -> io::Result<Frame> {
-        let mut frame = [0; FRAME_BYTES];
+        let mut frame = vec![0; self.bytes];
         self.file()?.read_exact(&mut frame)?;
         Ok(frame)
     }
 
-    fn write(&mut self, frame: &Frame) -> io::Result<()> {
+    fn write(&mut self, frame: &[u8]) -> io::Result<()> {
         self.file()?.write_all(frame)
     }
 
@@ -455,7 +530,7 @@ pub fn restore_left(fb: &Path, left: &Path) -> io::Result<()> {
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(err) => return Err(err),
     };
-    if under.len() == FRAME_BYTES {
+    if !under.is_empty() {
         OpenOptions::new().write(true).open(fb)?.write_all(&under)?;
     }
     remove(left)
@@ -513,7 +588,7 @@ mod tests {
         let (fb, left) = (dir.join("fb"), dir.join("left"));
         let before = [7; FRAME_BYTES];
         std::fs::write(&fb, before).unwrap();
-        let mut screen = Screen::new(fb.clone(), left.clone(), Duration::ZERO);
+        let mut screen = Screen::new(fb.clone(), left.clone(), Duration::ZERO, LEDS);
         screen.show(&[1; FRAME_BYTES]);
         assert_eq!(std::fs::read(&fb).unwrap(), [1; FRAME_BYTES]);
         assert_eq!(std::fs::read(&left).unwrap(), before, "kept for a crash");
@@ -556,12 +631,12 @@ mod tests {
         screen.show(&[1; FRAME_BYTES]);
         std::fs::write(&fb, maind).unwrap();
         screen.show(&[2; FRAME_BYTES]);
-        std::fs::write(&fb, DARK).unwrap();
+        std::fs::write(&fb, [0; FRAME_BYTES]).unwrap();
         screen.show(&[2; FRAME_BYTES]);
         screen.release();
         assert_eq!(
             std::fs::read(&fb).unwrap(),
-            DARK,
+            [0; FRAME_BYTES],
             "maind put the ring out: a frame of its older animation stays away"
         );
         std::fs::remove_dir_all(dir).unwrap();
@@ -572,7 +647,7 @@ mod tests {
         let dir = temp();
         let (fb, left) = (dir.join("fb"), dir.join("left"));
         std::fs::write(&fb, [5; FRAME_BYTES]).unwrap();
-        let mut screen = Screen::new(fb.clone(), left.clone(), SETTLE);
+        let mut screen = Screen::new(fb.clone(), left.clone(), SETTLE, LEDS);
         screen.show(&[1; FRAME_BYTES]);
         drop(screen);
         restore_left(&fb, &left).unwrap();
@@ -633,6 +708,36 @@ mod tests {
             "the same flash twice"
         );
         assert!(block_until(|| read() == [7; FRAME_BYTES]), "out");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_logo_listens_too_and_stays_red_while_muted() {
+        let dir = temp();
+        let (fb, left) = (dir.join("fb1"), dir.join("left"));
+        std::fs::write(&fb, [0; 18]).unwrap();
+        let six = |c: &str| format!("{} 20\n", [c; LOGO_LEDS].join(" "));
+        std::fs::write(dir.join("alice_listening.led"), six("6b0fff")).unwrap();
+        let ring = Ring::spawn_on(vec![(&fb, &left, LOGO_LEDS, Patterns::logo(&dir))]);
+        let read = || std::fs::read(&fb).unwrap();
+        let hold = ring.hold();
+        assert!(
+            block_until(|| read() == [0xff, 0x0f, 0x6b].repeat(6)),
+            "listening"
+        );
+        drop(hold);
+        assert!(block_until(|| read() == [0; 18]), "out");
+        ring.mute(true);
+        assert!(block_until(|| read() == LOGO_MUTED.repeat(6)), "red");
+        let hold = ring.hold();
+        assert!(
+            block_until(|| read() == [0xff, 0x0f, 0x6b].repeat(6)),
+            "listening over red"
+        );
+        drop(hold);
+        assert!(block_until(|| read() == LOGO_MUTED.repeat(6)), "red again");
+        ring.mute(false);
+        assert!(block_until(|| read() == [0; 18]), "unmuted");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

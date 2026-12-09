@@ -40,6 +40,8 @@ pub enum Press {
     MuteSwitch(bool),
     /// A volume key let go.
     VolumeReleased,
+    /// The microphones' state read at start: see [`MicMute::muted`].
+    MuteRead,
 }
 
 /// The press in one `input_event`, if it is one of ours.
@@ -164,12 +166,14 @@ pub fn follow(
     let spawned = std::thread::Builder::new()
         .name(format!("buttons {path}"))
         .spawn(move || {
+            let mut on_press = on_press;
             let device = match File::open(path) {
                 Ok(device) => device,
                 Err(err) => return log(format_args!("buttons {path}: {err}")),
             };
             if let Some(mute) = mute {
                 mute.read_switch(&device);
+                on_press(Press::MuteRead);
             }
             if let Err(err) = read(device, on_press) {
                 log(format_args!("buttons {path}: {err}"));
