@@ -27,6 +27,10 @@ const ALARM_FIELD: &str = "alarm";
 /// button does.
 pub const STOP_ACTION: &str = "stationd_stop";
 
+/// Says that stationd's own player (`platform.own`) came to the end of
+/// the stream `id`, or lost it.
+pub const PLAYED_ACTION: &str = "stationd_played";
+
 pub fn say_directive(text: &str) -> Directive {
     server_action(
         SAY_ACTION,
@@ -48,6 +52,10 @@ pub fn stop_directive() -> Directive {
     server_action(STOP_ACTION, [])
 }
 
+pub fn played_directive(id: &str) -> Directive {
+    server_action(PLAYED_ACTION, [("id", Kind::StringValue(id.to_owned()))])
+}
+
 /// Whether a [`ring_directive`] rings an alarm, not a timer; `None` for
 /// any other directive.
 pub fn rings_alarm(d: &Directive) -> Option<bool> {
@@ -60,9 +68,20 @@ pub fn rings_alarm(d: &Directive) -> Option<bool> {
     }
 }
 
+/// The stream a [`played_directive`] ended; `None` for any other directive.
+pub fn played_id(d: &Directive) -> Option<&str> {
+    if d.name != PLAYED_ACTION {
+        return None;
+    }
+    match d.payload.as_ref()?.fields.get("id")?.kind.as_ref()? {
+        Kind::StringValue(id) => Some(id),
+        _ => None,
+    }
+}
+
 /// A directive stationd carries out itself, if its voice is its own.
 pub fn is_stationd_action(d: &Directive) -> bool {
-    [SAY_ACTION, RING_ACTION, STOP_ACTION].contains(&d.name.as_str())
+    [SAY_ACTION, RING_ACTION, STOP_ACTION, PLAYED_ACTION].contains(&d.name.as_str())
 }
 
 fn server_action<const N: usize>(name: &str, fields: [(&str, Kind); N]) -> Directive {
@@ -237,6 +256,14 @@ pub fn audio_play_directive(id: &str, url: &str, title: &str, offset_ms: u64) ->
         "callbacks": {},
     });
     json_directive("audio_play", payload)
+}
+
+/// A field of an [`audio_play_directive`]'s `stream`.
+pub fn stream_field<'a>(d: &'a Directive, key: &str) -> Option<&'a Kind> {
+    match d.payload.as_ref()?.fields.get("stream")?.kind.as_ref()? {
+        Kind::StructValue(s) => s.fields.get(key)?.kind.as_ref(),
+        _ => None,
+    }
 }
 
 pub fn audio_stop_directive() -> Directive {

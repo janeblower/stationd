@@ -1,6 +1,7 @@
 //! `platform.own`: what `maind --platformd` did that the speaker needs
 //! without maind. Wi-Fi recovery, the volume at start, the buttons, the
-//! clock file and the TCP congestion control.
+//! clock file and the TCP congestion control; and the player of
+//! `maind --mediad`.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -15,10 +16,13 @@ use crate::maind::Spot;
 use crate::schedule::Schedule;
 
 pub mod buttons;
+mod hls;
+pub mod player;
 pub mod volume;
 pub mod wifi;
 
 pub use buttons::MicMute;
+pub use player::Player;
 pub use volume::Volume;
 
 /// Read by onboot.sh's set_monotonic_time.sh: the clock never starts

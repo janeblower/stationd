@@ -142,6 +142,19 @@ stationd берёт на себя то, что делал `maind --platformd` (`
   (`platform::Volume`) и сохраняет в те же файлы — их по-прежнему читают
   `volume_get` и ночной режим. Остальные директивы идут в maind как
   раньше.
+- **Плеер** вместо `maind --mediad` (`platform::Player`). `audio_play`
+  играет сам: HLS (`.m3u8`, `platform/hls.rs`) — вариант AAC-LC из
+  мастер-плейлиста, с живого края (3 сегмента от конца), сегменты MPEG-TS
+  разбирает `mpeg2ts`; иначе файл по HTTP кусками по 1 МБ (`Range`:
+  googlevideo отдаёт файл целиком без диапазона ~3 КБ/с). Декодирует
+  `symphonia` (AAC-LC, MP4/M4A, ADTS, MP3), 48 кГц стерео как у mediad в
+  `aplay -D default`: громкость `Master` и приглушение на время ответа
+  действуют как на mediad. `offset_ms` — пропуск пакетов до места, файл
+  при этом всё равно докачивается с начала. `audio_stop` и `player_pause`
+  останавливают поток, `clear_queue` ничего не делает: «продолжи» шлёт
+  `audio_play` с позицией. Когда поток кончился или оборвался, плеер
+  шлёт `stationd_played` с id потока — состояние плеера для навыков
+  становится `finished`.
 - **Кнопки.** `/dev/input/event3`: громкость ±1 уровень, «действие» —
   `stationd_stop` (обрывает звонок и текущий ответ) и `audio_stop`, если
   играет плеер. `/dev/input/event2`: кнопка микрофонов; пока они
@@ -308,7 +321,7 @@ OpenAI-совместимого провайдера с `keep_warm` (по умо
 | `timer_set_directive`, `timer_cancel_directive`, `timer_pause_directive`, `timer_resume_directive` | protobuf в `payload_raw` (JSON колонка отвергает) | Штатный таймер колонки |
 | `alarm_add_directive`, `alarm_cancel_directive` | protobuf в `payload_raw` | Штатный будильник колонки |
 | `sound_set_level`, `sound_mute`, `sound_unmute` | JSON `{"new_level": N}` / `{}` | Громкость |
-| `audio_play`, `audio_stop` | JSON с потоком, форматом `HLS`/`MP3`, названием и смещением | Радио, музыка и звуки для сна на плеере колонки |
+| `audio_play`, `audio_stop` | JSON с потоком, форматом `HLS`/`MP3`, названием и смещением | Радио, музыка и звуки для сна на плеере колонки; в `platform.own` их играет сам stationd |
 | `player_pause`, `clear_queue` | JSON `{}` | Пауза музыки, как «пауза» самой колонки |
 | `server_action` `stationd_say` | JSON `{"text": …}` | Напоминание |
 
