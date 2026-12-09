@@ -403,7 +403,8 @@ fn device(engine: &mut Engine) {
     engine.register_fn("player_stop", || {
         with_ctx(|c| {
             act(c, "player_stop", &json!({}), |s| {
-                s.send(vec![audio_stop_directive()])
+                s.send(vec![audio_stop_directive()])?;
+                s.clear_stop()
             })
         })
     });

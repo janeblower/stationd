@@ -447,6 +447,24 @@
     },
     "type": "function"
   },
+  "sleep_timer": {
+    "function": {
+      "description": "Sleep timer: stop the radio, music or sound in minutes (выключи через полчаса = 30). 0 cancels it; list_timers tells when.",
+      "name": "sleep_timer",
+      "parameters": {
+        "properties": {
+          "minutes": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "minutes"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
   "stop_music": {
     "function": {
       "description": "Stop the music.",

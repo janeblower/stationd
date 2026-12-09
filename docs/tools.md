@@ -53,6 +53,7 @@
 | [`get_volume`](#get_volume) | Громкость | Колонка |
 | [`play_sound`](#play_sound) | Звуки для сна | Колонка |
 | [`stop_sound`](#stop_sound) | Звуки для сна | Колонка |
+| [`sleep_timer`](#sleep_timer) | Звуки для сна | Колонка |
 | [`whisper_mode`](#whisper_mode) | Шёпот | Колонка |
 
 Свои инструменты видов `http` и `ha_script` описывает пакет: см.
@@ -472,6 +473,18 @@ was played`, `the radio already plays`, `the radio is not paused`.
 
 Останавливает плеер (`audio_stop`) и снимает таймер сна. Параметров нет.
 Результат: `{"stopped": true}`.
+
+## sleep_timer
+
+Таймер сна для любого плеера: через `minutes` (1–1440) уходит
+`audio_stop`; `0` снимает таймер. Новый таймер заменяет старый,
+остановка плеера (`player_stop`) его снимает.
+
+| Параметр | Тип | Обязательный | Что это |
+|---|---|---|---|
+| `minutes` | integer | да | Через сколько минут, `0` — отменить |
+
+Результат: запись `stop`, как в `list_timers`, или `{"cancelled": true}`.
 
 ## whisper_mode
 

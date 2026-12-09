@@ -979,6 +979,7 @@ mod tests {
                 "set_reminder",
                 "set_timer",
                 "set_volume",
+                "sleep_timer",
                 "stop_sound",
                 "whisper_mode"
             ]
@@ -1549,7 +1550,7 @@ mod tests {
             .filter(|(name, _)| !name.starts_with("my_"))
             .collect();
         std::fs::remove_file(token).unwrap();
-        assert_eq!(copies.len(), 31);
+        assert_eq!(copies.len(), 32);
         assert_eq!(copies, builtin);
     }
 
