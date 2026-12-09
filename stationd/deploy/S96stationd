@@ -3,8 +3,10 @@
 dir=/data/opt/stationd
 bin=$dir/bin/stationd
 conf=$dir/config.json
-# With S95nomaind's flag: the same config with platform.own.
+# With S95nomaind's flag: the config made by hand, else the one it made.
 nomaind_conf=$dir/nomaind/config.json
+made_conf=$dir/config.nomaind.json
+flag=$dir/no-maind
 # In tmpfs: the history outlives a restart of stationd, not a reboot.
 logdir=/tmp/stationd
 # stationd writes and rotates this itself: 4 files of STATIOND_LOG_KB at most.
@@ -44,7 +46,9 @@ supervise() {
 		rotate
 		t0=$(date +%s)
 		c=$conf
-		[ -f "$dir/no-maind" ] && [ -f "$nomaind_conf" ] && c=$nomaind_conf
+		if [ -f "$flag" ]; then
+			if [ -f "$nomaind_conf" ]; then c=$nomaind_conf; elif [ -f "$made_conf" ]; then c=$made_conf; fi
+		fi
 		"$bin" "$c" >>"$errlog" 2>&1 </dev/null
 		rc=$?
 		unblock

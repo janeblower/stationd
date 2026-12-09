@@ -10,6 +10,8 @@
 //! beside its spotter and logs how they agree, sending nothing to maind.
 //! `stationd --say CONFIG.json TEXT...`: speaks the text through the
 //! configured voices on the speaker itself and exits.
+//! `stationd --own-platform CONFIG.json OUT.json`: writes the config for
+//! the speaker without maind, with `platform.own`, and exits.
 //! `stationd --unblock`: lets aliced answer the wake word again after
 //! `voice.mode = "own"` and exits.
 //!
@@ -102,6 +104,15 @@ async fn main() -> anyhow::Result<()> {
     {
         return say(Path::new(config_path), &words.join(" ")).await;
     }
+    if let [_, flag, from, to] = args.as_slice()
+        && flag == "--own-platform"
+    {
+        let text = std::fs::read_to_string(from).with_context(|| format!("read {from}"))?;
+        let own = Config::own_platform(&text)?;
+        let part = format!("{to}.part");
+        std::fs::write(&part, own).with_context(|| format!("write {part}"))?;
+        return std::fs::rename(&part, to).with_context(|| format!("write {to}"));
+    }
     if let [_, flag] = args.as_slice()
         && flag == "--unblock"
     {
@@ -111,7 +122,7 @@ async fn main() -> anyhow::Result<()> {
     }
     let [_, config_path] = args.as_slice() else {
         bail!(
-            "usage: stationd CONFIG.json | stationd --mcp-tools URL KEY_FILE |              stationd --ask CONFIG.json PHRASE... | stationd --say CONFIG.json TEXT... | stationd --wake MODEL FILE.wav... | stationd --wake-shadow MODEL... |              stationd --unblock"
+            "usage: stationd CONFIG.json | stationd --mcp-tools URL KEY_FILE |              stationd --ask CONFIG.json PHRASE... | stationd --say CONFIG.json TEXT... | stationd --wake MODEL FILE.wav... | stationd --wake-shadow MODEL... |              stationd --own-platform CONFIG.json OUT.json | stationd --unblock"
         );
     };
     stationd::journal::to_file_from_env().context("STATIOND_LOG")?;
