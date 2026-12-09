@@ -180,3 +180,94 @@ $SSH 'tail -n 5 /tmp/stationd/stationd.log'
 
 Если Wi-Fi начал переподключаться или колонка перезагружается сама,
 сначала выполните `/etc/init.d/S71netblock stop`.
+
+## Режим без maind (проба)
+
+Пробный режим: Quasar запускается без `maind --platformd` и `--mediad`
+(и без `bulbik`), микрофон для `stationd` отдаёт
+[`vqe-capture`](development.md#микрофон-без-maind-vqe-capture) на том же
+`127.0.0.1:9850`. Включается только файлом-флагом
+`/data/opt/stationd/no-maind` и только при загрузке: `S95nomaind`
+монтирует `/data/opt/stationd/nomaind/launch.json` поверх
+`/system/vendor/quasar/launch.json` (сам файл прошивки не меняется) и
+запускает `vqe-capture` и сторожа. Без флага скрипт ничего не делает —
+загрузка штатная.
+
+Пока режим не доделан, в нём нет слова активации maind, плеера `mediad`,
+громкости и кнопок maind, восстановления Wi-Fi `wifid`.
+
+Сторож возвращает штатный режим, если:
+
+- `stationd` не слышит микрофон 10 минут: пока идут кадры с `:9850`, он
+  раз в минуту обновляет `/tmp/stationd/alive` (`STATIOND_PULSE` в
+  `S96stationd`); `touch /tmp/stationd/alive` вручную тоже продлевает
+  срок;
+- 5 минут не отвечает шлюз или не разрешается `ru.pool.ntp.org` через
+  `unbound`;
+- флаг удалён.
+
+Откат: флаг удаляется, `vqe-capture` и Quasar останавливаются, штатный
+`launch.json` размонтируется, Quasar запускается заново со штатным
+списком. Если `maind --platformd` не поднялся за минуту или размонтировать
+не удалось — перезагрузка, она уже без флага. Сроки — переменные в начале
+`/etc/init.d/S95nomaind` (`PULSE_TIMEOUT`, `NET_TIMEOUT`, в секундах).
+Журнал сторожа — `/data/opt/stationd/nomaind.log` (переживает
+перезагрузку), `vqe-capture` и журнал библиотеки — `/tmp/stationd/vqe-capture.log`.
+
+### Включение
+
+1. Установлены `S95nomaind` и `nomaind-launch.json` (`install.sh`),
+   `stationd` с пульсом, `vqe-capture` собран и лежит в
+   `/data/opt/stationd/vqe-capture/vqe-capture`:
+
+   ```sh
+   $SSH 'mkdir -p /data/opt/stationd/vqe-capture && cat >/data/opt/stationd/vqe-capture/vqe-capture \
+     && chmod 755 /data/opt/stationd/vqe-capture/vqe-capture' <vqe-capture
+   ```
+
+2. Штатное состояние перед включением:
+
+   ```sh
+   $SSH '/etc/init.d/S95nomaind status'
+   # flag: off, launch.json: stock, maind --platformd: running
+   ```
+
+3. Флаг и перезагрузка:
+
+   ```sh
+   $SSH 'touch /data/opt/stationd/no-maind && sync && reboot'
+   ```
+
+4. Через 1–2 минуты:
+
+   ```sh
+   $SSH '/etc/init.d/S95nomaind status'
+   # flag: on, launch.json: no-maind, watchdog: <pid>,
+   # maind --platformd: stopped, pulse: <60 s ago
+   $SSH 'ps w | grep -E "[m]aind|[v]qe-capture"'
+   # только maind --telemetry, --fluent-bitd и vqe-capture
+   $SSH 'grep -v "full config" /tmp/stationd/vqe-capture.log | tail; grep 9850 /tmp/stationd/stationd.log | tail -n 3'
+   # "hw:0,2, listening on 127.0.0.1:9850"; "maind 127.0.0.1:9850: connected"
+   ```
+
+   Ошибки `vqe-capture` в журнале (`read:` — xrun, `lib E:`) и нагрузка
+   (`top -b -n 1 | grep vqe-capture`, ожидается 27–37 % ядра) —
+   записать.
+
+### Откат
+
+- Автоматически — по условиям выше; причина в
+  `/data/opt/stationd/nomaind.log` (`rollback: ...`).
+- Вручную: `$SSH /etc/init.d/S95nomaind rollback` — сразу, с остановкой
+  сторожа. Или `rm /data/opt/stationd/no-maind` — сторож откатит в
+  течение 30 с.
+- Если колонка недоступна по SSH, но сеть есть — ждать: без пульса
+  откат через 10 минут. Без сети — через 5 минут, дальше
+  `maind` сам восстанавливает Wi-Fi.
+- Перезагрузка с флагом снова включает режим со сторожем, без флага —
+  штатная. Сторож удаляет флаг первым делом, так что после его отката
+  выключение питания тоже возвращает штатный режим.
+
+После отката: `S95nomaind status` — `flag: off`, `launch.json: stock`,
+`maind --platformd: running`; дальше — проверки из
+[«После перезагрузки»](#после-перезагрузки).
