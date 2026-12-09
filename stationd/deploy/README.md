@@ -68,7 +68,7 @@ sh stationd/deploy/package.sh stationd/target/aarch64-unknown-linux-musl/release
 
 Запускает `stationd` из `/data/opt/stationd` в цикле с перезапуском: после
 падения пауза 1 с, удваивается до 60 с, сбрасывается после минуты работы.
-Журнал — в tmpfs, `/tmp/stationd/`: переживает перезапуск `stationd`, стирается при перезагрузке колонки. `stationd` пишет `stationd.log` сам и при 4 МБ сдвигает его в `.1`, `.2`, `.3` (`STATIOND_LOG_KB` в `S96stationd`), всего не больше 16 МБ; сообщения надзирателя — туда же. Паники и вывод до открытия журнала — в `stderr.log`, больше 256 КБ копируется в `stderr.log.1` и обнуляется (проверка раз в минуту). Старый `/data/opt/stationd/stationd.log` больше не пишется и не удаляется. Без бинарника или конфига `start`
+Журнал — в tmpfs, `/tmp/stationd/`: переживает перезапуск `stationd`, стирается при перезагрузке колонки (в режиме без maind — `/data/opt/stationd/log/`, по 1 МБ). `stationd` пишет `stationd.log` сам и при 4 МБ сдвигает его в `.1`, `.2`, `.3` (`STATIOND_LOG_KB` в `S96stationd`), всего не больше 16 МБ; сообщения надзирателя — туда же. Паники и вывод до открытия журнала — в `stderr.log`, больше 256 КБ копируется в `stderr.log.1` и обнуляется (проверка раз в минуту). Старый `/data/opt/stationd/stationd.log` больше не пишется и не удаляется. Без бинарника или конфига `start`
 завершается с ошибкой.
 
 ```sh
@@ -104,7 +104,9 @@ PID надзирателя — в `/tmp/stationd-supervisor.pid`.
 Пробный режим без `maind --platformd`/`--mediad` со сторожем отката:
 включается файлом `/data/opt/stationd/no-maind` при загрузке, без него
 ничего не делает. Пока флаг стоит, `S96stationd` запускает `stationd` с
-`/data/opt/stationd/nomaind/config.json` (`platform.own`). Порядок включения и отката —
+конфигом с `platform.own`: `S95nomaind` при загрузке делает его из
+`config.json` в `config.nomaind.json` (ручной `nomaind/config.json`, если
+есть, важнее), журналы при этом пишутся в `/data/opt/stationd/log/`. Порядок включения и отката —
 [docs/operations.md](../../docs/operations.md#режим-без-maind-проба).
 
 ```sh
