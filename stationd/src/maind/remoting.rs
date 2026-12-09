@@ -167,6 +167,20 @@ pub fn parse(env: &Envelope) -> Event {
     }
 }
 
+/// The spotter's «алиса», captured under BLOCK (silence-aliced test 2),
+/// byte for byte.
+#[cfg(test)]
+pub(crate) fn spotted_alisa() -> Vec<u8> {
+    [
+        &hex::decode("34000000e20f2d3a1b").unwrap()[..],
+        b"ActivationSpotterCapability",
+        &hex::decode("7a0e08021a0a").unwrap(),
+        "алиса".as_bytes(),
+        &hex::decode("e80fd201").unwrap(),
+    ]
+    .concat()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -185,15 +199,7 @@ mod tests {
 
     #[test]
     fn reads_the_spotted_phrase() {
-        // Captured under BLOCK (silence-aliced test 2), byte for byte.
-        let frame = [
-            &hex::decode("34000000e20f2d3a1b").unwrap()[..],
-            b"ActivationSpotterCapability",
-            &hex::decode("7a0e08021a0a").unwrap(),
-            "алиса".as_bytes(),
-            &hex::decode("e80fd201").unwrap(),
-        ]
-        .concat();
+        let frame = spotted_alisa();
         assert_eq!(parse(&envelope(&frame)), Event::Spotted("алиса".into()));
     }
 

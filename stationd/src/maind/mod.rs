@@ -110,6 +110,16 @@ type Spotted = Option<std::sync::mpsc::Sender<(String, Instant)>>;
 /// Follows both sockets for good; `wake` models only log how they agree
 /// with maind's spotter. With `own`, maind's spots are left aside.
 pub async fn run(listener: Listener, wake: Vec<wake::Model>, own: Option<OwnWake>) {
+    run_at(MIC, REMOTING, listener, wake, own).await
+}
+
+async fn run_at(
+    mic_addr: &str,
+    remoting: &str,
+    listener: Listener,
+    wake: Vec<wake::Model>,
+    own: Option<OwnWake>,
+) {
     let mic = Arc::new(Mutex::new(Mic {
         ring: mic::Ring::default(),
         live: broadcast::channel(LIVE_BLOCKS).0,
@@ -123,8 +133,8 @@ pub async fn run(listener: Listener, wake: Vec<wake::Model>, own: Option<OwnWake
         tokio::spawn(own_spots(own, mic.clone(), listener.clone()));
     }
     tokio::join!(
-        keep_connected(MIC, |s| hear(s, mic.clone(), heard.clone())),
-        keep_connected(REMOTING, |s| spot(
+        keep_connected(mic_addr, |s| hear(s, mic.clone(), heard.clone())),
+        keep_connected(remoting, |s| spot(
             s,
             mic.clone(),
             listener.clone(),
@@ -524,6 +534,73 @@ mod tests {
         playing.playing.store(true, Ordering::Relaxed);
         let spot = own_spot(Arc::new(playing));
         assert_eq!(spot.confirm.unwrap().0, "алиса");
+    }
+
+    /// The spots `run_at` hands over when maind's spotter says «алиса»
+    /// while the microphone streams; own ones are told by their `confirm`.
+    async fn spots_with(own: bool) -> Vec<Spot> {
+        use tokio::net::TcpListener;
+        let mic = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let maind = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mic_addr = mic.local_addr().unwrap().to_string();
+        let maind_addr = maind.local_addr().unwrap().to_string();
+        let streaming = Arc::new(tokio::sync::Notify::new());
+        let streamed = streaming.clone();
+        let serve_mic = tokio::spawn(async move {
+            let (mut s, _) = mic.accept().await.unwrap();
+            for i in 0..u32::MAX {
+                s.write_all(include_bytes!("fixtures/vqe_capture.bin"))
+                    .await
+                    .unwrap();
+                if i == 30 {
+                    streamed.notify_one();
+                }
+                tokio::time::sleep(Duration::from_millis(4)).await;
+            }
+        });
+        let serve_maind = tokio::spawn(async move {
+            let (mut s, _) = maind.accept().await.unwrap();
+            streaming.notified().await;
+            s.write_all(&remoting::spotted_alisa()).await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (_button, button) = mpsc::unbounded_channel();
+        let own = own.then(|| OwnWake {
+            models: vec![(wake::Model::hears_all(), true)],
+            mute: Arc::default(),
+            button,
+        });
+        let running = tokio::spawn(async move {
+            run_at(
+                &mic_addr,
+                &maind_addr,
+                Listener::Own(tx, Arc::default()),
+                Vec::new(),
+                own,
+            )
+            .await
+        });
+        let mut spots = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(spot) = rx.recv().await {
+                spots.push(spot);
+            }
+        })
+        .await;
+        for task in [running, serve_mic, serve_maind] {
+            task.abort();
+        }
+        spots
+    }
+
+    #[tokio::test]
+    async fn platform_own_hears_itself_not_maind() {
+        let maind = spots_with(false).await;
+        assert!(maind.iter().any(|s| s.confirm.is_none()));
+        let own = spots_with(true).await;
+        assert!(!own.is_empty());
+        assert!(own.iter().all(|s| s.confirm.is_some()));
     }
 
     #[tokio::test]
