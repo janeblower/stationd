@@ -39,6 +39,8 @@ const STALL: Duration = Duration::from_secs(1);
 /// Blocks of 32 ms a phrase may fall behind the stream by.
 const LIVE_BLOCKS: usize = 64;
 const SEND_TIMEOUT: Duration = Duration::from_secs(3);
+/// maind answers a frame it took within milliseconds.
+const REPLY_WAIT: Duration = Duration::from_secs(1);
 /// How often `STATIOND_PULSE` is touched while the microphone is heard:
 /// without it the no-maind watchdog (`S95nomaind`) rolls back to maind.
 const PULSE_EVERY: Duration = Duration::from_secs(60);
@@ -205,19 +207,34 @@ async fn execute_at(
     }
 }
 
-/// One frame on a connection of its own.
+/// One frame on a connection of its own, sent once more if maind does not
+/// answer: now and then it takes a connection and never reads it.
 async fn send_at(addr: &str, frame: &[u8]) -> std::io::Result<()> {
+    if send_once(addr, frame).await? {
+        return Ok(());
+    }
+    log(format_args!("maind {addr}: no reply, sending again"));
+    if !send_once(addr, frame).await? {
+        log(format_args!("maind {addr}: no reply again"));
+    }
+    Ok(())
+}
+
+/// Whether maind answered.
+async fn send_once(addr: &str, frame: &[u8]) -> std::io::Result<bool> {
     let send = async {
         let mut stream = TcpStream::connect(addr).await?;
         stream.write_all(frame).await?;
         stream.shutdown().await?;
-        Ok::<_, std::io::Error>(stream)
+        let mut buf = [0; 1024];
+        let read = tokio::time::timeout(REPLY_WAIT, stream.read(&mut buf)).await;
+        Ok::<_, std::io::Error>((stream, matches!(read, Ok(Ok(n)) if n > 0)))
     };
-    let stream = tokio::time::timeout(SEND_TIMEOUT, send)
+    let (stream, replied) = tokio::time::timeout(SEND_TIMEOUT, send)
         .await
         .map_err(|_| std::io::Error::other(format!("{addr}: timed out")))??;
     tokio::spawn(drain(stream));
-    Ok(())
+    Ok(replied)
 }
 
 /// Reads maind's replies until it closes. Closed with them unread, the
@@ -737,6 +754,23 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(30)).await;
             conn.write_all(b"reply").await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn a_frame_maind_leaves_unanswered_is_sent_again() {
+        let maind = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = maind.local_addr().unwrap().to_string();
+        let answer = async {
+            let _ignored = maind.accept().await.unwrap();
+            let mut second = maind.accept().await.unwrap().0;
+            let mut got = Vec::new();
+            second.read_to_end(&mut got).await.unwrap();
+            second.write_all(b"reply").await.unwrap();
+            got
+        };
+        let (sent, got) = tokio::join!(send_at(&addr, b"frame"), answer);
+        sent.unwrap();
+        assert_eq!(got, b"frame");
     }
 
     #[tokio::test]
