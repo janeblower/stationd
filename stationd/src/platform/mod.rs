@@ -34,12 +34,14 @@ const CONGESTION: &str = "/proc/sys/net/ipv4/tcp_congestion_control";
 const VOLUME_STEP: i8 = 1;
 
 /// Starts everything. `playing` says the player plays: the action button
-/// stops it.
+/// stops it, and otherwise asks for a phrase on `listen`, as the stock
+/// speaker does.
 pub fn start(
     volume: Arc<Volume>,
     mute: Arc<MicMute>,
     schedule: Arc<Schedule>,
     playing: Arc<AtomicBool>,
+    listen: mpsc::UnboundedSender<()>,
 ) {
     match volume.restore() {
         Ok((level, muted)) => log(format_args!(
@@ -53,12 +55,17 @@ pub fn start(
     }
     tokio::spawn(wifi::watch());
     tokio::spawn(keep_monotonic_time());
+    let muted = mute.clone();
     buttons::follow(
         buttons::KEYS,
         move |press| match press {
             buttons::Press::VolumeUp => step(&volume, VOLUME_STEP),
             buttons::Press::VolumeDown => step(&volume, -VOLUME_STEP),
             buttons::Press::Action => {
+                // Closed only when stationd is going down.
+                if !muted.muted() && !playing.load(Ordering::Relaxed) && listen.send(()).is_ok() {
+                    return;
+                }
                 let mut stop = vec![stop_directive()];
                 if playing.load(Ordering::Relaxed) {
                     stop.push(audio_stop_directive());
@@ -166,6 +173,7 @@ mod tests {
             phrase: Box::pin(async { Err("none".to_owned()) }),
             audio: mpsc::unbounded_channel().1,
             confirm: confirm.map(|w| (w.to_owned(), vec![0; 4])),
+            button: false,
         }
     }
 

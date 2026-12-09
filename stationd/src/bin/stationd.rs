@@ -193,16 +193,19 @@ async fn main() -> anyhow::Result<()> {
             let (heard, own) = if own_platform.own {
                 let volume = Arc::new(Volume::speaker());
                 let mute = Arc::new(MicMute::default());
+                let (button, listen) = mpsc::unbounded_channel();
                 platform::start(
                     volume.clone(),
                     mute.clone(),
                     schedule.clone(),
                     Arc::clone(&playing),
+                    button,
                 );
                 let player = Arc::new(platform::Player::new(schedule.clone())?);
                 own_wake = Some(OwnWake {
                     models: own_wake_models(&own_platform),
                     mute: mute.clone(),
+                    button: listen,
                 });
                 let brain = brain.clone();
                 let hear = move |pcm: Vec<i16>| {
@@ -597,7 +600,9 @@ fn own_wake_models(platform: &config::Platform) -> Vec<(wake::Model, bool)> {
         })
         .collect();
     if models.is_empty() {
-        log(format_args!("wake: no model, nothing hears the wake word"));
+        log(format_args!(
+            "wake: no model, only the action button listens"
+        ));
     }
     models
 }

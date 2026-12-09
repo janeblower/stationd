@@ -237,6 +237,11 @@ pub async fn run<M: Mouth>(
         tokio::select! {
             spot = spots.recv() => {
                 let Some(spot) = spot else { break };
+                if spot.button && busy(&jobs) {
+                    log(format_args!("own: stopped by the button"));
+                    jobs.drain(..).for_each(|j| j.abort());
+                    continue;
+                }
                 if busy(&jobs) {
                     log(format_args!("own: cut off by the wake word"));
                 }
@@ -581,7 +586,32 @@ mod tests {
             phrase: Box::pin(async move { Ok(phrase) }),
             audio: mpsc::unbounded_channel().1,
             confirm: None,
+            button: false,
         }
+    }
+
+    #[tokio::test]
+    async fn the_button_listens_when_idle_and_stops_when_busy() {
+        let mouth = Arc::new(Fake {
+            hang: true,
+            ..Fake::default()
+        });
+        let (spots, rx) = mpsc::unbounded_channel();
+        let (_push, pushes) = broadcast::channel(4);
+        let running = tokio::spawn(run(mouth.clone(), rx, pushes, Arc::default()));
+        let button = || Spot {
+            button: true,
+            ..spot(End::Spoken)
+        };
+        spots.send(button()).unwrap();
+        until(|| mouth.seen().len() >= 2).await;
+        assert_eq!(mouth.seen(), ["answer, none", "play answer"]);
+        spots.send(button()).unwrap();
+        until(|| mouth.seen().len() >= 3 && mouth.master() == 82).await;
+        assert_eq!(mouth.seen(), ["answer, none", "play answer", "play over"]);
+        assert_eq!(mouth.earcons.load(Ordering::SeqCst), 1);
+        drop(spots);
+        running.await.unwrap();
     }
 
     async fn settle() {
