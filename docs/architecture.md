@@ -177,6 +177,15 @@ stationd берёт на себя то, что делал `maind --platformd` (`
   перезагрузки; резервные сети и `wpa_supplicant.conf` не трогаются.
 - **Часы.** Раз в час время в `/data/quasar/data/monotonic_time` (только
   вперёд), как maind: его читает `set_monotonic_time.sh` при загрузке.
+- **Табло часов.** `ЧЧ:ММ` в поясе `timezone` с постоянным двоеточием, как
+  у maind (`leds.clock` в quasar.cfg): цифры — сегменты `a`–`g` позиций
+  1–4 в `/sys/class/leds/cucumber:white:clock-*/brightness` (0 или 255),
+  двоеточие — `p3` и `q3`, остальные светодиоды табло гаснут. Пишутся только
+  изменившиеся, раз в минуту. Яркость — общий ток драйверов
+  (`/sys/bus/i2c/devices/3-0037/current`, `3-0021/current`) из сохранённой
+  maind `brightness` (0–1 → 0–255) в `clock_display_settings.dat`; при
+  `clockEnabled: false` табло не трогается. Подстройки по датчику
+  освещённости, показа громкости и анимации звонка таймера нет.
 - `tcp_congestion_control = bbr` при старте.
 
 Сторож отката (вернуть maind, если колонка без него потеряла связь) —

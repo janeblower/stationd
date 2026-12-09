@@ -115,6 +115,7 @@ $SSH 'grep "first audio" /tmp/stationd/stationd.log | tail'
 | `wake: «…» heard, score S` / `heard «…», pre-roll …` | `platform.own`: свой детектор услышал слово |
 | `wake: «…» confirmed: […]` / `not confirmed: […]` | `platform.wake_confirm`: что распознал `asr-golos` перед ответом; без подтверждения слово отброшено |
 | `action button, pre-roll …` / `own: stopped by the button` | `platform.own`: «действие» запустило слушание / оборвало ответ или звонок |
+| `platform.own`: часы не идут или не в том поясе | Строки `clock: …` в журнале; `timezone` в конфиге |
 | `platform.own`: пропадает связь | Строки `wifi: offline` и шаги восстановления `wifi: wpa_cli …`, `wifi: ip link …`, `wifi: /etc/init.d/S41dhcpcd …` |
 | Радио не играет | Ссылка не HLS: в `/data/quasar/daemons_logs/maind.log` будет `Missing decoder: ICY` |
 | Короткую команду поняли неверно | `stt … via local asr, score …`; поднимите `local_asr.command_min_score` к −2 (для `asr-golos` — `golos_min_score`, `golos_command_min_score`) |
