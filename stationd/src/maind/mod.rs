@@ -70,6 +70,9 @@ pub struct OwnWake {
     pub models: Vec<(wake::Model, bool)>,
     pub mute: Arc<crate::platform::MicMute>,
     pub button: mpsc::UnboundedReceiver<()>,
+    /// The command model, run only while [`crate::voice::Sounding::heeding`],
+    /// and where its words go.
+    pub commands: Option<(wake::Model, mpsc::UnboundedSender<String>)>,
 }
 
 /// What started a spot.
@@ -311,7 +314,21 @@ async fn own_spots(own: OwnWake, mic: Shared, listener: Arc<Listener>) {
         models,
         mute,
         mut button,
+        commands,
     } = own;
+    if let (Some((model, words)), Listener::Own(_, sounding)) = (commands, &*listener) {
+        let (mute, sounding) = (mute.clone(), sounding.clone());
+        let live = lock(&mic).live.subscribe();
+        let off = move || mute.muted() || sounding.heeding().is_none();
+        let mut heard = wake::listen(vec![(model, false)], live, off);
+        tokio::spawn(async move {
+            while let Some(heard) = heard.recv().await {
+                if words.send(heard.word).is_err() {
+                    return;
+                }
+            }
+        });
+    }
     let live = lock(&mic).live.subscribe();
     let mut heard = wake::listen(models, live, move || mute.muted());
     loop {
@@ -536,6 +553,46 @@ mod tests {
         assert_eq!(spot.confirm.unwrap().0, "алиса");
     }
 
+    /// The command words heard over `live` blocks, with the player playing
+    /// or not.
+    async fn commands_heard(playing: bool) -> Vec<String> {
+        let mic: Shared = Arc::new(Mutex::new(Mic {
+            ring: mic::Ring::default(),
+            live: broadcast::channel(LIVE_BLOCKS).0,
+        }));
+        let sounding = Arc::new(crate::voice::Sounding::default());
+        sounding.playing.store(playing, Ordering::Relaxed);
+        let (spots, _spotted) = mpsc::unbounded_channel();
+        let (words, mut heard) = mpsc::unbounded_channel();
+        let (_button, button) = mpsc::unbounded_channel();
+        let own = OwnWake {
+            models: Vec::new(),
+            mute: Arc::default(),
+            button,
+            commands: Some((wake::Model::hears_all(), words)),
+        };
+        let listener = Arc::new(Listener::Own(spots, sounding));
+        let task = tokio::spawn(own_spots(own, mic.clone(), listener));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        for _ in 0..20 {
+            let _ = lock(&mic).live.send(Arc::from(vec![1000i16; 512]));
+        }
+        let mut got = Vec::new();
+        while let Ok(Some(word)) =
+            tokio::time::timeout(Duration::from_millis(300), heard.recv()).await
+        {
+            got.push(word);
+        }
+        task.abort();
+        got
+    }
+
+    #[tokio::test]
+    async fn hears_commands_only_while_stationd_plays() {
+        assert_eq!(commands_heard(true).await, ["алиса"]);
+        assert!(commands_heard(false).await.is_empty());
+    }
+
     /// The spots `run_at` hands over when maind's spotter says «алиса»
     /// while the microphone streams; own ones are told by their `confirm`.
     async fn spots_with(own: bool) -> Vec<Spot> {
@@ -570,6 +627,7 @@ mod tests {
             models: vec![(wake::Model::hears_all(), true)],
             mute: Arc::default(),
             button,
+            commands: None,
         });
         let running = tokio::spawn(async move {
             run_at(

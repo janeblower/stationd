@@ -227,11 +227,53 @@ pub struct Sounding {
     /// Held while an answer, a reminder or a ring is heard; a reminder
     /// waits for the answer before it, and the other way round.
     speaking: Mutex<()>,
+    ringing: AtomicBool,
+    /// From the wake word to the end of its answer.
+    answering: AtomicBool,
+}
+
+/// What the words of `platform.commands` act on.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Heeding {
+    Ring,
+    Player,
 }
 
 impl Sounding {
     pub fn now(&self) -> bool {
         self.playing.load(Ordering::Relaxed) || self.speaking.try_lock().is_err()
+    }
+
+    /// A ring, or the player with nothing said over it: a phrase after the
+    /// wake word holds its own commands, and stationd's answer would have
+    /// to be heard through.
+    pub fn heeding(&self) -> Option<Heeding> {
+        if self.ringing.load(Ordering::Relaxed) {
+            Some(Heeding::Ring)
+        } else if self.playing.load(Ordering::Relaxed)
+            && !self.answering.load(Ordering::Relaxed)
+            && self.speaking.try_lock().is_ok()
+        {
+            Some(Heeding::Player)
+        } else {
+            None
+        }
+    }
+}
+
+/// Clears the flag when dropped, as when a ring is cut off.
+struct Raised<'a>(&'a AtomicBool);
+
+impl<'a> Raised<'a> {
+    fn new(flag: &'a AtomicBool) -> Self {
+        flag.store(true, Ordering::Relaxed);
+        Self(flag)
+    }
+}
+
+impl Drop for Raised<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Relaxed);
     }
 }
 
@@ -304,6 +346,7 @@ async fn answer<M: Mouth>(
     spot: Spot,
     player: Option<Player>,
 ) {
+    let _answering = Raised::new(&sounding.answering);
     let _duck = mouth.duck();
     let ring = mouth.ring();
     let live = mouth.listen(spot.audio);
@@ -359,6 +402,7 @@ async fn say<M: Mouth>(mouth: Arc<M>, sounding: Arc<Sounding>, text: String) {
 /// Rings with maind's player turned down until the wake word cuts it off.
 async fn ring_out<M: Mouth>(mouth: Arc<M>, sounding: Arc<Sounding>, alarm: bool) {
     let _turn = sounding.speaking.lock().await;
+    let _ringing = Raised::new(&sounding.ringing);
     let _duck = mouth.duck();
     let what = if alarm { "an alarm" } else { "a timer" };
     log(format_args!("own: ringing {what}"));
@@ -827,5 +871,23 @@ mod tests {
         drop(turn);
         sounding.playing.store(true, Ordering::Relaxed);
         assert!(sounding.now());
+    }
+
+    #[tokio::test]
+    async fn heeds_commands_over_a_ring_or_the_player_alone() {
+        let sounding = Sounding::default();
+        assert_eq!(sounding.heeding(), None);
+        sounding.playing.store(true, Ordering::Relaxed);
+        assert_eq!(sounding.heeding(), Some(Heeding::Player));
+        let turn = sounding.speaking.lock().await;
+        assert_eq!(sounding.heeding(), None);
+        let ringing = Raised::new(&sounding.ringing);
+        assert_eq!(sounding.heeding(), Some(Heeding::Ring));
+        drop((ringing, turn));
+        assert_eq!(sounding.heeding(), Some(Heeding::Player));
+        let answering = Raised::new(&sounding.answering);
+        assert_eq!(sounding.heeding(), None);
+        drop(answering);
+        assert_eq!(sounding.heeding(), Some(Heeding::Player));
     }
 }

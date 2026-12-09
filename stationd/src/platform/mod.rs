@@ -11,11 +11,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::mpsc;
 
-use crate::device::{audio_stop_directive, stop_directive};
+use crate::device::{audio_stop_directive, player_pause_directives, stop_directive};
 use crate::journal::log;
 use crate::maind::Spot;
+use crate::proto::Directive;
 use crate::schedule::Schedule;
-use crate::voice::Sounding;
+use crate::voice::{Heeding, Sounding};
 
 pub mod buttons;
 pub mod clock;
@@ -98,6 +99,58 @@ pub fn start(
         },
         Some(mute),
     );
+}
+
+/// What a command word does.
+#[derive(Debug, PartialEq)]
+enum Command {
+    Send(Vec<Directive>),
+    Volume(i8),
+}
+
+/// «стоп» ends a ring, as the action button does; over the player it
+/// pauses, as «Алиса, стоп» does, so that «продолжи» can resume it.
+/// Nothing comes after a station or a track: «дальше» does nothing.
+fn command(word: &str, heeding: Heeding) -> Option<Command> {
+    Some(match (heeding, word) {
+        (Heeding::Ring, "стоп" | "хватит") => Command::Send(vec![stop_directive()]),
+        (Heeding::Player, "стоп" | "хватит" | "пауза") => {
+            Command::Send(player_pause_directives())
+        }
+        (Heeding::Player, "тише") => Command::Volume(-VOLUME_STEP),
+        (Heeding::Player, "громче") => Command::Volume(VOLUME_STEP),
+        _ => return None,
+    })
+}
+
+/// Carries out the words of `platform.commands`, heard without the wake
+/// word over a ring or the player.
+pub async fn obey(
+    mut words: mpsc::UnboundedReceiver<String>,
+    sounding: Arc<Sounding>,
+    volume: Arc<Volume>,
+    schedule: Arc<Schedule>,
+) {
+    while let Some(word) = words.recv().await {
+        let Some(heeding) = sounding.heeding() else {
+            continue;
+        };
+        match command(&word, heeding) {
+            Some(Command::Send(directives)) => {
+                log(format_args!("commands: «{word}» over {heeding:?}"));
+                if let Err(err) = schedule.send(directives) {
+                    log(format_args!("commands: {err:#}"));
+                }
+            }
+            Some(Command::Volume(delta)) => match volume.step(delta) {
+                Ok(level) => log(format_args!("commands: «{word}», volume {level}")),
+                Err(err) => log(format_args!("commands: volume: {err:#}")),
+            },
+            None => log(format_args!(
+                "commands: «{word}» does nothing over {heeding:?}"
+            )),
+        }
+    }
 }
 
 fn step(volume: &Volume, delta: i8) {
@@ -202,6 +255,22 @@ mod tests {
         tx.send(spot(None)).unwrap();
         drop(tx);
         assert!(out.recv().await.is_none());
+    }
+
+    #[test]
+    fn command_words_stop_the_ring_and_steer_the_player() {
+        let stop = Some(Command::Send(vec![stop_directive()]));
+        assert_eq!(command("стоп", Heeding::Ring), stop);
+        assert_eq!(command("хватит", Heeding::Ring), stop);
+        assert_eq!(command("тише", Heeding::Ring), None);
+        let pause = Some(Command::Send(player_pause_directives()));
+        for word in ["стоп", "хватит", "пауза"] {
+            assert_eq!(command(word, Heeding::Player), pause);
+        }
+        assert_eq!(command("тише", Heeding::Player), Some(Command::Volume(-1)));
+        assert_eq!(command("громче", Heeding::Player), Some(Command::Volume(1)));
+        assert_eq!(command("дальше", Heeding::Player), None);
+        assert_eq!(command("следующий", Heeding::Player), None);
     }
 
     #[test]
