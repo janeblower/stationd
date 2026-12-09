@@ -99,6 +99,7 @@ $SSH '/etc/init.d/S96stationd start; tail -n 20 /tmp/stationd/stationd.log'
 | [docs/plugins.md](docs/plugins.md) | Свои пакеты: формат, инструменты, безопасность |
 | [docs/rhai-host.md](docs/rhai-host.md) | Функции хоста для скриптов Rhai |
 | [docs/vs-yandex.md](docs/vs-yandex.md) | Сравнение с нативной Алисой |
+| [docs/vs-yajarvis.md](docs/vs-yajarvis.md) | Сравнение с YaJarvis: архитектура, возможности, риски |
 | [docs/device.md](docs/device.md) | Что колонка распознаёт сама, блокировка Яндекса, резервные копии |
 | [docs/setup.md](docs/setup.md) | Сборка, установка, справочник конфига, ключи, панель |
 | [docs/operations.md](docs/operations.md) | Журнал, диагностика, обновление |
