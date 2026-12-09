@@ -450,6 +450,15 @@ impl Config {
         Ok(serde_json::from_value(value)?)
     }
 
+    /// The config for the speaker without maind: as it is, but with
+    /// `platform.own` and `voice.mode = own`. Only in memory: the file, which
+    /// the panel edits, stays as it was.
+    pub fn with_own_platform(mut self) -> Self {
+        self.voice.mode = VoiceMode::Own;
+        self.platform.own = true;
+        self
+    }
+
     /// The config with plugin `manifest` added, or replacing the user
     /// plugin with the same id, once the result is valid.
     pub fn with_plugin(&self, manifest: serde_json::Value) -> Result<(String, Self), ConfigError> {
@@ -672,6 +681,14 @@ mod tests {
         assert_eq!(config.platform.wake, [PathBuf::from("alisa")]);
         assert_eq!(config.platform.wake_confirm, [PathBuf::from("yandex")]);
         config.validate().unwrap();
+    }
+
+    #[test]
+    fn the_no_maind_config_is_the_config_with_an_own_platform() {
+        let text = SAMPLE.replacen('{', r#"{"voice": {"mode": "shadow"},"#, 1);
+        let own = Config::from_json(&text).unwrap().with_own_platform();
+        assert_eq!((own.voice.mode, own.platform.own), (VoiceMode::Own, true));
+        own.validate().unwrap();
     }
 
     #[test]

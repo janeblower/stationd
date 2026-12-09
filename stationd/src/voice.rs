@@ -27,7 +27,7 @@ use crate::maind::{Spot, mic};
 use crate::playback;
 use crate::proto::Directive;
 use crate::request::{self, Progress};
-use crate::ring::{self, Ring};
+use crate::ring::{self, Flash, Ring, Show};
 use crate::session::VoiceRequest;
 use crate::speech::Live;
 
@@ -53,12 +53,17 @@ pub trait Mouth: Send + Sync + 'static {
     fn play(&self, audio: mpsc::UnboundedReceiver<Vec<u8>>) -> BoxFuture<'static, ()>;
     /// Plays the «listening» sound.
     fn earcon(&self) -> BoxFuture<'static, ()>;
+    /// Tells that the wake word was heard but no phrase followed.
+    fn cancel(&self) -> BoxFuture<'static, ()> {
+        Box::pin(async {})
+    }
     /// Rings a timer, or an alarm that grows louder, until dropped.
     fn chime(&self, alarm: bool) -> BoxFuture<'static, ()>;
     /// Turns maind's player down until the result is dropped.
     fn duck(&self) -> Duck;
-    /// Lights the ring, «listening», until the result is dropped.
-    fn ring(&self) -> Option<ring::Hold> {
+    /// Lights the ring with `show` until the result is dropped.
+    fn ring(&self, show: Show) -> Option<ring::Hold> {
+        let _ = show;
         None
     }
 }
@@ -72,6 +77,8 @@ pub struct Speaker {
     pub capture: Option<Arc<Capture>>,
     pub ducker: Arc<Ducker>,
     pub ring: Arc<Ring>,
+    /// `platform.own`: the speaker's own cues that maind would give.
+    pub own_platform: bool,
 }
 
 /// A player at the volume maind's own player has, ducked or not, also
@@ -148,18 +155,18 @@ impl Mouth for Speaker {
         let Some(sound) = playback::earcon() else {
             return Box::pin(async {});
         };
-        let ducker = self.ducker.clone();
-        Box::pin(async move {
-            let Some(mut player) = player(&ducker) else {
-                return;
-            };
-            if let Err(err) = player.pcm(sound).await {
-                return log(format_args!("own: earcon: {err}"));
-            }
-            if let Err(err) = player.finish().await {
-                log(format_args!("own: earcon: {err}"));
-            }
-        })
+        Box::pin(cue(self.ducker.clone(), sound.to_vec()))
+    }
+
+    fn cancel(&self) -> BoxFuture<'static, ()> {
+        if !self.own_platform {
+            return Box::pin(async {});
+        }
+        self.ring.flash(Flash::Cancel);
+        let Some(sound) = playback::stock_sound(playback::CANCEL) else {
+            return Box::pin(async {});
+        };
+        Box::pin(cue(self.ducker.clone(), sound))
     }
 
     fn chime(&self, alarm: bool) -> BoxFuture<'static, ()> {
@@ -185,8 +192,21 @@ impl Mouth for Speaker {
         self.ducker.hold()
     }
 
-    fn ring(&self) -> Option<ring::Hold> {
-        Some(self.ring.hold())
+    fn ring(&self, show: Show) -> Option<ring::Hold> {
+        Some(self.ring.show(show))
+    }
+}
+
+/// Plays a short sound at maind's volume, past the duck.
+async fn cue(ducker: Arc<Ducker>, sound: Vec<i16>) {
+    let Some(mut player) = player(&ducker) else {
+        return;
+    };
+    if let Err(err) = player.pcm(&sound).await {
+        return log(format_args!("own: cue: {err}"));
+    }
+    if let Err(err) = player.finish().await {
+        log(format_args!("own: cue: {err}"));
     }
 }
 
@@ -305,7 +325,7 @@ async fn answer<M: Mouth>(
     player: Option<Player>,
 ) {
     let _duck = mouth.duck();
-    let ring = mouth.ring();
+    let ring = mouth.ring(Show::Listening);
     let live = mouth.listen(spot.audio);
     let (phrase, ()) = tokio::join!(spot.phrase, mouth.earcon());
     let phrase = match phrase {
@@ -314,7 +334,8 @@ async fn answer<M: Mouth>(
     };
     let listened = phrase.listened.as_millis();
     if phrase.end == End::Silent {
-        return log(format_args!("own: silence ({listened} ms)"));
+        log(format_args!("own: silence ({listened} ms)"));
+        return mouth.cancel().await;
     }
     log(format_args!(
         "own: phrase of {listened} ms, speech {} ms{}",
@@ -339,7 +360,7 @@ async fn answer<M: Mouth>(
     let (audio, played) = mpsc::unbounded_channel();
     tokio::join!(
         mouth.answer(ogg, player, live, progress),
-        forward(heard, audio, ring),
+        forward(heard, audio, ring.as_ref()),
         mouth.play(played)
     );
 }
@@ -347,6 +368,7 @@ async fn answer<M: Mouth>(
 async fn say<M: Mouth>(mouth: Arc<M>, sounding: Arc<Sounding>, text: String) {
     let _turn = sounding.speaking.lock().await;
     let _duck = mouth.duck();
+    let _ring = mouth.ring(Show::Speaking);
     let (progress, heard) = mpsc::unbounded_channel();
     let (audio, played) = mpsc::unbounded_channel();
     tokio::join!(
@@ -360,6 +382,7 @@ async fn say<M: Mouth>(mouth: Arc<M>, sounding: Arc<Sounding>, text: String) {
 async fn ring_out<M: Mouth>(mouth: Arc<M>, sounding: Arc<Sounding>, alarm: bool) {
     let _turn = sounding.speaking.lock().await;
     let _duck = mouth.duck();
+    let _ring = mouth.ring(Show::Ringing);
     let what = if alarm { "an alarm" } else { "a timer" };
     log(format_args!("own: ringing {what}"));
     if tokio::time::timeout(RING_FOR, mouth.chime(alarm))
@@ -370,12 +393,12 @@ async fn ring_out<M: Mouth>(mouth: Arc<M>, sounding: Arc<Sounding>, alarm: bool)
     }
 }
 
-/// Passes on the speech of a request's progress; the ring goes out as it
-/// starts.
+/// Passes on the speech of a request's progress; the ring turns to
+/// «speaking» as it starts.
 async fn forward(
     mut progress: mpsc::UnboundedReceiver<Progress>,
     audio: mpsc::UnboundedSender<Vec<u8>>,
-    mut ring: Option<ring::Hold>,
+    ring: Option<&ring::Hold>,
 ) {
     while let Some(p) = progress.recv().await {
         let piece = match p {
@@ -386,7 +409,9 @@ async fn forward(
                 continue;
             }
         };
-        drop(ring.take());
+        if let Some(ring) = ring {
+            ring.speak();
+        }
         let _ = audio.send(piece);
     }
 }
@@ -459,7 +484,6 @@ mod tests {
     use super::*;
     use crate::device::{audio_play_directive, audio_stop_directive, player_pause_directives};
     use crate::maind::Phrase;
-    use crate::ring::Show;
     use crate::session::Reply;
 
     /// Records what it is asked; `hang` keeps the first playback going
@@ -554,7 +578,11 @@ mod tests {
             Box::pin(async move {
                 let _cut = Noted(seen.clone(), "play over");
                 while let Some(piece) = audio.recv().await {
-                    assert_eq!(shown.borrow().1, Show::Off, "dark once the answer sounds");
+                    assert_eq!(
+                        shown.borrow().1,
+                        Show::Speaking,
+                        "speaking once the answer sounds"
+                    );
                     let piece = String::from_utf8(piece).unwrap();
                     seen.lock().unwrap().push(format!("play {piece}"));
                 }
@@ -571,6 +599,7 @@ mod tests {
 
         fn chime(&self, alarm: bool) -> BoxFuture<'static, ()> {
             assert_eq!(self.master(), 18, "ducked while ringing");
+            assert_eq!(self.shown.borrow().1, Show::Ringing);
             let what = if alarm { "ring alarm" } else { "ring timer" };
             self.seen.lock().unwrap().push(what.into());
             let seen = self.seen.clone();
@@ -584,8 +613,13 @@ mod tests {
             self.ducker.hold()
         }
 
-        fn ring(&self) -> Option<ring::Hold> {
-            Some(self.ring.hold())
+        fn ring(&self, show: Show) -> Option<ring::Hold> {
+            Some(self.ring.show(show))
+        }
+
+        fn cancel(&self) -> BoxFuture<'static, ()> {
+            self.seen.lock().unwrap().push("cancel".into());
+            Box::pin(async {})
         }
     }
 
@@ -694,7 +728,7 @@ mod tests {
         let running = tokio::spawn(run(mouth.clone(), rx, pushes, Arc::default()));
         spots.send(spot(End::Silent)).unwrap();
         settle().await;
-        assert!(mouth.seen().is_empty());
+        assert_eq!(mouth.seen(), ["cancel"]);
         assert_eq!(mouth.shown.borrow().1, Show::Off);
         assert_eq!(mouth.earcons.load(Ordering::SeqCst), 1);
         assert_eq!(mouth.master(), 82);

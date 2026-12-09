@@ -31,7 +31,7 @@ debugfs galcore не годятся: они высокие и в простое,
 панели: по 15 разговоров на странице, «Раньше» и «Позже» листают их по
 всем этим файлам (`GET /api/talks?n=15&before=<id запроса>`); вкладка
 «Журнал» показывает строки, «Показать раньше» загружает больше.
-Журнал — в tmpfs, `/tmp/stationd/`: переживает перезапуск `stationd`, стирается при перезагрузке колонки. `stationd` пишет `stationd.log` сам и при 4 МБ сдвигает его в `.1`, `.2`, `.3` (`STATIOND_LOG_KB` в `S96stationd`), всего не больше 16 МБ; сообщения надзирателя — туда же. Паники и вывод до открытия журнала — в `stderr.log`, больше 256 КБ копируется в `stderr.log.1` и обнуляется (проверка раз в минуту). Старый `/tmp/stationd/stationd.log` больше не пишется и не удаляется.
+Журнал — в tmpfs, `/tmp/stationd/`: переживает перезапуск `stationd`, стирается при перезагрузке колонки. В [режиме без maind](#режим-без-maind-проба) — на флэше, `/data/opt/stationd/log/`, по 1 МБ (не больше 4 МБ), чтобы пережить перезагрузку сторожем. `stationd` пишет `stationd.log` сам и при 4 МБ сдвигает его в `.1`, `.2`, `.3` (`STATIOND_LOG_KB` в `S96stationd`), всего не больше 16 МБ; сообщения надзирателя — туда же. Паники и вывод до открытия журнала — в `stderr.log`, больше 256 КБ копируется в `stderr.log.1` и обнуляется (проверка раз в минуту). Старый `/tmp/stationd/stationd.log` больше не пишется и не удаляется.
 
 ```sh
 $SSH 'tail -n 50 /tmp/stationd/stationd.log'
@@ -193,11 +193,16 @@ $SSH 'tail -n 5 /tmp/stationd/stationd.log'
 запускает `vqe-capture` и сторожа. Без флага скрипт ничего не делает —
 загрузка штатная.
 
-Пока флаг стоит, `S96stationd` запускает `stationd` с
-`/data/opt/stationd/nomaind/config.json` — копией `config.json` с
-`"platform": {"own": true}`: слово активации, кнопки, громкость, плеер,
-часы и восстановление Wi-Fi берёт на себя `stationd`. Без этого файла
-(или без `platform.own` в нём) `S95nomaind` снимает флаг и грузится штатно.
+Пока флаг стоит, `S96stationd` запускает `stationd` со штатным
+`config.json` и `STATIOND_OWN_PLATFORM=1`: `platform.own` и
+`voice.mode = "own"` включаются только в памяти (в журнале
+`STATIOND_OWN_PLATFORM: platform.own`), слово активации, кнопки,
+громкость, плеер, часы и восстановление Wi-Fi берёт на себя `stationd`.
+Панель читает и сохраняет тот же `config.json` и этих значений в него не
+пишет; после отката `stationd` перезапускается без переменной. Если есть
+`/data/opt/stationd/nomaind/config.json`, сделанный вручную, берётся он
+(без переменной); без `platform.own` в нём `S95nomaind` снимает флаг и
+грузится штатно.
 
 Сторож возвращает штатный режим, если:
 
@@ -215,22 +220,21 @@ $SSH 'tail -n 5 /tmp/stationd/stationd.log'
 списком. Если `maind --platformd` не поднялся за минуту или размонтировать
 не удалось — перезагрузка, она уже без флага. Сроки — переменные в начале
 `/etc/init.d/S95nomaind` (`PULSE_TIMEOUT`, `NET_TIMEOUT`, в секундах).
-Журнал сторожа — `/data/opt/stationd/nomaind.log` (переживает
-перезагрузку), `vqe-capture` и журнал библиотеки — `/tmp/stationd/vqe-capture.log`.
+Журнал сторожа — `/data/opt/stationd/nomaind.log`, `vqe-capture` и журнал
+библиотеки — `/data/opt/stationd/log/vqe-capture.log`, `stationd` —
+`/data/opt/stationd/log/stationd.log`: всё на флэше, переживает
+перезагрузку. Пульс остаётся в `/tmp/stationd/alive`.
 
 ### Включение
 
 1. Установлены `S95nomaind` и `nomaind-launch.json` (`install.sh`),
    `stationd` с пульсом, `vqe-capture` собран и лежит в
-   `/data/opt/stationd/vqe-capture/vqe-capture`, конфиг режима — рядом
-   с `launch.json`:
+   `/data/opt/stationd/vqe-capture/vqe-capture`. Отдельный конфиг
+   не нужен:
 
    ```sh
    $SSH 'mkdir -p /data/opt/stationd/vqe-capture && cat >/data/opt/stationd/vqe-capture/vqe-capture \
      && chmod 755 /data/opt/stationd/vqe-capture/vqe-capture' <vqe-capture
-   $SSH 'cat /data/opt/stationd/config.json' >nomaind-config.json
-   # в nomaind-config.json: "platform": {"own": true}, voice.mode = "own"
-   $SSH 'cat >/data/opt/stationd/nomaind/config.json' <nomaind-config.json
    ```
 
 2. Штатное состояние перед включением:
@@ -254,7 +258,7 @@ $SSH 'tail -n 5 /tmp/stationd/stationd.log'
    # maind --platformd: stopped, pulse: <60 s ago
    $SSH 'ps w | grep -E "[m]aind|[v]qe-capture"'
    # только maind --telemetry, --fluent-bitd и vqe-capture
-   $SSH 'grep -v "full config" /tmp/stationd/vqe-capture.log | tail; grep 9850 /tmp/stationd/stationd.log | tail -n 3'
+   $SSH 'cd /data/opt/stationd/log && grep -v "full config" vqe-capture.log | tail; grep 9850 stationd.log | tail -n 3'
    # "hw:0,2, listening on 127.0.0.1:9850"; "maind 127.0.0.1:9850: connected"
    ```
 
@@ -332,8 +336,7 @@ $SSH 'mkdir -p /data/opt/stationd/vqe-capture && cat >/data/opt/stationd/vqe-cap
 
 ### 3. Включение режима без maind
 
-Конфиг режима (копия `config.json` с `"platform": {"own": true}`) — шаг 1
-[«Включения»](#включение), затем шаги 3–4 там же: флаг, перезагрузка,
+Шаг 1 [«Включения»](#включение), затем шаги 3–4 там же: флаг, перезагрузка,
 `S95nomaind status`, процессы, `vqe-capture.log`. В журнале `stationd`:
 `wake: own spotter: [алиса…]`, `volume N`, без `supervisor: … exited`.
 Сторож откатит сам через 10 минут без пульса — пульс идёт, пока
@@ -342,7 +345,7 @@ $SSH 'mkdir -p /data/opt/stationd/vqe-capture && cat >/data/opt/stationd/vqe-cap
 ### 4. Проверки без maind
 
 1. Помощник захвата: ошибки `read:` (xrun) и `lib E:` в
-   `/tmp/stationd/vqe-capture.log`, нагрузка `top -b -n 1 | grep
+   `/data/opt/stationd/log/vqe-capture.log`, нагрузка `top -b -n 1 | grep
    vqe-capture` (ожидается 27–37 % ядра). Каналы: при играющем радио
    `killall vqe-capture; arecord -D hw:0,2 -c 8 -r 96000 -f S16_LE -d 4
    /tmp/ch.wav` (цикл `S95nomaind` поднимет `vqe-capture` через 5 с),
@@ -350,13 +353,18 @@ $SSH 'mkdir -p /data/opt/stationd/vqe-capture && cat >/data/opt/stationd/vqe-cap
 2. Слово активации и подавление эха: «Алиса, …» 10 раз в тишине и 5 раз
    под радио; во время ответа, звонка и радио в журнале
    `wake: «алиса» confirmed`/`not confirmed` — проверка `asr-golos`.
-   Собственный ответ колонку не будит.
-3. Кнопки: громкость ±, «действие» в покое — слушание, во время ответа —
-   стоп; микрофоны выключены — `wake word ignored: microphones off`;
+   Собственный ответ колонку не будит. Кольцо: «говорю» во время ответа,
+   `timer.led` при звонке; «Алиса» и молчание — гаснущее кольцо и звук
+   `spotter_cancel`.
+3. Кнопки: громкость ± — звук и кадр `volume.led` по уровню, удержание
+   крутит уровень; «действие» в покое — слушание, во время ответа —
+   стоп; кнопка микрофонов — `mute.led`/`unmute.led` (посмотреть, горит ли
+   что-то постоянно, пока они выключены, — у maind узора для этого нет); микрофоны выключены — `wake word ignored: microphones off`;
    после пункта 1 — тот же `arecord` при выключенных микрофонах: каналы
    0–3 с шумом комнаты — кнопка только флаг.
 4. Свой плеер: 6 станций по очереди и трек на слух; приглушение на
-   «Алиса»; нет ли хрипа на громких местах; `top` — нагрузка `stationd`;
+   «Алиса»; нет ли хрипа на громких местах; несуществующая станция —
+   фраза `radio_error`; `top` — нагрузка `stationd`;
    «выключи радио через минуту».
 5. Громкость и таймеры без maind: пункты 3–4 из шага 2.
 6. Часы: время и пояс, ведущий ноль (`09:05`), яркость как при maind;
@@ -368,7 +376,7 @@ $SSH 'mkdir -p /data/opt/stationd/vqe-capture && cat >/data/opt/stationd/vqe-cap
 
 ```sh
 $SSH /etc/init.d/S95nomaind rollback
-$SSH '/etc/init.d/S95nomaind status; tail -n 3 /tmp/stationd/stationd.log'
+$SSH '/etc/init.d/S95nomaind status; tail -n 3 /data/opt/stationd/log/stationd.log'
 # flag: off, launch.json: stock, maind --platformd: running;
 # stationd перезапущен с config.json
 ```

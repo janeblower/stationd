@@ -18,11 +18,15 @@ const ALSA_AT_1: u32 = 49;
 const ALSA_MAX: u32 = 255;
 const PLATFORM_MAX: u32 = 20;
 
+/// Told the new level after each change that leaves the speaker heard.
+pub type Cue = Box<dyn Fn(u8) + Send + Sync>;
+
 pub struct Volume {
     data: PathBuf,
     mixer: Box<dyn Mixer>,
     /// A button and a directive must not both read the old level.
     lock: Mutex<()>,
+    cue: Option<Cue>,
 }
 
 impl Volume {
@@ -31,6 +35,15 @@ impl Volume {
             data: data.into(),
             mixer,
             lock: Mutex::default(),
+            cue: None,
+        }
+    }
+
+    /// maind shows and sounds a change by button and by voice alike.
+    pub fn with_cue(self, cue: Cue) -> Self {
+        Self {
+            cue: Some(cue),
+            ..self
         }
     }
 
@@ -85,7 +98,11 @@ impl Volume {
         };
         write("last_vendor_volume", u32::from(level) * 2)?;
         write("is_speaker_muted", u32::from(muted))?;
-        self.apply(level, muted)
+        self.apply(level, muted)?;
+        if let Some(cue) = self.cue.as_ref().filter(|_| !muted) {
+            cue(level);
+        }
+        Ok(())
     }
 
     fn apply(&self, level: u8, muted: bool) -> anyhow::Result<()> {
@@ -191,6 +208,20 @@ mod tests {
         v.carry_out(&sound_mute_directive(false)).unwrap().unwrap();
         assert_eq!(master.load(Ordering::SeqCst), 255);
         assert!(v.carry_out(&audio_stop_directive()).is_none());
+    }
+
+    #[test]
+    fn changes_that_leave_the_speaker_heard_are_cued() {
+        let (v, _, _) = volume("6", "0");
+        let cued = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = cued.clone();
+        let v = v.with_cue(Box::new(move |level| seen.lock().unwrap().push(level)));
+        v.restore().unwrap();
+        v.step(1).unwrap();
+        v.carry_out(&sound_set_level_directive(7)).unwrap().unwrap();
+        v.carry_out(&sound_mute_directive(true)).unwrap().unwrap();
+        v.carry_out(&sound_mute_directive(false)).unwrap().unwrap();
+        assert_eq!(*cued.lock().unwrap(), [4, 7, 7]);
     }
 
     #[test]

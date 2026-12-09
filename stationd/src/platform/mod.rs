@@ -6,7 +6,7 @@
 use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::mpsc;
@@ -14,6 +14,8 @@ use tokio::sync::mpsc;
 use crate::device::{audio_stop_directive, stop_directive};
 use crate::journal::log;
 use crate::maind::Spot;
+use crate::playback;
+use crate::ring::{Flash, Ring};
 use crate::schedule::Schedule;
 use crate::voice::Sounding;
 
@@ -37,7 +39,7 @@ const VOLUME_STEP: i8 = 1;
 
 /// Starts everything. `sounding.playing` says the player plays: the action button
 /// stops it, and otherwise asks for a phrase on `listen`, as the stock
-/// speaker does.
+/// speaker does. The microphone button shows on `ring`.
 pub fn start(
     volume: Arc<Volume>,
     mute: Arc<MicMute>,
@@ -45,6 +47,7 @@ pub fn start(
     sounding: Arc<Sounding>,
     listen: mpsc::UnboundedSender<()>,
     tz: jiff::tz::TimeZone,
+    ring: Arc<Ring>,
 ) {
     match volume.restore() {
         Ok((level, muted)) => log(format_args!(
@@ -60,11 +63,23 @@ pub fn start(
     tokio::spawn(keep_monotonic_time());
     let muted = mute.clone();
     tokio::spawn(clock::run(tz));
+    let held = Arc::new(AtomicU64::new(0));
     buttons::follow(
         buttons::KEYS,
         move |press| match press {
-            buttons::Press::VolumeUp => step(&volume, VOLUME_STEP),
-            buttons::Press::VolumeDown => step(&volume, -VOLUME_STEP),
+            buttons::Press::VolumeUp | buttons::Press::VolumeDown => {
+                let delta = if press == buttons::Press::VolumeUp {
+                    VOLUME_STEP
+                } else {
+                    -VOLUME_STEP
+                };
+                let volume = volume.clone();
+                let (delay, every) = (buttons::REPEAT_DELAY, buttons::REPEAT_EVERY);
+                buttons::repeat(&held, delay, every, move || step(&volume, delta));
+            }
+            buttons::Press::VolumeReleased => {
+                held.fetch_add(1, Ordering::SeqCst);
+            }
             buttons::Press::Action => {
                 // Closed only when stationd is going down.
                 if !muted.muted()
@@ -94,10 +109,29 @@ pub fn start(
                     "microphones {}",
                     if muted { "off" } else { "on" }
                 ));
+                ring.flash(if muted { Flash::Mute } else { Flash::Unmute });
             }
         },
         Some(mute),
     );
+}
+
+/// A volume change shown on `ring` and heard at the new volume, as maind's.
+pub fn volume_cue(ring: Arc<Ring>) -> volume::Cue {
+    let rt = tokio::runtime::Handle::current();
+    // A held button does not pile its sounds up.
+    let chiming = Arc::new(AtomicBool::new(false));
+    Box::new(move |level| {
+        ring.flash(Flash::Volume(level));
+        if chiming.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let chiming = chiming.clone();
+        rt.spawn(async move {
+            playback::play_stock(playback::VOLUME).await;
+            chiming.store(false, Ordering::SeqCst);
+        });
+    })
 }
 
 fn step(volume: &Volume, delta: i8) {
