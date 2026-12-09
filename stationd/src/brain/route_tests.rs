@@ -641,7 +641,7 @@ async fn a_sleep_timer_is_set_without_the_model() {
     }));
     let (d, said, _) = think_routed(&b, "Выключи радио через полчаса.").await;
     assert_eq!(d.unwrap().by, "sleep");
-    assert_eq!(said, ["Хорошо, выключу."]);
+    assert_eq!(said, ["Хорошо, выключу радио через полчаса."]);
     let [stop] = schedule.list().try_into().unwrap();
     assert_eq!(stop.kind, crate::schedule::Kind::Stop);
     assert!(llm_bodies(&server).await.is_empty());

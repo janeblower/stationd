@@ -245,9 +245,9 @@ impl Schedule {
 
     /// Stops the stream playing now after `minutes`. A newer sleep timer
     /// replaces the older one.
-    pub fn add_stop(&self, now: Timestamp, minutes: i64, text: &str) -> anyhow::Result<Entry> {
-        if !(1..=MAX_TIMER_S / 60).contains(&minutes) {
-            bail!("a sleep timer runs from 1 to {} minutes", MAX_TIMER_S / 60);
+    pub fn add_stop(&self, now: Timestamp, seconds: i64, text: &str) -> anyhow::Result<Entry> {
+        if !(1..=MAX_TIMER_S).contains(&seconds) {
+            bail!("a sleep timer runs from 1 s to {MAX_TIMER_S} s");
         }
         let Some(stream) = self.playing() else {
             bail!("nothing is playing");
@@ -258,7 +258,7 @@ impl Schedule {
         let entry = Entry {
             id: next_id(&entries),
             kind: Kind::Stop,
-            at: now.as_second() + minutes * 60,
+            at: now.as_second() + seconds,
             text: text.to_owned(),
             days: Vec::new(),
             paused_left: None,
@@ -788,12 +788,12 @@ mod tests {
         let s = schedule(None);
         let mut rx = s.subscribe();
         assert!(
-            s.add_stop(now(), 30, "дождь").is_err(),
+            s.add_stop(now(), 1800, "дождь").is_err(),
             "nothing is playing"
         );
         s.observe(&player("playing", "s1"));
-        s.add_stop(now(), 30, "дождь").unwrap();
-        let last = s.add_stop(now(), 10, "море").unwrap();
+        s.add_stop(now(), 1800, "дождь").unwrap();
+        let last = s.add_stop(now(), 600, "море").unwrap();
         assert_eq!(s.list().len(), 1);
         assert!(s.add_stop(now(), 0, "").is_err());
         let fired = s
@@ -802,7 +802,7 @@ mod tests {
         assert_eq!(fired[0].kind, Kind::Stop);
         assert_eq!(rx.try_recv().unwrap()[0].name, "audio_stop");
         s.observe(&player("playing", "s1"));
-        s.add_stop(now(), 10, "").unwrap();
+        s.add_stop(now(), 600, "").unwrap();
         s.clear_stop().unwrap();
         assert!(s.list().is_empty());
     }
@@ -817,7 +817,7 @@ mod tests {
         let set = |s: &Schedule| {
             s.send(vec![audio_play_directive("s1", "http://x/a.mp3", "", 0)])
                 .unwrap();
-            s.add_stop(now(), 30, "").unwrap();
+            s.add_stop(now(), 1800, "").unwrap();
         };
         type Stop<'a> = &'a dyn Fn(&Schedule);
         let cases: [(&str, Stop); 7] = [
@@ -856,7 +856,7 @@ mod tests {
         let s = schedule(None);
         let mut rx = s.subscribe();
         s.observe(&player("playing", "s1"));
-        let stop = s.add_stop(now(), 1, "").unwrap();
+        let stop = s.add_stop(now(), 60, "").unwrap();
         // As if the stream changed unseen, the entry kept.
         *lock(&s.playing) = Some("s2".into());
         let due = Timestamp::from_second(stop.at).unwrap();
@@ -871,7 +871,7 @@ mod tests {
         let mut voice = s.subscribe_local();
         s.add_reminder(now(), "2026-12-02T23:01", "чай").unwrap();
         s.observe(&player("playing", "s1"));
-        s.add_stop(now(), 2, "дождь").unwrap();
+        s.add_stop(now(), 120, "дождь").unwrap();
         let later = now() + jiff::SignedDuration::from_secs(180);
         let fired = s.fire_due(later).unwrap();
         assert_eq!(

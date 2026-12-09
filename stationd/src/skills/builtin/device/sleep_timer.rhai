@@ -1,10 +1,16 @@
-// Stops whatever the speaker's player plays in minutes; 0 drops the timer.
-let minutes = args.minutes;
-if type_of(minutes) != "i64" {
-    throw "minutes is required";
-}
-if minutes == 0 {
+// Stops whatever the speaker's player plays after seconds or minutes;
+// 0 drops the timer.
+let seconds = if type_of(args.seconds) == "i64" {
+    args.seconds
+} else if type_of(args.minutes) == "i64" {
+    args.minutes * 60
+} else if type_of(args.minutes) == "f64" {
+    (args.minutes * 60.0).round().to_int()
+} else {
+    throw "seconds or minutes is required";
+};
+if seconds == 0 {
     schedule_sleep_clear();
     return #{ cancelled: true };
 }
-schedule_sleep(minutes, "")
+schedule_stop(seconds, "")

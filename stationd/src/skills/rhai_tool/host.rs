@@ -313,7 +313,15 @@ fn schedule(engine: &mut Engine) {
         with_ctx(|c| {
             let args = json!({"minutes": minutes, "title": title});
             entry(c, "schedule_sleep", &args, |s, now| {
-                s.add_stop(now, minutes, title)
+                s.add_stop(now, minutes.saturating_mul(60), title)
+            })
+        })
+    });
+    engine.register_fn("schedule_stop", |seconds: i64, title: &str| {
+        with_ctx(|c| {
+            let args = json!({"seconds": seconds, "title": title});
+            entry(c, "schedule_stop", &args, |s, now| {
+                s.add_stop(now, seconds, title)
             })
         })
     });
