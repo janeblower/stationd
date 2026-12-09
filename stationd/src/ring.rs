@@ -273,6 +273,9 @@ impl Screen {
                 }
                 Some((seen, _)) if seen == now => return Ok(()),
                 _ => {
+                    if self.foreign.is_none() {
+                        log(format_args!("ring: someone else drew, waiting"));
+                    }
                     self.foreign = Some((now, Instant::now()));
                     return Ok(());
                 }
@@ -288,7 +291,9 @@ impl Screen {
         let Some(under) = self.under.take() else {
             return;
         };
-        let ours = self.read().ok() == self.drawn;
+        // Waiting on a frame we took for maind's must not leave the ring lit:
+        // a frozen ring is worse than cutting one of maind's animations short.
+        let ours = self.read().ok() == self.drawn || self.foreign.is_some();
         if ours && let Err(err) = self.write(&under) {
             self.fail(&err);
         }
@@ -413,8 +418,8 @@ mod tests {
         screen.release();
         assert_eq!(
             std::fs::read(&fb).unwrap(),
-            maind,
-            "and not wiped at the end"
+            before,
+            "but the ring is not left lit while waiting"
         );
 
         screen.show(&[1; FRAME_BYTES]);
