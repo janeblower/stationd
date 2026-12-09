@@ -385,6 +385,15 @@ async fn a_sleep_timer_stops_the_stream_playing_unless_it_stopped_first() {
     assert_eq!(schedule.fire_due(due).unwrap().len(), 1);
     assert_eq!(names(&rx.try_recv().unwrap()), ["audio_stop"]);
 
+    for (args, left) in [(json!({"seconds": 30}), 30), (json!({"minutes": 0.5}), 30)] {
+        radio();
+        let set = call("sleep_timer", host(), args).await.unwrap();
+        assert_eq!(set["seconds_left"], json!(left));
+    }
+    call("sleep_timer", host(), json!({"seconds": 0}))
+        .await
+        .unwrap();
+
     radio();
     call("sleep_timer", host(), json!({"minutes": 30}))
         .await
