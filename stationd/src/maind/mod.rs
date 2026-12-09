@@ -102,18 +102,18 @@ pub async fn unblock() -> std::io::Result<()> {
 
 /// Carries out each batch of `pushes` on maind's DirectiveSequencer, which
 /// aliced would do on a Uniproxy push; stationd's own actions are skipped.
-/// With `volume`, stationd sets the volume itself instead.
+/// With `own`, stationd sets the volume and plays the streams itself instead.
 pub async fn execute(
     pushes: broadcast::Receiver<Vec<Directive>>,
-    volume: Option<Arc<crate::platform::Volume>>,
+    own: Option<(Arc<crate::platform::Volume>, Arc<crate::platform::Player>)>,
 ) {
-    execute_at(REMOTING, pushes, volume).await
+    execute_at(REMOTING, pushes, own).await
 }
 
 async fn execute_at(
     addr: &str,
     mut pushes: broadcast::Receiver<Vec<Directive>>,
-    volume: Option<Arc<crate::platform::Volume>>,
+    own: Option<(Arc<crate::platform::Volume>, Arc<crate::platform::Player>)>,
 ) {
     loop {
         let mut directives = match pushes.recv().await {
@@ -125,17 +125,20 @@ async fn execute_at(
             Err(broadcast::error::RecvError::Closed) => return,
         };
         directives.retain(|d| !is_stationd_action(d));
-        if let Some(volume) = &volume {
-            directives.retain(|d| match volume.carry_out(d) {
-                None => true,
-                Some(Ok(())) => {
-                    log(format_args!("volume: {}", d.name));
-                    false
+        if let Some((volume, player)) = &own {
+            directives.retain(|d| {
+                let (what, done) = match volume.carry_out(d) {
+                    Some(done) => ("volume", done),
+                    None => match player.carry_out(d) {
+                        Some(done) => ("player", done),
+                        None => return true,
+                    },
+                };
+                match done {
+                    Ok(()) => log(format_args!("{what}: {}", d.name)),
+                    Err(err) => log(format_args!("{what}: {}: {err:#}", d.name)),
                 }
-                Some(Err(err)) => {
-                    log(format_args!("volume: {}: {err:#}", d.name));
-                    false
-                }
+                false
             });
         }
         if directives.is_empty() {

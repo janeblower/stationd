@@ -17,7 +17,9 @@ use tokio::task::JoinHandle;
 use crate::audio::encode_ogg_opus;
 use crate::brain::Brain;
 use crate::capture::Capture;
-use crate::device::{Player, STOP_ACTION, rings_alarm, said_text};
+use crate::device::{
+    PLAYED_ACTION, Player, STOP_ACTION, played_id, rings_alarm, said_text, stream_field,
+};
 use crate::duck::{self, Duck, Ducker};
 use crate::eou::End;
 use crate::journal::log;
@@ -403,6 +405,12 @@ impl Tracked {
                 }
                 "player_pause" => "paused",
                 "audio_stop" => "stopped",
+                // A stream that ended after another began says nothing.
+                PLAYED_ACTION
+                    if self.player.as_ref().map(|p| p.stream_id.as_str()) == played_id(d) =>
+                {
+                    "finished"
+                }
                 _ => continue,
             };
             self.player = self.now(now).map(|p| Player { state, ..p });
@@ -420,13 +428,6 @@ impl Tracked {
             offset_ms: p.offset_ms + played,
             ..p
         })
-    }
-}
-
-fn stream_field<'a>(d: &'a Directive, key: &str) -> Option<&'a Kind> {
-    match d.payload.as_ref()?.fields.get("stream")?.kind.as_ref()? {
-        Kind::StructValue(s) => s.fields.get(key)?.kind.as_ref(),
-        _ => None,
     }
 }
 
@@ -758,5 +759,17 @@ mod tests {
         assert_eq!((paused.state, paused.offset_ms), ("paused", 14_000));
         tracked.follow(&[audio_stop_directive()], later);
         assert_eq!(tracked.now(later).unwrap().state, "stopped");
+    }
+
+    #[test]
+    fn only_the_stream_playing_can_end() {
+        use crate::device::played_directive;
+        let t0 = Instant::now();
+        let mut tracked = Tracked::default();
+        tracked.follow(&[audio_play_directive("s2", "http://x/a.mp3", "", 0)], t0);
+        tracked.follow(&[played_directive("s1")], t0);
+        assert_eq!(tracked.now(t0).unwrap().state, "playing");
+        tracked.follow(&[played_directive("s2")], t0);
+        assert_eq!(tracked.now(t0).unwrap().state, "finished");
     }
 }

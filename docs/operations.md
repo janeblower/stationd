@@ -107,6 +107,7 @@ $SSH 'grep "first audio" /tmp/stationd/stationd.log | tail'
 | Таймер или радио: «колонка не подключена» | `aliced` не подключён к `stationd` в этот момент (не в `own`) |
 | `own`: радио или громкость не срабатывают | Строки `maind directives …: <ошибка>` в журнале; в `maind.log` — `addDirectives` и `routeDirective` |
 | `platform.own`: громкость или кнопки не работают | Строки `volume: …`, `buttons …` в журнале; `amixer cget name='Master Playback Volume'` |
+| `platform.own`: радио или музыка не играют | Строки `player: …` в журнале: ошибка HTTP, `no audio variant`, `encrypted HLS`, `unsupported …` (кодек, например HE-AAC без варианта AAC-LC), `cannot start aplay`; `player: <id> ended` — поток кончился или оборвался |
 | `platform.own`: колонка не слышит слово | `wake word ignored: microphones off` — выключены микрофоны кнопкой |
 | `platform.own`: пропадает связь | Строки `wifi: offline` и шаги восстановления `wifi: wpa_cli …`, `wifi: ip link …`, `wifi: /etc/init.d/S41dhcpcd …` |
 | Радио не играет | Ссылка не HLS: в `/data/quasar/daemons_logs/maind.log` будет `Missing decoder: ICY` |

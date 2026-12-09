@@ -30,7 +30,7 @@ stationd/
     dialog.rs             память разговора и сборка промпта
     local_asr.rs          чтение фраз офлайн-распознавателя из maind.log
     maind/                сокеты maind: споттер (:9875), микрофон (:9850), кадры IPC, BLOCK, режимы shadow и own
-    platform/             platform.own: громкость, кнопки, восстановление Wi-Fi вместо maind --platformd
+    platform/             platform.own: громкость, кнопки, Wi-Fi вместо maind --platformd, плеер вместо --mediad
     eou.rs                конец фразы после слова активации по энергии vqe_gain
     playback.rs           свой вывод речи: Ogg/Opus → PCM → aplay (dmix maind), звук «слушаю»
     duck.rs               приглушение плеера maind на время ответа в own

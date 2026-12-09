@@ -673,7 +673,8 @@ stationd, поэтому `S96stationd` после каждого выхода st
 
 `{"own": true}` — stationd сам делает то, что делал `maind --platformd`:
 громкость при старте и по директивам, кнопки, восстановление Wi-Fi, файл
-времени (см. [architecture.md](architecture.md#без-maind-platformown)).
+времени, а вместо `maind --mediad` сам играет радио и музыку (см.
+[architecture.md](architecture.md#без-maind-platformown)).
 Нужен `voice.mode = "own"`. По умолчанию выключено: пока работает maind,
 включать незачем — громкость и кнопки достанутся обоим.
 

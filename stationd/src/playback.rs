@@ -14,7 +14,7 @@ use crate::speech::convert::pcm_bytes;
 
 /// The speaker's own 32-bit `aplay`: stationd is static aarch64-musl and
 /// cannot share alsa-lib's dmix with maind itself.
-const APLAY: &str = "aplay";
+pub(crate) const APLAY: &str = "aplay";
 /// `pcm.mixer` in /etc/asound.conf: the dmix every speaker sound ends in.
 const MIXER_RATE: u32 = 96_000;
 const MIXER_CHANNELS: usize = 4;

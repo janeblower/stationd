@@ -167,7 +167,7 @@ async fn main() -> anyhow::Result<()> {
             });
             let pushes = schedule.subscribe_local();
             let playing = Arc::default();
-            let (heard, volume) = if own_platform {
+            let (heard, own) = if own_platform {
                 let volume = Arc::new(Volume::speaker());
                 let mute = Arc::new(MicMute::default());
                 platform::start(
@@ -176,11 +176,12 @@ async fn main() -> anyhow::Result<()> {
                     schedule.clone(),
                     Arc::clone(&playing),
                 );
-                (platform::gate(heard, mute), Some(volume))
+                let player = Arc::new(platform::Player::new(schedule.clone())?);
+                (platform::gate(heard, mute), Some((volume, player)))
             } else {
                 (heard, None)
             };
-            tokio::spawn(stationd::maind::execute(schedule.subscribe(), volume));
+            tokio::spawn(stationd::maind::execute(schedule.subscribe(), own));
             tokio::spawn(stationd::voice::run(
                 speaker,
                 heard,
