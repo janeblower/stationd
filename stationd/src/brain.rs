@@ -370,6 +370,9 @@ impl Brain {
     /// The speaker's player for the tools answering the next request; `None`
     /// when aliced did not report it.
     pub fn set_player(&self, player: Option<crate::device::Player>) {
+        if let (Some(schedule), Some(p)) = (&self.skills.schedule, &player) {
+            schedule.observe(p);
+        }
         *crate::skills::lock(&self.skills.local.player) = player;
     }
 
