@@ -622,6 +622,27 @@ async fn volume_commands_skip_the_rules_and_the_backends() {
 }
 
 #[tokio::test]
+async fn a_sleep_timer_is_set_without_the_model() {
+    let server = MockServer::start().await;
+    Mock::given(path("/decide"))
+        .respond_with(decided("chat", 0.9))
+        .expect(0)
+        .mount(&server)
+        .await;
+    let cfg = routed_config(&server, routes());
+    let schedule =
+        Arc::new(crate::schedule::Schedule::load(None, jiff::tz::TimeZone::UTC).unwrap());
+    let _pushed = schedule.subscribe();
+    let b = brain_with(cfg).with_schedule(schedule.clone());
+    let (d, said, _) = think_routed(&b, "Выключи радио через полчаса.").await;
+    assert_eq!(d.unwrap().by, "sleep");
+    assert_eq!(said, ["Хорошо, выключу."]);
+    let [stop] = schedule.list().try_into().unwrap();
+    assert_eq!(stop.kind, crate::schedule::Kind::Stop);
+    assert!(llm_bodies(&server).await.is_empty());
+}
+
+#[tokio::test]
 async fn answers_without_the_model_are_voiced_ahead_and_need_no_synthesis() {
     let server = MockServer::start().await;
     Mock::given(path("/paid/audio/speech"))

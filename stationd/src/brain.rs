@@ -689,6 +689,9 @@ impl Brain {
         };
         let found = crate::router::volume::rule(text)
             .map(|rule| ("volume".to_owned(), rule, Vec::new()))
+            .or_else(|| {
+                crate::router::sleep::rule(text).map(|rule| ("sleep".to_owned(), rule, Vec::new()))
+            })
             .or_else(|| matched(&self.player_rules, "player"))
             .or_else(|| matched(&self.rules, "rule"));
         if let Some((by, first, rest)) = found {
