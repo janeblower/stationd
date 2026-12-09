@@ -1,0 +1,186 @@
+#!/bin/sh
+# No-maind mode. While $flag exists, quasar_launcher2 boots from our
+# launch.json (no maind --platformd/--mediad, no bulbik), vqe-capture serves
+# stationd's microphone on :9850 and a watchdog goes back to the stock mode
+# when stationd stops hearing it or the network is gone. Without the flag
+# this does nothing, so the boot after a rollback is stock.
+
+# Seconds without a pulse from stationd (or a manual touch) before a rollback.
+PULSE_TIMEOUT=${PULSE_TIMEOUT:-600}
+# Seconds without the gateway or DNS before a rollback.
+NET_TIMEOUT=${NET_TIMEOUT:-300}
+CHECK_EVERY=${CHECK_EVERY:-30}
+# Seconds for maind --platformd to come back after a rollback, then a reboot.
+MAIND_WAIT=${MAIND_WAIT:-60}
+# Resolved through unbound; Yandex zones are NXDOMAIN under S71netblock.
+DNS_NAME=ru.pool.ntp.org
+
+root=${NOMAIND_ROOT:-}
+dir=$root/data/opt/stationd
+flag=$dir/no-maind
+launch=$dir/nomaind/launch.json
+log=$dir/nomaind.log
+vqe=$dir/vqe-capture/vqe-capture
+quasar=$root/system/vendor/quasar
+stock=$quasar/launch.json
+# STATIOND_PULSE in S96stationd.
+pulse=$root/tmp/stationd/alive
+vqelog=$root/tmp/stationd/vqe-capture.log
+pidfile=$root/tmp/nomaind.pid
+maxlog=262144
+
+# Copy-truncate: vqe-capture keeps its O_APPEND fd.
+trim() {
+	if [ -f "$1" ] && [ "$(wc -c <"$1")" -gt $maxlog ]; then cp "$1" "$1.1" && : >"$1"; fi
+}
+
+say() {
+	trim "$log"
+	echo "$(date '+%F %T') $*" >>"$log"
+}
+
+uptime_s() {
+	read -r up _ </proc/uptime
+	echo "${up%.*}"
+}
+
+running() {
+	pid=$(cat "$pidfile" 2>/dev/null) && [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+}
+
+mounted() { grep -q " $stock " "$root/proc/mounts"; }
+
+maind_up() { ps w | grep -q '[m]aind --platformd'; }
+
+net_up() {
+	gw=$(ip route | awk '$1 == "default" { print $3; exit }')
+	[ -n "$gw" ] && ping -c 1 -W 3 "$gw" >/dev/null 2>&1 && nslookup "$DNS_NAME" >/dev/null 2>&1
+}
+
+# As /system/vendor/quasar/q stop.
+stop_quasar() {
+	killall quasar_launcher2 2>/dev/null
+	sleep 5
+	killall -9 maind 2>/dev/null
+}
+
+# The environment onboot.sh gives run.sh.
+start_quasar() {
+	(cd "$quasar" && LD_LIBRARY_PATH=$quasar:$quasar/libs PATH=$quasar:$PATH GST_PLUGIN_PATH=$quasar/libs \
+		setsid ./run.sh </dev/null >/dev/null 2>&1)
+}
+
+rollback() {
+	say "rollback: $1"
+	rm -f "$flag"
+	sync
+	killall vqe-capture 2>/dev/null
+	stop_quasar
+	if mounted && ! umount "$stock" && ! umount -l "$stock"; then
+		say "rollback: cannot unmount $stock, reboot"
+		sync
+		reboot
+		return
+	fi
+	start_quasar
+	i=0
+	while [ $i -lt "$MAIND_WAIT" ]; do
+		if maind_up; then
+			say "rollback: maind is back"
+			return
+		fi
+		sleep 1
+		i=$((i + 1))
+	done
+	say "rollback: maind did not start, reboot"
+	sync
+	reboot
+}
+
+# Feeds stationd's microphone until the flag goes.
+capture() {
+	mkdir -p "${vqelog%/*}"
+	while [ -f "$flag" ]; do
+		"$vqe" >>"$vqelog" 2>&1 </dev/null
+		say "vqe-capture exited ($?)"
+		sleep 5
+	done
+}
+
+watch() {
+	t=$(uptime_s)
+	seen=$t net_ok=$t last='' down=''
+	say "watchdog: pulse ${PULSE_TIMEOUT}s, network ${NET_TIMEOUT}s"
+	while sleep "$CHECK_EVERY"; do
+		trim "$vqelog"
+		t=$(uptime_s)
+		if [ ! -f "$flag" ]; then
+			rollback "flag removed"
+			return
+		fi
+		# Any change counts: the clock may be stepped either way.
+		m=$(date -r "$pulse" +%s 2>/dev/null)
+		if [ -n "$m" ] && [ "$m" != "$last" ]; then last=$m seen=$t; fi
+		if [ $((t - seen)) -ge "$PULSE_TIMEOUT" ]; then
+			rollback "no pulse for $((t - seen))s"
+			return
+		fi
+		if net_up; then
+			[ -n "$down" ] && say "network back"
+			net_ok=$t down=''
+		else
+			[ -z "$down" ] && say "network down"
+			down=1
+			if [ $((t - net_ok)) -ge "$NET_TIMEOUT" ]; then
+				rollback "no network for $((t - net_ok))s"
+				return
+			fi
+		fi
+	done
+}
+
+start() {
+	[ -f "$flag" ] || return 0
+	running && return 0
+	if [ ! -f "$launch" ] || [ ! -x "$vqe" ]; then
+		say "missing $launch or $vqe, stock mode"
+		rm -f "$flag"
+		return 0
+	fi
+	if ! mounted && ! mount -o bind "$launch" "$stock"; then
+		say "cannot mount $launch, stock mode"
+		rm -f "$flag"
+		return 0
+	fi
+	say "no-maind mode"
+	setsid sh "$0" run </dev/null >/dev/null 2>&1 &
+	echo $! >"$pidfile"
+}
+
+status() {
+	if [ -f "$flag" ]; then echo "flag: on"; else echo "flag: off"; fi
+	if mounted; then echo "launch.json: no-maind"; else echo "launch.json: stock"; fi
+	if running; then echo "watchdog: $pid"; else echo "watchdog: stopped"; fi
+	if maind_up; then echo "maind --platformd: running"; else echo "maind --platformd: stopped"; fi
+	if m=$(date -r "$pulse" +%s 2>/dev/null); then echo "pulse: $(($(date +%s) - m))s ago"; fi
+	tail -n 5 "$log" 2>/dev/null
+}
+
+case "$1" in
+start) start ;;
+# At shutdown the mode stays: the flag decides the next boot.
+stop) ;;
+status) status ;;
+rollback)
+	# The watchdog leads its own session; its group holds vqe-capture too.
+	if running; then kill -TERM -"$pid" 2>/dev/null; fi
+	rm -f "$pidfile"
+	rollback "by hand"
+	;;
+run)
+	capture &
+	watch
+	rm -f "$pidfile"
+	;;
+*) echo "usage: $0 start|stop|status|rollback" >&2; exit 1 ;;
+esac

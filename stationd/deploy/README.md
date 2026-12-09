@@ -9,6 +9,8 @@
 | `yap-index.sh` | Запускается в CI | Пишет `index.json` реестра yse |
 | `S96stationd` | `/etc/init.d/S96stationd` | Автозапуск `stationd` и, если установлен, `asr-golos` |
 | `S71netblock` | `/etc/init.d/S71netblock` | Сетевая блокировка Яндекса |
+| `S95nomaind` | `/etc/init.d/S95nomaind` | Режим без maind по файлу-флагу, сторож отката |
+| `nomaind-launch.json` | `/data/opt/stationd/nomaind/launch.json` | Список процессов Quasar в режиме без maind |
 | `yandex-nets` | `/data/opt/netblock/yandex-nets` | Сети AS13238 для блокировки |
 
 Полная установка — [docs/setup.md](../../docs/setup.md), блокировка —
@@ -26,8 +28,10 @@ sh stationd/deploy/install.sh -p 2222 -i station_ed25519 root@192.168.x.x
 он работает на самой колонке (так его зовёт `stationd-setup`). Скрипт:
 
 - кладёт `yandex-nets` в `/data/opt/netblock/`;
-- ставит `S71netblock` и `S96stationd` в `/etc/init.d/` (временно
-  монтируя корневую ФС на запись);
+- ставит `S71netblock`, `S95nomaind` и `S96stationd` в `/etc/init.d/`
+  (временно монтируя корневую ФС на запись), `nomaind-launch.json` — в
+  `/data/opt/stationd/nomaind/launch.json`; без флага `S95nomaind` ничего
+  не делает;
 - меняет в `/etc/chrony.conf` `ntp.yantp.net` на `ru.pool.ntp.org`;
 - ставит в `/system/vendor/quasar/quasar.cfg` `aliced.uniProxyUrl` =
   `ws://127.0.0.1:8443/uni.ws` и пустой `uniProxyQuicUrl`; исходный файл
@@ -94,6 +98,17 @@ PID надзирателя — в `/tmp/stationd-supervisor.pid`.
 Обновить `yandex-nets`: взять префиксы AS13238 из
 `https://stat.ripe.net/data/announced-prefixes/data.json?resource=AS13238`,
 затем повторить `install.sh` и `S71netblock start`.
+
+## S95nomaind
+
+Пробный режим без `maind --platformd`/`--mediad` со сторожем отката:
+включается файлом `/data/opt/stationd/no-maind` при загрузке, без него
+ничего не делает. Порядок включения и отката —
+[docs/operations.md](../../docs/operations.md#режим-без-maind-проба).
+
+```sh
+/etc/init.d/S95nomaind status|rollback
+```
 
 ## Удаление
 
