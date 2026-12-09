@@ -88,6 +88,9 @@ $SSH 'grep "first audio" /tmp/stationd/stationd.log | tail'
 | `own: cut off by the wake word` | `own`: новое «Алиса» оборвало текущий ответ |
 | `own: cannot start aplay: …` / `own: player exited: …` | `own`: вывод звука не запустился или упал |
 | `own: earcon: …` | `own`: звук «слушаю» не сыгран |
+| `own: ringing a timer` / `own: ringing an alarm` | `own`: таймер или будильник звенит; «Алиса» его обрывает (`own: cut off by the wake word`) |
+| `own: a timer rang unanswered` | `own`: звонок никто не остановил, он стих сам через 10 мин |
+| `own: ring: …` / `own: no ring sound` | `own`: звонок не сыгран: `aplay` не запустился или нет `timer.wav` |
 | `duck: …` | `own`: громкость плеера не опущена или не возвращена (`amixer`) |
 | `ring: …` | `own`: кольцо не горит: нет `/dev/fb0` или штатного узора |
 

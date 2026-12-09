@@ -18,17 +18,56 @@ use crate::proto::{
 pub const SAY_ACTION: &str = "stationd_say";
 const SAY_FIELD: &str = "text";
 
+/// Rings a timer or an alarm in stationd itself (`voice.mode = "own"`); it
+/// never goes to aliced.
+pub const RING_ACTION: &str = "stationd_ring";
+const ALARM_FIELD: &str = "alarm";
+
 pub fn say_directive(text: &str) -> Directive {
-    let text = Value {
-        kind: Some(Kind::StringValue(text.to_owned())),
-    };
+    server_action(
+        SAY_ACTION,
+        [(SAY_FIELD, Kind::StringValue(text.to_owned()))],
+    )
+}
+
+pub fn ring_directive(alarm: bool, title: &str) -> Directive {
+    server_action(
+        RING_ACTION,
+        [
+            (ALARM_FIELD, Kind::BoolValue(alarm)),
+            ("title", Kind::StringValue(title.to_owned())),
+        ],
+    )
+}
+
+/// Whether a [`ring_directive`] rings an alarm, not a timer; `None` for
+/// any other directive.
+pub fn rings_alarm(d: &Directive) -> Option<bool> {
+    if d.name != RING_ACTION {
+        return None;
+    }
+    match d.payload.as_ref()?.fields.get(ALARM_FIELD)?.kind.as_ref()? {
+        Kind::BoolValue(alarm) => Some(*alarm),
+        _ => None,
+    }
+}
+
+/// A directive stationd carries out itself, if its voice is its own.
+pub fn is_stationd_action(d: &Directive) -> bool {
+    d.name == SAY_ACTION || d.name == RING_ACTION
+}
+
+fn server_action<const N: usize>(name: &str, fields: [(&str, Kind); N]) -> Directive {
     Directive {
         directive_type: "server_action".into(),
-        name: SAY_ACTION.into(),
-        analytics_type: SAY_ACTION.into(),
+        name: name.into(),
+        analytics_type: name.into(),
         is_led_silent: false,
         payload: Some(Struct {
-            fields: [(SAY_FIELD.to_owned(), text)].into(),
+            fields: fields
+                .into_iter()
+                .map(|(k, v)| (k.to_owned(), Value { kind: Some(v) }))
+                .collect(),
         }),
         payload_raw: Vec::new(),
     }
@@ -298,6 +337,18 @@ mod tests {
         assert_eq!(said_text(d.payload.as_ref()), Some("Купить хлеб"));
         assert_eq!(said_text(None), None);
         assert_eq!(said_text(Some(&Struct::default())), None);
+    }
+
+    #[test]
+    fn a_ring_says_whether_it_is_an_alarm() {
+        assert_eq!(rings_alarm(&ring_directive(true, "работа")), Some(true));
+        assert_eq!(rings_alarm(&ring_directive(false, "")), Some(false));
+        assert_eq!(rings_alarm(&say_directive("Пора")), None);
+        let ring = ring_directive(false, "чай");
+        assert_eq!(said_text(ring.payload.as_ref()), None, "never spoken");
+        assert!(is_stationd_action(&ring_directive(false, "")));
+        assert!(is_stationd_action(&say_directive("Пора")));
+        assert!(!is_stationd_action(&audio_stop_directive()));
     }
 
     #[test]
