@@ -360,10 +360,20 @@ async fn a_sleep_timer_comes_with_the_sound_and_stop_clears_it() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_sleep_timer_stops_any_player_unless_it_stopped_first() {
+async fn a_sleep_timer_stops_the_stream_playing_unless_it_stopped_first() {
     let schedule = schedule();
     let mut rx = schedule.subscribe();
     let host = || device(&schedule);
+    let radio = || {
+        schedule.observe(&crate::device::Player {
+            state: "playing",
+            stream_id: "stationd-radio-1".into(),
+            offset_ms: 0,
+        });
+    };
+    let err = call("sleep_timer", host(), json!({"minutes": 30})).await;
+    assert_eq!(err.unwrap_err(), "nothing is playing");
+    radio();
     let set = call("sleep_timer", host(), json!({"minutes": 30}))
         .await
         .unwrap();
@@ -375,6 +385,7 @@ async fn a_sleep_timer_stops_any_player_unless_it_stopped_first() {
     assert_eq!(schedule.fire_due(due).unwrap().len(), 1);
     assert_eq!(names(&rx.try_recv().unwrap()), ["audio_stop"]);
 
+    radio();
     call("sleep_timer", host(), json!({"minutes": 30}))
         .await
         .unwrap();

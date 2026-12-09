@@ -634,6 +634,11 @@ async fn a_sleep_timer_is_set_without_the_model() {
         Arc::new(crate::schedule::Schedule::load(None, jiff::tz::TimeZone::UTC).unwrap());
     let _pushed = schedule.subscribe();
     let b = brain_with(cfg).with_schedule(schedule.clone());
+    b.set_player(Some(crate::device::Player {
+        state: "playing",
+        stream_id: "stationd-radio-1".into(),
+        offset_ms: 0,
+    }));
     let (d, said, _) = think_routed(&b, "Выключи радио через полчаса.").await;
     assert_eq!(d.unwrap().by, "sleep");
     assert_eq!(said, ["Хорошо, выключу."]);
