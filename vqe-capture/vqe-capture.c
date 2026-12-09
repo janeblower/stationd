@@ -47,6 +47,7 @@ static struct {
   void (*free)(P);
   P (*process)(P, const float *, size_t, const float *, size_t);
   P (*output)(P, unsigned, unsigned, const float **, size_t *);
+  P (*set_logger)(void (*)(char, const char *));
   const char *(*message)(P);
   void (*error_free)(P);
 } vqe;
@@ -85,6 +86,13 @@ static int failed(const char *what, P err) {
   return 1;
 }
 
+// The library's own log; priority is one of 'E', 'W', 'I', 'T'.
+static void lib_log(char priority, const char *msg) {
+  size_t n = strlen(msg);
+  while (n && msg[n - 1] == '\n') n--;
+  fprintf(stderr, "vqe-capture: lib %c: %.*s\n", priority, (int)n, msg);
+}
+
 static void load_vqe(void) {
   if (!dlopen(LIBS "libtflite.so", RTLD_NOW | RTLD_GLOBAL)) die(dlerror());
   void *l = dlopen(LIBS "libyandex_evil.so", RTLD_NOW);
@@ -102,6 +110,8 @@ static void load_vqe(void) {
   *(P *)&vqe.output = sym(l, "YandexVqeC_GetOutputChannelData");
   *(P *)&vqe.message = sym(l, "YandexVqeC_Error_GetMessage");
   *(P *)&vqe.error_free = sym(l, "YandexVqeC_Error_Free");
+  *(P *)&vqe.set_logger = sym(l, "YandexVqeC_SetLoggerHandler");
+  failed("SetLoggerHandler", vqe.set_logger(lib_log));
 }
 
 static P create_vqe(void) {
