@@ -502,6 +502,16 @@ mod tests {
         }
     }
 
+    /// A loaded CI runner can take longer than `settle` to finish an answer.
+    async fn until(done: impl Fn() -> bool) {
+        for _ in 0..500 {
+            if done() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
     #[tokio::test]
     async fn a_new_wake_word_cuts_the_answer_off() {
         let mouth = Arc::new(Fake {
@@ -512,11 +522,11 @@ mod tests {
         let (_push, pushes) = broadcast::channel(4);
         let running = tokio::spawn(run(mouth.clone(), rx, pushes, Arc::default()));
         spots.send(spot(End::Spoken)).unwrap();
-        settle().await;
+        until(|| mouth.seen().len() >= 2).await;
         assert_eq!(mouth.seen(), ["answer, none", "play answer"]);
         assert_eq!(mouth.master(), 18, "ducked while the answer plays");
         spots.send(spot(End::Spoken)).unwrap();
-        settle().await;
+        until(|| mouth.seen().len() >= 6 && mouth.master() == 82).await;
         assert_eq!(
             mouth.seen(),
             [
@@ -569,9 +579,9 @@ mod tests {
             .unwrap();
         push.send(vec![audio_play_directive("s1", "http://x/a.mp3", "", 0)])
             .unwrap();
-        settle().await;
+        until(|| mouth.seen().len() >= 2).await;
         spots.send(spot(End::Spoken)).unwrap();
-        settle().await;
+        until(|| mouth.seen().len() >= 5).await;
         assert_eq!(
             mouth.seen(),
             [
