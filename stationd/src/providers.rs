@@ -239,11 +239,25 @@ pub async fn transcribe(
         .and_then(Value::as_str)
         .map(|t| t.trim().to_owned())
         .ok_or_else(|| ProviderError::BadResponse("no text in transcription".into()))?;
+    // Given silence, the model may write out its prompt instead.
+    if prompt.is_none() && words(&text) == words(RUSSIAN_PROMPT) {
+        return Err(ProviderError::BadResponse(format!(
+            "the prompt came back: {text}"
+        )));
+    }
     Ok(Transcript {
         text,
         usage: transcription_usage(&body),
         score: None,
     })
+}
+
+fn words(text: &str) -> String {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_lowercase)
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Token-billed models report `input_tokens`/`output_tokens`; Whisper reports
@@ -947,6 +961,33 @@ mod tests {
         assert!(bodies[0].contains("включи кино группа крови"));
         assert!(!bodies[0].contains(RUSSIAN_PROMPT));
         assert!(bodies[1].contains(RUSSIAN_PROMPT), "{}", bodies[1]);
+    }
+
+    #[tokio::test]
+    async fn the_prompt_written_back_is_no_transcript() {
+        let server = MockServer::start().await;
+        let echo = json!({"text": "команда умной колонке на русском языке"});
+        Mock::given(path("/v1/audio/transcriptions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(echo))
+            .mount(&server)
+            .await;
+        let k = key();
+        let base = format!("{}/v1", server.uri());
+        let ep = || Endpoint {
+            base_url: &base,
+            key: &k,
+        };
+        let echoed = transcribe(&client(), ep(), &stt(), vec![1], None).await;
+        assert!(
+            matches!(echoed, Err(ProviderError::BadResponse(_))),
+            "{echoed:?}"
+        );
+        let hint = Some("Команда умной колонке на русском языке.");
+        assert!(
+            transcribe(&client(), ep(), &stt(), vec![1], hint)
+                .await
+                .is_ok()
+        );
     }
 
     #[tokio::test]
