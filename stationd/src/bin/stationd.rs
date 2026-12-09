@@ -21,7 +21,7 @@ use futures_util::{Sink, SinkExt, StreamExt};
 use stationd::brain::{Brain, Phrase};
 use stationd::capture::Capture;
 use stationd::config::{self, Config, VoiceMode};
-use stationd::device::{RING_ACTION, is_stationd_action};
+use stationd::device::RING_ACTION;
 use stationd::duck::Ducker;
 use stationd::journal::log;
 use stationd::local_asr::{self, LocalAsr};
@@ -164,6 +164,7 @@ async fn main() -> anyhow::Result<()> {
                 ring: Ring::speaker(),
             });
             let pushes = schedule.subscribe_local();
+            tokio::spawn(stationd::maind::execute(schedule.subscribe()));
             let playing = Arc::default();
             tokio::spawn(stationd::voice::run(
                 speaker,
@@ -589,11 +590,8 @@ async fn serve(
                 }
             }
             Ok(mut directives) = pushes.recv() => {
-                // Carried out by stationd itself: a blocked aliced cannot ask for it.
-                directives.retain(|d| match mode {
-                    VoiceMode::Own => !is_stationd_action(d),
-                    _ => d.name != RING_ACTION,
-                });
+                // In own mode stationd carries out everything itself, on maind.
+                directives.retain(|d| mode != VoiceMode::Own && d.name != RING_ACTION);
                 if directives.is_empty() {
                     continue;
                 }

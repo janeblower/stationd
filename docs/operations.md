@@ -104,7 +104,8 @@ $SSH 'grep "first audio" /tmp/stationd/stationd.log | tail'
 | Ответ медленный | `llm first sentence after`, `first audio after`; маршруты в `after [...]` — те, что не ответили |
 | Не работает умный дом | Строки `tool ha_` и `entity registry`; файл токена существует и не пуст; HA доступен с колонки |
 | Модель не видит инструмент | Страница «Инструменты»: выключен навык, подключение не настроено или недоступно (страница «Подключения», `connection …: down` в журнале), нет токена HA |
-| Таймер или радио: «колонка не подключена» | `aliced` не подключён к `stationd` в этот момент |
+| Таймер или радио: «колонка не подключена» | `aliced` не подключён к `stationd` в этот момент (не в `own`) |
+| `own`: радио или громкость не срабатывают | Строки `maind directives …: <ошибка>` в журнале; в `maind.log` — `addDirectives` и `routeDirective` |
 | Радио не играет | Ссылка не HLS: в `/data/quasar/daemons_logs/maind.log` будет `Missing decoder: ICY` |
 | Короткую команду поняли неверно | `stt … via local asr, score …`; поднимите `local_asr.command_min_score` к −2 (для `asr-golos` — `golos_min_score`, `golos_command_min_score`) |
 | Wi-Fi переподключается, колонка перезагружается | Сначала `/etc/init.d/S71netblock stop`, см. [device.md](device.md#сетевая-блокировка-яндекса) |

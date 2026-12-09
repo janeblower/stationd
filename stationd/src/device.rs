@@ -293,6 +293,29 @@ fn json_value(value: serde_json::Value) -> Value {
     Value { kind: Some(kind) }
 }
 
+/// The inverse of [`json_struct`]. Whole numbers come out as integers:
+/// maind reads `new_level` and the like as ints.
+pub(crate) fn struct_json(s: &Struct) -> serde_json::Value {
+    s.fields
+        .iter()
+        .map(|(k, v)| (k.clone(), value_json(v)))
+        .collect::<serde_json::Map<_, _>>()
+        .into()
+}
+
+fn value_json(value: &Value) -> serde_json::Value {
+    use serde_json::Value as J;
+    match &value.kind {
+        None | Some(Kind::NullValue(_)) => J::Null,
+        Some(Kind::BoolValue(b)) => J::Bool(*b),
+        Some(Kind::NumberValue(n)) if n.fract() == 0.0 && n.abs() < 9e15 => J::from(*n as i64),
+        Some(Kind::NumberValue(n)) => J::from(*n),
+        Some(Kind::StringValue(s)) => J::String(s.clone()),
+        Some(Kind::ListValue(l)) => J::Array(l.values.iter().map(value_json).collect()),
+        Some(Kind::StructValue(s)) => struct_json(s),
+    }
+}
+
 /// The alarm capability rejects a JSON payload; it decodes `payload_raw` only.
 fn client_action(name: &str, payload_raw: Vec<u8>) -> Directive {
     Directive {
@@ -475,6 +498,15 @@ mod tests {
         };
         assert_eq!(list.values[0].kind, Some(Kind::NumberValue(1.0)));
         assert_eq!(list.values[2].kind, Some(Kind::NullValue(0)));
+    }
+
+    #[test]
+    fn struct_json_inverts_json_struct() {
+        let json = serde_json::json!({"a": {"b": [1, true, null, 0.5]}, "c": "d", "n": -3});
+        let serde_json::Value::Object(o) = json.clone() else {
+            unreachable!()
+        };
+        assert_eq!(struct_json(&json_struct(o)), json);
     }
 
     #[test]
