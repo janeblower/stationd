@@ -5,7 +5,7 @@
 
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -87,9 +87,9 @@ pub enum Listener {
         capture: Option<Arc<Capture>>,
     },
     /// Handed over to be answered; aliced is blocked while the microphone
-    /// is heard. The flag says maind's player plays: it is turned down for
-    /// the phrase.
-    Own(mpsc::UnboundedSender<Spot>, Arc<AtomicBool>),
+    /// is heard. A playing player is turned down for the phrase; while
+    /// stationd sounds, its own wake word needs confirming.
+    Own(mpsc::UnboundedSender<Spot>, Arc<crate::voice::Sounding>),
     /// Only passed to the own spotters (`stationd --wake-shadow`).
     Watch,
 }
@@ -328,8 +328,8 @@ fn take(cause: Cause, mic: &Shared, listener: &Listener) {
         )
     };
     let mut eou = eou::Detector::new(&before);
-    if let Listener::Own(_, playing) = listener
-        && playing.load(Ordering::Relaxed)
+    if let Listener::Own(_, sounding) = listener
+        && sounding.playing.load(Ordering::Relaxed)
     {
         eou = eou.ducked();
     }
@@ -345,7 +345,9 @@ fn take(cause: Cause, mic: &Shared, listener: &Listener) {
         return;
     }
     let confirm = match &cause {
-        Cause::Own(heard) if heard.confirm => Some((heard.word.clone(), before.clone())),
+        Cause::Own(heard) if heard.confirm || sounds(listener) => {
+            Some((heard.word.clone(), before.clone()))
+        }
         _ => None,
     };
     let (tap, audio) = mpsc::unbounded_channel();
@@ -365,6 +367,12 @@ fn take(cause: Cause, mic: &Shared, listener: &Listener) {
             });
         }
     }
+}
+
+/// stationd's answer, ring or player may say the wake word itself; the
+/// echo canceller of maind or vqe-capture does not always take it out.
+fn sounds(listener: &Listener) -> bool {
+    matches!(listener, Listener::Own(_, sounding) if sounding.now())
 }
 
 /// The phrase after the wake word: the end of `before`, the audio up to
@@ -492,6 +500,30 @@ mod tests {
             tapped.extend_from_slice(&block);
         }
         assert_eq!(tapped, phrase.pcm);
+    }
+
+    fn own_spot(sounding: Arc<crate::voice::Sounding>) -> Spot {
+        let mic: Shared = Arc::new(Mutex::new(Mic {
+            ring: mic::Ring::default(),
+            live: broadcast::channel(LIVE_BLOCKS).0,
+        }));
+        lock(&mic).ring.push(&[0; 512], Instant::now());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let word = wake::Heard {
+            word: "алиса".into(),
+            confirm: false,
+        };
+        take(Cause::Own(word), &mic, &Listener::Own(tx, sounding));
+        rx.try_recv().unwrap()
+    }
+
+    #[tokio::test]
+    async fn confirms_the_word_while_stationd_sounds() {
+        assert!(own_spot(Arc::default()).confirm.is_none());
+        let playing = crate::voice::Sounding::default();
+        playing.playing.store(true, Ordering::Relaxed);
+        let spot = own_spot(Arc::new(playing));
+        assert_eq!(spot.confirm.unwrap().0, "алиса");
     }
 
     #[tokio::test]
