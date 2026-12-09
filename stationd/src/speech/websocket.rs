@@ -2,9 +2,11 @@
 //! online and offline servers.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{SinkExt, Stream, StreamExt};
 use serde_json::{Value, json};
+use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async_with_config};
@@ -12,7 +14,7 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async_with_conf
 use super::MAX_TEXT_BYTES;
 use super::convert::{float_bytes, pcm_bytes};
 use crate::config::{WebsocketProvider, WsProtocol};
-use crate::providers::ProviderError;
+use crate::providers::{self, ProviderError};
 
 /// 0.2 s of audio per frame at 16 kHz.
 const FRAME_SAMPLES: usize = 3_200;
@@ -38,49 +40,55 @@ async fn connect(url: &str) -> Result<Socket, ProviderError> {
 /// The messages that carry `pcm` in the server's shape, ending with the
 /// one that asks for the final result.
 fn requests(protocol: WsProtocol, rate: u32, pcm: &[i16]) -> Vec<Message> {
+    if protocol == WsProtocol::SherpaOffline {
+        let samples = float_bytes(pcm);
+        let mut all = rate.to_le_bytes().to_vec();
+        all.extend(
+            u32::try_from(samples.len())
+                .unwrap_or(u32::MAX)
+                .to_le_bytes(),
+        );
+        all.extend(samples);
+        return all
+            .chunks(OFFLINE_PIECE)
+            .map(|c| Message::binary(c.to_vec()))
+            .collect();
+    }
+    head(protocol, rate)
+        .into_iter()
+        .chain(pcm.chunks(FRAME_SAMPLES).map(|c| frame(protocol, c)))
+        .chain([tail(protocol)])
+        .collect()
+}
+
+fn head(protocol: WsProtocol, rate: u32) -> Option<Message> {
+    (protocol == WsProtocol::Vosk)
+        .then(|| Message::text(json!({"config": {"sample_rate": rate}}).to_string()))
+}
+
+fn frame(protocol: WsProtocol, pcm: &[i16]) -> Message {
     match protocol {
-        WsProtocol::Vosk => {
-            let mut out = vec![Message::text(
-                json!({"config": {"sample_rate": rate}}).to_string(),
-            )];
-            out.extend(
-                pcm.chunks(FRAME_SAMPLES)
-                    .map(|c| Message::binary(pcm_bytes(c).collect::<Vec<u8>>())),
-            );
-            out.push(Message::text(r#"{"eof" : 1}"#));
-            out
-        }
-        WsProtocol::Sherpa => {
-            let mut out: Vec<Message> = pcm
-                .chunks(FRAME_SAMPLES)
-                .map(|c| Message::binary(float_bytes(c)))
-                .collect();
-            out.push(Message::text("Done"));
-            out
-        }
-        WsProtocol::SherpaOffline => {
-            let samples = float_bytes(pcm);
-            let mut all = rate.to_le_bytes().to_vec();
-            all.extend(
-                u32::try_from(samples.len())
-                    .unwrap_or(u32::MAX)
-                    .to_le_bytes(),
-            );
-            all.extend(samples);
-            all.chunks(OFFLINE_PIECE)
-                .map(|c| Message::binary(c.to_vec()))
-                .collect()
-        }
+        WsProtocol::Vosk => Message::binary(pcm_bytes(pcm).collect::<Vec<u8>>()),
+        _ => Message::binary(float_bytes(pcm)),
+    }
+}
+
+fn tail(protocol: WsProtocol) -> Message {
+    match protocol {
+        WsProtocol::Vosk => Message::text(r#"{"eof" : 1}"#),
+        _ => Message::text("Done"),
     }
 }
 
 /// Final text gathered from the server's results: Vosk sends one final
 /// `text` per utterance among `partial`s; sherpa-onnx resends the whole
 /// current `segment` each time; a plain string is a final result.
+/// asr-golos adds its `score` to the final result.
 #[derive(Default)]
 struct Transcript {
     finals: Vec<String>,
     segments: BTreeMap<u64, String>,
+    score: Option<f64>,
 }
 
 impl Transcript {
@@ -94,7 +102,10 @@ impl Transcript {
             Some(segment) => {
                 self.segments.insert(segment, text.to_owned());
             }
-            None if value.get("text").is_some() => self.finals.push(text.to_owned()),
+            None if value.get("text").is_some() => {
+                self.finals.push(text.to_owned());
+                self.score = value["score"].as_f64().or(self.score);
+            }
             None if value.is_string() => self
                 .finals
                 .push(value.as_str().unwrap_or_default().trim().to_owned()),
@@ -102,25 +113,58 @@ impl Transcript {
         }
     }
 
-    fn text(self) -> String {
+    fn text(self) -> providers::Transcript {
         let parts: Vec<String> = self
             .finals
             .into_iter()
             .chain(self.segments.into_values())
             .filter(|t| !t.is_empty())
             .collect();
-        parts.join(" ")
+        providers::Transcript {
+            score: self.score,
+            ..parts.join(" ").into()
+        }
     }
 }
 
 /// Recognizes `pcm`, which is at the provider's `sample_rate`; the caller
 /// bounds the time.
 pub async fn transcribe(p: &WebsocketProvider, pcm: &[i16]) -> Result<String, ProviderError> {
+    let messages = requests(p.protocol, p.sample_rate, pcm);
+    Ok(exchange(p, futures_util::stream::iter(messages))
+        .await?
+        .text)
+}
+
+/// Whether `p` takes speech at `rate` while it is said.
+pub fn streams(p: &WebsocketProvider, rate: u32) -> bool {
+    p.protocol != WsProtocol::SherpaOffline && p.sample_rate == rate
+}
+
+/// Recognizes the speech sent on `audio` while it is said, at the
+/// provider's `sample_rate`; the end of `audio` asks for the result.
+pub async fn transcribe_live(
+    p: &WebsocketProvider,
+    mut audio: mpsc::UnboundedReceiver<Arc<[i16]>>,
+) -> Result<providers::Transcript, ProviderError> {
+    let protocol = p.protocol;
+    let frames = futures_util::stream::poll_fn(move |cx| audio.poll_recv(cx))
+        .map(move |block| frame(protocol, &block));
+    let messages = futures_util::stream::iter(head(protocol, p.sample_rate))
+        .chain(frames)
+        .chain(futures_util::stream::once(async move { tail(protocol) }));
+    exchange(p, messages).await
+}
+
+async fn exchange(
+    p: &WebsocketProvider,
+    messages: impl Stream<Item = Message>,
+) -> Result<providers::Transcript, ProviderError> {
     let socket = connect(&p.url).await?;
     let (mut tx, mut rx) = socket.split();
-    let messages = requests(p.protocol, p.sample_rate, pcm);
     let send = async {
-        for m in messages {
+        let mut messages = std::pin::pin!(messages);
+        while let Some(m) = messages.next().await {
             tx.send(m).await.map_err(transport)?;
         }
         Ok::<_, ProviderError>(())

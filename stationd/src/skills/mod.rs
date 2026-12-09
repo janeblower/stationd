@@ -1038,7 +1038,13 @@ mod tests {
         let mut rx = skills.schedule.as_ref().unwrap().subscribe();
         assert_eq!(
             names(&skills).await,
-            ["play_radio", "stop_radio", "whisper_mode"]
+            [
+                "pause_radio",
+                "play_radio",
+                "resume_radio",
+                "stop_radio",
+                "whisper_mode"
+            ]
         );
         let out = skills
             .run(&call("play_radio", r#"{"station": "рекорд"}"#))
@@ -1543,7 +1549,7 @@ mod tests {
             .filter(|(name, _)| !name.starts_with("my_"))
             .collect();
         std::fs::remove_file(token).unwrap();
-        assert_eq!(copies.len(), 29);
+        assert_eq!(copies.len(), 31);
         assert_eq!(copies, builtin);
     }
 

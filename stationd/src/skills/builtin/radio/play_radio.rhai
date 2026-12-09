@@ -64,5 +64,8 @@ if type_of(station) == "()" {
     throw `no station ${named.to_debug()}; known: ${stations.keys().to_debug()}`;
 }
 // A fresh stream id: a repeated one makes the player resume, not restart.
-player_play(`stationd-radio-${now().unix_ms}`, stations[station], station);
+let id = `stationd-radio-${now().unix_ms}`;
+player_play(id, stations[station], station);
+// For «продолжи» after a pause.
+store_set("station", #{ id: id, name: station });
 #{ playing: station }

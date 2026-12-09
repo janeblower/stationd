@@ -161,7 +161,14 @@ impl Brain {
     pub(super) fn offline_answers(&self) -> Vec<String> {
         let mut texts = Vec::new();
         if let Some(router) = self.router() {
-            texts.extend(router.rules.iter().filter_map(|r| r.say.clone()));
+            let player = crate::router::player_rules();
+            texts.extend(
+                router
+                    .rules
+                    .iter()
+                    .chain(&player)
+                    .filter_map(|r| r.say.clone()),
+            );
             texts.extend(crate::router::volume::answers());
         }
         if self.config.user_voice.is_some() {

@@ -205,6 +205,18 @@
     },
     "type": "function"
   },
+  "pause_radio": {
+    "function": {
+      "description": "Pause the radio or other music playing on the speaker.",
+      "name": "pause_radio",
+      "parameters": {
+        "properties": {},
+        "required": [],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
   "pause_timer": {
     "function": {
       "description": "Pause a timer by id from list_timers.",
@@ -296,6 +308,18 @@
     "function": {
       "description": "Resume the music, also after the speaker's own pause or stop.",
       "name": "resume_music",
+      "parameters": {
+        "properties": {},
+        "required": [],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  "resume_radio": {
+    "function": {
+      "description": "Play the radio station paused or stopped on the speaker again.",
+      "name": "resume_radio",
       "parameters": {
         "properties": {},
         "required": [],

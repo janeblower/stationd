@@ -255,19 +255,79 @@ fn default_routes() -> BTreeMap<String, Route> {
     routes
 }
 
-fn default_rules() -> Vec<Rule> {
-    let rule = |pattern: &str, route: &str| Rule {
+const PAUSE: &str =
+    r"^(пауза|стоп|на паузу|поставь на паузу|(поставь )?(радио|музыку|песню|трек) на паузу)$";
+const RESUME: &str =
+    r"^(продолжи|продолжить|продолжай|продолжи играть|играй дальше|сними с паузы)$";
+
+const RADIO: &str = r"^(включи|поставь|запусти) радио$";
+
+fn if_paused(rule: Rule) -> Rule {
+    Rule {
+        args: [("if_paused".to_owned(), Value::Bool(true))]
+            .into_iter()
+            .collect(),
+        ..rule
+    }
+}
+
+fn rule(pattern: &str, route: &str) -> Rule {
+    Rule {
         pattern: pattern.into(),
         route: route.into(),
         tool: None,
         args: Map::new(),
         say: None,
-    };
-    let direct = |pattern: &str, tool: &str, say: &str| Rule {
+    }
+}
+
+fn direct(pattern: &str, tool: &str, say: &str) -> Rule {
+    Rule {
         tool: Some(tool.into()),
         say: Some(say.into()),
         ..rule(pattern, "music")
-    };
+    }
+}
+
+/// Player commands, tried before the config's rules: a config saved from
+/// the panel keeps the default rules of its day, and these must reach it.
+pub fn player_rules() -> Vec<Rule> {
+    vec![
+        direct(r"^(выключи|останови) музыку$", "stop_music", "Выключила."),
+        direct(
+            r"^(выключи|останови|отключи) (радио|звук)$",
+            "stop_radio",
+            "Выключила.",
+        ),
+        direct(
+            r"^(поставь музыку на паузу|пауза музыки|останови музыку на паузу)$",
+            "pause_music",
+            "Поставила на паузу.",
+        ),
+        direct(
+            r"^(продолжи|продолжить|включи снова) музыку$",
+            "resume_music",
+            "Продолжаю.",
+        ),
+        // Whatever plays, as aliced's «пауза» and «стоп» did; with nothing
+        // playing the model decides.
+        direct(PAUSE, "pause_radio", "Поставила на паузу."),
+        // Only while the speaker holds our track or station paused; else
+        // the model decides.
+        if_paused(direct(RESUME, "resume_music", "Продолжаю.")),
+        if_paused(direct(RESUME, "resume_radio", "Продолжаю.")),
+        direct(
+            r"^(продолжи|продолжить|включи снова) радио$",
+            "resume_radio",
+            "Продолжаю.",
+        ),
+        // The station played last, else the default one.
+        direct(RADIO, "resume_radio", "Включаю радио."),
+        direct(RADIO, "play_radio", "Включаю радио."),
+    ]
+}
+
+fn default_rules() -> Vec<Rule> {
     let whisper = |pattern: &str, on: bool, say: &str| Rule {
         tool: Some("whisper_mode".into()),
         args: [("on".to_owned(), Value::Bool(on))].into_iter().collect(),
@@ -298,28 +358,6 @@ fn default_rules() -> Vec<Rule> {
             r"^(сколько (сейчас )?времени|сколько время|который (сейчас )?час|какое сегодня число|какой сегодня день)",
             "chat",
         ),
-        direct(r"^(выключи|останови) музыку$", "stop_music", "Выключила."),
-        direct(
-            r"^(поставь музыку на паузу|пауза музыки|останови музыку на паузу)$",
-            "pause_music",
-            "Поставила на паузу.",
-        ),
-        direct(
-            r"^(продолжи|включи снова) музыку$",
-            "resume_music",
-            "Продолжаю.",
-        ),
-        // Only while the speaker holds our track paused; else the model decides.
-        Rule {
-            args: [("if_paused".to_owned(), Value::Bool(true))]
-                .into_iter()
-                .collect(),
-            ..direct(
-                r"^(продолжи|продолжи играть|играй дальше)$",
-                "resume_music",
-                "Продолжаю.",
-            )
-        },
         whisper(
             r"^(говори|отвечай|разговаривай) шепотом$|^включи (режим )?шепот",
             true,
@@ -494,11 +532,16 @@ impl Rules {
 
     /// The first rule that matches `text`, with its number from 1.
     pub fn find(&self, text: &str) -> Option<(usize, &Rule)> {
+        self.matching(text).next()
+    }
+
+    /// Every rule that matches `text`, in order, with its number from 1.
+    pub fn matching(&self, text: &str) -> impl Iterator<Item = (usize, &Rule)> {
         let words = normalize(text);
         self.0
             .iter()
             .enumerate()
-            .find(|(_, (re, _))| re.is_match(&words))
+            .filter(move |(_, (re, _))| re.is_match(&words))
             .map(|(i, (_, rule))| (i + 1, rule))
     }
 }
@@ -521,8 +564,9 @@ pub struct Decision {
     pub by: String,
     pub confidence: Option<f64>,
     pub took: Duration,
-    /// A rule that answers without the model.
-    pub rule: Option<Rule>,
+    /// Rules that answer without the model, tried in order: the first
+    /// matched one and the matched ones after it whose tool may work instead.
+    pub rules: Vec<Rule>,
     /// Tokens the decision model spent, when the provider says.
     pub tokens: Option<crate::providers::Usage>,
     /// Nothing decided: the request goes to chat with every tool.
@@ -538,7 +582,7 @@ impl Decision {
             by: why.into(),
             confidence: None,
             took,
-            rule: None,
+            rules: Vec::new(),
             tokens: None,
             fallback: true,
             blend: Vec::new(),
@@ -643,15 +687,7 @@ mod tests {
             route("Перестань говорить шёпотом").as_deref(),
             Some("device")
         );
-        let (_, stop) = rules.find("Выключи музыку!").unwrap();
-        assert_eq!(stop.tool.as_deref(), Some("stop_music"));
-        for bare in ["Продолжи.", "Играй дальше", "продолжи играть"]
-        {
-            let (_, resume) = rules.find(bare).unwrap();
-            assert_eq!(resume.tool.as_deref(), Some("resume_music"), "{bare}");
-            assert_eq!(resume.args["if_paused"], true);
-        }
-        assert_eq!(route("Продолжи рассказ"), None);
+        assert_eq!(route("Стоп"), None, "a player rule");
         for alice in [
             "Спроси у Алисы, когда будет ноябрь",
             "Узнай у Алисы про пробки",
@@ -659,6 +695,64 @@ mod tests {
         ] {
             assert_eq!(route(alice).as_deref(), Some("alice"), "{alice}");
         }
+    }
+
+    #[test]
+    fn player_rules_pause_stop_and_resume() {
+        let rules = Rules::new(&player_rules());
+        let route = |text: &str| rules.find(text).map(|(_, r)| r.route.clone());
+        let tool = |text: &str| rules.find(text).and_then(|(_, r)| r.tool.clone());
+        assert_eq!(tool("Выключи музыку!").as_deref(), Some("stop_music"));
+        for stop in ["Выключи радио.", "Останови радио", "Останови звук"]
+        {
+            assert_eq!(tool(stop).as_deref(), Some("stop_radio"), "{stop}");
+        }
+        assert_eq!(tool("Выпиши радио."), None);
+        for bare in [
+            "Продолжи.",
+            "Продолжить",
+            "Играй дальше",
+            "продолжи играть",
+            "Сними с паузы",
+        ] {
+            let tools: Vec<_> = rules
+                .matching(bare)
+                .map(|(_, r)| (r.tool.as_deref(), r.args["if_paused"].clone()))
+                .collect();
+            assert_eq!(
+                tools,
+                [
+                    (Some("resume_music"), Value::Bool(true)),
+                    (Some("resume_radio"), Value::Bool(true))
+                ],
+                "{bare}"
+            );
+        }
+        for pause in ["Пауза!", "Стоп", "Радио на паузу", "Поставь на паузу"]
+        {
+            let (_, rule) = rules.find(pause).unwrap();
+            assert_eq!(rule.tool.as_deref(), Some("pause_radio"), "{pause}");
+        }
+        let tools: Vec<_> = rules
+            .matching("Поставь музыку на паузу")
+            .filter_map(|(_, r)| r.tool.clone())
+            .collect();
+        assert_eq!(tools, ["pause_music", "pause_radio"]);
+        let (_, radio) = rules.find("Продолжи радио").unwrap();
+        assert_eq!(radio.tool.as_deref(), Some("resume_radio"));
+        assert_eq!(tool("Продолжить радио.").as_deref(), Some("resume_radio"));
+        let tools: Vec<_> = rules
+            .matching("Включи радио.")
+            .filter_map(|(_, r)| r.tool.clone())
+            .collect();
+        assert_eq!(tools, ["resume_radio", "play_radio"]);
+        assert_eq!(
+            route("Включи радио Рекорд"),
+            None,
+            "a named station is the model's"
+        );
+        assert_eq!(route("Стоп-кран"), None);
+        assert_eq!(route("Продолжи рассказ"), None);
     }
 
     #[test]

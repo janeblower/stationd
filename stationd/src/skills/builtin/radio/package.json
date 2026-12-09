@@ -49,6 +49,40 @@
         "script": "stop_radio.rhai"
       },
       "filler": "none"
+    },
+    "pause_radio": {
+      "description": "Pause the radio or other music playing on the speaker.",
+      "parameters": {
+        "properties": {},
+        "required": [],
+        "type": "object"
+      },
+      "uses": [
+        "radio",
+        "device"
+      ],
+      "implementation": {
+        "kind": "rhai",
+        "script": "pause_radio.rhai"
+      },
+      "filler": "none"
+    },
+    "resume_radio": {
+      "description": "Play the radio station paused or stopped on the speaker again.",
+      "parameters": {
+        "properties": {},
+        "required": [],
+        "type": "object"
+      },
+      "uses": [
+        "radio",
+        "device"
+      ],
+      "implementation": {
+        "kind": "rhai",
+        "script": "resume_radio.rhai"
+      },
+      "filler": "none"
     }
   },
   "skills": {
@@ -58,11 +92,15 @@
       "examples": [
         "Включи радио Максимум",
         "Включи радио",
-        "Выключи радио"
+        "Выключи радио",
+        "Пауза",
+        "Продолжи"
       ],
       "tools": [
         "play_radio",
-        "stop_radio"
+        "stop_radio",
+        "pause_radio",
+        "resume_radio"
       ]
     }
   }

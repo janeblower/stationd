@@ -94,3 +94,73 @@ async fn stop_and_a_disconnected_speaker() {
     assert_eq!(out.unwrap(), json!({"stopped": true}));
     assert_eq!(rx.try_recv().unwrap()[0].name, "audio_stop");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pause_and_resume_the_station_live() {
+    use crate::device::Player;
+    use crate::skills::{Local, lock};
+    let (schedule, local) = (schedule(), Arc::new(Local::default()));
+    let s = stations(None);
+    let mut rx = schedule.subscribe();
+    let run = |name: &'static str, args: Value| {
+        let host = Host {
+            local: local.clone(),
+            ..host(&schedule, &s)
+        };
+        async move { call(name, host, args).await }
+    };
+    let player = |state: &'static str, stream_id: &str| {
+        *lock(&local.player) = Some(Player {
+            state,
+            stream_id: stream_id.into(),
+            offset_ms: 5_000,
+        });
+    };
+    let paused = json!({"if_paused": true});
+    assert_eq!(
+        run("resume_radio", paused.clone()).await.unwrap_err(),
+        "no station was played"
+    );
+    run("play_radio", json!({"station": "DFM"})).await.unwrap();
+    let id = format!("{:?}", rx.try_recv().unwrap());
+    let id = regex::Regex::new(r"stationd-radio-\d+")
+        .unwrap()
+        .find(&id)
+        .unwrap()
+        .as_str()
+        .to_owned();
+    assert_eq!(
+        run("pause_radio", json!({})).await.unwrap_err(),
+        "nothing is playing"
+    );
+    player("playing", &id);
+    assert_eq!(
+        run("pause_radio", json!({})).await.unwrap(),
+        json!({"paused": true})
+    );
+    assert_eq!(rx.try_recv().unwrap()[0].name, "player_pause");
+    assert_eq!(
+        run("resume_radio", paused.clone()).await.unwrap_err(),
+        "the radio already plays"
+    );
+    assert_eq!(
+        run("resume_radio", json!({})).await.unwrap(),
+        json!({"playing": "DFM"}),
+        "«включи радио» while it plays"
+    );
+    assert!(rx.try_recv().is_err(), "and the stream goes on");
+    player("paused", "someone-else");
+    assert_eq!(
+        run("resume_radio", paused.clone()).await.unwrap_err(),
+        "the radio is not paused"
+    );
+    player("paused", &id);
+    let out = run("resume_radio", paused).await.unwrap();
+    assert_eq!(out, json!({"playing": "DFM"}));
+    let sent = format!("{:?}", rx.try_recv().unwrap());
+    assert!(
+        sent.contains("audio_play") && sent.contains("\"d\""),
+        "{sent}"
+    );
+    assert!(!sent.contains(&id), "a fresh stream, live: {sent}");
+}
