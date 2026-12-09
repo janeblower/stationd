@@ -210,33 +210,45 @@ async fn cue(ducker: Arc<Ducker>, sound: Vec<i16>) {
     }
 }
 
-/// A ring at maind's volume, but never quieter than [`ring_floor`]: it
-/// must wake a speaker turned down.
+/// A ring at maind's volume, but never quieter than level 1: it must wake
+/// a speaker turned down. An alarm rises as maind's own does, whatever
+/// the volume: level 1 to 7, a step every 20 s (`alarmd` in quasar.cfg),
+/// then no quieter than maind's volume.
 fn ring_gain(ducker: Arc<Ducker>, alarm: bool) -> playback::Gain {
     let start = Instant::now();
     let mut level = None;
+    let mut logged = None;
     Box::new(move || {
         level = ducker.level().or(level);
-        let floor = ring_floor(alarm, start.elapsed());
-        level.map_or(floor, duck::gain).max(floor)
+        let step = alarm.then(|| alarm_step(start.elapsed()));
+        if step.is_some() && step != logged {
+            logged = step;
+            let step = step.unwrap_or_default();
+            log(format_args!("own: alarm at level {}", ALARM_START + step));
+        }
+        ring_level(step, level.map(duck::gain))
     })
 }
 
-/// The quietest gain of a ring. An alarm rises as maind's own does: level 1
-/// to 7, a step every 20 s (`alarmd` in quasar.cfg), in dB of the levels'
-/// `volumeDbLevels` below level 10.
-fn ring_floor(alarm: bool, rung: Duration) -> f32 {
+const ALARM_START: u64 = 1;
+const ALARM_STEPS: u64 = 6;
+
+fn alarm_step(rung: Duration) -> u64 {
+    (rung.as_secs() / 20).min(ALARM_STEPS)
+}
+
+/// The gain of a ring at `step` of an alarm's rise, or of a timer's.
+fn ring_level(step: Option<u64>, maind: Option<f32>) -> f32 {
+    // In dB of the levels' `volumeDbLevels` below level 10: 1 and 7.
     const START_DB: f32 = 33.9 - 73.6;
     const END_DB: f32 = 59.2 - 73.6;
-    const STEP_S: u64 = 20;
-    const STEPS: u64 = 6;
-    let steps = if alarm {
-        (rung.as_secs() / STEP_S).min(STEPS)
-    } else {
-        0
-    };
-    let db = START_DB + (END_DB - START_DB) * steps as f32 / STEPS as f32;
-    10f32.powf(db / 20.0)
+    let at = step.unwrap_or_default();
+    let db = START_DB + (END_DB - START_DB) * at as f32 / ALARM_STEPS as f32;
+    let ramp = 10f32.powf(db / 20.0);
+    match step {
+        Some(step) if step < ALARM_STEPS => ramp,
+        _ => maind.map_or(ramp, |gain| gain.max(ramp)),
+    }
 }
 
 /// What stationd itself makes heard: its wake word may come back from
@@ -852,14 +864,21 @@ mod tests {
     }
 
     #[test]
-    fn an_alarm_grows_louder_and_a_timer_does_not() {
-        let at = |alarm, s| 20.0 * ring_floor(alarm, Duration::from_secs(s)).log10();
-        assert!((at(true, 0) - -39.7).abs() < 0.01);
-        assert!((at(true, 19) - -39.7).abs() < 0.01);
-        assert!(at(true, 20) > at(true, 19));
-        assert!((at(true, 120) - -14.4).abs() < 0.01);
-        assert_eq!(at(true, 600), at(true, 120));
-        assert_eq!(at(false, 600), at(false, 0));
+    fn an_alarm_grows_louder_from_level_1_and_a_timer_does_not() {
+        let loud = Some(0.5);
+        let at = |s| 20.0 * ring_level(Some(alarm_step(Duration::from_secs(s))), loud).log10();
+        assert!(
+            (at(0) - -39.7).abs() < 0.01,
+            "level 1 even when maind is louder"
+        );
+        assert!((at(19) - -39.7).abs() < 0.01);
+        assert!(at(20) > at(19));
+        assert!(at(100) < -14.4);
+        assert_eq!(at(600), 20.0 * 0.5f32.log10(), "then no quieter than maind");
+        let quiet = ring_level(Some(ALARM_STEPS), Some(0.01));
+        assert!((20.0 * quiet.log10() - -14.4).abs() < 0.01);
+        assert_eq!(ring_level(None, loud), 0.5);
+        assert!((20.0 * ring_level(None, Some(0.0)).log10() - -39.7).abs() < 0.01);
     }
 
     #[test]
