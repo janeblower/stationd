@@ -358,3 +358,35 @@ async fn a_sleep_timer_comes_with_the_sound_and_stop_clears_it() {
     assert_eq!(sent, ["audio_play", "audio_play", "audio_stop"]);
     assert!(schedule.list().is_empty());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sleep_timer_stops_any_player_unless_it_stopped_first() {
+    let schedule = schedule();
+    let mut rx = schedule.subscribe();
+    let host = || device(&schedule);
+    let set = call("sleep_timer", host(), json!({"minutes": 30}))
+        .await
+        .unwrap();
+    assert_eq!(
+        (&set["kind"], &set["seconds_left"]),
+        (&json!("stop"), &json!(1800))
+    );
+    let due = jiff::Timestamp::now() + jiff::SignedDuration::from_mins(30);
+    assert_eq!(schedule.fire_due(due).unwrap().len(), 1);
+    assert_eq!(names(&rx.try_recv().unwrap()), ["audio_stop"]);
+
+    call("sleep_timer", host(), json!({"minutes": 30}))
+        .await
+        .unwrap();
+    let out = call("sleep_timer", host(), json!({"minutes": 0})).await;
+    assert_eq!(out.unwrap(), json!({"cancelled": true}));
+    assert!(schedule.list().is_empty());
+
+    call("sleep_timer", host(), json!({"minutes": 30}))
+        .await
+        .unwrap();
+    call("stop_radio", host(), json!({})).await.unwrap();
+    assert_eq!(names(&rx.try_recv().unwrap()), ["audio_stop"]);
+    assert!(schedule.list().is_empty(), "a stopped player drops it");
+    assert!(schedule.fire_due(due).unwrap().is_empty());
+}

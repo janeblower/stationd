@@ -287,6 +287,27 @@
         "script": "stop_sound.rhai"
       }
     },
+    "sleep_timer": {
+      "description": "Sleep timer: stop the radio, music or sound in minutes (выключи через полчаса = 30). 0 cancels it; list_timers tells when.",
+      "parameters": {
+        "properties": {
+          "minutes": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "minutes"
+        ],
+        "type": "object"
+      },
+      "uses": [
+        "device"
+      ],
+      "implementation": {
+        "kind": "rhai",
+        "script": "sleep_timer.rhai"
+      }
+    },
     "whisper_mode": {
       "description": "Whisper all replies (говори шёпотом) or stop (говори нормально); then answer in a few words. For one «скажи шёпотом …» pass once: true and answer the request.",
       "parameters": {
@@ -375,15 +396,18 @@
     },
     "sounds": {
       "title": "Звуки для сна",
-      "description": "Шум дождя, моря, белый, розовый и коричневый шум, которые stationd генерирует сам, и свои ссылки; можно выключить через N минут.",
+      "description": "Шум дождя, моря, белый, розовый и коричневый шум, которые stationd генерирует сам, и свои ссылки; таймер сна выключает их, радио или музыку через N минут.",
       "examples": [
         "Включи шум дождя",
         "Включи белый шум на 30 минут",
+        "Выключи радио через полчаса",
+        "Отмени таймер сна",
         "Выключи звуки"
       ],
       "tools": [
         "play_sound",
         "stop_sound",
+        "sleep_timer",
         "list_timers",
         "cancel_timer"
       ]

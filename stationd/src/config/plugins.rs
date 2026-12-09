@@ -1172,6 +1172,7 @@ mod tests {
                 "set_reminder",
                 "set_timer",
                 "set_volume",
+                "sleep_timer",
                 "stop_sound",
                 "whisper_mode"
             ]
