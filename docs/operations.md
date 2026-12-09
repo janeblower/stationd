@@ -76,6 +76,20 @@ $SSH 'grep "first audio" /tmp/stationd/stationd.log | tail'
 | `ha: entity registry: …` | Реестр сущностей HA не прочитан; служебные сущности скрываются только по id |
 | `… phrase not ready yet` | Фраза ошибки ещё не синтезирована (нет сети или ключа при запуске) |
 | `command words …: …` | Не прочитан словарь споттера, короткие команды не получат пониженный порог |
+| `spotted «алиса», pre-roll N ms` | `voice.mode = "shadow"`: maind услышал слово активации; N — звук до слова в буфере |
+| `shadow: «…» (eou N ms, speech M ms) vs real «…»` | Что stationd услышал сам и что услышал запрос `aliced` на то же слово; `vs no request` — запроса за 30 с не было |
+| `shadow: silence (N ms)` / `cut at N ms` | После слова нет речи 5 с / фраза длиннее 15 с |
+| `shadow: stt failed (…): …` / `no phrase: …` | Своё распознавание не удалось / поток микрофона оборвался посреди фразы |
+| `maind 127.0.0.1:9875: aliced blocked, stationd answers` | `own`: BLOCK отправлен, на «Алиса» отвечает stationd |
+| `maind 127.0.0.1:9875: aliced unblocked, no microphone` | `own`: потока :9850 нет, Алиса отвечает через `aliced` |
+| `aliced unblocked` / `unblock: …` | `uniproxy`, `shadow`: UNBLOCK при запуске отправлен / maind недоступен |
+| `own: phrase of N ms, speech M ms` | `own`: фраза после слова взята, дальше обычные строки запроса `<id>: …` |
+| `own: silence (N ms)` / `own: no phrase: …` | `own`: после слова нет речи / поток микрофона оборвался |
+| `own: cut off by the wake word` | `own`: новое «Алиса» оборвало текущий ответ |
+| `own: cannot start aplay: …` / `own: player exited: …` | `own`: вывод звука не запустился или упал |
+| `own: earcon: …` | `own`: звук «слушаю» не сыгран |
+| `duck: …` | `own`: громкость плеера не опущена или не возвращена (`amixer`) |
+| `ring: …` | `own`: кольцо не горит: нет `/dev/fb0` или штатного узора |
 
 ## Диагностика
 
@@ -89,14 +103,25 @@ $SSH 'grep "first audio" /tmp/stationd/stationd.log | tail'
 | Модель не видит инструмент | Страница «Инструменты»: выключен навык, подключение не настроено или недоступно (страница «Подключения», `connection …: down` в журнале), нет токена HA |
 | Таймер или радио: «колонка не подключена» | `aliced` не подключён к `stationd` в этот момент |
 | Радио не играет | Ссылка не HLS: в `/data/quasar/daemons_logs/maind.log` будет `Missing decoder: ICY` |
-| Короткую команду поняли неверно | `stt … via local asr, score …`; поднимите `local_asr.command_min_score` к −2 |
+| Короткую команду поняли неверно | `stt … via local asr, score …`; поднимите `local_asr.command_min_score` к −2 (для `asr-golos` — `golos_min_score`, `golos_command_min_score`) |
 | Wi-Fi переподключается, колонка перезагружается | Сначала `/etc/init.d/S71netblock stop`, см. [device.md](device.md#сетевая-блокировка-яндекса) |
 | Панель не открывается | `ui off: …` в журнале: нет файла пароля, он пуст или порт занят |
+| `own`: радио осталось тихим | stationd упал посреди ответа и ещё не перезапущен. `$SSH /data/opt/stationd/bin/stationd --unblock` возвращает громкость из `/tmp/stationd-ducked`; без файла — любая смена громкости кнопкой |
+| `own`: кольцо осталось гореть | stationd упал и ещё не перезапущен. `$SSH /data/opt/stationd/bin/stationd --unblock` возвращает кольцо из `/tmp/stationd-ring` |
+| `own`: Алиса молчит совсем | `stationd` не запущен или упал, а блок остался. `$SSH /data/opt/stationd/bin/stationd --unblock` (или `S96stationd stop`); если и это не помогло — `kill` процесса `maind --platformd`, launcher поднимет его за 5–10 с без блока |
 
 Состояние процессов:
 
 ```sh
 $SSH '/etc/init.d/S96stationd status; netstat -tn | grep 8443; ps w | grep stationd'
+```
+
+Голос и вывод звука без `aliced` — фраза синтезируется цепочкой `tts` и
+играет через `aplay -D speakers` (dmix под громкостью maind, поверх радио);
+работающему `stationd` не мешает:
+
+```sh
+$SSH '/data/opt/stationd/bin/stationd --say /data/opt/stationd/config.json Проверка связи'
 ```
 
 ## Обновление

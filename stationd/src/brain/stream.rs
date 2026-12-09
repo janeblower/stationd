@@ -11,7 +11,7 @@ use tokio::time::Instant;
 
 use super::{Brain, rand_serial};
 use crate::audio::{AudioError, OggOpusStream};
-use crate::config::TtsRoute;
+use crate::config::{TtsRoute, VoiceMode};
 use crate::fallback::{self, Attempt, ChainError, Success};
 use crate::providers::{ProviderError, Speech};
 use crate::voice_features::Style;
@@ -60,8 +60,11 @@ impl Brain {
             return Err(ChainError(Vec::new()));
         };
         let first_audio = OnceLock::new();
+        // stationd's own player queues what comes late instead of skipping
+        // it: silence would only break into speech still queued to play.
+        let paced = self.config.voice.mode != VoiceMode::Own;
         let mut emit = |piece: Piece| {
-            if !piece.audio.is_empty() {
+            if paced && !piece.audio.is_empty() {
                 let _ = first_audio.set(Instant::now());
             }
             to_caller(piece);
@@ -582,11 +585,8 @@ mod tests {
         assert_eq!(b.reply_gain(true), 0.7);
     }
 
-    #[tokio::test]
-    async fn a_gap_is_filled_with_silence_and_granules_keep_rising() {
-        let server = MockServer::start().await;
-        tts(&server, "", "", speech()).await;
-        let b = two_voices(&server);
+    /// The seconds of audio in the stream for two sentences 1.2 s apart.
+    async fn heard_across_a_gap(b: &Brain) -> f64 {
         let gap = Duration::from_millis(1_200);
         let late = async move {
             tokio::time::sleep(gap).await;
@@ -607,8 +607,25 @@ mod tests {
             .map(|p| p.absgp_page())
             .collect();
         assert!(granules.windows(2).all(|w| w[0] <= w[1]), "{granules:?}");
-        let heard = *granules.last().unwrap() as f64 / 48_000.0;
-        assert!(heard >= 1.0, "only {heard} s for a {gap:?} gap");
+        *granules.last().unwrap() as f64 / 48_000.0
+    }
+
+    #[tokio::test]
+    async fn a_gap_is_filled_with_silence_and_granules_keep_rising() {
+        let server = MockServer::start().await;
+        tts(&server, "", "", speech()).await;
+        let heard = heard_across_a_gap(&two_voices(&server)).await;
+        assert!(heard >= 1.0, "only {heard} s for a 1.2 s gap");
+    }
+
+    #[tokio::test]
+    async fn own_mode_leaves_a_gap_to_the_player() {
+        let server = MockServer::start().await;
+        tts(&server, "", "", speech()).await;
+        let mut cfg = config(&server);
+        cfg.voice.mode = VoiceMode::Own;
+        let heard = heard_across_a_gap(&brain_with(cfg)).await;
+        assert!(heard < 0.5, "{heard} s of padding");
     }
 
     const DELAY: Duration = Duration::from_millis(300);

@@ -13,6 +13,10 @@ use crate::router::CHAT;
 /// News and weather plugins, and a router that asks `server`'s `/decide`
 /// through provider `free`.
 fn routed(server: &MockServer, router: serde_json::Value) -> Brain {
+    brain_with(routed_config(server, router))
+}
+
+fn routed_config(server: &MockServer, router: serde_json::Value) -> Config {
     let mut cfg = config(server);
     if let Some(Provider::Openai(p)) = cfg.providers.get_mut("free") {
         p.decisions_path = Some("/decide".into());
@@ -30,7 +34,7 @@ fn routed(server: &MockServer, router: serde_json::Value) -> Brain {
     }];
     cfg.router = Some(router);
     cfg.validate().unwrap();
-    brain_with(cfg)
+    cfg
 }
 
 fn routes() -> serde_json::Value {
@@ -81,7 +85,7 @@ async fn a_rule_decides_without_asking_the_backends() {
     let b = routed(&server, routes());
     let d = b.route("Новости спорта?").await.unwrap();
     assert_eq!((d.route.as_str(), d.by.as_str()), ("news", "rule 2"));
-    assert!(d.rule.is_none());
+    assert!(d.rules.is_empty());
 }
 
 #[tokio::test]
@@ -544,6 +548,62 @@ async fn the_router_model_is_not_offered_routes_without_a_skill_on_offer() {
 }
 
 #[tokio::test]
+async fn a_rule_that_cannot_answer_hands_over_to_the_next_one_with_the_same_words() {
+    let server = MockServer::start().await;
+    rss(&server, 200).await;
+    let mut router = routes();
+    // Not on offer here: no device skills.
+    router["rules"].as_array_mut().unwrap().insert(
+        0,
+        json!({"pattern": "^прочитай новости$", "route": "chat", "tool": "whisper_mode",
+               "args": {"on": true}, "say": "Буду шептать."}),
+    );
+    let b = routed(&server, router);
+    let (d, said, thought) = think_routed(&b, "Прочитай новости").await;
+    let d = d.unwrap();
+    assert_eq!((d.route.as_str(), d.rules.len()), ("chat", 2));
+    assert_eq!(said, ["Вот новости."]);
+    assert!(thought.tools[0].starts_with("get_news"));
+    assert!(llm_bodies(&server).await.is_empty());
+}
+
+#[tokio::test]
+async fn stop_pauses_the_radio_whatever_rules_the_config_saved() {
+    let server = MockServer::start().await;
+    Mock::given(path("/decide"))
+        .respond_with(decided("device", 0.98))
+        .expect(0)
+        .mount(&server)
+        .await;
+    // routes() holds no player rules, as a config saved before they existed.
+    let mut cfg = routed_config(&server, routes());
+    cfg.plugins = serde_json::from_value(json!({"radio": {"connections": {"radio":
+        {"type": "radio", "stations": {"Рекорд": "https://r/p.m3u8"}}}}}))
+    .unwrap();
+    cfg.validate().unwrap();
+    let schedule =
+        Arc::new(crate::schedule::Schedule::load(None, jiff::tz::TimeZone::UTC).unwrap());
+    let mut pushed = schedule.subscribe();
+    let b = brain_with(cfg).with_schedule(schedule);
+    b.set_player(Some(crate::device::Player {
+        state: "playing",
+        stream_id: "stationd-radio-1796732783708".into(),
+        offset_ms: 163_581,
+    }));
+    let (d, said, thought) = think_routed(&b, "Стоп.").await;
+    let d = d.unwrap();
+    assert!(d.by.starts_with("player "), "{}", d.by);
+    assert_eq!(said, ["Поставила на паузу."]);
+    assert!(
+        thought.tools[0].starts_with("pause_radio"),
+        "{:?}",
+        thought.tools
+    );
+    assert_eq!(pushed.try_recv().unwrap()[0].name, "player_pause");
+    assert!(llm_bodies(&server).await.is_empty());
+}
+
+#[tokio::test]
 async fn volume_commands_skip_the_rules_and_the_backends() {
     let server = MockServer::start().await;
     Mock::given(path("/decide"))
@@ -554,7 +614,9 @@ async fn volume_commands_skip_the_rules_and_the_backends() {
     let b = routed(&server, routes());
     let d = b.route("Сделай потише").await.unwrap();
     assert_eq!((d.route.as_str(), d.by.as_str()), ("device", "volume"));
-    let rule = d.rule.unwrap();
+    let [rule] = d.rules.as_slice() else {
+        panic!("{:?}", d.rules)
+    };
     assert_eq!(rule.tool.as_deref(), Some("set_volume"));
     assert_eq!(rule.args["change"], -1);
 }

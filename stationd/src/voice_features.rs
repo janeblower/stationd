@@ -190,7 +190,7 @@ fn mean_square(v: &[f32]) -> f32 {
     v.iter().map(|s| s * s).sum::<f32>() / v.len().max(1) as f32
 }
 
-fn db(power: f32) -> f32 {
+pub(crate) fn db(power: f32) -> f32 {
     if power > 0.0 {
         (10.0 * power.log10()).max(SILENCE_DB)
     } else {
@@ -198,7 +198,7 @@ fn db(power: f32) -> f32 {
     }
 }
 
-fn percentile(v: &[f32], p: f32) -> f32 {
+pub(crate) fn percentile(v: &[f32], p: f32) -> f32 {
     let mut sorted = v.to_vec();
     sorted.sort_by(f32::total_cmp);
     let i = ((sorted.len().saturating_sub(1)) as f32 * p).round() as usize;

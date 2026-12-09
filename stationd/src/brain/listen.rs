@@ -1,14 +1,18 @@
 //! Reading the user's voice: measuring each utterance and choosing how to
 //! answer it.
 
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use serde_json::Value;
+use tokio::sync::mpsc;
 use tokio::time::Instant;
 
-use super::Brain;
+use super::{Brain, stt_label};
+use crate::config::Provider;
 use crate::journal::log;
 use crate::speech::convert::ogg_to_pcm;
+use crate::speech::{Live, websocket};
 use crate::voice_features::{self, Features, Heard, Settings, Style, Verdict, analyze, judge};
 
 const DEBUG_DIR: &str = "debug";
@@ -67,6 +71,28 @@ impl Brain {
             notes: verdict.notes.clone(),
         });
         Some(verdict)
+    }
+
+    /// Starts recognizing the `rate` Hz speech on `audio` as it is said, if
+    /// the first stt route takes it so and is not resting.
+    pub fn listen_live(
+        &self,
+        audio: mpsc::UnboundedReceiver<Arc<[i16]>>,
+        rate: u32,
+    ) -> Option<Live> {
+        let route = self.config.stt.first()?;
+        let Some(Provider::Websocket(p)) = self.config.providers.get(&route.provider) else {
+            return None;
+        };
+        if !websocket::streams(p, rate)
+            || self.cooldowns.is_cooling(&stt_label(route), Instant::now())
+        {
+            return None;
+        }
+        let p = p.clone();
+        Some(Live(tokio::spawn(async move {
+            websocket::transcribe_live(&p, audio).await
+        })))
     }
 
     /// Whether this reply whispers: the user whispered, whisper mode is on,

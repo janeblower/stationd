@@ -81,6 +81,9 @@ pub struct Config {
     /// without it, the defaults.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_voice: Option<crate::voice_features::Settings>,
+    /// Who listens for the activation phrase; by default aliced alone.
+    #[serde(default, skip_serializing_if = "Voice::is_default")]
+    pub voice: Voice,
     /// The web UI for editing this config; without it the UI is off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ui: Option<Ui>,
@@ -88,6 +91,33 @@ pub struct Config {
     /// `keys/`, so a plugin cannot point them at another file.
     #[serde(skip)]
     pub dir: PathBuf,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Voice {
+    #[serde(default)]
+    pub mode: VoiceMode,
+}
+
+impl Voice {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VoiceMode {
+    /// aliced listens and asks stationd over Uniproxy.
+    #[default]
+    Uniproxy,
+    /// As `uniproxy`, and stationd also follows maind's spotter and
+    /// microphone and logs what it would have heard.
+    Shadow,
+    /// stationd hears and answers on the speaker itself; aliced is blocked
+    /// from voice requests and only carries out pushes.
+    Own,
 }
 
 /// Home Assistant domains that must never be callable by voice, whatever
@@ -165,6 +195,26 @@ pub struct LocalAsr {
     /// How long to wait for the phrase once aliced asks for the answer.
     #[serde(default = "default_local_wait")]
     pub wait_ms: u64,
+    /// `min_score` for a streamed route that scores its phrase, as
+    /// asr-golos does: its scores run lower than maind's.
+    #[serde(default = "default_golos_min_score")]
+    pub golos_min_score: f64,
+    #[serde(default = "default_command_min_score")]
+    pub golos_command_min_score: f64,
+}
+
+impl Default for LocalAsr {
+    fn default() -> Self {
+        Self {
+            log: default_maind_log(),
+            min_score: default_min_score(),
+            command_words: default_command_words(),
+            command_min_score: default_command_min_score(),
+            wait_ms: default_local_wait(),
+            golos_min_score: default_golos_min_score(),
+            golos_command_min_score: default_command_min_score(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -261,6 +311,10 @@ fn default_maind_log() -> String {
 
 fn default_min_score() -> f64 {
     -0.8
+}
+
+fn default_golos_min_score() -> f64 {
+    -1.8
 }
 
 fn default_command_words() -> String {
@@ -517,6 +571,11 @@ mod tests {
         assert_eq!(local.log, "/data/quasar/daemons_logs/maind.log");
         assert_eq!((local.min_score, local.wait_ms), (-0.8, 150));
         assert_eq!(local.command_min_score, -3.5);
+        assert_eq!(
+            (local.golos_min_score, local.golos_command_min_score),
+            (-1.8, -3.5)
+        );
+        assert_eq!(local, &LocalAsr::default());
         assert!(local.command_words.ends_with("command/words.txt"));
     }
 
@@ -525,6 +584,20 @@ mod tests {
         let c = sample();
         let back: Config = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
         assert_eq!(back, c);
+    }
+
+    #[test]
+    fn reads_the_voice_mode() {
+        assert_eq!(sample().voice.mode, VoiceMode::Uniproxy);
+        let text = SAMPLE.replacen('{', r#"{"voice": {"mode": "shadow"},"#, 1);
+        assert_eq!(
+            Config::from_json(&text).unwrap().voice.mode,
+            VoiceMode::Shadow
+        );
+        let text = SAMPLE.replacen('{', r#"{"voice": {"mode": "own"},"#, 1);
+        assert_eq!(Config::from_json(&text).unwrap().voice.mode, VoiceMode::Own);
+        let text = SAMPLE.replacen('{', r#"{"voice": {"mode": "loud"},"#, 1);
+        assert!(Config::from_json(&text).is_err());
     }
 
     #[test]

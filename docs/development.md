@@ -5,12 +5,14 @@
 ```
 README.md
 docs/                     документация
+asr-golos/asr-golos.c     офлайн-распознаватель на колонке (C, 32-битный ARM)
 stationd/
   Cargo.toml, Cargo.lock
   src/
     bin/stationd.rs       точка входа: конфиг, слушатель aliced, панель, фоновые задачи
     bin/uniproxy-tap.rs   исследовательский прокси Uniproxy с записью трафика
     session.rs            состояние одного соединения aliced (протокол Uniproxy)
+    request.rs            один голосовой запрос: распознавание, ответ, речь
     wire.rs, proto.rs     кадры WebSocket и подмножество protobuf Uniproxy
     audio.rs              PCM → Ogg/Opus, ресэмплинг
     brain.rs              каскад STT → LLM → TTS, раунды инструментов, маршруты, прогрев
@@ -27,6 +29,11 @@ stationd/
     voices.rs             выбор голоса (voice_policy)
     dialog.rs             память разговора и сборка промпта
     local_asr.rs          чтение фраз офлайн-распознавателя из maind.log
+    maind/                сокеты maind: споттер (:9875), микрофон (:9850), кадры IPC, BLOCK, режимы shadow и own
+    eou.rs                конец фразы после слова активации по энергии vqe_gain
+    playback.rs           свой вывод речи: Ogg/Opus → PCM → aplay (dmix maind), звук «слушаю»
+    duck.rs               приглушение плеера maind на время ответа в own
+    voice.rs              режим own: слово → фраза → запрос → свой вывод, напоминания
     device.rs             директивы колонке: таймеры, будильники, громкость, плеер
     schedule.rs           таймеры, напоминания, будильники, schedule.json, канал пушей
     config.rs             конфиг, умолчания и проверка
@@ -74,6 +81,27 @@ zig служит компоновщиком и C-компилятором для
 
 Для запуска на компьютере достаточно `cargo build`; `stationd` принимает
 один аргумент — путь к конфигу.
+
+### Офлайн-распознаватель asr-golos
+
+`asr-golos` загружает `libtflite.so` колонки (её же берёт maind), а это
+32-битная библиотека под glibc. Поэтому он, в отличие от `stationd`,
+собирается динамически под `arm-linux-gnueabihf` с glibc не новее
+колоночной (2.36):
+
+```sh
+zig cc -target arm-linux-gnueabihf.2.36 -O2 -s -o asr-golos asr-golos/asr-golos.c -ldl -lm
+```
+
+Подойдёт и zig из pip: `python -m ziglang cc …`. Проверка на колонке
+без stationd — распознать WAV (16 кГц, моно, 16 бит), на строку файла:
+имя, секунды звука, мс, мс CPU, оценка, текст:
+
+```sh
+asr-golos [-t потоки] /data/opt/stationd/asr-golos/model -f фраза.wav
+```
+
+Установка и конфиг — [speech-engines.md](speech-engines.md#golos-на-самой-колонке-asr-golos).
 
 ## Тесты
 

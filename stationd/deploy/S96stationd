@@ -12,6 +12,8 @@ errlog=$logdir/stderr.log
 maxerr=262144
 export STATIOND_LOG=$log STATIOND_LOG_KB=4096
 pidfile=/tmp/stationd-supervisor.pid
+# Optional offline recognizer for the stt chain (docs/speech-engines.md).
+asr=$dir/asr-golos
 
 listening() { grep -q ':20FB 00000000:0000 0A' /proc/net/tcp; }
 
@@ -30,12 +32,16 @@ supervise() {
 	cd "$dir" || exit 1
 	mkdir -p "$logdir"
 	while sleep 60; do rotate; done &
+	if [ -x "$asr/asr-golos" ]; then
+		while :; do "$asr/asr-golos" -t 2 "$asr/model" 2700 >>"$errlog" 2>&1 </dev/null; sleep 30; done &
+	fi
 	delay=1
 	while :; do
 		rotate
 		t0=$(date +%s)
 		"$bin" "$conf" >>"$errlog" 2>&1 </dev/null
 		rc=$?
+		unblock
 		[ $(($(date +%s) - t0)) -ge 60 ] && delay=1
 		echo "supervisor: stationd exited ($rc), restart in ${delay}s" >>"$log"
 		sleep $delay
@@ -53,8 +59,15 @@ stop() {
 	kill -KILL -"$pid" 2>/dev/null
 	rm -f "$pidfile"
 	unalice
-	# unalice fails when the Alice chain was never set up; stopped is still success.
+	unblock
+	# unalice and unblock fail when there is nothing to undo; stopped is still success.
 	return 0
+}
+
+# voice.mode "own" blocks aliced's voice requests; without stationd
+# that would leave the wake word unanswered.
+unblock() {
+	"$bin" --unblock >/dev/null 2>&1 </dev/null
 }
 
 # The Alice provider's firewall exception lives only while stationd runs.

@@ -7,7 +7,7 @@ use reqwest::Client;
 use tokio::time::Instant;
 
 use crate::config::{Config, Provider, SttRoute, TtsRoute};
-use crate::providers::{ProviderError, Speech};
+use crate::providers::{ProviderError, Speech, Transcript};
 
 pub mod convert;
 pub mod home_assistant;
@@ -72,6 +72,35 @@ pub async fn transcribe(
         return Err(ProviderError::BadResponse("empty transcript".into()));
     }
     Ok(text)
+}
+
+/// Recognition on a streaming route, fed while the phrase is said; see
+/// [`websocket::transcribe_live`]. Dropping it ends the recognition.
+pub struct Live(pub tokio::task::JoinHandle<Result<Transcript, ProviderError>>);
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+impl Live {
+    /// The text once the phrase has ended, within `route.timeout_ms`.
+    pub async fn result(mut self, route: &SttRoute) -> Result<Transcript, ProviderError> {
+        let by = Instant::now() + Duration::from_millis(route.timeout_ms);
+        let heard = timeout_at(by, &mut self.0)
+            .await?
+            .map_err(|e| ProviderError::Transport(e.to_string()))??;
+        if heard.text.is_empty() {
+            // asr-golos hears nothing at all in some phrases, scoring them near zero.
+            let score = heard.score.map(|s| format!(", score {s:.3}"));
+            return Err(ProviderError::BadResponse(format!(
+                "empty transcript{}",
+                score.unwrap_or_default()
+            )));
+        }
+        Ok(heard)
+    }
 }
 
 /// Synthesizes `text`, handing PCM to `on_pcm` as it arrives with its
@@ -250,6 +279,21 @@ mod tests {
         let pcm = convert::ogg_to_pcm(TEST_CLIP, convert::STT_RATE).unwrap();
         let seconds = pcm.len() as f64 / f64::from(convert::STT_RATE);
         assert!((1.0..4.0).contains(&seconds), "{seconds}");
+    }
+
+    #[tokio::test]
+    async fn an_empty_live_phrase_keeps_its_score() {
+        let heard = Transcript {
+            score: Some(-0.57),
+            ..String::new().into()
+        };
+        let live = Live(tokio::spawn(async move { Ok(heard) }));
+        let route: SttRoute =
+            serde_json::from_value(serde_json::json!({"provider": "golos"})).unwrap();
+        assert_eq!(
+            live.result(&route).await.unwrap_err(),
+            ProviderError::BadResponse("empty transcript, score -0.570".into())
+        );
     }
 
     #[tokio::test]
