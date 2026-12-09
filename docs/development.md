@@ -32,7 +32,7 @@ stationd/
     local_asr.rs          чтение фраз офлайн-распознавателя из maind.log
     maind/                сокеты maind: споттер (:9875), микрофон (:9850), кадры IPC, BLOCK, режимы shadow и own
     platform/             platform.own: громкость, кнопки, Wi-Fi, табло часов вместо maind --platformd, плеер вместо --mediad
-    wake/                 штатные модели слова активации: fbank, nnet3, порог; wake_shadow и детектор platform.own
+    wake/                 штатные модели слова активации и команд: fbank, nnet3, пороги; wake_shadow и детектор platform.own
     eou.rs                конец фразы после слова активации по энергии vqe_gain
     playback.rs           свой вывод речи: Ogg/Opus → PCM → aplay (dmix maind), звук «слушаю»
     duck.rs               приглушение плеера maind на время ответа в own

@@ -1,6 +1,7 @@
 //! The stock spotters' Kaldi nnet3 files, run frame by frame. Only what
-//! their activation models use: a chain of affine (float or Q16), causal
-//! depthwise convolution, scale, bias, ReLU and softmax components.
+//! their activation and command models use: a chain of affine (float or
+//! Q16), causal depthwise convolution, scale, bias, ReLU, hard swish and
+//! softmax components, which may end in heads whose outputs are appended.
 
 use std::collections::HashMap;
 
@@ -24,11 +25,14 @@ enum Layer {
     Bias(Vec<f32>),
     Scale(Vec<f32>),
     Relu,
+    HardSwish,
     Softmax,
 }
 
 pub struct Nnet {
     layers: Vec<Layer>,
+    /// Run on the output of `layers`, their outputs appended in order.
+    heads: Vec<Vec<Layer>>,
     input: usize,
 }
 
@@ -51,18 +55,29 @@ impl Nnet {
             let kind = r.token()?.trim_matches(['<', '>']).to_owned();
             components.insert(name, (kind.clone(), r.fields(&kind)?));
         }
-        let (chain, input) = chain(config)?;
-        let mut layers = Vec::with_capacity(chain.len());
-        let mut dim = input;
-        for name in chain {
-            let (kind, fields) = components
-                .remove(&name)
-                .with_context(|| format!("no component {name}"))?;
-            let layer = layer(&kind, fields).with_context(|| format!("{name} ({kind})"))?;
-            dim = check(&layer, dim).with_context(|| format!("{name}: dimensions"))?;
-            layers.push(layer);
-        }
-        Ok(Self { layers, input })
+        let (trunk, heads, input) = graph(config)?;
+        let mut build = |names: Vec<String>, mut dim: usize| -> Result<(Vec<Layer>, usize)> {
+            let mut layers = Vec::with_capacity(names.len());
+            for name in names {
+                let (kind, fields) = components
+                    .remove(&name)
+                    .with_context(|| format!("no component {name}"))?;
+                let layer = layer(&kind, fields).with_context(|| format!("{name} ({kind})"))?;
+                dim = check(&layer, dim).with_context(|| format!("{name}: dimensions"))?;
+                layers.push(layer);
+            }
+            Ok((layers, dim))
+        };
+        let (layers, dim) = build(trunk, input)?;
+        let heads = heads
+            .into_iter()
+            .map(|head| build(head, dim).map(|(layers, _)| layers))
+            .collect::<Result<_>>()?;
+        Ok(Self {
+            layers,
+            heads,
+            input,
+        })
     }
 
     /// A net that passes its input through, for tests.
@@ -70,77 +85,102 @@ impl Nnet {
     pub fn identity(input: usize) -> Self {
         Self {
             layers: Vec::new(),
+            heads: Vec::new(),
             input,
         }
     }
 
     /// The outputs for the next frames; convolutions remember the frames
-    /// before them. Each weight is read once for all `frames`: the weights
-    /// do not fit the speaker's cache, so this is most of the cost.
+    /// before them.
     pub fn run(&mut self, frames: Vec<Vec<f32>>) -> Vec<Vec<f32>> {
         debug_assert!(frames.iter().all(|f| f.len() == self.input));
-        let mut xs = frames;
-        for layer in &mut self.layers {
-            xs = match layer {
-                Layer::Affine { w, b } => {
-                    let Some(n) = xs.first().map(Vec::len) else {
-                        return xs;
-                    };
-                    let mut ys = vec![b.clone(); xs.len()];
-                    for (o, row) in w.chunks_exact(n).enumerate() {
-                        for (y, x) in ys.iter_mut().zip(&xs) {
-                            y[o] += dot(row, x);
-                        }
-                    }
-                    ys
-                }
-                Layer::Conv {
-                    w,
-                    b,
-                    k,
-                    history,
-                    head,
-                } => xs
-                    .iter()
-                    .map(|x| {
-                        let c = b.len();
-                        history[*head * c..][..c].copy_from_slice(x);
-                        *head = (*head + 1) % *k;
-                        let mut y = b.clone();
-                        for (i, taps) in w.chunks_exact(c).enumerate() {
-                            let past = &history[(*head + i) % *k * c..][..c];
-                            for ((y, t), p) in y.iter_mut().zip(taps).zip(past) {
-                                *y += t * p;
-                            }
-                        }
-                        y
-                    })
-                    .collect(),
-                Layer::Bias(b) => each(xs, |x| {
-                    x.iter_mut().zip(b.iter()).for_each(|(x, b)| *x += b)
-                }),
-                Layer::Scale(s) => each(xs, |x| {
-                    x.iter_mut().zip(s.iter()).for_each(|(x, s)| *x *= s)
-                }),
-                Layer::Relu => each(xs, |x| x.iter_mut().for_each(|v| *v = v.max(0.0))),
-                Layer::Softmax => each(xs, |x| {
-                    let max = x.iter().copied().fold(f32::MIN, f32::max);
-                    x.iter_mut().for_each(|v| *v = (*v - max).exp());
-                    let sum: f32 = x.iter().sum();
-                    x.iter_mut().for_each(|v| *v /= sum);
-                }),
-            };
+        let xs = run(&mut self.layers, frames);
+        if self.heads.is_empty() {
+            return xs;
         }
-        xs
+        let outs: Vec<_> = self
+            .heads
+            .iter_mut()
+            .map(|head| run(head, xs.clone()))
+            .collect();
+        (0..xs.len())
+            .map(|t| outs.iter().flat_map(|o| o[t].iter().copied()).collect())
+            .collect()
     }
 
     pub fn reset(&mut self) {
-        for layer in &mut self.layers {
+        for layer in self
+            .layers
+            .iter_mut()
+            .chain(self.heads.iter_mut().flatten())
+        {
             if let Layer::Conv { history, .. } = layer {
                 history.fill(0.0);
             }
         }
     }
+}
+
+/// Each weight is read once for all `frames`: the weights do not fit the
+/// speaker's cache, so this is most of the cost.
+fn run(layers: &mut [Layer], frames: Vec<Vec<f32>>) -> Vec<Vec<f32>> {
+    let mut xs = frames;
+    for layer in layers {
+        xs = match layer {
+            Layer::Affine { w, b } => {
+                let Some(n) = xs.first().map(Vec::len) else {
+                    return xs;
+                };
+                let mut ys = vec![b.clone(); xs.len()];
+                for (o, row) in w.chunks_exact(n).enumerate() {
+                    for (y, x) in ys.iter_mut().zip(&xs) {
+                        y[o] += dot(row, x);
+                    }
+                }
+                ys
+            }
+            Layer::Conv {
+                w,
+                b,
+                k,
+                history,
+                head,
+            } => xs
+                .iter()
+                .map(|x| {
+                    let c = b.len();
+                    history[*head * c..][..c].copy_from_slice(x);
+                    *head = (*head + 1) % *k;
+                    let mut y = b.clone();
+                    for (i, taps) in w.chunks_exact(c).enumerate() {
+                        let past = &history[(*head + i) % *k * c..][..c];
+                        for ((y, t), p) in y.iter_mut().zip(taps).zip(past) {
+                            *y += t * p;
+                        }
+                    }
+                    y
+                })
+                .collect(),
+            Layer::Bias(b) => each(xs, |x| {
+                x.iter_mut().zip(b.iter()).for_each(|(x, b)| *x += b)
+            }),
+            Layer::Scale(s) => each(xs, |x| {
+                x.iter_mut().zip(s.iter()).for_each(|(x, s)| *x *= s)
+            }),
+            Layer::Relu => each(xs, |x| x.iter_mut().for_each(|v| *v = v.max(0.0))),
+            Layer::HardSwish => each(xs, |x| {
+                x.iter_mut()
+                    .for_each(|v| *v *= (*v + 3.0).clamp(0.0, 6.0) / 6.0);
+            }),
+            Layer::Softmax => each(xs, |x| {
+                let max = x.iter().copied().fold(f32::MIN, f32::max);
+                x.iter_mut().for_each(|v| *v = (*v - max).exp());
+                let sum: f32 = x.iter().sum();
+                x.iter_mut().for_each(|v| *v /= sum);
+            }),
+        };
+    }
+    xs
 }
 
 fn each(mut xs: Vec<Vec<f32>>, f: impl Fn(&mut Vec<f32>)) -> Vec<Vec<f32>> {
@@ -161,10 +201,11 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
     acc.iter().sum::<f32>() + ar.iter().zip(br).map(|(x, y)| x * y).sum::<f32>()
 }
 
-/// The components from the input to the output, in order. A
+/// The components from the input to the output, in order: the trunk, then
+/// the heads of an `Append` output, which share all of the trunk. A
 /// `MultichannelAttention(scores, values)` over one channel passes the
 /// values on unchanged.
-fn chain(config: &str) -> Result<(Vec<String>, usize)> {
+fn graph(config: &str) -> Result<(Vec<String>, Vec<Vec<String>>, usize)> {
     let mut nodes: HashMap<&str, (Option<&str>, &str)> = HashMap::new();
     let (mut output, mut input) = (None, None);
     for line in config.lines() {
@@ -195,9 +236,39 @@ fn chain(config: &str) -> Result<(Vec<String>, usize)> {
     let (Some(name), Some(dim)) = input.context("no input node")? else {
         bail!("bad input node");
     };
-    let mut at = output.context("no output node")?;
+    let output = output.context("no output node")?;
+    let ends: Vec<&str> = match output
+        .strip_prefix("Append(")
+        .and_then(|a| a.strip_suffix(')'))
+    {
+        Some(args) => args.split(',').map(str::trim).collect(),
+        None => vec![output],
+    };
+    let mut branches = ends
+        .into_iter()
+        .map(|end| branch(&nodes, name, end))
+        .collect::<Result<Vec<_>>>()?;
+    let shared = (0..branches[0].len())
+        .take_while(|&i| branches.iter().all(|b| b.get(i) == branches[0].get(i)))
+        .count();
+    let trunk = branches[0][..shared].to_vec();
+    let heads = if branches.len() == 1 {
+        Vec::new()
+    } else {
+        branches.iter_mut().map(|b| b.split_off(shared)).collect()
+    };
+    Ok((trunk, heads, dim.parse()?))
+}
+
+/// The components from the input node `input` to the node `end`.
+fn branch(
+    nodes: &HashMap<&str, (Option<&str>, &str)>,
+    input: &str,
+    end: &str,
+) -> Result<Vec<String>> {
+    let mut at = end;
     let mut chain = Vec::new();
-    while at != name {
+    while at != input {
         if let Some(args) = at
             .strip_prefix("MultichannelAttention(")
             .and_then(|a| a.strip_suffix(')'))
@@ -212,7 +283,7 @@ fn chain(config: &str) -> Result<(Vec<String>, usize)> {
         ensure!(chain.len() <= nodes.len(), "a cycle at {at}");
     }
     chain.reverse();
-    Ok((chain, dim.parse()?))
+    Ok(chain)
 }
 
 fn layer(kind: &str, mut f: HashMap<String, Value>) -> Result<Layer> {
@@ -255,6 +326,7 @@ fn layer(kind: &str, mut f: HashMap<String, Value>) -> Result<Layer> {
         "FixedBiasComponent" => Layer::Bias(take("Bias")?.vector()?),
         "FixedScaleComponent" => Layer::Scale(take("Scales")?.vector()?),
         "RectifiedLinearComponent" => Layer::Relu,
+        "hardswish" => Layer::HardSwish,
         "SoftmaxComponent" => Layer::Softmax,
         _ => bail!("unsupported component"),
     })
@@ -265,7 +337,7 @@ fn check(layer: &Layer, dim: usize) -> Result<usize> {
     let (want, out) = match layer {
         Layer::Affine { w, b } => (w.len() / b.len(), b.len()),
         Layer::Conv { b, .. } | Layer::Bias(b) | Layer::Scale(b) => (b.len(), b.len()),
-        Layer::Relu | Layer::Softmax => (dim, dim),
+        Layer::Relu | Layer::HardSwish | Layer::Softmax => (dim, dim),
     };
     ensure!(want == dim, "takes {want}, given {dim}");
     Ok(out)
@@ -428,6 +500,37 @@ mod tests {
         net.reset();
         let again = net.run(frames(0..1));
         assert!((again[0][0] - want[0][0]).abs() < 1e-4);
+    }
+
+    /// The reference net with a second head on the trunk's ReLU, as the
+    /// command model appends its two softmax heads.
+    #[test]
+    fn appends_the_heads() {
+        let bytes = include_bytes!("fixtures/tiny.nnet");
+        let at = find(bytes, b"input=softmax objective").unwrap() + 6;
+        let mut patched = bytes[..at].to_vec();
+        patched.extend_from_slice(b"Append(softmax, relu)");
+        patched.extend_from_slice(&bytes[at + 7..]);
+        let mut net = Nnet::parse(&patched).unwrap();
+        assert_eq!(net.heads.len(), 2);
+        let (input, want): (&[[f32; 4]], &[[f32; 2]]) = include!("fixtures/tiny.in");
+        let got = net.run(input.iter().map(|x| x.to_vec()).collect());
+        for (got, want) in got.iter().zip(want) {
+            assert!(got.len() > 2);
+            for (g, w) in got.iter().zip(want) {
+                assert!((g - w).abs() < 1e-4, "{got:?} vs {want:?}");
+            }
+            assert!(got[2..].iter().all(|v| *v >= 0.0));
+        }
+    }
+
+    #[test]
+    fn hard_swish() {
+        let got = run(
+            &mut [Layer::HardSwish],
+            vec![vec![-4.0, -1.5, 0.0, 1.5, 4.0]],
+        );
+        assert_eq!(got, [[0.0, -0.375, 0.0, 1.125, 4.0]]);
     }
 
     #[test]

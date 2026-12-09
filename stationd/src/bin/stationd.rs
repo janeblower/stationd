@@ -214,10 +214,21 @@ async fn main() -> anyhow::Result<()> {
                     ring,
                 );
                 let player = Arc::new(platform::Player::new(schedule.clone())?);
+                let commands = command_model(&own_platform).map(|model| {
+                    let (words, heard) = mpsc::unbounded_channel();
+                    tokio::spawn(platform::obey(
+                        heard,
+                        Arc::clone(&sounding),
+                        volume.clone(),
+                        schedule.clone(),
+                    ));
+                    (model, words)
+                });
                 own_wake = Some(OwnWake {
                     models: own_wake_models(&own_platform),
                     mute: mute.clone(),
                     button: listen,
+                    commands,
                 });
                 let brain = brain.clone();
                 let hear = move |pcm: Vec<i16>| {
@@ -619,6 +630,28 @@ fn own_wake_models(platform: &config::Platform) -> Vec<(wake::Model, bool)> {
     models
 }
 
+/// The stock command model with the words of `platform.commands`, if any.
+fn command_model(platform: &config::Platform) -> Option<wake::Model> {
+    if platform.commands.is_empty() {
+        return None;
+    }
+    let keep: Vec<&str> = platform.commands.iter().map(String::as_str).collect();
+    match wake::Model::load(Path::new(wake::COMMAND)) {
+        Ok(model) => {
+            let model = model.only(&keep);
+            if model.words().next().is_none() {
+                log(format_args!("commands: none of {keep:?} in the model"));
+                return None;
+            }
+            Some(model)
+        }
+        Err(err) => {
+            log(format_args!("commands: {err:#}"));
+            None
+        }
+    }
+}
+
 fn spot(model: &Path, files: &[String]) -> anyhow::Result<()> {
     for file in files {
         let wav = std::fs::read(file).with_context(|| format!("read {file}"))?;
@@ -631,7 +664,7 @@ fn spot(model: &Path, files: &[String]) -> anyhow::Result<()> {
                 let at = hit.frame as f64 / 100.0;
                 println!(
                     "{file}: «{}» at {at:.2} s, score {:.2}",
-                    detector.word(),
+                    detector.name(hit.word),
                     hit.score
                 );
             }
