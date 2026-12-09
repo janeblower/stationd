@@ -57,6 +57,7 @@ const CONNECTION_CHECK_INTERVAL: Duration = Duration::from_secs(60);
 const WARM_UP_INTERVAL: Duration = Duration::from_secs(45);
 const SCHEDULE_TICK: Duration = Duration::from_secs(1);
 const SCHEDULE_FILE: &str = "schedule.json";
+const OWN_PLATFORM: &str = "STATIOND_OWN_PLATFORM";
 /// How soon a «громче» past the night cap is taken back.
 const NIGHT_CHECK_INTERVAL: Duration = Duration::from_secs(3);
 /// Filler audio the voice refused, as when rate-limited, is tried again then.
@@ -115,7 +116,13 @@ async fn main() -> anyhow::Result<()> {
         );
     };
     stationd::journal::to_file_from_env().context("STATIOND_LOG")?;
-    let config = Config::load(Path::new(config_path))?;
+    let mut config = Config::load(Path::new(config_path))?;
+    // Set by S96stationd in the no-maind mode: the file keeps its own mode.
+    if std::env::var(OWN_PLATFORM).is_ok_and(|v| !v.is_empty()) {
+        config = config.with_own_platform();
+        config.validate()?;
+        log(format_args!("{OWN_PLATFORM}: platform.own"));
+    }
     stationd::alice::apply_firewall(config.alice());
     let keys = config.load_keys()?;
     let listen = config.listen.clone();
@@ -182,16 +189,19 @@ async fn main() -> anyhow::Result<()> {
         }),
         VoiceMode::Own => {
             let (spots, heard) = mpsc::unbounded_channel();
+            let ring = Ring::speaker(own_platform.own);
             let speaker = Arc::new(Speaker {
                 brain: brain.clone(),
                 capture: capture.clone(),
                 ducker: ducker.clone(),
-                ring: Ring::speaker(),
+                ring: ring.clone(),
+                own_platform: own_platform.own,
             });
             let pushes = schedule.subscribe_local();
             let sounding: Arc<Sounding> = Arc::default();
             let (heard, own) = if own_platform.own {
-                let volume = Arc::new(Volume::speaker());
+                let cue = platform::volume_cue(ring.clone());
+                let volume = Arc::new(Volume::speaker().with_cue(cue));
                 let mute = Arc::new(MicMute::default());
                 let (button, listen) = mpsc::unbounded_channel();
                 platform::start(
@@ -201,6 +211,7 @@ async fn main() -> anyhow::Result<()> {
                     Arc::clone(&sounding),
                     button,
                     tz,
+                    ring,
                 );
                 let player = Arc::new(platform::Player::new(schedule.clone())?);
                 own_wake = Some(OwnWake {

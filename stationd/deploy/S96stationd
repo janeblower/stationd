@@ -3,18 +3,23 @@
 dir=/data/opt/stationd
 bin=$dir/bin/stationd
 conf=$dir/config.json
-# With S95nomaind's flag: the same config with platform.own.
+# With S95nomaind's flag: this config if made by hand, else config.json
+# with platform.own forced on, so that the panel still edits config.json.
 nomaind_conf=$dir/nomaind/config.json
+flag=$dir/no-maind
 # In tmpfs: the history outlives a restart of stationd, not a reboot.
 logdir=/tmp/stationd
+logkb=4096
+# Without maind a rollback may reboot: keep the log on flash, smaller.
+if [ -f "$flag" ]; then logdir=$dir/log logkb=1024; fi
 # stationd writes and rotates this itself: 4 files of STATIOND_LOG_KB at most.
 log=$logdir/stationd.log
 # Panics and whatever is printed before the log opens.
 errlog=$logdir/stderr.log
 maxerr=262144
-export STATIOND_LOG=$log STATIOND_LOG_KB=4096
+export STATIOND_LOG=$log STATIOND_LOG_KB=$logkb
 # Touched while the microphone is heard; S95nomaind watches it.
-export STATIOND_PULSE=$logdir/alive
+export STATIOND_PULSE=/tmp/stationd/alive
 pidfile=/tmp/stationd-supervisor.pid
 # Optional offline recognizer for the stt chain (docs/speech-engines.md).
 asr=$dir/asr-golos
@@ -34,7 +39,7 @@ rotate() {
 
 supervise() {
 	cd "$dir" || exit 1
-	mkdir -p "$logdir"
+	mkdir -p "$logdir" /tmp/stationd
 	while sleep 60; do rotate; done &
 	if [ -x "$asr/asr-golos" ]; then
 		while :; do "$asr/asr-golos" -t 2 "$asr/model" 2700 >>"$errlog" 2>&1 </dev/null; sleep 30; done &
@@ -43,9 +48,11 @@ supervise() {
 	while :; do
 		rotate
 		t0=$(date +%s)
-		c=$conf
-		[ -f "$dir/no-maind" ] && [ -f "$nomaind_conf" ] && c=$nomaind_conf
-		"$bin" "$c" >>"$errlog" 2>&1 </dev/null
+		c=$conf own=
+		if [ -f "$flag" ]; then
+			if [ -f "$nomaind_conf" ]; then c=$nomaind_conf; else own=1; fi
+		fi
+		STATIOND_OWN_PLATFORM=$own "$bin" "$c" >>"$errlog" 2>&1 </dev/null
 		rc=$?
 		unblock
 		[ $(($(date +%s) - t0)) -ge 60 ] && delay=1

@@ -23,6 +23,14 @@ const EARCON: &str = "/system/vendor/quasar/sounds/common/spotter_start.mp3";
 /// The speaker's timer sound, also its alarm sound without the cloud; an
 /// MP3 despite the name.
 const RING: &str = "/system/vendor/quasar/sounds/common/timer.wav";
+/// aliced's sound for the wake word without a phrase (`playCancelEarcon`).
+pub const CANCEL: &str = "/system/vendor/quasar/sounds/common/spotter_cancel.mp3";
+/// maind's sound for a volume change.
+pub const VOLUME: &str = "/system/vendor/quasar/sounds/common/volume_sound.mp3";
+/// mediad's words for a station, and for a track, that would not play;
+/// both MP3.
+pub const RADIO_ERROR: &str = "/system/vendor/quasar/sounds/ru-RU/radio_error.wav";
+pub const PLAYBACK_ERROR: &str = "/system/vendor/quasar/sounds/ru-RU/playback_error.mp3";
 /// Speech between two looks at the gain: a volume change mid-answer is
 /// heard within about this much.
 const GAIN_EVERY: usize = OPUS_RATE as usize / 4;
@@ -215,6 +223,32 @@ pub fn ring_sound() -> Option<&'static [i16]> {
     RING_PCM
         .get_or_init(|| mp3_mono(&std::fs::read(RING).ok()?))
         .as_deref()
+}
+
+/// One of the speaker's MP3 sounds as 48 kHz mono; `None` off the speaker.
+pub fn stock_sound(path: &str) -> Option<Vec<i16>> {
+    let sound = std::fs::read(path).ok().and_then(|mp3| mp3_mono(&mp3));
+    if sound.is_none() {
+        crate::journal::log(format_args!("no sound in {path}"));
+    }
+    sound
+}
+
+/// Plays one of the speaker's sounds through maind's volume.
+pub async fn play_stock(path: &str) {
+    let Some(sound) = stock_sound(path) else {
+        return;
+    };
+    let played = match Player::spawn(None) {
+        Ok(mut player) => match player.pcm(&sound).await {
+            Ok(()) => player.finish().await,
+            Err(err) => Err(err),
+        },
+        Err(err) => Err(err),
+    };
+    if let Err(err) = played {
+        crate::journal::log(format_args!("{path}: {err}"));
+    }
 }
 
 fn mp3_mono(mp3: &[u8]) -> Option<Vec<i16>> {

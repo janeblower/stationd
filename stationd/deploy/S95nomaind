@@ -19,7 +19,8 @@ root=${NOMAIND_ROOT:-}
 dir=$root/data/opt/stationd
 flag=$dir/no-maind
 launch=$dir/nomaind/launch.json
-# S96stationd runs stationd with it while the flag is on.
+# If there, S96stationd runs stationd with it while the flag is on; else
+# with config.json and platform.own forced on.
 conf=$dir/nomaind/config.json
 log=$dir/nomaind.log
 vqe=$dir/vqe-capture/vqe-capture
@@ -27,7 +28,8 @@ quasar=$root/system/vendor/quasar
 stock=$quasar/launch.json
 # STATIOND_PULSE in S96stationd.
 pulse=$root/tmp/stationd/alive
-vqelog=$root/tmp/stationd/vqe-capture.log
+# Beside S96stationd's log on flash: it outlives a rollback's reboot.
+vqelog=$dir/log/vqe-capture.log
 pidfile=$root/tmp/nomaind.pid
 maxlog=262144
 
@@ -152,7 +154,7 @@ start() {
 		return 0
 	fi
 	# Without platform.own nothing would hear the wake word.
-	if ! grep -q '"own"[[:space:]]*:[[:space:]]*true' "$conf" 2>/dev/null; then
+	if [ -f "$conf" ] && ! grep -q '"own"[[:space:]]*:[[:space:]]*true' "$conf" 2>/dev/null; then
 		say "no platform.own in $conf, stock mode"
 		rm -f "$flag"
 		return 0
