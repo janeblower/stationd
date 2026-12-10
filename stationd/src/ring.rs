@@ -43,8 +43,6 @@ const LOGO_MUTED: [u8; 3] = [0, 0, 0xff];
 const HELD: Duration = Duration::from_millis(100);
 /// How often a frame held for good is checked to be still there.
 const KEEP_EVERY: Duration = Duration::from_millis(500);
-/// After the last frame of a hold, when it is written once more.
-const SETTLE_AFTER: Duration = Duration::from_millis(150);
 /// How long the volume stays on the ring after a change.
 const VOLUME_HOLD: Duration = Duration::from_millis(1500);
 const VOLUME_FADE_STEPS: u32 = 13;
@@ -405,9 +403,9 @@ async fn draw(
         if n != flashed {
             flashed = n;
             let frames = flash.map_or(Vec::new(), |f| patterns.flash(f));
-            for (frame, lasts) in &frames {
+            for (at, (frame, lasts)) in frames.iter().enumerate() {
                 screen.show(frame);
-                if *lasts >= HELD {
+                if *lasts >= HELD || at + 1 == frames.len() {
                     screen.again();
                 }
                 tokio::select! {
@@ -444,6 +442,9 @@ async fn draw(
         for n in 0.. {
             let (frame, lasts) = pattern.frame(n);
             screen.show(frame);
+            if *lasts >= HELD {
+                screen.again();
+            }
             let changed = tokio::select! {
                 () = tokio::time::sleep(*lasts) => continue,
                 changed = wanted.changed() => changed,
@@ -473,7 +474,6 @@ struct Screen {
     /// Frames of stationd's patterns: found on the screen at the end, they
     /// are stationd's leftovers whoever seemed to draw.
     ours: HashSet<Frame>,
-    settle_after: Duration,
     failed: bool,
     #[cfg(test)]
     writes: usize,
@@ -490,7 +490,6 @@ impl Screen {
             drawn: None,
             yielded: false,
             ours: HashSet::new(),
-            settle_after: SETTLE_AFTER,
             failed: false,
             #[cfg(test)]
             writes: 0,
@@ -534,7 +533,7 @@ impl Screen {
         if left_ours {
             // After maind drew, what was before may be one of its frames.
             let back = if yielded { vec![0; self.bytes] } else { under };
-            if let Err(err) = self.write(&back).and_then(|()| self.settle(&back)) {
+            if let Err(err) = self.write(&back).and_then(|()| self.write(&back)) {
                 self.fail(&err);
             }
         } else if now.as_ref().is_some_and(|f| !is_dark(f)) {
@@ -566,7 +565,9 @@ impl Screen {
 
     /// Writes the frame just drawn once more. The LED chips show a frame
     /// only when the next one is written: a frame held alone, as the volume
-    /// or the logo's red, came on a second late, with whatever came next.
+    /// or the logo's red, came on a second late, and the last frame of an
+    /// animation stayed on the one before it. Every frame that stays, or ends
+    /// an animation, goes through here or is written twice.
     fn again(&mut self) {
         let Some(drawn) = self.drawn.clone() else {
             return;
@@ -577,20 +578,6 @@ impl Screen {
         if let Err(err) = self.write(&drawn) {
             self.fail(&err);
         }
-    }
-
-    /// Writes `last` again a moment later, through a frame a step brighter so
-    /// that every LED changes. The last of a quick run of frames sometimes
-    /// never reaches the LEDs, while fb0 and the LEDs' brightness in sysfs
-    /// both say it did: the ring stayed lit on a frame of «thinking».
-    fn settle(&mut self, last: &[u8]) -> io::Result<()> {
-        std::thread::sleep(self.settle_after);
-        if self.read()? != last {
-            return Ok(());
-        }
-        let nudged: Vec<u8> = last.iter().map(|b| b.saturating_add(1)).collect();
-        self.write(&nudged)?;
-        self.write(last)
     }
 
     fn file(&mut self) -> io::Result<&mut File> {
@@ -751,31 +738,15 @@ mod tests {
     }
 
     #[test]
-    fn the_last_frame_is_written_again_unless_maind_drew_meanwhile() {
+    fn what_is_put_back_is_written_twice() {
         let dir = temp();
         let (fb, left) = (dir.join("fb"), dir.join("left"));
         std::fs::write(&fb, [0; FRAME_BYTES]).unwrap();
-        let mut screen = Screen::new(fb.clone(), left.clone(), LEDS);
-        screen.settle_after = Duration::from_millis(200);
+        let mut screen = Screen::new(fb.clone(), left, LEDS);
         screen.show(&[3; FRAME_BYTES]);
         screen.release();
         assert_eq!(std::fs::read(&fb).unwrap(), [0; FRAME_BYTES]);
-
-        screen.show(&[3; FRAME_BYTES]);
-        let maind = std::thread::spawn({
-            let fb = fb.clone();
-            move || {
-                std::thread::sleep(Duration::from_millis(50));
-                std::fs::write(&fb, [9; FRAME_BYTES]).unwrap();
-            }
-        });
-        screen.release();
-        maind.join().unwrap();
-        assert_eq!(
-            std::fs::read(&fb).unwrap(),
-            [9; FRAME_BYTES],
-            "maind's frame stays"
-        );
+        assert_eq!(screen.writes, 3);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
