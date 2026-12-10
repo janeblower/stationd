@@ -56,6 +56,31 @@ pub struct Player {
     direct: Option<Direct>,
 }
 
+impl Drop for Player {
+    fn drop(&mut self) {
+        if matches!(self.child.try_wait(), Ok(None)) {
+            terminate(self.child.id());
+        }
+    }
+}
+
+/// Stops an `aplay` with SIGTERM, which it handles by closing the device.
+/// Killed outright, it leaves the dmix's shared memory locked and every
+/// later `aplay` waits forever; with maind gone nothing else unlocks it.
+#[cfg(target_os = "linux")]
+pub(crate) fn terminate(pid: Option<u32>) {
+    let Some(pid) = pid.and_then(|p| i32::try_from(p).ok()) else {
+        return;
+    };
+    // SAFETY: kill(2) only sends a signal; the pid is our own child's.
+    unsafe {
+        libc::kill(pid, libc::SIGTERM);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn terminate(_: Option<u32>) {}
+
 /// The gain speech is played at, asked again as it plays.
 pub type Gain = Box<dyn FnMut() -> f32 + Send>;
 
@@ -95,23 +120,22 @@ impl Player {
         Ok(Self::spawn_with(APLAY, &args)?.direct(gain))
     }
 
-    fn direct(self, gain: Gain) -> Self {
+    fn direct(mut self, gain: Gain) -> Self {
         let up = Resampler::new(OPUS_RATE, MIXER_RATE);
-        Self {
-            direct: Some(Direct {
-                gain,
-                last: 0.0,
-                up,
-            }),
-            ..self
-        }
+        self.direct = Some(Direct {
+            gain,
+            last: 0.0,
+            up,
+        });
+        self
     }
 
     fn spawn_with(program: &str, args: &[&str]) -> Result<Self, PlaybackError> {
         let mut child = Command::new(program)
             .args(args)
             .stdin(Stdio::piped())
-            .kill_on_drop(true)
+            // Off the speaker there is no SIGTERM to send: see [`terminate`].
+            .kill_on_drop(!cfg!(target_os = "linux"))
             .spawn()
             .map_err(|e| PlaybackError::Start(program.to_owned(), e))?;
         let decoder = Decoder::new().map_err(|e| PlaybackError::Decode(e.to_string()))?;
@@ -185,7 +209,11 @@ impl Player {
 
     /// Cuts playback off at once.
     pub async fn stop(mut self) {
-        let _ = self.child.kill().await;
+        terminate(self.child.id());
+        if !cfg!(target_os = "linux") {
+            let _ = self.child.start_kill();
+        }
+        let _ = self.child.wait().await;
     }
 
     async fn exit(&mut self) -> PlaybackError {
@@ -389,6 +417,30 @@ mod tests {
         let frame = &played[9_600 * MIXER_CHANNELS..][..MIXER_CHANNELS];
         assert!(frame.iter().all(|&s| s == frame[0]), "{frame:?}");
         assert!((i32::from(frame[0]) - 4_000).abs() < 50, "{frame:?}");
+    }
+
+    /// Killed outright, aplay left the dmix locked for every later aplay.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_dropped_player_lets_aplay_close_the_device() {
+        let dir = std::env::temp_dir().join(format!("stationd-term-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mark = dir.join("closed");
+        let script = format!(
+            "trap 'touch {}; exit 0' TERM; while :; do sleep 0.05; done",
+            mark.display()
+        );
+        let player = Player::spawn_with("sh", &["-c", &script]).unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        drop(player);
+        for _ in 0..100 {
+            if mark.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(mark.exists(), "aplay got SIGTERM");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(unix)]
