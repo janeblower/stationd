@@ -59,7 +59,10 @@ impl Drop for Playing {
         self.stop.store(true, Ordering::Relaxed);
         self.fetch.abort();
         if let Some(child) = lock(&self.aplay).as_mut() {
-            let _ = child.kill();
+            crate::playback::terminate(Some(child.id()));
+            if !cfg!(target_os = "linux") {
+                let _ = child.kill();
+            }
         }
     }
 }
