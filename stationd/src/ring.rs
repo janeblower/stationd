@@ -39,6 +39,8 @@ const LOGO_LEDS: usize = 6;
 const FRAME_BYTES: usize = LEDS * 3;
 /// The logo while the microphones are off; the framebuffer's order.
 const LOGO_MUTED: [u8; 3] = [0, 0, 0xff];
+/// A frame shown this long is written twice: see [`Screen::again`].
+const HELD: Duration = Duration::from_millis(100);
 /// How often a frame held for good is checked to be still there.
 const KEEP_EVERY: Duration = Duration::from_millis(500);
 /// After the last frame of a hold, when it is written once more.
@@ -405,6 +407,9 @@ async fn draw(
             let frames = flash.map_or(Vec::new(), |f| patterns.flash(f));
             for (frame, lasts) in &frames {
                 screen.show(frame);
+                if *lasts >= HELD {
+                    screen.again();
+                }
                 tokio::select! {
                     () = tokio::time::sleep(*lasts) => {}
                     changed = flashes.changed() => {
@@ -470,6 +475,8 @@ struct Screen {
     ours: HashSet<Frame>,
     settle_after: Duration,
     failed: bool,
+    #[cfg(test)]
+    writes: usize,
 }
 
 impl Screen {
@@ -485,6 +492,8 @@ impl Screen {
             ours: HashSet::new(),
             settle_after: SETTLE_AFTER,
             failed: false,
+            #[cfg(test)]
+            writes: 0,
         }
     }
 
@@ -541,7 +550,8 @@ impl Screen {
     /// while the microphones were off, with nobody else drawing on it.
     fn keep(&mut self, frame: &[u8]) {
         if self.under.is_none() {
-            return self.show(frame);
+            self.show(frame);
+            return self.again();
         }
         let gone = self.read().map_or(true, |now| now != frame);
         if gone {
@@ -550,6 +560,22 @@ impl Screen {
             }
             self.drawn = Some(frame.to_vec());
             self.yielded = false;
+            self.again();
+        }
+    }
+
+    /// Writes the frame just drawn once more. The LED chips show a frame
+    /// only when the next one is written: a frame held alone, as the volume
+    /// or the logo's red, came on a second late, with whatever came next.
+    fn again(&mut self) {
+        let Some(drawn) = self.drawn.clone() else {
+            return;
+        };
+        if self.read().ok().as_ref() != Some(&drawn) {
+            return;
+        }
+        if let Err(err) = self.write(&drawn) {
+            self.fail(&err);
         }
     }
 
@@ -584,6 +610,10 @@ impl Screen {
     }
 
     fn write(&mut self, frame: &[u8]) -> io::Result<()> {
+        #[cfg(test)]
+        {
+            self.writes += 1;
+        }
         self.file()?.write_all(frame)
     }
 
@@ -746,6 +776,21 @@ mod tests {
             [9; FRAME_BYTES],
             "maind's frame stays"
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_held_frame_is_written_twice_unless_someone_drew() {
+        let dir = temp();
+        let (fb, left) = (dir.join("fb"), dir.join("left"));
+        std::fs::write(&fb, [0; FRAME_BYTES]).unwrap();
+        let mut screen = Screen::new(fb.clone(), left, LEDS);
+        screen.show(&[3; FRAME_BYTES]);
+        screen.again();
+        assert_eq!(screen.writes, 2);
+        std::fs::write(&fb, [9; FRAME_BYTES]).unwrap();
+        screen.again();
+        assert_eq!(screen.writes, 2, "not over someone else's frame");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
