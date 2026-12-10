@@ -204,7 +204,7 @@ async fn cue(ducker: Arc<Ducker>, sound: Vec<i16>) {
     let Some(mut player) = player(&ducker) else {
         return;
     };
-    if let Err(err) = player.pcm(&sound).await {
+    if let Err(err) = player.pcm(&playback::lead_in(&sound)).await {
         return log(format_args!("own: cue: {err}"));
     }
     if let Err(err) = player.finish().await {

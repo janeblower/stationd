@@ -267,6 +267,7 @@ pub async fn play_stock(path: &str) {
     let Some(sound) = stock_sound(path) else {
         return;
     };
+    let sound = lead_in(&sound);
     let played = match Player::spawn(None) {
         Ok(mut player) => match player.pcm(&sound).await {
             Ok(()) => player.finish().await,
@@ -277,6 +278,16 @@ pub async fn play_stock(path: &str) {
     if let Err(err) = played {
         crate::journal::log(format_args!("{path}: {err}"));
     }
+}
+
+/// Without maind nothing keeps the dmix running, and a short sound that
+/// starts it comes out faint: the 80 ms volume blip was barely heard.
+/// Silence ahead lets the stream start before the sound.
+pub fn lead_in(sound: &[i16]) -> Vec<i16> {
+    const LEAD_IN: usize = OPUS_RATE as usize * 15 / 100;
+    let mut out = vec![0; LEAD_IN];
+    out.extend_from_slice(sound);
+    out
 }
 
 fn mp3_mono(mp3: &[u8]) -> Option<Vec<i16>> {
