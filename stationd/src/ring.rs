@@ -39,6 +39,8 @@ const LOGO_LEDS: usize = 6;
 const FRAME_BYTES: usize = LEDS * 3;
 /// The logo while the microphones are off; the framebuffer's order.
 const LOGO_MUTED: [u8; 3] = [0, 0, 0xff];
+/// How often a frame held for good is checked to be still there.
+const KEEP_EVERY: Duration = Duration::from_millis(500);
 /// After the last frame of a hold, when it is written once more.
 const SETTLE_AFTER: Duration = Duration::from_millis(150);
 /// How long the volume stays on the ring after a change.
@@ -416,14 +418,21 @@ async fn draw(
             continue;
         }
         let Some(pattern) = patterns.show(wanted.borrow_and_update().1) else {
-            match &patterns.muted {
-                Some(frame) if *muted.borrow_and_update() => screen.show(frame),
-                _ => screen.release(),
-            }
+            let kept = match &patterns.muted {
+                Some(frame) if *muted.borrow_and_update() => {
+                    screen.keep(frame);
+                    true
+                }
+                _ => {
+                    screen.release();
+                    false
+                }
+            };
             tokio::select! {
                 changed = wanted.changed() => if changed.is_err() { return },
                 changed = flashes.changed() => if changed.is_err() { return },
                 changed = muted.changed() => if changed.is_err() { return },
+                () = tokio::time::sleep(KEEP_EVERY), if kept => {}
             }
             continue;
         };
@@ -526,6 +535,22 @@ impl Screen {
             self.fail(&err);
         }
         self.drawn = None;
+    }
+
+    /// Puts `frame` back whenever it is gone: the logo's red was found dark
+    /// while the microphones were off, with nobody else drawing on it.
+    fn keep(&mut self, frame: &[u8]) {
+        if self.under.is_none() {
+            return self.show(frame);
+        }
+        let gone = self.read().map_or(true, |now| now != frame);
+        if gone {
+            if let Err(err) = self.write(frame) {
+                return self.fail(&err);
+            }
+            self.drawn = Some(frame.to_vec());
+            self.yielded = false;
+        }
     }
 
     /// Writes `last` again a moment later, through a frame a step brighter so
@@ -818,6 +843,11 @@ mod tests {
         );
         drop(hold);
         assert!(block_until(|| read() == LOGO_MUTED.repeat(6)), "red again");
+        std::fs::write(&fb, [0; 18]).unwrap();
+        assert!(
+            block_until(|| read() == LOGO_MUTED.repeat(6)),
+            "red again after something put it out"
+        );
         ring.mute(false);
         assert!(block_until(|| read() == [0; 18]), "unmuted");
         std::fs::remove_dir_all(dir).unwrap();
