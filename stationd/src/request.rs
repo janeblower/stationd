@@ -72,6 +72,7 @@ pub async fn handle(
         )),
         None => log(format_args!("{id}: no player")),
     }
+    let quiet = nothing_plays(req.player.as_ref());
     brain.set_player(req.player);
     let report = |p| {
         let _ = progress.send(p);
@@ -138,6 +139,12 @@ pub async fn handle(
         report(Progress::Done { id });
         return;
     }
+    // A ring or an answer the word stops itself; this one has nothing to stop.
+    if quiet && crate::router::only_stops(&text) {
+        log(format_args!("{id}: nothing to stop: {text}"));
+        report(Progress::Done { id });
+        return;
+    }
     if heard.is_ok() && !trusted && verdict.noisy && voice_features::unsure(&text) {
         reask(&brain, &id, &text, &report).await;
         report(Progress::Done { id });
@@ -159,6 +166,11 @@ pub async fn handle(
         started.elapsed().as_millis()
     ));
     report(Progress::Done { id });
+}
+
+/// The player is known to be silent; «unknown» may be maind's own.
+fn nothing_plays(player: Option<&crate::device::Player>) -> bool {
+    player.is_none_or(|p| matches!(p.state, "idle" | "stopped" | "paused" | "finished"))
 }
 
 /// Every recognizer answered, and none heard words: talk far off or the
@@ -460,6 +472,31 @@ mod tests {
         assert_eq!(without_wake_word("алиса"), "");
         assert_eq!(without_wake_word("Какая погода"), "Какая погода");
         assert_eq!(without_wake_word("Алисам привет"), "Алисам привет");
+    }
+
+    #[test]
+    fn a_bare_stop_with_nothing_playing_asks_for_nothing() {
+        let player = |state| crate::device::Player {
+            state,
+            stream_id: String::new(),
+            offset_ms: 0,
+        };
+        assert!(nothing_plays(None));
+        assert!(nothing_plays(Some(&player("paused"))));
+        assert!(!nothing_plays(Some(&player("playing"))));
+        assert!(!nothing_plays(Some(&player("unknown"))));
+        for text in ["Стоп.", "хватит", "пауза", "Выключись!", "поставь на паузу"]
+        {
+            assert!(crate::router::only_stops(text), "{text}");
+        }
+        for text in [
+            "стоп музыка",
+            "выключи свет",
+            "выключи радио через минуту",
+            "пауза между песнями",
+        ] {
+            assert!(!crate::router::only_stops(text), "{text}");
+        }
     }
 
     #[test]
