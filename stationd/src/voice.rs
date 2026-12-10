@@ -68,6 +68,8 @@ pub trait Mouth: Send + Sync + 'static {
     }
 }
 
+/// The longest the earcon may take; it is about 0.3 s.
+const EARCON_MAX: Duration = Duration::from_secs(2);
 /// A ring nobody stops ends by itself after this long.
 const RING_FOR: Duration = Duration::from_secs(10 * 60);
 
@@ -388,7 +390,9 @@ async fn answer<M: Mouth>(
     let _duck = mouth.duck();
     let ring = mouth.ring(Show::Listening);
     let live = mouth.listen(spot.audio);
-    let (phrase, ()) = tokio::join!(spot.phrase, mouth.earcon());
+    // A stuck aplay must not keep the phrase from being heard.
+    let earcon = tokio::time::timeout(EARCON_MAX, mouth.earcon());
+    let (phrase, _) = tokio::join!(spot.phrase, earcon);
     let phrase = match phrase {
         Ok(phrase) => phrase,
         Err(err) => return log(format_args!("own: no phrase: {err}")),
@@ -553,6 +557,8 @@ mod tests {
     struct Fake {
         seen: Arc<StdMutex<Vec<String>>>,
         hang: bool,
+        /// The earcon never ends, as when aplay cannot get the device.
+        mute_earcon: bool,
         earcons: AtomicUsize,
         ducker: Arc<Ducker>,
         master: Arc<AtomicU8>,
@@ -569,6 +575,7 @@ mod tests {
                 shown,
                 seen: Arc::default(),
                 hang: false,
+                mute_earcon: false,
                 earcons: AtomicUsize::new(0),
                 ducker,
                 master,
@@ -656,6 +663,9 @@ mod tests {
 
         fn earcon(&self) -> BoxFuture<'static, ()> {
             self.earcons.fetch_add(1, Ordering::SeqCst);
+            if self.mute_earcon {
+                return Box::pin(std::future::pending());
+            }
             Box::pin(async {})
         }
 
@@ -739,6 +749,25 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stuck_earcon_does_not_stop_the_phrase_being_answered() {
+        let mouth = Arc::new(Fake {
+            mute_earcon: true,
+            ..Fake::default()
+        });
+        let (spots, rx) = mpsc::unbounded_channel();
+        let (_push, pushes) = broadcast::channel(4);
+        let running = tokio::spawn(run(mouth.clone(), rx, pushes, Arc::default()));
+        for n in 1..=2 {
+            spots.send(spot(End::Spoken)).unwrap();
+            until(|| mouth.seen().len() >= 3 * n).await;
+        }
+        let answered = ["answer, none", "play answer", "play over"];
+        assert_eq!(mouth.seen(), [answered, answered].concat());
+        drop(spots);
+        running.await.unwrap();
     }
 
     #[tokio::test]
