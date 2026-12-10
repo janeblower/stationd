@@ -43,6 +43,8 @@ const LOGO_MUTED: [u8; 3] = [0, 0, 0xff];
 const SETTLE_AFTER: Duration = Duration::from_millis(150);
 /// How long the volume stays on the ring after a change.
 const VOLUME_HOLD: Duration = Duration::from_millis(1500);
+const VOLUME_FADE_STEPS: u32 = 13;
+const VOLUME_FADE_EVERY: Duration = Duration::from_millis(33);
 /// The level that shows `volume.led`'s last frame.
 const VOLUME_MAX: usize = 10;
 
@@ -228,7 +230,19 @@ impl Patterns {
         match flash {
             Flash::Volume(level) => self.volume.as_ref().map_or(Vec::new(), |p| {
                 let at = usize::from(level).min(VOLUME_MAX) * (p.frames.len() - 1) / VOLUME_MAX;
-                vec![(p.frames[at].0.clone(), VOLUME_HOLD)]
+                let frame = &p.frames[at].0;
+                // Then faded out, as maind does: 13 steps of about 33 ms.
+                let fade = (1..VOLUME_FADE_STEPS).map(|k| {
+                    let left = VOLUME_FADE_STEPS - k;
+                    let dimmed = frame
+                        .iter()
+                        .map(|&b| (u32::from(b) * left / VOLUME_FADE_STEPS) as u8)
+                        .collect();
+                    (dimmed, VOLUME_FADE_EVERY)
+                });
+                std::iter::once((frame.clone(), VOLUME_HOLD))
+                    .chain(fade)
+                    .collect()
             }),
             Flash::Mute => once(&self.mute),
             Flash::Unmute => once(&self.unmute),
@@ -838,6 +852,11 @@ mod tests {
         let blue = |level| patterns.flash(Flash::Volume(level))[0].0[0];
         assert_eq!((blue(0), blue(5), blue(10), blue(20)), (0, 100, 200, 200));
         assert_eq!(patterns.flash(Flash::Volume(3))[0].1, VOLUME_HOLD);
+        let shown = patterns.flash(Flash::Volume(10));
+        assert_eq!(shown.len(), 13, "held, then faded out");
+        let blues: Vec<u8> = shown.iter().map(|(f, _)| f[0]).collect();
+        assert!(blues.windows(2).all(|w| w[1] < w[0]), "{blues:?}");
+        assert!(blues[12] < 20);
         assert!(Pattern::parse(&format!("smooth 1\n{}", line("010203", 20))).is_some());
     }
 
