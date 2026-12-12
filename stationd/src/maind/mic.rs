@@ -31,12 +31,34 @@ struct ChannelsData {
 
 #[derive(Clone, PartialEq, Message)]
 struct ChannelData {
+    #[prost(int32, tag = "1")]
+    kind: i32,
     #[prost(string, tag = "2")]
     name: String,
     #[prost(bytes = "vec", tag = "3")]
     data: Vec<u8>,
     #[prost(int32, tag = "7")]
     sample_rate: i32,
+    #[prost(int32, tag = "8")]
+    format: i32,
+}
+
+/// `vqe_gain` among the outputs of the speaker's library.
+const KIND_VQE_GAIN: i32 = 9;
+const FORMAT_S16: i32 = 1;
+
+/// A frame with one block of [`CHANNEL`], as vqe-capture sends it.
+pub fn block(samples: &[i16]) -> Vec<u8> {
+    let data = ChannelsData {
+        channels: vec![ChannelData {
+            kind: KIND_VQE_GAIN,
+            name: CHANNEL.into(),
+            data: samples.iter().flat_map(|s| s.to_le_bytes()).collect(),
+            sample_rate: SAMPLE_RATE as i32,
+            format: FORMAT_S16,
+        }],
+    };
+    frame::encode(TYPE_IO_AUDIO_CHANNELS_DATA, &data.encode_to_vec())
 }
 
 /// The `vqe_gain` samples of one block; `None` for frames without audio.
@@ -145,6 +167,7 @@ mod tests {
         assert_eq!(got.len(), 512);
         assert_eq!((&got[..4], got[511]), (&[84, -18, 3, 36][..], 12));
         assert!(data.is_empty());
+        assert_eq!(block(&got), include_bytes!("fixtures/vqe_capture.bin"));
     }
 
     #[test]
