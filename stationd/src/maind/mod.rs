@@ -47,7 +47,7 @@ const PULSE_EVERY: Duration = Duration::from_secs(60);
 /// The audio around an own wake word that asr-golos must find it in: the
 /// hit comes about as the word ends. Measured best on Golos farfield
 /// (75/76 hits kept, none of 34 false ones) over [-2 s, +0.5 s] (71/76).
-const CONFIRM_BEFORE: Duration = Duration::from_millis(1200);
+pub const CONFIRM_BEFORE: Duration = Duration::from_millis(1200);
 const CONFIRM_AFTER: Duration = Duration::from_millis(300);
 
 /// The microphone: its last seconds, and each block as it comes.
@@ -75,7 +75,10 @@ pub struct Spot {
 /// The own wake word asr-golos must hear in `clip`, the audio around it.
 pub struct Confirm {
     pub word: String,
+    /// All the ring holds before the hit in its first block, then
+    /// [`CONFIRM_AFTER`]; asr-golos hears [`CONFIRM_BEFORE`] of it.
     pub clip: mpsc::UnboundedReceiver<Arc<[i16]>>,
+    pub verifier: Option<Arc<wake::Verifier>>,
     /// Held until confirmed, as when stationd sounds and its own answer
     /// may say the word: cutting it off is not undone.
     pub first: bool,
@@ -413,7 +416,8 @@ fn take(cause: Cause, mic: &Shared, listener: &Listener) {
     let confirm = match &cause {
         Cause::Own(heard) => Some(Confirm {
             word: heard.word.clone(),
-            clip: clip(&before, after),
+            clip: clip(before.clone(), after),
+            verifier: heard.verifier.clone(),
             first: heard.confirm || busy(listener),
         }),
         _ => None,
@@ -445,14 +449,13 @@ fn busy(listener: &Listener) -> bool {
     matches!(listener, Listener::Own(_, sounding) if sounding.busy())
 }
 
-/// [`CONFIRM_BEFORE`] of `before`, then [`CONFIRM_AFTER`] of `live`.
+/// `before`, then [`CONFIRM_AFTER`] of `live`.
 fn clip(
-    before: &[i16],
+    before: Vec<i16>,
     mut live: broadcast::Receiver<Arc<[i16]>>,
 ) -> mpsc::UnboundedReceiver<Arc<[i16]>> {
     let (tx, clip) = mpsc::unbounded_channel();
-    let start = before.len().saturating_sub(eou::samples(CONFIRM_BEFORE));
-    let _ = tx.send(before[start..].into());
+    let _ = tx.send(before.into());
     tokio::spawn(async move {
         let mut left = eou::samples(CONFIRM_AFTER);
         while left > 0 {
@@ -604,6 +607,7 @@ mod tests {
         let word = wake::Heard {
             word: "алиса".into(),
             confirm: false,
+            verifier: None,
         };
         take(Cause::Own(word), &mic, &Listener::Own(tx, sounding));
         rx.try_recv().unwrap()
@@ -618,11 +622,7 @@ mod tests {
         let mut busy = own_spot(Arc::new(playing)).confirm.unwrap();
         assert!(busy.first);
         let before = busy.clip.recv().await.unwrap();
-        assert_eq!(
-            before.len(),
-            512,
-            "all the ring holds, up to CONFIRM_BEFORE"
-        );
+        assert_eq!(before.len(), 512, "all the ring holds");
     }
 
     /// The command words heard over `live` blocks, with the player playing
