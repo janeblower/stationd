@@ -25,8 +25,11 @@ const KAISER_BETA: f64 = 5.65;
 const HIGH_PASS_HZ: f32 = 200.0;
 /// The fixed gain of the stock chain's output.
 const GAIN: f32 = 50.0;
-/// A microphone this far from the others in power, 10 dB, is left out.
+/// A microphone this far from the others in power, 10 dB, is left out...
 const ODD_LEVEL: f32 = 10.0;
+/// ...and taken back within 7 dB: a level near the edge does not switch
+/// the echo path back and forth.
+const BACK_LEVEL: f32 = 5.0;
 /// Per block of 16 ms: the levels follow about a second.
 const LEVEL_RATE: f32 = 0.02;
 
@@ -190,9 +193,15 @@ impl Chain {
         let mut sorted = self.level;
         sorted.sort_by(f32::total_cmp);
         let median = (sorted[1] + sorted[2]) / 2.0;
-        let in_use = self
-            .level
-            .map(|l| l <= ODD_LEVEL * median && ODD_LEVEL * l >= median);
+        let in_use = std::array::from_fn(|c| {
+            let limit = if self.in_use[c] {
+                ODD_LEVEL
+            } else {
+                BACK_LEVEL
+            };
+            let l = self.level[c];
+            l <= limit * median && limit * l >= median
+        });
         if in_use != self.in_use {
             log(format_args!("capture: microphones in use: {in_use:?}"));
             self.in_use = in_use;
@@ -264,6 +273,22 @@ mod tests {
         assert!((loud - healthy).abs() < 0.5, "a loud one: {loud:.1} dB");
         let close = db(&run(&tone(4, [100.0, 200.0, 100.0, 100.0]))[2 * 16_000..]);
         assert!(close - healthy > 1.5, "6 dB apart is kept: {close:.1} dB");
+    }
+
+    #[test]
+    fn a_microphone_comes_back_only_well_inside_the_edge() {
+        let mut chain = Chain::new();
+        let mut feed = |amplitude: [f32; MICS]| {
+            for chunk in tone(3, amplitude).chunks(CHUNK * CHANNELS) {
+                chain.push(chunk, &mut Vec::new());
+            }
+            chain.in_use[1]
+        };
+        // 12 dB up: out; 8 dB: still out; 4 dB: back; 8 dB: still in.
+        assert!(!feed([100.0, 400.0, 100.0, 100.0]));
+        assert!(!feed([100.0, 250.0, 100.0, 100.0]));
+        assert!(feed([100.0, 160.0, 100.0, 100.0]));
+        assert!(feed([100.0, 250.0, 100.0, 100.0]));
     }
 
     /// Radio at +10 dB on the speaker, 8 s from 8 s into `rec_b` of the
