@@ -170,6 +170,7 @@ impl Brain {
                     .filter_map(|r| r.say.clone()),
             );
             texts.extend(crate::router::volume::answers());
+            texts.extend(crate::router::sleep::answers());
         }
         if self.config.user_voice.is_some() {
             texts.push(crate::voice_features::REASK.to_owned());

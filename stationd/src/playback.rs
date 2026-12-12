@@ -14,12 +14,23 @@ use crate::speech::convert::pcm_bytes;
 
 /// The speaker's own 32-bit `aplay`: stationd is static aarch64-musl and
 /// cannot share alsa-lib's dmix with maind itself.
-const APLAY: &str = "aplay";
+pub(crate) const APLAY: &str = "aplay";
 /// `pcm.mixer` in /etc/asound.conf: the dmix every speaker sound ends in.
 const MIXER_RATE: u32 = 96_000;
 const MIXER_CHANNELS: usize = 4;
 /// aliced's sound for «listening» (`playStartVoiceInputEarcon`).
 const EARCON: &str = "/system/vendor/quasar/sounds/common/spotter_start.mp3";
+/// The speaker's timer sound, also its alarm sound without the cloud; an
+/// MP3 despite the name.
+const RING: &str = "/system/vendor/quasar/sounds/common/timer.wav";
+/// aliced's sound for the wake word without a phrase (`playCancelEarcon`).
+pub const CANCEL: &str = "/system/vendor/quasar/sounds/common/spotter_cancel.mp3";
+/// maind's sound for a volume change.
+pub const VOLUME: &str = "/system/vendor/quasar/sounds/common/volume_sound.mp3";
+/// mediad's words for a station, and for a track, that would not play;
+/// both MP3.
+pub const RADIO_ERROR: &str = "/system/vendor/quasar/sounds/ru-RU/radio_error.wav";
+pub const PLAYBACK_ERROR: &str = "/system/vendor/quasar/sounds/ru-RU/playback_error.mp3";
 /// Speech between two looks at the gain: a volume change mid-answer is
 /// heard within about this much.
 const GAIN_EVERY: usize = OPUS_RATE as usize / 4;
@@ -44,6 +55,31 @@ pub struct Player {
     decoder: Decoder,
     direct: Option<Direct>,
 }
+
+impl Drop for Player {
+    fn drop(&mut self) {
+        if matches!(self.child.try_wait(), Ok(None)) {
+            terminate(self.child.id());
+        }
+    }
+}
+
+/// Stops an `aplay` with SIGTERM, which it handles by closing the device.
+/// Killed outright, it leaves the dmix's shared memory locked and every
+/// later `aplay` waits forever; with maind gone nothing else unlocks it.
+#[cfg(target_os = "linux")]
+pub(crate) fn terminate(pid: Option<u32>) {
+    let Some(pid) = pid.and_then(|p| i32::try_from(p).ok()) else {
+        return;
+    };
+    // SAFETY: kill(2) only sends a signal; the pid is our own child's.
+    unsafe {
+        libc::kill(pid, libc::SIGTERM);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn terminate(_: Option<u32>) {}
 
 /// The gain speech is played at, asked again as it plays.
 pub type Gain = Box<dyn FnMut() -> f32 + Send>;
@@ -84,23 +120,22 @@ impl Player {
         Ok(Self::spawn_with(APLAY, &args)?.direct(gain))
     }
 
-    fn direct(self, gain: Gain) -> Self {
+    fn direct(mut self, gain: Gain) -> Self {
         let up = Resampler::new(OPUS_RATE, MIXER_RATE);
-        Self {
-            direct: Some(Direct {
-                gain,
-                last: 0.0,
-                up,
-            }),
-            ..self
-        }
+        self.direct = Some(Direct {
+            gain,
+            last: 0.0,
+            up,
+        });
+        self
     }
 
     fn spawn_with(program: &str, args: &[&str]) -> Result<Self, PlaybackError> {
         let mut child = Command::new(program)
             .args(args)
             .stdin(Stdio::piped())
-            .kill_on_drop(true)
+            // Off the speaker there is no SIGTERM to send: see [`terminate`].
+            .kill_on_drop(!cfg!(target_os = "linux"))
             .spawn()
             .map_err(|e| PlaybackError::Start(program.to_owned(), e))?;
         let decoder = Decoder::new().map_err(|e| PlaybackError::Decode(e.to_string()))?;
@@ -174,7 +209,11 @@ impl Player {
 
     /// Cuts playback off at once.
     pub async fn stop(mut self) {
-        let _ = self.child.kill().await;
+        terminate(self.child.id());
+        if !cfg!(target_os = "linux") {
+            let _ = self.child.start_kill();
+        }
+        let _ = self.child.wait().await;
     }
 
     async fn exit(&mut self) -> PlaybackError {
@@ -203,6 +242,52 @@ pub fn earcon() -> Option<&'static [i16]> {
     EARCON_PCM
         .get_or_init(|| mp3_mono(&std::fs::read(EARCON).ok()?))
         .as_deref()
+}
+
+/// The timer and alarm sound as 48 kHz mono, read once; `None` off the
+/// speaker.
+pub fn ring_sound() -> Option<&'static [i16]> {
+    static RING_PCM: OnceLock<Option<Vec<i16>>> = OnceLock::new();
+    RING_PCM
+        .get_or_init(|| mp3_mono(&std::fs::read(RING).ok()?))
+        .as_deref()
+}
+
+/// One of the speaker's MP3 sounds as 48 kHz mono; `None` off the speaker.
+pub fn stock_sound(path: &str) -> Option<Vec<i16>> {
+    let sound = std::fs::read(path).ok().and_then(|mp3| mp3_mono(&mp3));
+    if sound.is_none() {
+        crate::journal::log(format_args!("no sound in {path}"));
+    }
+    sound
+}
+
+/// Plays one of the speaker's sounds through maind's volume.
+pub async fn play_stock(path: &str) {
+    let Some(sound) = stock_sound(path) else {
+        return;
+    };
+    let sound = lead_in(&sound);
+    let played = match Player::spawn(None) {
+        Ok(mut player) => match player.pcm(&sound).await {
+            Ok(()) => player.finish().await,
+            Err(err) => Err(err),
+        },
+        Err(err) => Err(err),
+    };
+    if let Err(err) = played {
+        crate::journal::log(format_args!("{path}: {err}"));
+    }
+}
+
+/// Without maind nothing keeps the dmix running, and a short sound that
+/// starts it comes out faint: the 80 ms volume blip was barely heard.
+/// Silence ahead lets the stream start before the sound.
+pub fn lead_in(sound: &[i16]) -> Vec<i16> {
+    const LEAD_IN: usize = OPUS_RATE as usize * 15 / 100;
+    let mut out = vec![0; LEAD_IN];
+    out.extend_from_slice(sound);
+    out
 }
 
 fn mp3_mono(mp3: &[u8]) -> Option<Vec<i16>> {
@@ -343,6 +428,32 @@ mod tests {
         let frame = &played[9_600 * MIXER_CHANNELS..][..MIXER_CHANNELS];
         assert!(frame.iter().all(|&s| s == frame[0]), "{frame:?}");
         assert!((i32::from(frame[0]) - 4_000).abs() < 50, "{frame:?}");
+    }
+
+    /// Killed outright, aplay left the dmix locked for every later aplay.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_dropped_player_lets_aplay_close_the_device() {
+        use std::time::Duration;
+
+        let dir = std::env::temp_dir().join(format!("stationd-term-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mark = dir.join("closed");
+        let script = format!(
+            "trap 'touch {}; exit 0' TERM; while :; do sleep 0.05; done",
+            mark.display()
+        );
+        let player = Player::spawn_with("sh", &["-c", &script]).unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        drop(player);
+        for _ in 0..100 {
+            if mark.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(mark.exists(), "aplay got SIGTERM");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(unix)]

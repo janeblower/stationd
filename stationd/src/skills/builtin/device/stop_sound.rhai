@@ -1,4 +1,3 @@
-// Stops the sleep sound and its sleep timer.
+// Stops the sleep sound; the sleep timer goes with it.
 player_stop();
-schedule_sleep_clear();
 #{ stopped: true }

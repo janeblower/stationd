@@ -213,6 +213,10 @@ pub struct WebsocketProvider {
     pub protocol: WsProtocol,
     #[serde(default = "default_ws_rate")]
     pub sample_rate: u32,
+    /// A second server of the same recognizer for the wake word check:
+    /// it never waits behind a phrase. `url` stands in when it fails.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -572,6 +576,7 @@ mod tests {
             url: "ws://h".into(),
             protocol: WsProtocol::Vosk,
             sample_rate: 16_000,
+            check_url: None,
         });
         assert!(ws.serves(Stage::Stt) && !ws.serves(Stage::Tts) && !ws.serves(Stage::Llm));
         let wy = Provider::Wyoming(WyomingProvider {

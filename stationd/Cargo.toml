@@ -11,10 +11,12 @@ base64 = "0.23.1"
 futures-util = "0.3.34"
 httparse = "1.10.1"
 jiff = { version = "1.1", default-features = false, features = ["std", "tzdb-bundle-always"] }
+mpeg2ts = "0.6.1"
 nanomp3 = { version = "0.2", default-features = false, features = ["alloc"] }
 ogg = "0.9.2"
 prost = "0.14.6"
 prost-types = "0.14.6"
+quick-m3u8 = "0.8.0"
 rcgen = { version = "0.14.10", default-features = false, features = ["ring", "pem"] }
 regex = { version = "1.13.2", default-features = false, features = ["std", "unicode-case", "unicode-perl"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json", "multipart", "http2"] }
@@ -24,12 +26,16 @@ rustls = { version = "0.23.47", default-features = false, features = ["ring", "s
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 socket2 = { version = "0.6", features = ["all"] }
+symphonia = { version = "0.6.1", default-features = false, features = ["aac", "isomp4", "mp3"] }
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "io-util", "fs", "process", "sync", "time"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12", "logging"] }
 tokio-tungstenite = { version = "0.30.0", features = ["rustls-tls-webpki-roots"] }
 unsafe-libopus = "0.2.0"
 uuid = { version = "1.29.3", features = ["v4"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2.191"
 
 [dev-dependencies]
 hex = "0.4.3"

@@ -1,4 +1,4 @@
-//! The few `quasar.proto.Remoting` fields stationd reads on :9875.
+//! The few `quasar.proto.Remoting` fields stationd reads and sends on :9875.
 //!
 //! The same connection carries AliceCapability messages with the user's
 //! OAuth token, so only the object id and the spotter's method and phrase
@@ -15,6 +15,8 @@ const ON_PHRASE_SPOTTED: i32 = 2;
 /// `AliceCapabilityMethod.Method.BLOCK` and `UNBLOCK`.
 const BLOCK: i32 = 7;
 const UNBLOCK: i32 = 8;
+/// `DirectiveSequencerMethod.Method.ADD_DIRECTIVES`.
+const ADD_DIRECTIVES: i32 = 0;
 /// The blocker's name; maind keeps one block per source.
 const SOURCE: &str = "stationd";
 
@@ -73,6 +75,77 @@ fn alice_method(method: i32) -> Vec<u8> {
     frame::encode(TYPE_REMOTING, &cmd.encode_to_vec())
 }
 
+#[derive(Clone, PartialEq, Message)]
+struct SequencerCommand {
+    #[prost(string, tag = "7")]
+    remote_object_id: String,
+    #[prost(message, optional, tag = "23")]
+    directive_sequencer_method: Option<SequencerMethod>,
+    /// maind drops a DirectiveSequencer call that has no process id.
+    #[prost(string, tag = "25")]
+    process_id: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct SequencerMethod {
+    /// ADD_DIRECTIVES is 0, so it is sent explicitly: maind checks it is set.
+    #[prost(int32, optional, tag = "1")]
+    method: Option<i32>,
+    #[prost(message, repeated, tag = "3")]
+    directives: Vec<QuasarDirective>,
+}
+
+/// `quasar.proto.Directive`.
+#[derive(Clone, PartialEq, Message)]
+struct QuasarDirective {
+    #[prost(string, tag = "1")]
+    name: String,
+    #[prost(string, tag = "3")]
+    directive_type: String,
+    #[prost(string, tag = "4")]
+    request_id: String,
+    #[prost(string, optional, tag = "6")]
+    json_payload: Option<String>,
+    /// Defaults to true in maind's proto2 schema.
+    #[prost(bool, optional, tag = "11")]
+    is_led_silent: Option<bool>,
+    #[prost(bytes = "vec", optional, tag = "25")]
+    raw_payload: Option<Vec<u8>>,
+}
+
+/// Has maind's DirectiveSequencer carry out `directives` as aliced would
+/// a Uniproxy push of them.
+pub fn add_directives(directives: &[crate::proto::Directive]) -> Vec<u8> {
+    let directives = directives
+        .iter()
+        .map(|d| {
+            let raw = !d.payload_raw.is_empty();
+            QuasarDirective {
+                name: d.name.clone(),
+                directive_type: d.directive_type.clone(),
+                request_id: uuid::Uuid::new_v4().to_string(),
+                json_payload: (!raw).then(|| {
+                    d.payload.as_ref().map_or_else(
+                        || "{}".into(),
+                        |p| crate::device::struct_json(p).to_string(),
+                    )
+                }),
+                is_led_silent: Some(d.is_led_silent),
+                raw_payload: raw.then(|| d.payload_raw.clone()),
+            }
+        })
+        .collect();
+    let cmd = SequencerCommand {
+        remote_object_id: "DirectiveSequencer".into(),
+        directive_sequencer_method: Some(SequencerMethod {
+            method: Some(ADD_DIRECTIVES),
+            directives,
+        }),
+        process_id: SOURCE.into(),
+    };
+    frame::encode(TYPE_REMOTING, &cmd.encode_to_vec())
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
     /// The activation phrase, such as «алиса».
@@ -94,6 +167,20 @@ pub fn parse(env: &Envelope) -> Event {
     }
 }
 
+/// The spotter's «алиса», captured under BLOCK (silence-aliced test 2),
+/// byte for byte.
+#[cfg(test)]
+pub(crate) fn spotted_alisa() -> Vec<u8> {
+    [
+        &hex::decode("34000000e20f2d3a1b").unwrap()[..],
+        b"ActivationSpotterCapability",
+        &hex::decode("7a0e08021a0a").unwrap(),
+        "алиса".as_bytes(),
+        &hex::decode("e80fd201").unwrap(),
+    ]
+    .concat()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -112,15 +199,7 @@ mod tests {
 
     #[test]
     fn reads_the_spotted_phrase() {
-        // Captured under BLOCK (silence-aliced test 2), byte for byte.
-        let frame = [
-            &hex::decode("34000000e20f2d3a1b").unwrap()[..],
-            b"ActivationSpotterCapability",
-            &hex::decode("7a0e08021a0a").unwrap(),
-            "алиса".as_bytes(),
-            &hex::decode("e80fd201").unwrap(),
-        ]
-        .concat();
+        let frame = spotted_alisa();
         assert_eq!(parse(&envelope(&frame)), Event::Spotted("алиса".into()));
     }
 
@@ -152,6 +231,34 @@ mod tests {
         };
         assert_eq!(block(), frame("07"));
         assert_eq!(unblock(), frame("08"));
+    }
+
+    #[test]
+    fn adds_directives_with_json_or_raw_payload() {
+        use crate::device::{sound_set_level_directive, timer_cancel_directive};
+        let frame = add_directives(&[sound_set_level_directive(3), timer_cancel_directive("t1")]);
+        let cmd = SequencerCommand::decode(envelope(&frame).payload.as_slice()).unwrap();
+        assert_eq!(cmd.remote_object_id, "DirectiveSequencer");
+        assert_eq!(cmd.process_id, "stationd");
+        let method = cmd.directive_sequencer_method.unwrap();
+        assert_eq!(method.method, Some(ADD_DIRECTIVES));
+        let [level, cancel] = &method.directives[..] else {
+            panic!("{:?}", method.directives)
+        };
+        assert_eq!(level.name, "sound_set_level");
+        assert_eq!(level.json_payload.as_deref(), Some(r#"{"new_level":3}"#));
+        assert_eq!(level.raw_payload, None);
+        assert_eq!(
+            level.is_led_silent,
+            Some(sound_set_level_directive(3).is_led_silent)
+        );
+        assert_eq!(cancel.directive_type, "client_action");
+        assert_eq!(cancel.json_payload, None);
+        assert_eq!(
+            cancel.raw_payload.as_deref(),
+            Some(&timer_cancel_directive("t1").payload_raw[..])
+        );
+        assert_ne!(level.request_id, cancel.request_id);
     }
 
     #[test]
