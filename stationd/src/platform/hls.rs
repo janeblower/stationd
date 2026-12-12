@@ -1,11 +1,12 @@
 //! HLS for the player: the AAC variant of a station, its new segments as
 //! the playlist moves on, and their audio out of MPEG-TS. Fragmented MP4
 //! goes to the decoder as it is, each init section before the first
-//! segment that needs it.
+//! segment that needs it. AES-128 segments are decrypted with their key.
 
 use std::collections::VecDeque;
 use std::time::Duration;
 
+use aes::cipher::{BlockModeDecrypt, KeyIvInit, block_padding::Pkcs7};
 use anyhow::{Context, bail};
 use mpeg2ts::pes::{PesPacketReader, ReadPesPacket};
 use mpeg2ts::ts::TsPacketReader;
@@ -42,6 +43,7 @@ pub async fn audio(
     let mut first = true;
     let mut failures = 0;
     let mut init_sent = None;
+    let mut last_key: Option<(Url, [u8; 16])> = None;
     loop {
         if let Some(why) = playlist.unsupported {
             bail!("{url}: {why}");
@@ -54,7 +56,24 @@ pub async fn audio(
                     None => Vec::new(),
                 };
                 let part = &segment.part;
-                audio.extend(fetch(&client, url.join(&part.uri)?, part.range).await?);
+                let mut media = fetch(&client, url.join(&part.uri)?, part.range).await?;
+                if let Some(key) = &segment.key {
+                    let at = url.join(&key.uri)?;
+                    let bytes = match &last_key {
+                        Some((cached, bytes)) if *cached == at => *bytes,
+                        _ => {
+                            let raw = fetch(&client, at.clone(), None).await?;
+                            let bytes: [u8; 16] = raw
+                                .try_into()
+                                .map_err(|_| anyhow::anyhow!("{at}: not an AES-128 key"))?;
+                            last_key = Some((at, bytes));
+                            bytes
+                        }
+                    };
+                    let iv = key.iv.unwrap_or(u128::from(segment.sequence).to_be_bytes());
+                    media = decrypt(&bytes, &iv, &media)?;
+                }
+                audio.extend(media);
                 anyhow::Ok(audio)
             };
             let segment = match fetched.await {
@@ -112,6 +131,13 @@ async fn fetch(
         .into())
 }
 
+/// An AES-128-CBC segment, PKCS#7-padded.
+fn decrypt(key: &[u8; 16], iv: &[u8; 16], data: &[u8]) -> anyhow::Result<Vec<u8>> {
+    cbc::Decryptor::<aes::Aes128>::new(key.into(), iv.into())
+        .decrypt_padded_vec::<Pkcs7>(data)
+        .map_err(|_| anyhow::anyhow!("AES-128: bad padding, a wrong key?"))
+}
+
 /// The playlist and where it was found, past redirects, which its links
 /// are relative to.
 async fn fetch_playlist(client: &reqwest::Client, url: Url) -> anyhow::Result<(Url, Playlist)> {
@@ -151,6 +177,16 @@ struct Segment {
     part: Part,
     /// `EXT-X-MAP`: what the decoder needs first.
     init: Option<Part>,
+    key: Option<Key>,
+    /// Its media sequence number: the IV when the key names none.
+    sequence: u64,
+}
+
+/// `EXT-X-KEY` with `METHOD=AES-128`.
+#[derive(Debug, Clone, PartialEq)]
+struct Key {
+    uri: String,
+    iv: Option<[u8; 16]>,
 }
 
 #[derive(Debug, Default)]
@@ -174,6 +210,7 @@ impl Playlist {
                 .with_parsing_for_key()
                 .with_parsing_for_map()
                 .with_parsing_for_byterange()
+                .with_parsing_for_media_sequence()
                 .build(),
         );
         let Ok(Some(HlsLine::KnownTag(KnownTag::Hls(Tag::M3u(_))))) = lines.read_line() else {
@@ -182,6 +219,7 @@ impl Playlist {
         let mut p = Self::default();
         let mut variant = None;
         let mut init = None;
+        let (mut key, mut sequence) = (None, 0);
         // `EXT-X-BYTERANGE` for the next URI, and where the last one ended.
         let mut range: Option<(Option<u64>, u64)> = None;
         let mut end: Option<(String, u64)> = None;
@@ -198,11 +236,29 @@ impl Playlist {
                     }
                     Tag::Targetduration(t) => p.target = t.target_duration(),
                     Tag::Endlist(_) => p.end = true,
-                    Tag::Key(key) => {
-                        if key.method() != EnumeratedString::Known(Method::None) {
-                            p.unsupported = Some("encrypted HLS");
+                    Tag::Key(tag) => {
+                        key = None;
+                        match tag.method() {
+                            EnumeratedString::Known(Method::None) => {}
+                            EnumeratedString::Known(Method::Aes128) => {
+                                let iv = tag.iv().map(|iv| {
+                                    let hex = iv.trim_start_matches("0x").trim_start_matches("0X");
+                                    u128::from_str_radix(hex, 16).map(u128::to_be_bytes)
+                                });
+                                match (tag.uri(), iv.transpose()) {
+                                    (Some(uri), Ok(iv)) => {
+                                        key = Some(Key {
+                                            uri: uri.to_owned(),
+                                            iv,
+                                        });
+                                    }
+                                    _ => p.unsupported = Some("a malformed AES-128 key"),
+                                }
+                            }
+                            _ => p.unsupported = Some("SAMPLE-AES encrypted HLS"),
                         }
                     }
+                    Tag::MediaSequence(m) => sequence = m.media_sequence(),
                     Tag::Map(map) => {
                         init = Some(Part {
                             uri: map.uri().to_owned(),
@@ -226,10 +282,14 @@ impl Playlist {
                                 end = Some((uri.clone(), offset + length));
                                 (offset, length)
                             });
+                            // shortcut: an init section under a key is not decrypted; rare.
                             p.segments.push(Segment {
                                 part: Part { uri, range },
                                 init: init.clone(),
+                                key: key.clone(),
+                                sequence,
                             });
+                            sequence += 1;
                         }
                     }
                 }
@@ -335,8 +395,8 @@ mod tests {
     #[test]
     fn refuses_what_it_cannot_play() {
         assert!(Playlist::parse("<html>").is_none());
-        let key = parse("#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"k\"\na.ts\n");
-        assert_eq!(key.unsupported, Some("encrypted HLS"));
+        let key = parse("#EXTM3U\n#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"k\"\na.ts\n");
+        assert_eq!(key.unsupported, Some("SAMPLE-AES encrypted HLS"));
         assert_eq!(
             parse("#EXTM3U\n#EXT-X-KEY:METHOD=NONE\na.ts\n").unsupported,
             None
@@ -360,6 +420,57 @@ mod tests {
             uris(new_segments(&whole, &mut VecDeque::new(), true)),
             ["a", "b"]
         );
+    }
+
+    #[tokio::test]
+    async fn aes_128_segments_are_decrypted() {
+        use aes::cipher::BlockModeEncrypt;
+        let key = [7u8; 16];
+        let encrypt = |iv: [u8; 16], plain: &[u8]| {
+            cbc::Encryptor::<aes::Aes128>::new(&key.into(), &iv.into())
+                .encrypt_padded_vec::<Pkcs7>(plain)
+        };
+        // The first by the media sequence number, the second by its IV.
+        let s5 = encrypt(u128::to_be_bytes(5), b"first segment");
+        let s6 = encrypt(u128::to_be_bytes(0xab), b"second");
+        let playlist = "#EXTM3U
+#EXT-X-TARGETDURATION:6
+#EXT-X-MEDIA-SEQUENCE:5
+#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\"
+#EXTINF:6.0,
+s5.aac
+#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\",IV=0x000000000000000000000000000000AB
+#EXTINF:6.0,
+s6.aac
+#EXT-X-ENDLIST
+";
+        let server = MockServer::start().await;
+        let ok = |body: Vec<u8>| ResponseTemplate::new(200).set_body_bytes(body);
+        for (at, body) in [
+            ("a.m3u8", playlist.as_bytes().to_vec()),
+            ("key.bin", key.to_vec()),
+            ("s5.aac", s5),
+            ("s6.aac", s6),
+        ] {
+            Mock::given(path(format!("/enc/{at}")))
+                .respond_with(ok(body))
+                .mount(&server)
+                .await;
+        }
+        let url = format!("{}/enc/a.m3u8", server.uri()).parse().unwrap();
+        let (tx, mut rx) = mpsc::channel(4);
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let fetching = audio(reqwest::Client::new(), url, tx);
+        let draining = async {
+            let mut all = Vec::new();
+            while let Some(piece) = rx.recv().await {
+                all.extend(piece);
+            }
+            all
+        };
+        let (fetched, got) = tokio::join!(fetching, draining);
+        fetched.unwrap();
+        assert_eq!(got, b"first segmentsecond");
     }
 
     /// Apple's fMP4 example: a file served in ranges, its init section first.
