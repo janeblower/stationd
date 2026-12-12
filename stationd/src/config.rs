@@ -84,6 +84,10 @@ pub struct Config {
     /// Who listens for the activation phrase; by default aliced alone.
     #[serde(default, skip_serializing_if = "Voice::is_default")]
     pub voice: Voice,
+    /// What stationd does in place of `maind --platformd`; by default
+    /// nothing, maind does it.
+    #[serde(default, skip_serializing_if = "Platform::is_default")]
+    pub platform: Platform,
     /// The web UI for editing this config; without it the UI is off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ui: Option<Ui>,
@@ -98,9 +102,79 @@ pub struct Config {
 pub struct Voice {
     #[serde(default)]
     pub mode: VoiceMode,
+    /// Stock activation models (a name under `spotter_models/activation`
+    /// or a directory) run beside maind's spotter in `shadow` and `own`,
+    /// only to log how they agree with it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wake_shadow: Vec<PathBuf>,
 }
 
 impl Voice {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Platform {
+    /// stationd keeps Wi-Fi up, sets and keeps the volume, reads the
+    /// buttons and the clock file itself: the speaker runs without maind.
+    #[serde(default)]
+    pub own: bool,
+    /// The stock activation models stationd hears the wake word with when
+    /// `own`, in place of maind's spotter.
+    #[serde(default = "default_wake")]
+    pub wake: Vec<PathBuf>,
+    /// The models of `wake` whose word asr-golos must hear too: «яндекс»
+    /// takes «Джарвис» for itself.
+    #[serde(default = "default_wake_confirm")]
+    pub wake_confirm: Vec<PathBuf>,
+    /// The words of the stock command model heard without the wake word
+    /// while the player plays or an alarm rings, when `own`.
+    #[serde(default = "default_commands")]
+    pub commands: Vec<String>,
+    /// Keep the sound of every wake word check in `wake-samples/` beside
+    /// the log: it records the room, so only for tuning.
+    #[serde(default)]
+    pub wake_samples: bool,
+}
+
+impl Default for Platform {
+    fn default() -> Self {
+        Self {
+            own: false,
+            wake: default_wake(),
+            wake_confirm: default_wake_confirm(),
+            commands: default_commands(),
+            wake_samples: false,
+        }
+    }
+}
+
+fn default_wake() -> Vec<PathBuf> {
+    vec!["alisa".into()]
+}
+
+fn default_wake_confirm() -> Vec<PathBuf> {
+    vec!["yandex".into()]
+}
+
+fn default_commands() -> Vec<String> {
+    [
+        "стоп",
+        "хватит",
+        "пауза",
+        "тише",
+        "громче",
+        "дальше",
+        "следующий",
+    ]
+    .map(String::from)
+    .to_vec()
+}
+
+impl Platform {
     fn is_default(&self) -> bool {
         *self == Self::default()
     }
@@ -400,6 +474,15 @@ impl Config {
         Ok(serde_json::from_value(value)?)
     }
 
+    /// The config for the speaker without maind: as it is, but with
+    /// `platform.own` and `voice.mode = own`. Only in memory: the file, which
+    /// the panel edits, stays as it was.
+    pub fn with_own_platform(mut self) -> Self {
+        self.voice.mode = VoiceMode::Own;
+        self.platform.own = true;
+        self
+    }
+
     /// The config with plugin `manifest` added, or replacing the user
     /// plugin with the same id, once the result is valid.
     pub fn with_plugin(&self, manifest: serde_json::Value) -> Result<(String, Self), ConfigError> {
@@ -480,6 +563,9 @@ impl Config {
         }
         if let Some(voice) = &self.user_voice {
             voice.validate().map_err(ConfigError::Invalid)?;
+        }
+        if self.platform.own && self.voice.mode != VoiceMode::Own {
+            return invalid("platform.own needs voice.mode = own: aliced lives on maind".into());
         }
         Ok(())
     }
@@ -598,6 +684,37 @@ mod tests {
         assert_eq!(Config::from_json(&text).unwrap().voice.mode, VoiceMode::Own);
         let text = SAMPLE.replacen('{', r#"{"voice": {"mode": "loud"},"#, 1);
         assert!(Config::from_json(&text).is_err());
+        assert!(sample().voice.wake_shadow.is_empty());
+        let text = SAMPLE.replacen('{', r#"{"voice": {"wake_shadow": ["alisa"]},"#, 1);
+        let voice = Config::from_json(&text).unwrap().voice;
+        assert_eq!(voice.wake_shadow, [PathBuf::from("alisa")]);
+    }
+
+    #[test]
+    fn an_own_platform_needs_an_own_voice() {
+        assert!(!sample().platform.own);
+        let text = SAMPLE.replacen('{', r#"{"platform": {"own": true},"#, 1);
+        assert!(Config::from_json(&text).unwrap().validate().is_err());
+        let text = SAMPLE.replacen(
+            '{',
+            r#"{"platform": {"own": true}, "voice": {"mode": "own"},"#,
+            1,
+        );
+        let config = Config::from_json(&text).unwrap();
+        assert!(config.platform.own);
+        assert_eq!(config.platform.wake, [PathBuf::from("alisa")]);
+        assert_eq!(config.platform.wake_confirm, [PathBuf::from("yandex")]);
+        assert!(config.platform.commands.iter().any(|w| w == "стоп"));
+        assert!(!config.platform.wake_samples);
+        config.validate().unwrap();
+    }
+
+    #[test]
+    fn the_no_maind_config_is_the_config_with_an_own_platform() {
+        let text = SAMPLE.replacen('{', r#"{"voice": {"mode": "shadow"},"#, 1);
+        let own = Config::from_json(&text).unwrap().with_own_platform();
+        assert_eq!((own.voice.mode, own.platform.own), (VoiceMode::Own, true));
+        own.validate().unwrap();
     }
 
     #[test]

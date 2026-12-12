@@ -4,6 +4,7 @@
 //! the model at all.
 
 use std::collections::BTreeMap;
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use regex::Regex;
@@ -13,6 +14,7 @@ use serde_json::{Map, Value};
 use crate::config::{OpenAiProvider, Provider};
 use crate::fillers::Category;
 
+pub mod sleep;
 pub mod volume;
 
 /// The route of a request no backend could place; without a `chat` route
@@ -257,6 +259,18 @@ fn default_routes() -> BTreeMap<String, Route> {
 
 const PAUSE: &str =
     r"^(пауза|стоп|на паузу|поставь на паузу|(поставь )?(радио|музыку|песню|трек) на паузу)$";
+/// A bare «стоп», with nothing named to stop.
+static STOP: LazyLock<Regex> = LazyLock::new(|| {
+    let words = "хватит|выключи|выключись|останови|остановись|замолчи|перестань";
+    Regex::new(&format!("{PAUSE}|^({words})$")).expect("valid stop pattern")
+});
+
+/// Whether `text` only says to stop, as «Алиса, стоп»: with nothing
+/// playing, ringing or said it asks for nothing.
+pub fn only_stops(text: &str) -> bool {
+    STOP.is_match(&normalize(text))
+}
+
 const RESUME: &str =
     r"^(продолжи|продолжить|продолжай|продолжи играть|играй дальше|сними с паузы)$";
 
@@ -310,7 +324,7 @@ pub fn player_rules() -> Vec<Rule> {
             "Продолжаю.",
         ),
         // Whatever plays, as aliced's «пауза» and «стоп» did; with nothing
-        // playing the model decides.
+        // playing the request ends before the router (`only_stops`).
         direct(PAUSE, "pause_radio", "Поставила на паузу."),
         // Only while the speaker holds our track or station paused; else
         // the model decides.

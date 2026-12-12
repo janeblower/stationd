@@ -136,6 +136,17 @@ mod tests {
         assert_eq!((&got[..4], got[511]), (&[14, 50, 18, 2][..], -20));
     }
 
+    #[tokio::test]
+    async fn reads_vqe_capture() {
+        // vqe-capture's block 1 s into a recording, served instead of maind.
+        let mut data: &[u8] = include_bytes!("fixtures/vqe_capture.bin");
+        let env = frame::read(&mut data).await.unwrap().unwrap();
+        let got = samples(&env).unwrap().unwrap();
+        assert_eq!(got.len(), 512);
+        assert_eq!((&got[..4], got[511]), (&[84, -18, 3, 36][..], 12));
+        assert!(data.is_empty());
+    }
+
     #[test]
     fn skips_frames_without_audio() {
         let info = frame::encode(233, &[0x0a, 0x01, b'y']);

@@ -47,6 +47,9 @@ const SECONDS_PER_DAY: i64 = 86_400;
 const MAX_TOOL_ROUNDS: usize = 3;
 const TOOL_LOG_CHARS: usize = 160;
 const WARM_UP_TIMEOUT: Duration = Duration::from_secs(5);
+/// A wake word check takes about 0.45 s, 0.3 s of it the clip's tail;
+/// it is tried twice, and the ring waits for it.
+const WAKE_CHECK_WITHIN: Duration = Duration::from_millis(1500);
 /// Below this share of free-model requests left, the router puts free
 /// decision models last.
 const FREE_LOW: f64 = 0.1;
@@ -214,6 +217,26 @@ impl Brain {
             .0
     }
 
+    /// Recognizes `audio` as it comes on the first STT route alone, sure
+    /// or not, silence as no words: the wake word asr-golos is asked to
+    /// confirm.
+    pub async fn hear_first(
+        &self,
+        audio: mpsc::UnboundedReceiver<Arc<[i16]>>,
+    ) -> Result<String, String> {
+        let route = self.config.stt.first().ok_or("no stt route")?;
+        let Some(Provider::Websocket(p)) = self.config.providers.get(&route.provider) else {
+            return Err("the first stt route is no websocket".into());
+        };
+        if !speech::websocket::streams(p, crate::maind::mic::SAMPLE_RATE) {
+            return Err("the first stt route does not stream".into());
+        }
+        speech::websocket::transcribe_check(p, audio, WAKE_CHECK_WITHIN)
+            .await
+            .map(|t| t.text)
+            .map_err(|e| e.to_string())
+    }
+
     /// A scored phrase below the `local_asr` thresholds is passed over, as
     /// maind's offline phrases are: the next routes get it as their hint,
     /// and it is the answer only when they all fail.
@@ -360,6 +383,9 @@ impl Brain {
     /// The speaker's player for the tools answering the next request; `None`
     /// when aliced did not report it.
     pub fn set_player(&self, player: Option<crate::device::Player>) {
+        if let (Some(schedule), Some(p)) = (&self.skills.schedule, &player) {
+            schedule.observe(p);
+        }
         *crate::skills::lock(&self.skills.local.player) = player;
     }
 
@@ -679,6 +705,9 @@ impl Brain {
         };
         let found = crate::router::volume::rule(text)
             .map(|rule| ("volume".to_owned(), rule, Vec::new()))
+            .or_else(|| {
+                crate::router::sleep::rule(text).map(|rule| ("sleep".to_owned(), rule, Vec::new()))
+            })
             .or_else(|| matched(&self.player_rules, "player"))
             .or_else(|| matched(&self.rules, "rule"));
         if let Some((by, first, rest)) = found {
@@ -1500,6 +1529,7 @@ mod tests {
             fillers: None,
             user_voice: None,
             voice: Default::default(),
+            platform: Default::default(),
             ui: None,
             dir: Default::default(),
         }
@@ -2137,6 +2167,7 @@ mod tests {
                 url: "ws://127.0.0.1:1".into(),
                 protocol: crate::config::WsProtocol::Vosk,
                 sample_rate: 16_000,
+                check_url: None,
             }),
         );
         let golos = SttRoute {

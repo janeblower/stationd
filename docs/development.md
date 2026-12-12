@@ -6,6 +6,7 @@
 README.md
 docs/                     документация
 asr-golos/asr-golos.c     офлайн-распознаватель на колонке (C, 32-битный ARM)
+vqe-capture/vqe-capture.c микрофон с подавлением эха без maind (C, 32-битный ARM)
 stationd/
   Cargo.toml, Cargo.lock
   src/
@@ -30,6 +31,8 @@ stationd/
     dialog.rs             память разговора и сборка промпта
     local_asr.rs          чтение фраз офлайн-распознавателя из maind.log
     maind/                сокеты maind: споттер (:9875), микрофон (:9850), кадры IPC, BLOCK, режимы shadow и own
+    platform/             platform.own: громкость, кнопки, Wi-Fi, табло часов вместо maind --platformd, плеер вместо --mediad
+    wake/                 штатные модели слова активации и команд: fbank, nnet3, пороги; wake_shadow и детектор platform.own
     eou.rs                конец фразы после слова активации по энергии vqe_gain
     playback.rs           свой вывод речи: Ogg/Opus → PCM → aplay (dmix maind), звук «слушаю»
     duck.rs               приглушение плеера maind на время ответа в own
@@ -102,6 +105,31 @@ asr-golos [-t потоки] /data/opt/stationd/asr-golos/model -f фраза.wav
 ```
 
 Установка и конфиг — [speech-engines.md](speech-engines.md#golos-на-самой-колонке-asr-golos).
+
+### Микрофон без maind: vqe-capture
+
+`vqe-capture` читает `hw:0,2` (S16, 96 кГц, 8 каналов: микрофоны 0–3,
+эталон динамиков 4–7), пропускает через `libyandex_evil.so` колонки с
+пресетом maind `cucumber` и отдаёт `vqe_gain` на `127.0.0.1:9850` в тех же
+кадрах, что maind, — stationd подключается к нему без изменений. Устройство
+держит только одна программа, поэтому запускать его можно лишь при
+остановленном maind — в [режиме без maind](operations.md#режим-без-maind)
+его запускает `S95nomaind`. Журнал библиотеки (`SetLoggerHandler`) идёт в
+stderr строками `lib E|W|I|T:`. `SetSpeakerVolume` и `SetASRMode` не
+вызываются: в пресете `cucumber` пусты `volumePresets` и
+`speakerVolumeAmplifier`, `doAdaptationForASR` выключен, и офлайн выход
+совпадает с maind без них. Сборка — как у asr-golos:
+
+```sh
+zig cc -target arm-linux-gnueabihf.2.36 -O2 -s -o vqe-capture vqe-capture/vqe-capture.c -ldl
+```
+
+Проверка без устройства: тот же поток из WAV той же раскладки. Программа
+ждёт первого клиента, отдаёт файл целиком и завершается:
+
+```sh
+vqe-capture -f запись.wav -p 19851
+```
 
 ## Тесты
 

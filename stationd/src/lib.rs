@@ -12,6 +12,7 @@ pub mod fillers;
 pub mod journal;
 pub mod local_asr;
 pub mod maind;
+pub mod platform;
 pub mod playback;
 pub mod proto;
 pub mod providers;
@@ -29,6 +30,7 @@ pub mod ui;
 pub mod voice;
 pub mod voice_features;
 pub mod voices;
+pub mod wake;
 pub mod wire;
 
 #[cfg(test)]

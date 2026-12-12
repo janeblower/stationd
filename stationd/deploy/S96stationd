@@ -3,14 +3,24 @@
 dir=/data/opt/stationd
 bin=$dir/bin/stationd
 conf=$dir/config.json
+# In S95nomaind's mode: this config if made by hand, else config.json
+# with platform.own forced on, so that the panel still edits config.json.
+nomaind_conf=$dir/nomaind/config.json
+# S95nomaind's launch.json is mounted until a rollback.
+nomaind() { grep -q ' /system/vendor/quasar/launch.json ' /proc/mounts; }
 # In tmpfs: the history outlives a restart of stationd, not a reboot.
 logdir=/tmp/stationd
+logkb=4096
+# Without maind a rollback may reboot: keep the log on flash, smaller.
+if nomaind; then logdir=$dir/log logkb=1024; fi
 # stationd writes and rotates this itself: 4 files of STATIOND_LOG_KB at most.
 log=$logdir/stationd.log
 # Panics and whatever is printed before the log opens.
 errlog=$logdir/stderr.log
 maxerr=262144
-export STATIOND_LOG=$log STATIOND_LOG_KB=4096
+export STATIOND_LOG=$log STATIOND_LOG_KB=$logkb
+# Touched while the microphone is heard; S95nomaind watches it.
+export STATIOND_PULSE=/tmp/stationd/alive
 pidfile=/tmp/stationd-supervisor.pid
 # Optional offline recognizer for the stt chain (docs/speech-engines.md).
 asr=$dir/asr-golos
@@ -30,16 +40,23 @@ rotate() {
 
 supervise() {
 	cd "$dir" || exit 1
-	mkdir -p "$logdir"
+	mkdir -p "$logdir" /tmp/stationd
 	while sleep 60; do rotate; done &
 	if [ -x "$asr/asr-golos" ]; then
-		while :; do "$asr/asr-golos" -t 2 "$asr/model" 2700 >>"$errlog" 2>&1 </dev/null; sleep 30; done &
+		# 2700 hears phrases, 2701 checks wake words: one connection each.
+		for port in 2700 2701; do
+			while :; do "$asr/asr-golos" -t 2 "$asr/model" $port >>"$errlog" 2>&1 </dev/null; sleep 1; done &
+		done
 	fi
 	delay=1
 	while :; do
 		rotate
 		t0=$(date +%s)
-		"$bin" "$conf" >>"$errlog" 2>&1 </dev/null
+		c=$conf own=
+		if nomaind; then
+			if [ -f "$nomaind_conf" ]; then c=$nomaind_conf; else own=1; fi
+		fi
+		STATIOND_OWN_PLATFORM=$own "$bin" "$c" >>"$errlog" 2>&1 </dev/null
 		rc=$?
 		unblock
 		[ $(($(date +%s) - t0)) -ge 60 ] && delay=1

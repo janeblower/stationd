@@ -447,6 +447,25 @@
     },
     "type": "function"
   },
+  "sleep_timer": {
+    "function": {
+      "description": "Stop what the speaker plays (radio, music, a sound) after a while: seconds (выключи радио через 30 секунд = 30), or minutes, fractions allowed (через полчаса = 30). 0 cancels; list_timers tells when. Answer in the user's words, as «Хорошо, выключу радио через 30 секунд»; say «таймер сна» only if the user did.",
+      "name": "sleep_timer",
+      "parameters": {
+        "properties": {
+          "minutes": {
+            "type": "number"
+          },
+          "seconds": {
+            "type": "integer"
+          }
+        },
+        "required": [],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
   "stop_music": {
     "function": {
       "description": "Stop the music.",

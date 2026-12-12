@@ -3,6 +3,11 @@
 //! the key file's token as a bearer token (`-` for none), and exits.
 //! `stationd --voice-features FILE.ogg...`: prints each utterance's
 //! measurements and how long they took.
+//! `stationd --wake MODEL FILE.wav...`: prints where a stock activation
+//! model (a directory, or its name under `spotter_models/activation`)
+//! hears its word in each 16 kHz recording.
+//! `stationd --wake-shadow MODEL...`: runs the models on maind's microphone
+//! beside its spotter and logs how they agree, sending nothing to maind.
 //! `stationd --say CONFIG.json TEXT...`: speaks the text through the
 //! configured voices on the speaker itself and exits.
 //! `stationd --unblock`: lets aliced answer the wake word again after
@@ -21,11 +26,12 @@ use futures_util::{Sink, SinkExt, StreamExt};
 use stationd::brain::{Brain, Phrase};
 use stationd::capture::Capture;
 use stationd::config::{self, Config, VoiceMode};
-use stationd::device::SAY_ACTION;
+use stationd::device::RING_ACTION;
 use stationd::duck::Ducker;
 use stationd::journal::log;
 use stationd::local_asr::{self, LocalAsr};
-use stationd::maind::Listener;
+use stationd::maind::{Listener, OwnWake};
+use stationd::platform::{self, MicMute, Volume};
 use stationd::playback::Player;
 use stationd::proto::Directive;
 use stationd::providers::http_client;
@@ -34,8 +40,9 @@ use stationd::ring::{self, Ring};
 use stationd::schedule::Schedule;
 use stationd::session::{Effect, Outbound, Session, UuidIds};
 use stationd::ui;
-use stationd::voice::Speaker;
+use stationd::voice::{Sounding, Speaker};
 use stationd::voice_features::{self, Style};
+use stationd::wake;
 use stationd::wire::{audio_frame, decode_client, encode_server};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, broadcast, mpsc};
@@ -49,6 +56,7 @@ const CONNECTION_CHECK_INTERVAL: Duration = Duration::from_secs(60);
 const WARM_UP_INTERVAL: Duration = Duration::from_secs(45);
 const SCHEDULE_TICK: Duration = Duration::from_secs(1);
 const SCHEDULE_FILE: &str = "schedule.json";
+const OWN_PLATFORM: &str = "STATIOND_OWN_PLATFORM";
 /// How soon a «громче» past the night cap is taken back.
 const NIGHT_CHECK_INTERVAL: Duration = Duration::from_secs(3);
 /// Filler audio the voice refused, as when rate-limited, is tried again then.
@@ -70,6 +78,20 @@ async fn main() -> anyhow::Result<()> {
     {
         return measure(files);
     }
+    if let [_, flag, model, files @ ..] = args.as_slice()
+        && flag == "--wake"
+    {
+        return spot(Path::new(model), files);
+    }
+    if let [_, flag, models @ ..] = args.as_slice()
+        && flag == "--wake-shadow"
+    {
+        let models: Vec<PathBuf> = models.iter().map(PathBuf::from).collect();
+        let models = wake::load(&models);
+        anyhow::ensure!(!models.is_empty(), "no model to run");
+        stationd::maind::run(Listener::Watch, models, None).await;
+        return Ok(());
+    }
     if let [_, flag, config_path, phrases @ ..] = args.as_slice()
         && flag == "--ask"
     {
@@ -89,16 +111,24 @@ async fn main() -> anyhow::Result<()> {
     }
     let [_, config_path] = args.as_slice() else {
         bail!(
-            "usage: stationd CONFIG.json | stationd --mcp-tools URL KEY_FILE |              stationd --ask CONFIG.json PHRASE... | stationd --say CONFIG.json TEXT... | stationd --unblock"
+            "usage: stationd CONFIG.json | stationd --mcp-tools URL KEY_FILE |              stationd --ask CONFIG.json PHRASE... | stationd --say CONFIG.json TEXT... | stationd --wake MODEL FILE.wav... | stationd --wake-shadow MODEL... |              stationd --unblock"
         );
     };
     stationd::journal::to_file_from_env().context("STATIOND_LOG")?;
-    let config = Config::load(Path::new(config_path))?;
+    let mut config = Config::load(Path::new(config_path))?;
+    // Set by S96stationd in the no-maind mode: the file keeps its own mode.
+    if std::env::var(OWN_PLATFORM).is_ok_and(|v| !v.is_empty()) {
+        config = config.with_own_platform();
+        config.validate()?;
+        log(format_args!("{OWN_PLATFORM}: platform.own"));
+    }
     stationd::alice::apply_firewall(config.alice());
     let keys = config.load_keys()?;
     let listen = config.listen.clone();
     let ui_settings = config.ui.clone();
     let voice_mode = config.voice.mode;
+    let own_platform = config.platform.clone();
+    let wake_shadow = config.voice.wake_shadow.clone();
     let local = config.local_asr.clone().map(|settings| {
         let words = std::fs::read_to_string(&settings.command_words).unwrap_or_else(|err| {
             log(format_args!(
@@ -119,7 +149,9 @@ async fn main() -> anyhow::Result<()> {
         .map(|settings| Capture::new(settings, &config.dir));
     let schedule_path = Path::new(config_path).with_file_name(SCHEDULE_FILE);
     let tz = jiff::tz::TimeZone::get(&config.timezone).context("timezone")?;
-    let schedule = Arc::new(Schedule::load(Some(schedule_path), tz)?);
+    let schedule = Arc::new(
+        Schedule::load(Some(schedule_path), tz.clone())?.ringing_here(voice_mode == VoiceMode::Own),
+    );
     let sounds = TcpListener::bind("127.0.0.1:0")
         .await
         .context("bind the sleep sound server")?;
@@ -147,6 +179,7 @@ async fn main() -> anyhow::Result<()> {
     if voice_mode != VoiceMode::Own {
         put_back_ring();
     }
+    let mut own_wake = None;
     let wake = match voice_mode {
         VoiceMode::Uniproxy => None,
         VoiceMode::Shadow => Some(Listener::Shadow {
@@ -155,21 +188,71 @@ async fn main() -> anyhow::Result<()> {
         }),
         VoiceMode::Own => {
             let (spots, heard) = mpsc::unbounded_channel();
+            let ring = Ring::speaker(own_platform.own);
             let speaker = Arc::new(Speaker {
                 brain: brain.clone(),
                 capture: capture.clone(),
                 ducker: ducker.clone(),
-                ring: Ring::speaker(),
+                ring: ring.clone(),
+                own_platform: own_platform.own,
             });
             let pushes = schedule.subscribe_local();
-            let playing = Arc::default();
+            let sounding: Arc<Sounding> = Arc::default();
+            let (heard, own) = if own_platform.own {
+                let (numbers, clock) = mpsc::unbounded_channel();
+                let cue = platform::volume_cue(ring.clone(), numbers);
+                let volume = Arc::new(Volume::speaker().with_cue(cue));
+                let mute = Arc::new(MicMute::default());
+                let (button, listen) = mpsc::unbounded_channel();
+                platform::start(
+                    volume.clone(),
+                    mute.clone(),
+                    schedule.clone(),
+                    Arc::clone(&sounding),
+                    button,
+                    ring,
+                );
+                tokio::spawn(platform::clock::run(tz, clock));
+                let player = Arc::new(platform::Player::new(schedule.clone())?);
+                let commands = command_model(&own_platform).map(|model| {
+                    let (words, heard) = mpsc::unbounded_channel();
+                    tokio::spawn(platform::obey(
+                        heard,
+                        Arc::clone(&sounding),
+                        volume.clone(),
+                        schedule.clone(),
+                    ));
+                    (model, words)
+                });
+                own_wake = Some(OwnWake {
+                    models: own_wake_models(&own_platform),
+                    mute: mute.clone(),
+                    button: listen,
+                    commands,
+                });
+                let brain = brain.clone();
+                let hear = move |audio| {
+                    let brain = brain.clone();
+                    async move { brain.hear_first(audio).await }
+                };
+                let samples = std::env::var_os("STATIOND_LOG")
+                    .filter(|_| own_platform.wake_samples)
+                    .map(|log| PathBuf::from(log).with_file_name("wake-samples"));
+                (
+                    platform::gate(heard, mute, hear, samples),
+                    Some((volume, player)),
+                )
+            } else {
+                (heard, None)
+            };
+            tokio::spawn(stationd::maind::execute(schedule.subscribe(), own));
             tokio::spawn(stationd::voice::run(
                 speaker,
                 heard,
                 pushes,
-                Arc::clone(&playing),
+                Arc::clone(&sounding),
             ));
-            Some(Listener::Own(spots, playing))
+            Some(Listener::Own(spots, sounding))
         }
     };
     if voice_mode != VoiceMode::Own {
@@ -181,8 +264,14 @@ async fn main() -> anyhow::Result<()> {
             }
         });
     }
-    if let Some(wake) = wake {
-        tokio::spawn(stationd::maind::run(wake));
+    if let Some(listener) = wake {
+        // maind's spots are what the shadow models are held against.
+        let shadow = if own_wake.is_some() {
+            Vec::new()
+        } else {
+            wake::load(&wake_shadow)
+        };
+        tokio::spawn(stationd::maind::run(listener, shadow, own_wake));
     }
     let restart = Arc::new(Notify::new());
     if let Some(settings) = ui_settings {
@@ -204,11 +293,12 @@ fn put_back_duck(ducker: &Ducker) {
     }
 }
 
-/// A stationd that died while answering left the ring lit.
+/// A stationd that died while answering left the ring or the logo lit.
 fn put_back_ring() {
-    let (fb, left) = (Path::new(ring::FB), Path::new(ring::LEFT));
-    if let Err(err) = ring::restore_left(fb, left) {
-        log(format_args!("ring: {err}"));
+    for (fb, left) in [(ring::FB, ring::LEFT), (ring::LOGO_FB, ring::LOGO_LEFT)] {
+        if let Err(err) = ring::restore_left(Path::new(fb), Path::new(left)) {
+            log(format_args!("ring: {err}"));
+        }
     }
 }
 
@@ -520,6 +610,77 @@ fn measure(files: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The models of `platform.wake` that load, each with whether its word
+/// needs confirming.
+fn own_wake_models(platform: &config::Platform) -> Vec<(wake::Model, bool)> {
+    let models: Vec<_> = platform
+        .wake
+        .iter()
+        .filter_map(|name| match wake::Model::load(name) {
+            Ok(model) => Some((model, platform.wake_confirm.contains(name))),
+            Err(err) => {
+                log(format_args!("wake: {err:#}"));
+                None
+            }
+        })
+        .collect();
+    if models.is_empty() {
+        log(format_args!(
+            "wake: no model, only the action button listens"
+        ));
+    }
+    models
+}
+
+/// The stock command model with the words of `platform.commands`, if any.
+fn command_model(platform: &config::Platform) -> Option<wake::Model> {
+    if platform.commands.is_empty() {
+        return None;
+    }
+    let keep: Vec<&str> = platform.commands.iter().map(String::as_str).collect();
+    match wake::Model::load(Path::new(wake::COMMAND)) {
+        Ok(model) => {
+            let model = model.only(&keep);
+            if model.words().next().is_none() {
+                log(format_args!("commands: none of {keep:?} in the model"));
+                return None;
+            }
+            Some(model)
+        }
+        Err(err) => {
+            log(format_args!("commands: {err:#}"));
+            None
+        }
+    }
+}
+
+fn spot(model: &Path, files: &[String]) -> anyhow::Result<()> {
+    for file in files {
+        let wav = std::fs::read(file).with_context(|| format!("read {file}"))?;
+        let speech = stationd::speech::convert::parse_wav(&wav)?;
+        anyhow::ensure!(speech.rate == 16_000, "{file}: {} Hz", speech.rate);
+        let mut detector = wake::Detector::new(wake::Model::load(model)?);
+        let started = Instant::now();
+        for block in speech.pcm.chunks(512) {
+            for hit in detector.push(block) {
+                let at = hit.frame as f64 / 100.0;
+                println!(
+                    "{file}: «{}» at {at:.2} s, score {:.2}",
+                    detector.name(hit.word),
+                    hit.score
+                );
+            }
+        }
+        let audio = speech.pcm.len() as f64 / 16_000.0;
+        let took = started.elapsed().as_secs_f64();
+        println!(
+            "{file}: {audio:.0} s in {took:.1} s, {:.1}% of a core",
+            100.0 * took / audio
+        );
+    }
+    Ok(())
+}
+
 async fn serve(
     stream: TcpStream,
     brain: Arc<Brain>,
@@ -587,12 +748,10 @@ async fn serve(
                 }
             }
             Ok(mut directives) = pushes.recv() => {
-                if mode == VoiceMode::Own {
-                    // Spoken by stationd itself: a blocked aliced cannot ask for it.
-                    directives.retain(|d| d.name != SAY_ACTION);
-                    if directives.is_empty() {
-                        continue;
-                    }
+                // In own mode stationd carries out everything itself, on maind.
+                directives.retain(|d| mode != VoiceMode::Own && d.name != RING_ACTION);
+                if directives.is_empty() {
+                    continue;
                 }
                 let names: Vec<&str> = directives.iter().map(|d| d.name.as_str()).collect();
                 log(format_args!("push {}", names.join(", ")));

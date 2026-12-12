@@ -129,7 +129,7 @@ impl Capture {
     }
 }
 
-fn dir_size(dir: &Path) -> io::Result<u64> {
+pub(crate) fn dir_size(dir: &Path) -> io::Result<u64> {
     let entries = match std::fs::read_dir(dir) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
         other => other?,

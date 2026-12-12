@@ -1,21 +1,26 @@
 //! maind's local sockets: the activation spotter's events on :9875 and the
 //! microphone stream on :9850. stationd sends on :9875 only in `own`
-//! mode: BLOCK while it hears the microphone itself, UNBLOCK otherwise.
+//! mode: BLOCK while it hears the microphone itself, UNBLOCK otherwise, and
+//! the speaker's directives in place of aliced.
 
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use futures_util::future::BoxFuture;
-use tokio::io::{AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{broadcast, mpsc, watch};
 
 use crate::brain::Brain;
 use crate::capture::Capture;
+use crate::device::is_stationd_action;
 use crate::eou;
 use crate::journal::log;
+use crate::proto::Directive;
+use crate::wake;
 
 pub mod frame;
 pub mod mic;
@@ -33,7 +38,17 @@ const PRE_ROLL: Duration = Duration::from_millis(300);
 const STALL: Duration = Duration::from_secs(1);
 /// Blocks of 32 ms a phrase may fall behind the stream by.
 const LIVE_BLOCKS: usize = 64;
-const UNBLOCK_TIMEOUT: Duration = Duration::from_secs(3);
+const SEND_TIMEOUT: Duration = Duration::from_secs(3);
+/// maind answers a frame within milliseconds.
+const QUIET: Duration = Duration::from_millis(300);
+/// How often `STATIOND_PULSE` is touched while the microphone is heard:
+/// without it the no-maind watchdog (`S95nomaind`) rolls back to maind.
+const PULSE_EVERY: Duration = Duration::from_secs(60);
+/// The audio around an own wake word that asr-golos must find it in: the
+/// hit comes about as the word ends. Measured best on Golos farfield
+/// (75/76 hits kept, none of 34 false ones) over [-2 s, +0.5 s] (71/76).
+const CONFIRM_BEFORE: Duration = Duration::from_millis(1200);
+const CONFIRM_AFTER: Duration = Duration::from_millis(300);
 
 /// The microphone: its last seconds, and each block as it comes.
 struct Mic {
@@ -48,6 +63,41 @@ pub struct Spot {
     pub phrase: BoxFuture<'static, Result<Phrase, String>>,
     /// The audio of [`Phrase::pcm`] as it comes.
     pub audio: mpsc::UnboundedReceiver<Arc<[i16]>>,
+    /// The word asr-golos must find around the hit.
+    pub confirm: Option<Confirm>,
+    /// Whether that word was found, told while the phrase is heard: a
+    /// false one is dropped before anything is answered.
+    pub verdict: Option<BoxFuture<'static, bool>>,
+    /// Started by the action button: while busy, it stops instead.
+    pub button: bool,
+}
+
+/// The own wake word asr-golos must hear in `clip`, the audio around it.
+pub struct Confirm {
+    pub word: String,
+    pub clip: mpsc::UnboundedReceiver<Arc<[i16]>>,
+    /// Held until confirmed, as when stationd sounds and its own answer
+    /// may say the word: cutting it off is not undone.
+    pub first: bool,
+}
+
+/// `platform.own`: the wake words stationd hears itself, and the action
+/// button, in place of maind's spotter.
+pub struct OwnWake {
+    /// Each model with whether its word needs confirming.
+    pub models: Vec<(wake::Model, bool)>,
+    pub mute: Arc<crate::platform::MicMute>,
+    pub button: mpsc::UnboundedReceiver<()>,
+    /// The command model, run only while [`crate::voice::Sounding::heeding`],
+    /// and where its words go.
+    pub commands: Option<(wake::Model, mpsc::UnboundedSender<String>)>,
+}
+
+/// What started a spot.
+enum Cause {
+    Maind(String),
+    Own(wake::Heard),
+    Button,
 }
 
 /// What becomes of each wake word.
@@ -58,9 +108,11 @@ pub enum Listener {
         capture: Option<Arc<Capture>>,
     },
     /// Handed over to be answered; aliced is blocked while the microphone
-    /// is heard. The flag says maind's player plays: it is turned down for
-    /// the phrase.
-    Own(mpsc::UnboundedSender<Spot>, Arc<AtomicBool>),
+    /// is heard. A playing player is turned down for the phrase; while
+    /// stationd sounds, its own wake word needs confirming.
+    Own(mpsc::UnboundedSender<Spot>, Arc<crate::voice::Sounding>),
+    /// Only passed to the own spotters (`stationd --wake-shadow`).
+    Watch,
 }
 
 /// What was said after the wake word.
@@ -73,39 +125,129 @@ pub struct Phrase {
     pub speech: Duration,
 }
 
-/// Follows both sockets for good.
-pub async fn run(listener: Listener) {
+/// maind's spots for the own spotters of `voice.wake_shadow`.
+type Spotted = Option<std::sync::mpsc::Sender<(String, Instant)>>;
+
+/// Follows both sockets for good; `wake` models only log how they agree
+/// with maind's spotter. With `own`, maind's spots are left aside.
+pub async fn run(listener: Listener, wake: Vec<wake::Model>, own: Option<OwnWake>) {
+    run_at(MIC, REMOTING, listener, wake, own).await
+}
+
+async fn run_at(
+    mic_addr: &str,
+    remoting: &str,
+    listener: Listener,
+    wake: Vec<wake::Model>,
+    own: Option<OwnWake>,
+) {
     let mic = Arc::new(Mutex::new(Mic {
         ring: mic::Ring::default(),
         live: broadcast::channel(LIVE_BLOCKS).0,
     }));
+    let spotted: Spotted =
+        (!wake.is_empty()).then(|| wake::shadow(wake, lock(&mic).live.subscribe()));
     let listener = Arc::new(listener);
     let heard = Arc::new(watch::Sender::new(false));
+    let maind_spots = own.is_none();
+    if let Some(own) = own {
+        tokio::spawn(own_spots(own, mic.clone(), listener.clone()));
+    }
     tokio::join!(
-        keep_connected(MIC, |s| hear(s, mic.clone(), heard.clone())),
-        keep_connected(REMOTING, |s| spot(
+        keep_connected(mic_addr, |s| hear(s, mic.clone(), heard.clone())),
+        keep_connected(remoting, |s| spot(
             s,
             mic.clone(),
             listener.clone(),
-            heard.subscribe()
+            heard.subscribe(),
+            spotted.clone(),
+            maind_spots,
         )),
     );
 }
 
 /// Sends UNBLOCK once, so that aliced answers again.
 pub async fn unblock() -> std::io::Result<()> {
-    unblock_at(REMOTING).await
+    send_at(REMOTING, &remoting::unblock()).await
 }
 
-async fn unblock_at(addr: &str) -> std::io::Result<()> {
+/// Carries out each batch of `pushes` on maind's DirectiveSequencer, which
+/// aliced would do on a Uniproxy push; stationd's own actions are skipped.
+/// With `own`, stationd sets the volume and plays the streams itself instead.
+pub async fn execute(
+    pushes: broadcast::Receiver<Vec<Directive>>,
+    own: Option<(Arc<crate::platform::Volume>, Arc<crate::platform::Player>)>,
+) {
+    execute_at(REMOTING, pushes, own).await
+}
+
+async fn execute_at(
+    addr: &str,
+    mut pushes: broadcast::Receiver<Vec<Directive>>,
+    own: Option<(Arc<crate::platform::Volume>, Arc<crate::platform::Player>)>,
+) {
+    loop {
+        let mut directives = match pushes.recv().await {
+            Ok(directives) => directives,
+            Err(broadcast::error::RecvError::Lagged(n)) => {
+                log(format_args!("maind directives: {n} batches lost"));
+                continue;
+            }
+            Err(broadcast::error::RecvError::Closed) => return,
+        };
+        directives.retain(|d| !is_stationd_action(d));
+        if let Some((volume, player)) = &own {
+            directives.retain(|d| {
+                let (what, done) = match volume.carry_out(d) {
+                    Some(done) => ("volume", done),
+                    None => match player.carry_out(d) {
+                        Some(done) => ("player", done),
+                        None => return true,
+                    },
+                };
+                match done {
+                    Ok(()) => log(format_args!("{what}: {}", d.name)),
+                    Err(err) => log(format_args!("{what}: {}: {err:#}", d.name)),
+                }
+                false
+            });
+        }
+        if directives.is_empty() {
+            continue;
+        }
+        let names: Vec<&str> = directives.iter().map(|d| d.name.as_str()).collect();
+        match send_at(addr, &remoting::add_directives(&directives)).await {
+            Ok(()) => log(format_args!("maind directives {}", names.join(", "))),
+            Err(err) => log(format_args!("maind directives {}: {err}", names.join(", "))),
+        }
+    }
+}
+
+/// One frame on a connection of its own, left open until maind goes quiet.
+/// Half-closed, maind drops about every other frame unread; closed with
+/// its replies unread, the connection is reset and the frame lost with it.
+async fn send_at(addr: &str, frame: &[u8]) -> std::io::Result<()> {
     let send = async {
         let mut stream = TcpStream::connect(addr).await?;
-        stream.write_all(&remoting::unblock()).await?;
-        stream.shutdown().await
+        stream.write_all(frame).await?;
+        Ok::<_, std::io::Error>(stream)
     };
-    tokio::time::timeout(UNBLOCK_TIMEOUT, send)
+    let stream = tokio::time::timeout(SEND_TIMEOUT, send)
         .await
-        .map_err(|_| std::io::Error::other(format!("{addr}: timed out")))?
+        .map_err(|_| std::io::Error::other(format!("{addr}: timed out")))??;
+    tokio::spawn(drain(stream));
+    Ok(())
+}
+
+/// Reads maind's replies until it has said nothing for [`QUIET`].
+async fn drain(mut stream: TcpStream) {
+    let mut buf = [0; 1024];
+    let read = async {
+        while let Ok(Ok(n)) = tokio::time::timeout(QUIET, stream.read(&mut buf)).await
+            && n > 0
+        {}
+    };
+    let _ = tokio::time::timeout(SEND_TIMEOUT, read).await;
 }
 
 async fn keep_connected<F, Fut>(addr: &str, mut session: F)
@@ -146,11 +288,22 @@ async fn spot(
     mic: Shared,
     listener: Arc<Listener>,
     heard: watch::Receiver<bool>,
+    spotted: Spotted,
+    take_spots: bool,
 ) -> std::io::Result<()> {
     let (mut rd, wr) = stream.into_split();
     let reading = async {
         while let Some(env) = frame::read(&mut rd).await? {
-            take(&env, &mic, &listener);
+            let remoting::Event::Spotted(word) = remoting::parse(&env) else {
+                continue;
+            };
+            if let Some(spotted) = &spotted {
+                // Closed only if the wake thread could not start; that was logged.
+                let _ = spotted.send((word.clone(), Instant::now()));
+            }
+            if take_spots {
+                take(Cause::Maind(word), &mic, &listener);
+            }
         }
         Ok(())
     };
@@ -159,7 +312,7 @@ async fn spot(
             r = reading => r,
             r = hold_block(wr, heard) => r,
         },
-        Listener::Shadow { .. } => reading.await,
+        Listener::Shadow { .. } | Listener::Watch => reading.await,
     }
 }
 
@@ -188,47 +341,131 @@ async fn hold_block(
     }
 }
 
-fn take(env: &frame::Envelope, mic: &Shared, listener: &Listener) {
-    let remoting::Event::Spotted(word) = remoting::parse(env) else {
-        return;
-    };
+/// Hands the own detector's words and the action button over as spots.
+async fn own_spots(own: OwnWake, mic: Shared, listener: Arc<Listener>) {
+    let OwnWake {
+        models,
+        mute,
+        mut button,
+        commands,
+    } = own;
+    if let (Some((model, words)), Listener::Own(_, sounding)) = (commands, &*listener) {
+        let (mute, sounding) = (mute.clone(), sounding.clone());
+        let live = lock(&mic).live.subscribe();
+        let off = move || mute.muted() || sounding.heeding().is_none();
+        let mut heard = wake::listen(vec![(model, false)], live, off);
+        tokio::spawn(async move {
+            while let Some(heard) = heard.recv().await {
+                if words.send(heard.word).is_err() {
+                    return;
+                }
+            }
+        });
+    }
+    let live = lock(&mic).live.subscribe();
+    let mut heard = wake::listen(models, live, move || mute.muted());
+    loop {
+        let cause = tokio::select! {
+            Some(word) = heard.recv() => Cause::Own(word),
+            Some(()) = button.recv() => Cause::Button,
+            else => return,
+        };
+        take(cause, &mic, &listener);
+    }
+}
+
+fn take(cause: Cause, mic: &Shared, listener: &Listener) {
     let at = Instant::now();
-    let (pre_roll, before, live) = {
+    if let Listener::Watch = listener {
+        return;
+    }
+    let (pre_roll, before, live, after) = {
         let m = lock(mic);
         (
             m.ring.available(at),
             m.ring.tail(mic::KEEP),
             m.live.subscribe(),
+            m.live.subscribe(),
         )
     };
     let mut eou = eou::Detector::new(&before);
-    if let Listener::Own(_, playing) = listener
-        && playing.load(Ordering::Relaxed)
+    if let Listener::Own(_, sounding) = listener
+        && sounding.playing.load(Ordering::Relaxed)
     {
         eou = eou.ducked();
     }
+    if let Listener::Own(_, sounding) = listener
+        && sounding.heeding() == Some(crate::voice::Heeding::Ring)
+    {
+        eou = eou.after_ring();
+    }
     let ms = pre_roll.as_millis();
     let room = eou.room();
-    log(format_args!(
-        "spotted «{word}», pre-roll {ms} ms, room {room:.0} dB"
-    ));
+    let what = match &cause {
+        Cause::Maind(word) => format!("spotted «{word}»"),
+        Cause::Own(heard) => format!("heard «{}»", heard.word),
+        Cause::Button => "action button".into(),
+    };
+    log(format_args!("{what}, pre-roll {ms} ms, room {room:.0} dB"));
     if pre_roll.is_zero() {
         return;
     }
+    let confirm = match &cause {
+        Cause::Own(heard) => Some(Confirm {
+            word: heard.word.clone(),
+            clip: clip(&before, after),
+            first: heard.confirm || busy(listener),
+        }),
+        _ => None,
+    };
     let (tap, audio) = mpsc::unbounded_channel();
     let phrase = utterance(before, eou, live, tap);
     match listener {
         Listener::Shadow { brain, capture } => {
             tokio::spawn(shadow::compare(brain.clone(), capture.clone(), at, phrase));
         }
+        Listener::Watch => {}
         Listener::Own(spots, _) => {
             // Closed only when stationd is going down.
             let _ = spots.send(Spot {
                 phrase: Box::pin(phrase),
                 audio,
+                confirm,
+                verdict: None,
+                button: matches!(cause, Cause::Button),
             });
         }
     }
+}
+
+/// stationd's answer, ring or player may say the wake word itself; the
+/// echo canceller of maind or vqe-capture does not always take it out.
+/// A phrase still being answered would be lost to a false word too.
+fn busy(listener: &Listener) -> bool {
+    matches!(listener, Listener::Own(_, sounding) if sounding.busy())
+}
+
+/// [`CONFIRM_BEFORE`] of `before`, then [`CONFIRM_AFTER`] of `live`.
+fn clip(
+    before: &[i16],
+    mut live: broadcast::Receiver<Arc<[i16]>>,
+) -> mpsc::UnboundedReceiver<Arc<[i16]>> {
+    let (tx, clip) = mpsc::unbounded_channel();
+    let start = before.len().saturating_sub(eou::samples(CONFIRM_BEFORE));
+    let _ = tx.send(before[start..].into());
+    tokio::spawn(async move {
+        let mut left = eou::samples(CONFIRM_AFTER);
+        while left > 0 {
+            let Ok(Ok(block)) = tokio::time::timeout(STALL, live.recv()).await else {
+                return;
+            };
+            left = left.saturating_sub(block.len());
+            if tx.send(block).is_err() {
+                return;
+            }
+        }
+    });
+    clip
 }
 
 /// The phrase after the wake word: the end of `before`, the audio up to
@@ -268,11 +505,16 @@ async fn hear(
     heard: Arc<watch::Sender<bool>>,
 ) -> std::io::Result<()> {
     stream.write_all(&mic::subscribe()).await?;
+    let pulse_path = std::env::var_os("STATIOND_PULSE").map(PathBuf::from);
+    let mut last_pulse = None;
     let result = async {
         while let Some(env) = frame::read(&mut stream).await? {
             let block = mic::samples(&env).map_err(std::io::Error::other)?;
             if let Some(block) = block {
                 heard.send_if_modified(|h| !std::mem::replace(h, true));
+                if let Some(path) = &pulse_path {
+                    pulse(path, &mut last_pulse, Instant::now());
+                }
                 let mut m = lock(&mic);
                 if m.ring.push(&block, Instant::now()) {
                     log(format_args!("maind {MIC}: stream paused, audio dropped"));
@@ -289,6 +531,16 @@ async fn hear(
     result
 }
 
+fn pulse(path: &Path, last: &mut Option<Instant>, now: Instant) {
+    if last.is_some_and(|t| now.duration_since(t) < PULSE_EVERY) {
+        return;
+    }
+    *last = Some(now);
+    if let Err(err) = std::fs::write(path, b"") {
+        log(format_args!("pulse {}: {err}", path.display()));
+    }
+}
+
 fn lock(mic: &Shared) -> std::sync::MutexGuard<'_, Mic> {
     mic.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -297,7 +549,21 @@ fn lock(mic: &Shared) -> std::sync::MutexGuard<'_, Mic> {
 mod tests {
     use super::*;
     use crate::speech::convert::ogg_to_pcm;
-    use tokio::io::AsyncReadExt;
+
+    #[test]
+    fn pulses_once_a_minute() {
+        let path = std::env::temp_dir().join(format!("stationd-pulse-{}", uuid::Uuid::new_v4()));
+        let t0 = Instant::now();
+        let mut last = None;
+        pulse(&path, &mut last, t0);
+        assert!(path.exists());
+        std::fs::remove_file(&path).unwrap();
+        pulse(&path, &mut last, t0 + Duration::from_secs(59));
+        assert!(!path.exists());
+        pulse(&path, &mut last, t0 + PULSE_EVERY);
+        assert!(path.exists());
+        std::fs::remove_file(&path).unwrap();
+    }
 
     #[tokio::test]
     async fn takes_the_phrase_from_the_stream() {
@@ -328,6 +594,145 @@ mod tests {
         assert_eq!(tapped, phrase.pcm);
     }
 
+    fn own_spot(sounding: Arc<crate::voice::Sounding>) -> Spot {
+        let mic: Shared = Arc::new(Mutex::new(Mic {
+            ring: mic::Ring::default(),
+            live: broadcast::channel(LIVE_BLOCKS).0,
+        }));
+        lock(&mic).ring.push(&[0; 512], Instant::now());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let word = wake::Heard {
+            word: "алиса".into(),
+            confirm: false,
+        };
+        take(Cause::Own(word), &mic, &Listener::Own(tx, sounding));
+        rx.try_recv().unwrap()
+    }
+
+    #[tokio::test]
+    async fn confirms_every_own_word_first_while_stationd_sounds() {
+        let idle = own_spot(Arc::default()).confirm.unwrap();
+        assert_eq!((idle.word.as_str(), idle.first), ("алиса", false));
+        let playing = crate::voice::Sounding::default();
+        playing.playing.store(true, Ordering::Relaxed);
+        let mut busy = own_spot(Arc::new(playing)).confirm.unwrap();
+        assert!(busy.first);
+        let before = busy.clip.recv().await.unwrap();
+        assert_eq!(
+            before.len(),
+            512,
+            "all the ring holds, up to CONFIRM_BEFORE"
+        );
+    }
+
+    /// The command words heard over `live` blocks, with the player playing
+    /// or not.
+    async fn commands_heard(playing: bool) -> Vec<String> {
+        let mic: Shared = Arc::new(Mutex::new(Mic {
+            ring: mic::Ring::default(),
+            live: broadcast::channel(LIVE_BLOCKS).0,
+        }));
+        let sounding = Arc::new(crate::voice::Sounding::default());
+        sounding.playing.store(playing, Ordering::Relaxed);
+        let (spots, _spotted) = mpsc::unbounded_channel();
+        let (words, mut heard) = mpsc::unbounded_channel();
+        let (_button, button) = mpsc::unbounded_channel();
+        let own = OwnWake {
+            models: Vec::new(),
+            mute: Arc::default(),
+            button,
+            commands: Some((wake::Model::hears_all(), words)),
+        };
+        let listener = Arc::new(Listener::Own(spots, sounding));
+        let task = tokio::spawn(own_spots(own, mic.clone(), listener));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        for _ in 0..20 {
+            let _ = lock(&mic).live.send(Arc::from(vec![1000i16; 512]));
+        }
+        let mut got = Vec::new();
+        while let Ok(Some(word)) =
+            tokio::time::timeout(Duration::from_millis(300), heard.recv()).await
+        {
+            got.push(word);
+        }
+        task.abort();
+        got
+    }
+
+    #[tokio::test]
+    async fn hears_commands_only_while_stationd_plays() {
+        assert_eq!(commands_heard(true).await, ["алиса"]);
+        assert!(commands_heard(false).await.is_empty());
+    }
+
+    /// The spots `run_at` hands over when maind's spotter says «алиса»
+    /// while the microphone streams; own ones are told by their `confirm`.
+    async fn spots_with(own: bool) -> Vec<Spot> {
+        use tokio::net::TcpListener;
+        let mic = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let maind = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mic_addr = mic.local_addr().unwrap().to_string();
+        let maind_addr = maind.local_addr().unwrap().to_string();
+        let streaming = Arc::new(tokio::sync::Notify::new());
+        let streamed = streaming.clone();
+        let serve_mic = tokio::spawn(async move {
+            let (mut s, _) = mic.accept().await.unwrap();
+            for i in 0..u32::MAX {
+                s.write_all(include_bytes!("fixtures/vqe_capture.bin"))
+                    .await
+                    .unwrap();
+                if i == 30 {
+                    streamed.notify_one();
+                }
+                tokio::time::sleep(Duration::from_millis(4)).await;
+            }
+        });
+        let serve_maind = tokio::spawn(async move {
+            let (mut s, _) = maind.accept().await.unwrap();
+            streaming.notified().await;
+            s.write_all(&remoting::spotted_alisa()).await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (_button, button) = mpsc::unbounded_channel();
+        let own = own.then(|| OwnWake {
+            models: vec![(wake::Model::hears_all(), true)],
+            mute: Arc::default(),
+            button,
+            commands: None,
+        });
+        let running = tokio::spawn(async move {
+            run_at(
+                &mic_addr,
+                &maind_addr,
+                Listener::Own(tx, Arc::default()),
+                Vec::new(),
+                own,
+            )
+            .await
+        });
+        let mut spots = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(spot) = rx.recv().await {
+                spots.push(spot);
+            }
+        })
+        .await;
+        for task in [running, serve_mic, serve_maind] {
+            task.abort();
+        }
+        spots
+    }
+
+    #[tokio::test]
+    async fn platform_own_hears_itself_not_maind() {
+        let maind = spots_with(false).await;
+        assert!(maind.iter().any(|s| s.confirm.is_none()));
+        let own = spots_with(true).await;
+        assert!(!own.is_empty());
+        assert!(own.iter().all(|s| s.confirm.is_some()));
+    }
+
     #[tokio::test]
     async fn blocks_on_each_connection_while_the_microphone_is_heard() {
         let heard = watch::Sender::new(true);
@@ -351,11 +756,55 @@ mod tests {
     async fn unblock_sends_one_frame_and_closes() {
         let maind = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = maind.local_addr().unwrap().to_string();
-        let (sent, accepted) = tokio::join!(unblock_at(&addr), maind.accept());
+        let unblock = remoting::unblock();
+        let (sent, accepted) = tokio::join!(send_at(&addr, &unblock), maind.accept());
         sent.unwrap();
         let mut got = Vec::new();
         accepted.unwrap().0.read_to_end(&mut got).await.unwrap();
         assert_eq!(got, remoting::unblock());
+    }
+
+    #[tokio::test]
+    async fn executes_pushes_but_not_stationd_actions() {
+        use crate::device::{ring_directive, sound_set_level_directive};
+        let maind = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = maind.local_addr().unwrap().to_string();
+        let (push, pushes) = broadcast::channel(4);
+        push.send(vec![ring_directive(false, "")]).unwrap();
+        push.send(vec![ring_directive(true, ""), sound_set_level_directive(4)])
+            .unwrap();
+        drop(push);
+        let (_, accepted) = tokio::join!(execute_at(&addr, pushes, None), maind.accept());
+        let mut got = Vec::new();
+        accepted.unwrap().0.read_to_end(&mut got).await.unwrap();
+        let env = <frame::Envelope as prost::Message>::decode(&got[4..]).unwrap();
+        assert_eq!(env.kind, remoting::TYPE_REMOTING);
+        let payload = String::from_utf8_lossy(&env.payload);
+        assert!(payload.contains("sound_set_level"), "{payload}");
+        assert!(!payload.contains(crate::device::RING_ACTION), "{payload}");
+    }
+
+    #[tokio::test]
+    async fn a_sent_frame_stays_open_for_maind_replies() {
+        let maind = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = maind.local_addr().unwrap().to_string();
+        let (sent, accepted) = tokio::join!(send_at(&addr, b"frame"), maind.accept());
+        sent.unwrap();
+        let mut conn = accepted.unwrap().0;
+        let mut got = [0; 5];
+        conn.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"frame");
+        let mut more = [0; 1];
+        let eof = tokio::time::timeout(Duration::from_millis(100), conn.read(&mut more)).await;
+        assert!(eof.is_err(), "not half-closed: {eof:?}");
+        // A reply to a closed socket resets it; the next write then fails.
+        for _ in 0..3 {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            conn.write_all(b"reply").await.unwrap();
+        }
+        let mut rest = Vec::new();
+        conn.read_to_end(&mut rest).await.unwrap();
+        assert!(rest.is_empty());
     }
 
     #[tokio::test]

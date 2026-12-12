@@ -1,13 +1,14 @@
 #!/bin/sh
 # Usage: sh install.sh [<ssh args...>]
-# Installs S96stationd and S71netblock, points aliced at stationd, moves a
+# Installs S96stationd, S71netblock and S95nomaind,
+# points aliced at stationd, moves a
 # leftover Quasar Bridge hook out of the boot order and points chrony away
 # from Yandex NTP. Without arguments it runs on
 # the speaker itself; with ssh arguments it copies itself there and runs.
 set -eu
 d=$(dirname "$0")
 if [ $# -gt 0 ]; then
-	tar -cf - -C "$d" install.sh S71netblock S96stationd yandex-nets |
+	tar -cf - -C "$d" install.sh S71netblock S95nomaind S96stationd yandex-nets |
 		ssh "$@" 'set -e; t=/tmp/stationd-deploy; rm -rf $t; mkdir $t; tar -xf - -C $t
 trap "rm -rf $t" EXIT
 sh $t/install.sh'
@@ -17,7 +18,7 @@ mkdir -p /data/opt/netblock
 cat "$d/yandex-nets" >/data/opt/netblock/yandex-nets
 mount -o remount,rw /
 trap 'sync; mount -o remount,ro /' EXIT
-for s in S71netblock S96stationd; do
+for s in S71netblock S95nomaind S96stationd; do
 	cat "$d/$s" >/etc/init.d/$s
 	chmod 755 /etc/init.d/$s
 done
