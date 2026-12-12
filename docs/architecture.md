@@ -218,7 +218,10 @@ stationd берёт на себя то, что делал `maind --platformd` (`
   у maind (`leds.clock` в quasar.cfg): цифры — сегменты `a`–`g` позиций
   1–4 в `/sys/class/leds/cucumber:white:clock-*/brightness` (0 или 255),
   двоеточие — `p3` и `q3`, остальные светодиоды табло гаснут. Пишутся только
-  изменившиеся, раз в минуту. Яркость — общий ток драйверов
+  изменившиеся, раз в минуту. Пока звенит таймер или будильник, табло
+  играет анимацию maind `ledpatterns/clock/ringing.binscled.zst` (читается
+  с колонки; zstd, кадры по 48 байт: флаг, 45 яркостей по 9 на цифру —
+  `a`–`g` и ещё два, длительность в мс big-endian). Яркость — общий ток драйверов
   (`/sys/bus/i2c/devices/3-0037/current`, `3-0021/current`) из сохранённой
   maind `brightness` (0–1 → 0–255) в `clock_display_settings.dat`, дальше
   — по датчику освещённости, как у maind: `in_intensity_input` датчика `ltr308als01` (ищется по `name` в `/sys/bus/iio/devices`)

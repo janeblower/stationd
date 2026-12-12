@@ -331,6 +331,11 @@ impl Ring {
         }
     }
 
+    /// What the ring is asked to show, for the clock.
+    pub fn shown(&self) -> watch::Receiver<(u64, Show)> {
+        self.wanted.subscribe()
+    }
+
     /// «Listening» until [`Hold::think`] or the drop.
     pub fn hold(self: &Arc<Self>) -> Hold {
         self.show(Show::Listening)
