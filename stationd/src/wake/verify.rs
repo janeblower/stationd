@@ -191,7 +191,8 @@ mod tests {
         assert_eq!((v.before(), v.after()), (194 * SHIFT, 16 * SHIFT));
         assert_eq!(
             v.lib,
-            dir.join("verifier-model").join("/usr/lib/libnnsdk.so")
+            dir.join("verifier-model")
+                .join(Path::new("/usr/lib/libnnsdk.so"))
         );
         assert_eq!(v.model, dir.join("verifier-model/model.nb"));
         assert!(v.passes(1.09) && !v.passes(1.08));
