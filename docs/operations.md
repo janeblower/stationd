@@ -261,6 +261,40 @@ $SSH 'cd /data/opt/stationd/log && grep -v "full config" vqe-capture.log | tail;
 Ошибки `vqe-capture` в журнале (`read:` — xrun, `lib E:`) и нагрузка
 (`top -b -n 1 | grep vqe-capture`, ~30–45 % ядра).
 
+### Своя обработка микрофонов
+
+Вместо `vqe-capture` (32 бита, библиотека колонки) микрофон может отдавать
+сам `stationd` — [`stationd --capture`](development.md#своя-обработка-stationd---capture):
+своё подавление эха, тот же поток на `127.0.0.1:9850`. По умолчанию
+выключено. Включить и вернуть — без перезагрузки, колонка глуха ~7 с:
+
+```sh
+# включить
+$SSH 'touch /data/opt/stationd/mic-own && /etc/init.d/S95nomaind mic'
+# вернуть vqe-capture
+$SSH 'rm /data/opt/stationd/mic-own && /etc/init.d/S95nomaind mic'
+```
+
+`S95nomaind mic` останавливает работающего помощника, цикл сторожа через
+5 с запускает того, на кого указывает файл; после перезагрузки выбор тот
+же. `S95nomaind status` — строка `microphone: …`. Журнал — тот же
+`log/vqe-capture.log`: `capture: hw:0,2, listening on 127.0.0.1:9850`,
+затем тихо; `capture: arecord stopped` — чтение оборвалось и начато
+заново (обработка продолжает с прежним состоянием), `capture: microphones
+in use: […]` — микрофон, чей уровень отличается от остальных больше чем
+на 10 дБ, исключён из среднего. Первые 2 с после открытия устройства не
+отдаются (щелчок). Нагрузка: `top -b -n 1 | grep -e capture -e arecord`,
+~10 % ядра у `stationd --capture` и несколько у `arecord`. Сторож и пульс
+работают как раньше: если `stationd` не слышит микрофон 10 минут — откат
+к maind.
+
+Сырой звук для сравнения цепочек: `"mic_clips_mb": 64` в `platform`
+[конфига](setup.md#platform) — на каждое услышанное
+слово активации помощник пишет в `/tmp/stationd/mic-clips/` 10 с сырых
+8 каналов 96 кГц (6 с до слова и 4 после, 15 МБ на клип), пока папка
+меньше лимита. Это память (tmpfs): забрать `scp` и удалить; после
+перезагрузки их нет. Работает только со своей обработкой.
+
 ### Вернуть maind
 
 - До следующей загрузки: `$SSH /etc/init.d/S95nomaind rollback` — сразу,
