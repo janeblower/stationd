@@ -24,6 +24,11 @@ export STATIOND_PULSE=/tmp/stationd/alive
 pidfile=/tmp/stationd-supervisor.pid
 # Optional offline recognizer for the stt chain (docs/speech-engines.md).
 asr=$dir/asr-golos
+# stationd starts the wake word verifier itself, by this link.
+verify=$dir/wake-verify
+# The NPU helpers are 64-bit when lib64 is installed; this file brings
+# back the 32-bit ones (docs/operations.md).
+npu32=$dir/npu32
 
 listening() { grep -q ':20FB 00000000:0000 0A' /proc/net/tcp; }
 
@@ -42,8 +47,16 @@ supervise() {
 	cd "$dir" || exit 1
 	mkdir -p "$logdir" /tmp/stationd
 	while sleep 60; do rotate; done &
-	if [ -x "$asr/asr-golos" ]; then
-		# 2700 hears phrases, 2701 checks wake words: one connection each.
+	bits=32
+	[ ! -e "$npu32" ] && [ -x "$dir/lib64/ld-linux-aarch64.so.1" ] && bits=64
+	# A plain file there is a helper installed by hand: left alone.
+	if [ -x "$verify/wake-verify$bits" ] && { [ -L "$verify/wake-verify" ] || [ ! -e "$verify/wake-verify" ]; }; then
+		ln -sfn "wake-verify$bits" "$verify/wake-verify"
+	fi
+	# 2700 hears phrases, 2701 checks wake words: one connection each.
+	if [ $bits = 64 ] && [ -x "$asr/asr-golos64" ]; then
+		while :; do "$asr/asr-golos64" "$asr/model" 2700 2701 >>"$errlog" 2>&1 </dev/null; sleep 1; done &
+	elif [ -x "$asr/asr-golos" ]; then
 		for port in 2700 2701; do
 			while :; do "$asr/asr-golos" -t 2 "$asr/model" $port >>"$errlog" 2>&1 </dev/null; sleep 1; done &
 		done
