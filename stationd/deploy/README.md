@@ -110,8 +110,11 @@ PID надзирателя — в `/tmp/stationd-supervisor.pid`.
 [docs/operations.md](../../docs/operations.md#режим-без-maind).
 
 ```sh
-/etc/init.d/S95nomaind status|rollback
+/etc/init.d/S95nomaind status|rollback|mic
 ```
+
+`mic` перезапускает помощника микрофона: `vqe-capture` или, если есть
+`/data/opt/stationd/mic-own`, `stationd --capture`.
 
 ## Удаление
 
