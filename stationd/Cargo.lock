@@ -1656,6 +1656,7 @@ dependencies = [
  "libc",
  "mpeg2ts",
  "nanomp3",
+ "num-complex",
  "ogg",
  "prost",
  "prost-types",
