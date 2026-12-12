@@ -284,7 +284,8 @@ $SSH 'rm /data/opt/stationd/mic-own && /etc/init.d/S95nomaind mic'
 in use: […]` — микрофон, чей уровень отличается от остальных больше чем
 на 10 дБ, исключён из среднего. Первые 2 с после открытия устройства не
 отдаются (щелчок). Нагрузка: `top -b -n 1 | grep -e capture -e arecord`,
-~10 % ядра у `stationd --capture` и несколько у `arecord`. Сторож и пульс
+~13 % ядра у `stationd --capture` и ~4 % у `arecord`
+(у `vqe-capture` 30–45 %). Сторож и пульс
 работают как раньше: если `stationd` не слышит микрофон 10 минут — откат
 к maind.
 
