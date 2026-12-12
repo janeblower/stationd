@@ -36,6 +36,7 @@ async fn server(
         url,
         protocol: WsProtocol::Vosk,
         sample_rate: 16_000,
+        check_url: None,
     };
     (provider, seen)
 }
@@ -109,6 +110,7 @@ fn only_streaming_protocols_at_the_rate_stream() {
         url: String::new(),
         protocol,
         sample_rate,
+        check_url: None,
     };
     assert!(streams(&p(WsProtocol::Vosk, 16_000), 16_000));
     assert!(streams(&p(WsProtocol::Sherpa, 16_000), 16_000));
@@ -176,4 +178,32 @@ async fn probe_needs_a_server() {
         ..p
     };
     assert!(matches!(probe(&p).await, Err(ProviderError::Transport(_))));
+}
+
+#[tokio::test]
+async fn the_wake_check_falls_back_to_the_phrase_server() {
+    let (mut p, mut seen) = server(|_, m| match m {
+        Message::Text(t) if t.as_str().contains("eof") => {
+            vec![r#"{"text": "алиса"}"#.into(), "<close>".into()]
+        }
+        _ => Vec::new(),
+    })
+    .await;
+    p.check_url = Some("ws://127.0.0.1:1".into());
+    let (tx, audio) = mpsc::unbounded_channel();
+    for _ in 0..3 {
+        tx.send(Arc::from(vec![7i16; 1600])).unwrap();
+    }
+    drop(tx);
+    let heard = transcribe_check(&p, audio, std::time::Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert_eq!(heard.text, "алиса");
+    let sent: usize = all(&mut seen)
+        .await
+        .iter()
+        .filter(|m| m.is_binary())
+        .map(|m| m.len())
+        .sum();
+    assert_eq!(sent, 3 * 1600 * 2, "the whole clip, again");
 }

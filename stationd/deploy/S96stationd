@@ -42,7 +42,10 @@ supervise() {
 	mkdir -p "$logdir" /tmp/stationd
 	while sleep 60; do rotate; done &
 	if [ -x "$asr/asr-golos" ]; then
-		while :; do "$asr/asr-golos" -t 2 "$asr/model" 2700 >>"$errlog" 2>&1 </dev/null; sleep 30; done &
+		# 2700 hears phrases, 2701 checks wake words: one connection each.
+		for port in 2700 2701; do
+			while :; do "$asr/asr-golos" -t 2 "$asr/model" $port >>"$errlog" 2>&1 </dev/null; sleep 1; done &
+		done
 	fi
 	delay=1
 	while :; do

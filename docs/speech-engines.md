@@ -163,14 +163,17 @@ tar cf - -C $M rnnt_recognizer/encoder_fp32_opt_pc.tflite \
 $SSH /etc/init.d/S96stationd restart
 ```
 
-`S96stationd` запускает `$D/asr-golos -t 2 $D/model 2700`, если файл
-есть, и перезапускает его через 30 с после выхода; вывод — в
+`S96stationd` запускает `$D/asr-golos -t 2 $D/model 2700` (фразы) и
+второй на 2701 (проверка слова активации в `platform.own`, `check_url`:
+сервер обслуживает одно соединение, и проверка не ждёт фразу), если файл
+есть, и перезапускает каждый через 1 с после выхода; вывод — в
 `/tmp/stationd/stderr.log`, строка на запрос:
 `asr-golos: 2.40 s audio, 104 ms after eof, score -0.82`. Старый
 `S96stationd` на колонке обновляет `install.sh`.
 
 ```json
-"providers": {"golos": {"kind": "websocket", "url": "ws://127.0.0.1:2700"}},
+"providers": {"golos": {"kind": "websocket", "url": "ws://127.0.0.1:2700",
+                        "check_url": "ws://127.0.0.1:2701"}},
 "stt": [
   {"provider": "golos", "timeout_ms": 5000},
   {"provider": "openrouter", "model": "openai/gpt-4o-mini-transcribe", "language": "ru"}
