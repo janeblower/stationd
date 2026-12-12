@@ -434,6 +434,8 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn a_dropped_player_lets_aplay_close_the_device() {
+        use std::time::Duration;
+
         let dir = std::env::temp_dir().join(format!("stationd-term-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let mark = dir.join("closed");
