@@ -236,6 +236,7 @@ async fn main() -> anyhow::Result<()> {
                     async move { brain.hear_first(audio).await }
                 };
                 let samples = std::env::var_os("STATIOND_LOG")
+                    .filter(|_| own_platform.wake_samples)
                     .map(|log| PathBuf::from(log).with_file_name("wake-samples"));
                 (
                     platform::gate(heard, mute, hear, samples),
