@@ -1,18 +1,23 @@
 // asr-golos: offline speech recognition on the speaker for stationd's
 // `websocket` STT provider (vosk-server protocol on 127.0.0.1).
 //
-// Runs the Golos RNN-T bundle (rnnt_recognizer/*_fp32_opt_pc.tflite) through
-// the speaker's own libtflite.so, as maind does: Kaldi fbank, 52-frame
-// encoder chunks with a KV cache, greedy RNN-T decoding while audio arrives.
+// Runs the Golos RNN-T as maind's NNSDK backend does, without its
+// libraries: Kaldi fbank, 52-frame chunks into the convolutional
+// subsampler (CPU), the encoder with its KV cache on the NPU
+// (encoder_npu.nb through 64-bit libnnsdk.so from /data/opt/stationd/lib64),
+// greedy RNN-T decoding with the LSTM decoder and joint on the CPU, while
+// audio arrives. One process serves every port given, a thread each; the
+// NPU runs one chunk at a time.
 //
-// Usage: asr-golos [-t threads] [-s min_score] MODEL_DIR PORT
-//        asr-golos [-t threads] MODEL_DIR -f FILE.wav...
+// Usage: asr-golos [-s min_score] MODEL_DIR PORT...
+//        asr-golos MODEL_DIR -f FILE.wav...
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <math.h>
 #include <netinet/in.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -23,145 +28,131 @@
 #include <time.h>
 #include <unistd.h>
 
-#define TFLITE_LIB "/system/vendor/quasar/libs/libtflite.so"
-// libtflite.so exports no op resolver (maind brings one), so we call the
-// hidden BuiltinOpResolverWithoutDefaultDelegates constructor by offset.
-// The offset is only valid for libtflite.so sha256 a288d60d...7203; the
-// prologue check refuses any other build instead of crashing.
-#define CTOR_OFFSET 0x381f4
-static const unsigned char CTOR_PROLOGUE[16] = {0x70, 0x40, 0x2d, 0xe9, 0x58, 0xd0, 0x4d, 0xe2,
-                                                0x00, 0x40, 0xa0, 0xe1, 0x50, 0x00, 0xc0, 0xf2};
+#include "../npu/nnsdk.h"
+#include "rnnt.h"
 
 #define RATE 16000
 #define WIN 320  // 20 ms
 #define SHIFT 160
 #define NFFT 512
-#define MELS 80
-#define CHUNK 52
 #define LEFT 12  // CHUNK - 40 new frames per chunk
-#define ENC_FRAMES 10
-#define DIM 512
-#define LOGITS 1004
 #define BLANK 1003
 #define TOKEN_OFFSET 4  // logits 0..3 are specials
-#define MAX_POS 74      // encoder position tables have 75 rows
+#define ROPE 75         // the encoder's position one-hots: min(chunk, 74)
+#define MASK 9          // and min(chunk, 8)
+#define KV (112 * 80 * 64)
 #define MAX_SYM 5
 #define MAX_TOKENS 512
 #define VOCAB 999
 #define MAX_PAYLOAD (1 << 20)
 #define IO_TIMEOUT_S 10
-
-typedef void *P;
-static struct {
-  P (*model)(const char *);
-  P (*opts)(void);
-  void (*threads)(P, int);
-  void (*delegate)(P, P);
-  P (*create)(P, P *, P);
-  int (*alloc)(P);
-  int (*invoke)(P);
-  int (*nin)(P), (*nout)(P);
-  P (*in)(P, int);
-  P (*out)(P, int);
-  P (*data)(const P);
-  const char *(*name)(const P);
-  int (*ndims)(const P);
-} tf;
+#define MAX_PORTS 4
 
 static void die(const char *what) {
   fprintf(stderr, "asr-golos: %s\n", what);
   exit(1);
 }
 
-static P lib;
+static double clock_ms(clockid_t id) {
+  struct timespec t;
+  clock_gettime(id, &t);
+  return t.tv_sec * 1e3 + t.tv_nsec / 1e6;
+}
 
-static P sym(const char *n) {
-  P p = dlsym(lib, n);
-  if (!p) die(n);
+// The encoder NBG; its inputs and outputs in ONNX order: fbanks (the
+// subsampler's output), rope, mask, kv in; logits, kv, joint_proj out.
+// The outputs are int16 fixed point; read raw, they skip the library's
+// slow conversion to float.
+#define OUT_KV 1
+#define OUT_JOINT 2
+static struct {
+  void *ctx;
+  int (*input_set)(void *, nn_input *);
+  nn_output *(*output_get)(void *, aml_output_config_t);
+  float kv_scale, joint_scale;
+  pthread_mutex_t lock;
+} npu = {.lock = PTHREAD_MUTEX_INITIALIZER};
+
+static void dequant(const nn_output *o, int k, float scale, float *out, int n) {
+  const int16_t *q = (const int16_t *)o->out[k].buf;
+  for (int i = 0; i < n; i++) out[i] = q[i] * scale;
+}
+
+static int npu_run(const float x[ENC_FRAMES][DIM], int chunk, float *kv, float joint[ENC_FRAMES][DIM]) {
+  float rope[ROPE] = {0}, mask[MASK] = {0};
+  rope[chunk < ROPE - 1 ? chunk : ROPE - 1] = 1;
+  mask[chunk < MASK - 1 ? chunk : MASK - 1] = 1;
+  nn_input in[4] = {{sizeof *in, 0, ENC_FRAMES * DIM * sizeof(float), (unsigned char *)x, TENSOR_RAW_DATA},
+                    {sizeof *in, 1, sizeof rope, (unsigned char *)rope, TENSOR_RAW_DATA},
+                    {sizeof *in, 2, sizeof mask, (unsigned char *)mask, TENSOR_RAW_DATA},
+                    {sizeof *in, 3, KV * sizeof(float), (unsigned char *)kv, TENSOR_RAW_DATA}};
+  aml_output_config_t oc = {sizeof oc, 0, 0, AML_OUTDATA_RAW};
+  int rc = -1;
+  pthread_mutex_lock(&npu.lock);
+  int i = 0;
+  while (i < 4 && !npu.input_set(npu.ctx, &in[i])) i++;
+  nn_output *o = i == 4 ? npu.output_get(npu.ctx, oc) : NULL;
+  if (o && o->num == 3 && o->out[OUT_KV].size >= KV * sizeof(int16_t) &&
+      o->out[OUT_JOINT].size >= ENC_FRAMES * DIM * sizeof(int16_t)) {
+    dequant(o, OUT_KV, npu.kv_scale, kv, KV);
+    dequant(o, OUT_JOINT, npu.joint_scale, &joint[0][0], ENC_FRAMES * DIM);
+    rc = 0;
+  }
+  pthread_mutex_unlock(&npu.lock);
+  return rc;
+}
+
+static void *read_file(const char *path, long *len) {
+  FILE *f = fopen(path, "rb");
+  if (!f) die(path);
+  fseek(f, 0, SEEK_END);
+  *len = ftell(f);
+  fseek(f, 0, SEEK_SET);
+  char *p = malloc(*len > 0 ? *len : 1);
+  if (*len <= 0 || !p || fread(p, 1, *len, f) != (size_t)*len) die(path);
+  fclose(f);
   return p;
 }
 
-// Opaque: the library's version decides the layout; num_threads comes first.
-typedef struct { int num_threads; char rest[1020]; } XnnOpts;
-static long long resolver[512];
-static P resolver_ref = resolver;
-static int nthreads = 1;
-
-static void load_tflite(void) {
-  lib = dlopen(TFLITE_LIB, RTLD_NOW);
-  if (!lib) die(dlerror());
-  tf.model = sym("TfLiteModelCreateFromFile");
-  tf.opts = sym("TfLiteInterpreterOptionsCreate");
-  tf.threads = sym("TfLiteInterpreterOptionsSetNumThreads");
-  tf.delegate = sym("TfLiteInterpreterOptionsAddDelegate");
-  tf.create = sym("TfLiteInterpreterCreateWithCustomResolver");
-  tf.alloc = sym("TfLiteInterpreterAllocateTensors");
-  tf.invoke = sym("TfLiteInterpreterInvoke");
-  tf.nin = sym("TfLiteInterpreterGetInputTensorCount");
-  tf.nout = sym("TfLiteInterpreterGetOutputTensorCount");
-  tf.in = sym("TfLiteInterpreterGetInputTensor");
-  tf.out = sym("TfLiteInterpreterGetOutputTensor");
-  tf.data = sym("TfLiteTensorData");
-  tf.name = sym("TfLiteTensorName");
-  tf.ndims = sym("TfLiteTensorNumDims");
-  Dl_info info;
-  if (!dladdr(tf.model, &info)) die("dladdr");
-  char *ctor = (char *)info.dli_fbase + CTOR_OFFSET;
-  if (memcmp(ctor, CTOR_PROLOGUE, sizeof CTOR_PROLOGUE)) die("unknown libtflite.so build");
-  ((void (*)(P))ctor)(resolver);
-}
-
-static P interpreter(const char *dir, const char *file, int threads) {
-  char path[1024];
-  snprintf(path, sizeof path, "%s/rnnt_recognizer/%s", dir, file);
-  P model = tf.model(path);
-  if (!model) die(path);
-  P opts = tf.opts();
-  tf.threads(opts, threads);
-  XnnOpts (*xdef)(void) = dlsym(lib, "TfLiteXNNPackDelegateOptionsDefault");
-  P (*xcreate)(const XnnOpts *) = dlsym(lib, "TfLiteXNNPackDelegateCreate");
-  if (xdef && xcreate) {
-    XnnOpts o = xdef();
-    o.num_threads = threads;
-    tf.delegate(opts, xcreate(&o));
-  }
-  P it = tf.create(model, &resolver_ref, opts);
-  if (!it || tf.alloc(it)) die(path);
-  return it;
-}
-
-static float *input(P it, const char *key) {
-  for (int i = 0; i < tf.nin(it); i++)
-    if (strstr(tf.name(tf.in(it, i)), key)) return tf.data(tf.in(it, i));
-  die(key);
-  return NULL;
-}
-
-// An output by its signature name, or by rank when name is NULL.
-static const float *output(P it, const char *name, int rank) {
-  for (int i = 0; i < tf.nout(it); i++) {
-    const P t = tf.out(it, i);
-    if (name ? !strcmp(tf.name(t), name) : tf.ndims(t) == rank) return tf.data(t);
-  }
-  die(name ? name : "output");
-  return NULL;
-}
-
-static P enc, dec, joint;
 static char vocab[VOCAB][32];
 
 static void load_model(const char *dir) {
-  load_tflite();
-  enc = interpreter(dir, "encoder_fp32_opt_pc.tflite", nthreads);
-  dec = interpreter(dir, "decoder_fp32_opt_pc.tflite", 1);
-  joint = interpreter(dir, "joint_fp32_opt_pc.tflite", 1);
   char path[1024], line[256];
+  snprintf(path, sizeof path, "%s/rnnt_recognizer/cpu_parts.bin", dir);
+  const char *err = rnnt_load(path);
+  if (err) die(err);
   snprintf(path, sizeof path, "%s/rnnt_recognizer/subword_dict.txt", dir);
   FILE *f = fopen(path, "r");
   if (!f) die(path);
   for (int i = 0; i < VOCAB; i++)
     if (!fgets(line, sizeof line, f) || sscanf(line, "%31s", vocab[i]) != 1) die("short subword_dict.txt");
   fclose(f);
+
+  // libnnsdk.so calls libm without listing it as needed.
+  dlopen("libm.so.6", RTLD_NOW | RTLD_GLOBAL);
+  void *lib = dlopen(LIBNNSDK, RTLD_NOW);
+  if (!lib) die(dlerror());
+  void *(*create)(aml_config *) = dlsym(lib, "aml_module_create");
+  npu.input_set = dlsym(lib, "aml_module_input_set");
+  npu.output_get = dlsym(lib, "aml_module_output_get");
+  tensor_info *(*outputs)(const char *) = dlsym(lib, "aml_util_getOutputTensorInfo");
+  if (!create || !npu.input_set || !npu.output_get || !outputs) die("not an NNSDK library");
+  snprintf(path, sizeof path, "%s/rnnt_recognizer/encoder_npu.nb", dir);
+  static aml_config cfg;
+  long len;
+  cfg.typeSize = sizeof cfg, cfg.pdata = read_file(path, &len), cfg.length = (int)len, cfg.nbgType = NN_NBG_MEMORY;
+  tensor_info *t = outputs(cfg.pdata);
+  if (!t || t->num != 3) die("encoder_npu.nb does not match this model");
+  for (int k = OUT_KV; k <= OUT_JOINT; k++)
+    if (t->info[k].data_format != NN_BUFFER_FORMAT_INT16 || t->info[k].quant_format != NN_BUFFER_QUANTIZE_DYNAMIC_FIXED_POINT)
+      die("encoder_npu.nb outputs are not int16 fixed point");
+  npu.kv_scale = ldexpf(1, -t->info[OUT_KV].fixed_point_pos);
+  npu.joint_scale = ldexpf(1, -t->info[OUT_JOINT].fixed_point_pos);
+  npu.ctx = create(&cfg);
+  if (!npu.ctx) die("aml_module_create failed");
+  // maind runs the graph once on zeros before any audio.
+  static float x[ENC_FRAMES][DIM], kv[KV], joint[ENC_FRAMES][DIM];
+  if (npu_run(x, 0, kv, joint)) die("encoder_npu.nb does not match this model");
 }
 
 // Kaldi fbank as torchaudio.compliance.kaldi.fbank computes it with the
@@ -225,79 +216,78 @@ static void fbank_frame(const float *x, float *out) {
   }
 }
 
-// One utterance, recognized while its audio arrives.
-static struct {
+// One connection and its utterance, recognized while the audio arrives.
+typedef struct {
+  int fd, pos, len;
+  unsigned char buf[8192];
   float wave[WIN];
   int nwave;
   float feats[CHUNK][MELS];
   int nfeats, chunk;
+  float kv[KV], state[STATE], dec[DIM];
   int tokens[MAX_TOKENS], ntokens;
-  double score;
+  double score, npu_ms;
   long samples;
-} rec;
+} Stream;
 
-static void dec_step(int token) {
-  *(int *)input(dec, "token") = token;
-  tf.invoke(dec);
-  memcpy(input(dec, "state"), output(dec, NULL, 3), 4 * 192 * sizeof(float));
-  memcpy(input(joint, "decoder_out"), output(dec, NULL, 2), DIM * sizeof(float));
+static void dec_step(Stream *s, int token) {
+  float next[STATE];
+  rnnt_decode(token, s->state, s->dec, next);
+  memcpy(s->state, next, sizeof next);
 }
 
-static void rec_reset(void) {
-  memset(&rec, 0, sizeof rec);
-  rec.nfeats = LEFT;  // zero left context, as the reference pads
-  memset(input(enc, "kv_cache"), 0, 14 * 8 * 80 * 64 * sizeof(float));
-  memset(input(dec, "state"), 0, 4 * 192 * sizeof(float));
-  dec_step(BLANK);  // start of sequence
+static void rec_reset(Stream *s) {
+  s->nwave = s->chunk = s->ntokens = 0;
+  s->score = s->npu_ms = 0;
+  s->samples = 0;
+  memset(s->feats, 0, sizeof s->feats);
+  s->nfeats = LEFT;  // zero left context, as the reference pads
+  memset(s->kv, 0, sizeof s->kv);
+  memset(s->state, 0, sizeof s->state);
+  dec_step(s, BLANK);  // start of sequence
 }
 
-static void run_chunk(void) {
-  memcpy(input(enc, "fbanks"), rec.feats, sizeof rec.feats);
-  *(int *)input(enc, "chunk_pos") = rec.chunk < MAX_POS ? rec.chunk : MAX_POS;
-  rec.chunk++;
-  if (tf.invoke(enc)) die("encoder failed");
-  memcpy(input(enc, "kv_cache"), output(enc, NULL, 5), 14 * 8 * 80 * 64 * sizeof(float));
-  const float *frames = output(enc, "StatefulPartitionedCall:2", 0);
-  float *enc_in = input(joint, "encoder_out");
-  for (int f = 0; f < ENC_FRAMES; f++) {
-    memcpy(enc_in, frames + f * DIM, DIM * sizeof(float));
-    for (int s = 0; s < MAX_SYM; s++) {
-      if (tf.invoke(joint)) die("joint failed");
-      const float *lp = output(joint, NULL, 2);
-      int k = 0;
-      for (int i = 1; i < LOGITS; i++)
-        if (lp[i] > lp[k]) k = i;
-      rec.score += lp[k];
+static void run_chunk(Stream *s) {
+  float x[ENC_FRAMES][DIM], frames[ENC_FRAMES][DIM];
+  rnnt_subsample(s->feats, x);
+  double t0 = clock_ms(CLOCK_MONOTONIC);
+  if (npu_run(x, s->chunk, s->kv, frames)) die("encoder failed");
+  s->npu_ms += clock_ms(CLOCK_MONOTONIC) - t0;
+  s->chunk++;
+  for (int f = 0; f < ENC_FRAMES; f++)
+    for (int n = 0; n < MAX_SYM; n++) {
+      float lp;
+      int k = rnnt_joint(frames[f], s->dec, &lp, NULL);
+      s->score += lp;
       if (k == BLANK) break;
-      if (rec.ntokens < MAX_TOKENS) rec.tokens[rec.ntokens++] = k;
-      dec_step(k);
+      if (s->ntokens < MAX_TOKENS) s->tokens[s->ntokens++] = k;
+      dec_step(s, k);
     }
-  }
-  memmove(rec.feats, rec.feats[CHUNK - LEFT], LEFT * sizeof rec.feats[0]);
-  rec.nfeats = LEFT;
+  memmove(s->feats, s->feats[CHUNK - LEFT], LEFT * sizeof s->feats[0]);
+  s->nfeats = LEFT;
 }
 
-static void rec_feed(const int16_t *pcm, int n) {
-  rec.samples += n;
+static void rec_feed(Stream *s, const int16_t *pcm, int n) {
+  s->samples += n;
   for (int i = 0; i < n; i++) {
-    rec.wave[rec.nwave++] = pcm[i];
-    if (rec.nwave < WIN) continue;
-    fbank_frame(rec.wave, rec.feats[rec.nfeats++]);
-    memmove(rec.wave, rec.wave + SHIFT, (WIN - SHIFT) * sizeof(float));
-    rec.nwave = WIN - SHIFT;
-    if (rec.nfeats == CHUNK) run_chunk();
+    s->wave[s->nwave++] = pcm[i];
+    if (s->nwave < WIN) continue;
+    fbank_frame(s->wave, s->feats[s->nfeats++]);
+    memmove(s->wave, s->wave + SHIFT, (WIN - SHIFT) * sizeof(float));
+    s->nwave = WIN - SHIFT;
+    if (s->nfeats == CHUNK) run_chunk(s);
   }
 }
 
 // The text, written as a JSON string body into out.
-static void rec_finish(char *out, size_t cap) {
-  if (rec.nfeats > LEFT) {
-    memset(rec.feats[rec.nfeats], 0, (CHUNK - rec.nfeats) * sizeof rec.feats[0]);
-    run_chunk();
+static void rec_finish(Stream *s, char *out, size_t cap) {
+  if (s->nfeats > LEFT) {
+    memset(s->feats[s->nfeats], 0, (CHUNK - s->nfeats) * sizeof s->feats[0]);
+    run_chunk(s);
   }
   size_t n = 0;
-  for (int i = 0; i < rec.ntokens; i++) {
-    int v = rec.tokens[i] - TOKEN_OFFSET;
+  for (int i = 0; i < s->ntokens; i++) {
+    int v = s->tokens[i] - TOKEN_OFFSET;
     if (v < 0 || v >= VOCAB) continue;
     for (const char *p = vocab[v]; *p && n + 8 < cap;) {
       if (!strncmp(p, "\xe2\x96\x81", 3)) {  // U+2581 word start
@@ -312,67 +302,69 @@ static void rec_finish(char *out, size_t cap) {
   out[n] = 0;
 }
 
-static double clock_ms(clockid_t id) {
-  struct timespec t;
-  clock_gettime(id, &t);
-  return t.tv_sec * 1e3 + t.tv_nsec / 1e6;
+static Stream *stream_new(void) {
+  Stream *s = calloc(1, sizeof *s);
+  if (!s) die("out of memory");
+  return s;
 }
 
+// Per file: name, seconds of audio, ms, ms of CPU, ms on the NPU, chunks, score, text.
 static int run_files(char **files, int n) {
+  Stream *s = stream_new();
   for (int i = 0; i < n; i++) {
     FILE *f = fopen(files[i], "rb");
     if (!f) die(files[i]);
     double t0 = clock_ms(CLOCK_MONOTONIC), c0 = clock_ms(CLOCK_PROCESS_CPUTIME_ID);
-    rec_reset();
+    rec_reset(s);
     int16_t buf[3200];
     size_t got;
     fseek(f, 44, SEEK_SET);  // 16 kHz mono s16 WAV header
-    while ((got = fread(buf, 2, 3200, f)) > 0) rec_feed(buf, (int)got);
+    while ((got = fread(buf, 2, 3200, f)) > 0) rec_feed(s, buf, (int)got);
     fclose(f);
     char text[4096];
-    rec_finish(text, sizeof text);
-    printf("%s\t%.2f\t%.0f\t%.0f\t%.3f\t%s\n", files[i], rec.samples / (double)RATE,
-           clock_ms(CLOCK_MONOTONIC) - t0, clock_ms(CLOCK_PROCESS_CPUTIME_ID) - c0, rec.score, text);
+    rec_finish(s, text, sizeof text);
+    printf("%s\t%.2f\t%.0f\t%.0f\t%.0f\t%d\t%.3f\t%s\n", files[i], s->samples / (double)RATE,
+           clock_ms(CLOCK_MONOTONIC) - t0, clock_ms(CLOCK_PROCESS_CPUTIME_ID) - c0, s->npu_ms, s->chunk, s->score,
+           text);
   }
+  free(s);
   return 0;
 }
 
 // WebSocket server: the client side of stationd's speech/websocket.rs with
-// "protocol": "vosk". One connection at a time.
-static struct { int fd, pos, len; unsigned char buf[8192]; } conn;
-
-static int read_byte(void) {
-  if (conn.pos == conn.len) {
-    ssize_t r = recv(conn.fd, conn.buf, sizeof conn.buf, 0);
+// "protocol": "vosk". One connection at a time per port.
+static int read_byte(Stream *s) {
+  if (s->pos == s->len) {
+    ssize_t r = recv(s->fd, s->buf, sizeof s->buf, 0);
     if (r <= 0) return -1;
-    conn.pos = 0, conn.len = (int)r;
+    s->pos = 0, s->len = (int)r;
   }
-  return conn.buf[conn.pos++];
+  return s->buf[s->pos++];
 }
 
-static int read_n(unsigned char *p, size_t n) {
+static int read_n(Stream *s, unsigned char *p, size_t n) {
   for (size_t i = 0; i < n; i++) {
-    int c = read_byte();
+    int c = read_byte(s);
     if (c < 0) return -1;
     p[i] = (unsigned char)c;
   }
   return 0;
 }
 
-static int send_all(const void *p, size_t n) {
+static int send_all(Stream *s, const void *p, size_t n) {
   while (n) {
-    ssize_t w = send(conn.fd, p, n, MSG_NOSIGNAL);
+    ssize_t w = send(s->fd, p, n, MSG_NOSIGNAL);
     if (w <= 0) return -1;
     p = (const char *)p + w, n -= (size_t)w;
   }
   return 0;
 }
 
-static int send_frame(int opcode, const char *p, size_t n) {
+static int send_frame(Stream *s, int opcode, const char *p, size_t n) {
   unsigned char h[4] = {0x80 | opcode, (unsigned char)n};
   size_t hn = 2;
   if (n >= 126) h[1] = 126, h[2] = n >> 8, h[3] = n & 0xff, hn = 4;
-  return send_all(h, hn) || send_all(p, n);
+  return send_all(s, h, hn) || send_all(s, p, n);
 }
 
 static void sha1(const unsigned char *msg, size_t len, unsigned char out[20]) {
@@ -414,17 +406,17 @@ static void base64(const unsigned char *in, int n, char *out) {
   *out = 0;
 }
 
-static int handshake(void) {
+static int handshake(Stream *s) {
   char req[4096];
   size_t n = 0;
   while (n < 4 || memcmp(req + n - 4, "\r\n\r\n", 4)) {
-    int c = read_byte();
+    int c = read_byte(s);
     if (c < 0 || n == sizeof req - 1) return -1;
     req[n++] = (char)c;
   }
   req[n] = 0;
-  char *key = NULL;
-  for (char *line = strtok(req, "\r\n"); line; line = strtok(NULL, "\r\n"))
+  char *key = NULL, *save;
+  for (char *line = strtok_r(req, "\r\n", &save); line; line = strtok_r(NULL, "\r\n", &save))
     if (!strncasecmp(line, "Sec-WebSocket-Key:", 18)) key = line + 18;
   if (!key) return -1;
   while (*key == ' ') key++;
@@ -437,52 +429,50 @@ static int handshake(void) {
   int len = snprintf(resp, sizeof resp,
                      "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
                      "Connection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n", accept);
-  return send_all(resp, (size_t)len);
+  return send_all(s, resp, (size_t)len);
 }
 
 static float min_score = -INFINITY;
 
-static void serve(void) {
-  static unsigned char payload[MAX_PAYLOAD + 1];
+static void serve(Stream *s, unsigned char *payload, int16_t *pcm) {
   char text[4096];
   int odd = -1;  // a PCM byte split across frames
   int text_op = 0;
   size_t text_len = 0;
-  if (handshake()) return;
-  rec_reset();
+  if (handshake(s)) return;
+  rec_reset(s);
   for (;;) {
     unsigned char h[2], ext[8], mask[4];
-    if (read_n(h, 2)) return;
+    if (read_n(s, h, 2)) return;
     int op = h[0] & 15;
     uint64_t len = h[1] & 127;
     if (len == 126 || len == 127) {
       int k = len == 126 ? 2 : 8;
-      if (read_n(ext, k)) return;
+      if (read_n(s, ext, k)) return;
       len = 0;
       for (int i = 0; i < k; i++) len = len << 8 | ext[i];
     }
-    if (len > MAX_PAYLOAD || ((h[1] & 128) && read_n(mask, 4)) || read_n(payload, len)) return;
+    if (len > MAX_PAYLOAD || ((h[1] & 128) && read_n(s, mask, 4)) || read_n(s, payload, len)) return;
     if (h[1] & 128)
       for (uint64_t i = 0; i < len; i++) payload[i] ^= mask[i & 3];
     if (op == 0) op = text_op ? 1 : 2;
     if (op == 8) {
-      send_frame(8, "", 0);
+      send_frame(s, 8, "", 0);
       return;
     }
     if (op == 9) {
-      send_frame(10, (char *)payload, len);
+      send_frame(s, 10, (char *)payload, len);
       continue;
     }
     if (op == 2) {
       unsigned char *p = payload;
       if (odd >= 0 && len) {
-        int16_t s = (int16_t)(odd | p[0] << 8);
-        rec_feed(&s, 1);
+        int16_t one = (int16_t)(odd | p[0] << 8);
+        rec_feed(s, &one, 1);
         p++, len--, odd = -1;
       }
-      static int16_t pcm[MAX_PAYLOAD / 2];
       memcpy(pcm, p, len & ~1ULL);  // the speaker is little-endian, as the PCM is
-      rec_feed(pcm, (int)(len / 2));
+      rec_feed(s, pcm, (int)(len / 2));
       if (len & 1) odd = p[len - 1];
       continue;
     }
@@ -495,23 +485,24 @@ static void serve(void) {
     char *rate = strstr(text, "\"sample_rate\"");
     if (rate && atof(strchr(rate, ':') ? strchr(rate, ':') + 1 : "0") != RATE) {
       fprintf(stderr, "asr-golos: only %d Hz audio is supported\n", RATE);
-      send_frame(8, "\x03\xeb", 2);  // 1003: unsupported data
+      send_frame(s, 8, "\x03\xeb", 2);  // 1003: unsupported data
       return;
     }
     if (!strstr(text, "\"eof\"")) continue;
     double t0 = clock_ms(CLOCK_MONOTONIC);
     char words[2048], reply[2100];
-    rec_finish(words, sizeof words);
+    rec_finish(s, words, sizeof words);
     // Below min_score the reply is empty, so stationd asks the next route;
     // the score lets stationd judge the rest by its local_asr thresholds.
-    int confident = rec.score >= min_score;
-    snprintf(reply, sizeof reply, "{\"text\": \"%s\", \"score\": %.3f}", confident ? words : "", rec.score);
-    send_frame(1, reply, strlen(reply));
-    send_frame(8, "\x03\xe8", 2);
-    fprintf(stderr, "asr-golos: %.2f s audio, %.0f ms after eof, score %.2f%s\n", rec.samples / (double)RATE,
-            clock_ms(CLOCK_MONOTONIC) - t0, rec.score, confident ? "" : ", below min_score");
-    shutdown(conn.fd, SHUT_WR);
-    while (read_byte() >= 0) {}
+    int confident = s->score >= min_score;
+    snprintf(reply, sizeof reply, "{\"text\": \"%s\", \"score\": %.3f}", confident ? words : "", s->score);
+    send_frame(s, 1, reply, strlen(reply));
+    send_frame(s, 8, "\x03\xe8", 2);
+    fprintf(stderr, "asr-golos: %.2f s audio, %.0f ms after eof, %d chunks, %.0f ms NPU, score %.2f%s\n",
+            s->samples / (double)RATE, clock_ms(CLOCK_MONOTONIC) - t0, s->chunk, s->npu_ms, s->score,
+            confident ? "" : ", below min_score");
+    shutdown(s->fd, SHUT_WR);
+    while (read_byte(s) >= 0) {}
     return;
   }
 }
@@ -525,33 +516,52 @@ static int listen_on(int port) {
   return s;
 }
 
+static void *accept_loop(void *arg) {
+  int ls = (int)(intptr_t)arg;
+  Stream *s = stream_new();
+  unsigned char *payload = malloc(MAX_PAYLOAD + 1);
+  int16_t *pcm = malloc(MAX_PAYLOAD);
+  if (!payload || !pcm) die("out of memory");
+  for (;;) {
+    int fd = accept(ls, NULL, NULL);
+    if (fd < 0) continue;
+    struct timeval tv = {IO_TIMEOUT_S, 0};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+    s->fd = fd, s->pos = s->len = 0;
+    serve(s, payload, pcm);
+    close(fd);
+  }
+  return NULL;
+}
+
 int main(int argc, char **argv) {
+  lib64_reexec(argv);
   int opt;
-  while ((opt = getopt(argc, argv, "+t:s:")) != -1) {
-    if (opt == 't') nthreads = atoi(optarg);
-    else if (opt == 's') min_score = strtof(optarg, NULL);
+  while ((opt = getopt(argc, argv, "+s:")) != -1) {
+    if (opt == 's') min_score = strtof(optarg, NULL);
     else return 2;
   }
-  if (argc - optind < 2 || nthreads < 1) {
-    fprintf(stderr, "usage: %s [-t threads] [-s min_score] MODEL_DIR PORT | MODEL_DIR -f FILE.wav...\n", argv[0]);
+  if (argc - optind < 2) {
+    fprintf(stderr, "usage: %s [-s min_score] MODEL_DIR PORT... | MODEL_DIR -f FILE.wav...\n", argv[0]);
     return 2;
   }
   init_fbank();
   load_model(argv[optind]);
   if (!strcmp(argv[optind + 1], "-f")) return run_files(argv + optind + 2, argc - optind - 2);
-  int port = atoi(argv[optind + 1]);
-  if (port <= 0 || port > 65535) die("bad port");
   signal(SIGPIPE, SIG_IGN);
-  int s = listen_on(port);
-  fprintf(stderr, "asr-golos: listening on 127.0.0.1:%d\n", port);
-  for (;;) {
-    int fd = accept(s, NULL, NULL);
-    if (fd < 0) continue;
-    struct timeval tv = {IO_TIMEOUT_S, 0};
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
-    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
-    conn.fd = fd, conn.pos = conn.len = 0;
-    serve();
-    close(fd);
+  int nports = argc - optind - 1;
+  if (nports > MAX_PORTS) die("too many ports");
+  int fds[MAX_PORTS];
+  for (int i = 0; i < nports; i++) {
+    int port = atoi(argv[optind + 1 + i]);
+    if (port <= 0 || port > 65535) die("bad port");
+    fds[i] = listen_on(port);
+    fprintf(stderr, "asr-golos: listening on 127.0.0.1:%d\n", port);
   }
+  for (int i = 1; i < nports; i++) {
+    pthread_t t;
+    if (pthread_create(&t, NULL, accept_loop, (void *)(intptr_t)fds[i])) die("pthread_create");
+  }
+  accept_loop((void *)(intptr_t)fds[0]);
 }

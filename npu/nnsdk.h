@@ -55,6 +55,21 @@ typedef struct {
   unsigned num;
   outBuf_t out[32];
 } nn_output;
+// aml_util_getOutputTensorInfo(nbg): `info` in nn_sdk.h.
+#define AML_OUTDATA_RAW 1  // int16 as the NBG computes it, half the buffer
+#define NN_BUFFER_FORMAT_INT16 5
+#define NN_BUFFER_QUANTIZE_DYNAMIC_FIXED_POINT 1
+typedef struct {
+  unsigned dims, sizes[6], data_format, data_type, quant_format;
+  int fixed_point_pos;
+  float scale;
+  int zero_point;
+  char name[64];
+} tensor_attr;
+typedef struct {
+  unsigned valid, num;
+  tensor_attr *info;
+} tensor_info;
 #else
 #define LIBNNSDK "/usr/lib/libnnsdk.so"
 // Newer SDKs append fields, kept zero.
