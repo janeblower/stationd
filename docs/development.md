@@ -113,7 +113,7 @@ asr-golos [-t потоки] /data/opt/stationd/asr-golos/model -f фраза.wav
 пресетом maind `cucumber` и отдаёт `vqe_gain` на `127.0.0.1:9850` в тех же
 кадрах, что maind, — stationd подключается к нему без изменений. Устройство
 держит только одна программа, поэтому запускать его можно лишь при
-остановленном maind — в [режиме без maind](operations.md#режим-без-maind-проба)
+остановленном maind — в [режиме без maind](operations.md#режим-без-maind)
 его запускает `S95nomaind`. Журнал библиотеки (`SetLoggerHandler`) идёт в
 stderr строками `lib E|W|I|T:`. `SetSpeakerVolume` и `SetASRMode` не
 вызываются: в пресете `cucumber` пусты `volumePresets` и

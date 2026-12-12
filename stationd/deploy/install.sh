@@ -1,6 +1,6 @@
 #!/bin/sh
 # Usage: sh install.sh [<ssh args...>]
-# Installs S96stationd, S71netblock and S95nomaind (idle without its flag),
+# Installs S96stationd, S71netblock and S95nomaind,
 # points aliced at stationd, moves a
 # leftover Quasar Bridge hook out of the boot order and points chrony away
 # from Yandex NTP. Without arguments it runs on
@@ -8,7 +8,7 @@
 set -eu
 d=$(dirname "$0")
 if [ $# -gt 0 ]; then
-	tar -cf - -C "$d" install.sh S71netblock S95nomaind S96stationd nomaind-launch.json yandex-nets |
+	tar -cf - -C "$d" install.sh S71netblock S95nomaind S96stationd yandex-nets |
 		ssh "$@" 'set -e; t=/tmp/stationd-deploy; rm -rf $t; mkdir $t; tar -xf - -C $t
 trap "rm -rf $t" EXIT
 sh $t/install.sh'
@@ -16,8 +16,6 @@ sh $t/install.sh'
 fi
 mkdir -p /data/opt/netblock
 cat "$d/yandex-nets" >/data/opt/netblock/yandex-nets
-mkdir -p /data/opt/stationd/nomaind
-cat "$d/nomaind-launch.json" >/data/opt/stationd/nomaind/launch.json
 mount -o remount,rw /
 trap 'sync; mount -o remount,ro /' EXIT
 for s in S71netblock S95nomaind S96stationd; do

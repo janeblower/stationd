@@ -713,8 +713,11 @@ wake: «алиса» maind only, own peak 0.31
 громкость при старте и по директивам, кнопки, восстановление Wi-Fi, табло
 часов, файл времени, а вместо `maind --mediad` сам играет радио и музыку (см.
 [architecture.md](architecture.md#без-maind-platformown)).
-Нужен `voice.mode = "own"`. По умолчанию выключено: пока работает maind,
-включать незачем — громкость и кнопки достанутся обоим.
+Нужен `voice.mode = "own"`. В `config.json` не задаётся: в штатном
+[режиме без maind](operations.md#режим-без-maind) его включает
+`S96stationd` (`STATIOND_OWN_PLATFORM`), а пока работает maind, включать
+незачем — громкость и кнопки достанутся обоим. Вернуть maind —
+`/data/opt/stationd/with-maind`.
 
 Слово активации в этом режиме слышит сам stationd, а не споттер maind:
 
