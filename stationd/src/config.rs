@@ -134,6 +134,10 @@ pub struct Platform {
     /// while the player plays or an alarm rings, when `own`.
     #[serde(default = "default_commands")]
     pub commands: Vec<String>,
+    /// Keep the sound of every wake word check in `wake-samples/` beside
+    /// the log: it records the room, so only for tuning.
+    #[serde(default)]
+    pub wake_samples: bool,
 }
 
 impl Default for Platform {
@@ -143,6 +147,7 @@ impl Default for Platform {
             wake: default_wake(),
             wake_confirm: default_wake_confirm(),
             commands: default_commands(),
+            wake_samples: false,
         }
     }
 }
@@ -700,6 +705,7 @@ mod tests {
         assert_eq!(config.platform.wake, [PathBuf::from("alisa")]);
         assert_eq!(config.platform.wake_confirm, [PathBuf::from("yandex")]);
         assert!(config.platform.commands.iter().any(|w| w == "стоп"));
+        assert!(!config.platform.wake_samples);
         config.validate().unwrap();
     }
 
