@@ -214,14 +214,24 @@ impl Brain {
             .0
     }
 
-    /// Recognizes `ogg` with the first STT route alone, sure or not: the
-    /// wake word asr-golos is asked to confirm.
-    pub async fn hear_first(&self, ogg: &[u8]) -> Result<String, String> {
+    /// Recognizes `audio` as it comes on the first STT route alone, sure
+    /// or not, silence as no words: the wake word asr-golos is asked to
+    /// confirm.
+    pub async fn hear_first(
+        &self,
+        audio: mpsc::UnboundedReceiver<Arc<[i16]>>,
+    ) -> Result<String, String> {
         let route = self.config.stt.first().ok_or("no stt route")?;
-        self.hear(&self.config, route, ogg, None)
+        let mut live = self
+            .listen_live(audio, crate::maind::mic::SAMPLE_RATE)
+            .ok_or("the first stt route does not stream now")?;
+        let within = Duration::from_millis(route.timeout_ms);
+        let heard = tokio::time::timeout(within, &mut live.0)
             .await
-            .map(|t| t.text)
-            .map_err(|e| e.to_string())
+            .map_err(|_| "timed out")?
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+        Ok(heard.text)
     }
 
     /// A scored phrase below the `local_asr` thresholds is passed over, as

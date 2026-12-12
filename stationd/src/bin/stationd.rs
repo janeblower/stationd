@@ -23,7 +23,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, bail};
 use futures_util::{Sink, SinkExt, StreamExt};
-use stationd::audio::encode_ogg_opus;
 use stationd::brain::{Brain, Phrase};
 use stationd::capture::Capture;
 use stationd::config::{self, Config, VoiceMode};
@@ -31,7 +30,7 @@ use stationd::device::RING_ACTION;
 use stationd::duck::Ducker;
 use stationd::journal::log;
 use stationd::local_asr::{self, LocalAsr};
-use stationd::maind::{Listener, OwnWake, mic};
+use stationd::maind::{Listener, OwnWake};
 use stationd::platform::{self, MicMute, Volume};
 use stationd::playback::Player;
 use stationd::proto::Directive;
@@ -232,16 +231,16 @@ async fn main() -> anyhow::Result<()> {
                     commands,
                 });
                 let brain = brain.clone();
-                let hear = move |pcm: Vec<i16>| {
+                let hear = move |audio| {
                     let brain = brain.clone();
-                    async move {
-                        let serial = uuid::Uuid::new_v4().as_u128() as u32;
-                        let ogg = encode_ogg_opus(&pcm, mic::SAMPLE_RATE, serial)
-                            .map_err(|e| e.to_string())?;
-                        brain.hear_first(&ogg).await
-                    }
+                    async move { brain.hear_first(audio).await }
                 };
-                (platform::gate(heard, mute, hear), Some((volume, player)))
+                let samples = std::env::var_os("STATIOND_LOG")
+                    .map(|log| PathBuf::from(log).with_file_name("wake-samples"));
+                (
+                    platform::gate(heard, mute, hear, samples),
+                    Some((volume, player)),
+                )
             } else {
                 (heard, None)
             };
