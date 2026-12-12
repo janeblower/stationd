@@ -1,5 +1,7 @@
 //! HLS for the player: the AAC variant of a station, its new segments as
-//! the playlist moves on, and their audio out of MPEG-TS.
+//! the playlist moves on, and their audio out of MPEG-TS. Fragmented MP4
+//! goes to the decoder as it is, each init section before the first
+//! segment that needs it.
 
 use std::collections::VecDeque;
 use std::time::Duration;
@@ -11,7 +13,7 @@ use quick_m3u8::config::ParsingOptionsBuilder;
 use quick_m3u8::tag::KnownTag;
 use quick_m3u8::tag::hls::{EnumeratedString, Method, Tag};
 use quick_m3u8::{HlsLine, Reader};
-use reqwest::Url;
+use reqwest::{Url, header};
 use tokio::sync::mpsc;
 
 use crate::journal::log;
@@ -39,12 +41,23 @@ pub async fn audio(
     let mut seen = VecDeque::new();
     let mut first = true;
     let mut failures = 0;
+    let mut init_sent = None;
     loop {
         if let Some(why) = playlist.unsupported {
             bail!("{url}: {why}");
         }
-        for uri in new_segments(&playlist, &mut seen, first) {
-            let segment = match fetch(&client, url.join(&uri)?).await {
+        for segment in new_segments(&playlist, &mut seen, first) {
+            let init = segment.init.filter(|init| init_sent.as_ref() != Some(init));
+            let fetched = async {
+                let mut audio = match &init {
+                    Some(init) => fetch(&client, url.join(&init.uri)?, init.range).await?,
+                    None => Vec::new(),
+                };
+                let part = &segment.part;
+                audio.extend(fetch(&client, url.join(&part.uri)?, part.range).await?);
+                anyhow::Ok(audio)
+            };
+            let segment = match fetched.await {
                 Ok(segment) => segment,
                 Err(err) if failures < FAILURES => {
                     failures += 1;
@@ -54,6 +67,9 @@ pub async fn audio(
                 Err(err) => return Err(err),
             };
             failures = 0;
+            if init.is_some() {
+                init_sent = init;
+            }
             if tx.send(audio_of(segment)?).await.is_err() {
                 return Ok(());
             }
@@ -77,13 +93,18 @@ pub async fn audio(
     }
 }
 
-async fn fetch(client: &reqwest::Client, url: Url) -> anyhow::Result<Vec<u8>> {
-    let answer = client
-        .get(url.clone())
-        .timeout(REQUEST_TIMEOUT)
-        .send()
-        .await?
-        .error_for_status()?;
+/// `url`, or the `(offset, length)` of it.
+async fn fetch(
+    client: &reqwest::Client,
+    url: Url,
+    range: Option<(u64, u64)>,
+) -> anyhow::Result<Vec<u8>> {
+    let mut request = client.get(url.clone()).timeout(REQUEST_TIMEOUT);
+    if let Some((offset, length)) = range {
+        let last = offset + length.max(1) - 1;
+        request = request.header(header::RANGE, format!("bytes={offset}-{last}"));
+    }
+    let answer = request.send().await?.error_for_status()?;
     Ok(answer
         .bytes()
         .await
@@ -111,11 +132,25 @@ async fn fetch_playlist(client: &reqwest::Client, url: Url) -> anyhow::Result<(U
 #[derive(Debug, Default)]
 struct Playlist {
     variants: Vec<Variant>,
-    segments: Vec<String>,
+    segments: Vec<Segment>,
     /// `EXT-X-TARGETDURATION`, seconds.
     target: u64,
     end: bool,
     unsupported: Option<&'static str>,
+}
+
+/// A resource, or the `(offset, length)` of it.
+#[derive(Debug, Clone, PartialEq)]
+struct Part {
+    uri: String,
+    range: Option<(u64, u64)>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct Segment {
+    part: Part,
+    /// `EXT-X-MAP`: what the decoder needs first.
+    init: Option<Part>,
 }
 
 #[derive(Debug, Default)]
@@ -138,6 +173,7 @@ impl Playlist {
                 .with_parsing_for_endlist()
                 .with_parsing_for_key()
                 .with_parsing_for_map()
+                .with_parsing_for_byterange()
                 .build(),
         );
         let Ok(Some(HlsLine::KnownTag(KnownTag::Hls(Tag::M3u(_))))) = lines.read_line() else {
@@ -145,6 +181,10 @@ impl Playlist {
         };
         let mut p = Self::default();
         let mut variant = None;
+        let mut init = None;
+        // `EXT-X-BYTERANGE` for the next URI, and where the last one ended.
+        let mut range: Option<(Option<u64>, u64)> = None;
+        let mut end: Option<(String, u64)> = None;
         // A malformed line is skipped, as unknown tags are.
         while let Some(line) = lines.read_line().transpose() {
             match line {
@@ -163,7 +203,13 @@ impl Playlist {
                             p.unsupported = Some("encrypted HLS");
                         }
                     }
-                    Tag::Map(_) => p.unsupported = Some("fragmented MP4 HLS"),
+                    Tag::Map(map) => {
+                        init = Some(Part {
+                            uri: map.uri().to_owned(),
+                            range: map.byterange().map(|r| (r.offset, r.length)),
+                        });
+                    }
+                    Tag::Byterange(r) => range = Some((r.offset(), r.length())),
                     _ => {}
                 },
                 Ok(HlsLine::Uri(uri)) => {
@@ -173,7 +219,18 @@ impl Playlist {
                             v.uri = uri;
                             p.variants.push(v);
                         }
-                        None => p.segments.push(uri),
+                        None => {
+                            let range = range.take().map(|(offset, length)| {
+                                let follows = end.as_ref().filter(|(u, _)| *u == uri);
+                                let offset = offset.or(follows.map(|(_, at)| *at)).unwrap_or(0);
+                                end = Some((uri.clone(), offset + length));
+                                (offset, length)
+                            });
+                            p.segments.push(Segment {
+                                part: Part { uri, range },
+                                init: init.clone(),
+                            });
+                        }
                     }
                 }
                 _ => {}
@@ -197,22 +254,22 @@ fn pick_variant(variants: &[Variant]) -> Option<&Variant> {
 
 /// The segments not played yet; a live stream starts [`LIVE_EDGE`]
 /// segments from its end.
-fn new_segments(playlist: &Playlist, seen: &mut VecDeque<String>, first: bool) -> Vec<String> {
+fn new_segments(playlist: &Playlist, seen: &mut VecDeque<Part>, first: bool) -> Vec<Segment> {
     let skip = if first && !playlist.end {
         playlist.segments.len().saturating_sub(LIVE_EDGE)
     } else {
         0
     };
     let mut new = Vec::new();
-    for uri in &playlist.segments[skip..] {
-        if seen.contains(uri) {
+    for segment in &playlist.segments[skip..] {
+        if seen.contains(&segment.part) {
             continue;
         }
-        seen.push_back(uri.clone());
+        seen.push_back(segment.part.clone());
         if seen.len() > SEEN {
             seen.pop_front();
         }
-        new.push(uri.clone());
+        new.push(segment.clone());
     }
     new
 }
@@ -280,12 +337,14 @@ mod tests {
         assert!(Playlist::parse("<html>").is_none());
         let key = parse("#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"k\"\na.ts\n");
         assert_eq!(key.unsupported, Some("encrypted HLS"));
-        let map = parse("#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\na.m4s\n");
-        assert_eq!(map.unsupported, Some("fragmented MP4 HLS"));
         assert_eq!(
             parse("#EXTM3U\n#EXT-X-KEY:METHOD=NONE\na.ts\n").unsupported,
             None
         );
+    }
+
+    fn uris(segments: Vec<Segment>) -> Vec<String> {
+        segments.into_iter().map(|s| s.part.uri).collect()
     }
 
     #[test]
@@ -293,11 +352,73 @@ mod tests {
         let mut seen = VecDeque::new();
         let first = parse(&media(&["a", "b", "c", "d", "e"], false));
         assert_eq!(first.target, 6);
-        assert_eq!(new_segments(&first, &mut seen, true), ["c", "d", "e"]);
+        assert_eq!(uris(new_segments(&first, &mut seen, true)), ["c", "d", "e"]);
         let next = parse(&media(&["d", "e", "f"], false));
-        assert_eq!(new_segments(&next, &mut seen, false), ["f"]);
+        assert_eq!(uris(new_segments(&next, &mut seen, false)), ["f"]);
         let whole = parse(&media(&["a", "b"], true));
-        assert_eq!(new_segments(&whole, &mut VecDeque::new(), true), ["a", "b"]);
+        assert_eq!(
+            uris(new_segments(&whole, &mut VecDeque::new(), true)),
+            ["a", "b"]
+        );
+    }
+
+    /// Apple's fMP4 example: a file served in ranges, its init section first.
+    const FMP4: &str = "#EXTM3U
+#EXT-X-TARGETDURATION:6
+#EXT-X-MAP:URI=\"main.mp4\",BYTERANGE=\"4@0\"
+#EXTINF:6.0,
+#EXT-X-BYTERANGE:2@4
+main.mp4
+#EXTINF:6.0,
+#EXT-X-BYTERANGE:3
+main.mp4
+#EXT-X-ENDLIST
+";
+
+    #[test]
+    fn byte_ranges_follow_each_other() {
+        let p = parse(FMP4);
+        let init = Some(Part {
+            uri: "main.mp4".into(),
+            range: Some((0, 4)),
+        });
+        let ranges: Vec<_> = p.segments.iter().map(|s| s.part.range).collect();
+        assert_eq!(ranges, [Some((4, 2)), Some((6, 3))]);
+        assert!(p.segments.iter().all(|s| s.init == init));
+    }
+
+    #[tokio::test]
+    async fn fragmented_mp4_gets_its_init_section_once() {
+        use wiremock::Request;
+        let server = MockServer::start().await;
+        Mock::given(path("/fmp4/a.m3u8"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(FMP4))
+            .mount(&server)
+            .await;
+        Mock::given(path("/fmp4/main.mp4"))
+            .respond_with(|req: &Request| {
+                let file = b"INITs1s22";
+                let range = req.headers.get("range").unwrap().to_str().unwrap();
+                let (from, to) = range["bytes=".len()..].split_once('-').unwrap();
+                let (from, to): (usize, usize) = (from.parse().unwrap(), to.parse().unwrap());
+                ResponseTemplate::new(206).set_body_bytes(file[from..=to].to_vec())
+            })
+            .mount(&server)
+            .await;
+        let url = format!("{}/fmp4/a.m3u8", server.uri()).parse().unwrap();
+        let (tx, mut rx) = mpsc::channel(4);
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let fetching = audio(reqwest::Client::new(), url, tx);
+        let draining = async {
+            let mut all = Vec::new();
+            while let Some(piece) = rx.recv().await {
+                all.extend(piece);
+            }
+            all
+        };
+        let (fetched, got) = tokio::join!(fetching, draining);
+        fetched.unwrap();
+        assert_eq!(got, b"INITs1s22");
     }
 
     #[tokio::test]
