@@ -17,6 +17,9 @@ use crate::journal::log;
 
 mod fbank;
 mod nnet;
+mod verify;
+
+pub use verify::Verifier;
 
 pub const ACTIVATION: &str = "/system/vendor/quasar/spotter_models/activation";
 /// The stock words heard without the wake word: «стоп», «тише», ...
@@ -38,6 +41,8 @@ pub struct Model {
     dither: f32,
     /// Every word's smoothing starts over after any hit.
     zero_after_hit: bool,
+    /// The second stage its hits must pass.
+    verifier: Option<Arc<Verifier>>,
 }
 
 /// A word of a model: its output of the net and its threshold.
@@ -51,11 +56,7 @@ struct Word {
 impl Model {
     /// The model in `dir`, or under [`ACTIVATION`] if `dir` is a bare name.
     pub fn load(dir: &Path) -> Result<Self> {
-        let dir = if dir.components().count() == 1 {
-            Path::new(ACTIVATION).join(dir)
-        } else {
-            dir.to_owned()
-        };
+        let dir = dir_of(dir);
         let read = |name: &str| {
             let path = dir.join(name);
             std::fs::read(&path).with_context(|| format!("{}", path.display()))
@@ -81,7 +82,15 @@ impl Model {
             smooth: number("w-smooth").map_or(1, |w| (w as usize).max(1)),
             dither: number("dither").unwrap_or(0.0),
             zero_after_hit: flag("zeroing-confidence-buffer-after-hit") == Some("true"),
+            verifier: None,
         })
+    }
+
+    /// The model with the verifier of the spotter in `dir`, run by
+    /// `helper`, if it has one.
+    pub fn with_verifier(mut self, dir: &Path, helper: &Path) -> Result<Self> {
+        self.verifier = Verifier::load(&dir_of(dir), helper)?.map(Arc::new);
+        Ok(self)
     }
 
     /// The model with only the words in `keep`.
@@ -92,6 +101,15 @@ impl Model {
 
     pub fn words(&self) -> impl Iterator<Item = &str> {
         self.words.iter().map(|w| w.name.as_str())
+    }
+}
+
+/// `dir`, or the model of that name under [`ACTIVATION`].
+fn dir_of(dir: &Path) -> PathBuf {
+    if dir.components().count() == 1 {
+        Path::new(ACTIVATION).join(dir)
+    } else {
+        dir.to_owned()
     }
 }
 
@@ -194,6 +212,7 @@ pub struct Detector {
     net: nnet::Nnet,
     fbank: fbank::Fbank,
     zero_after_hit: bool,
+    verifier: Option<Arc<Verifier>>,
 }
 
 impl Detector {
@@ -211,6 +230,7 @@ impl Detector {
                 .collect(),
             net: model.net,
             zero_after_hit: model.zero_after_hit,
+            verifier: model.verifier,
         }
     }
 
@@ -268,10 +288,11 @@ impl Detector {
 }
 
 /// A word heard by [`listen`]; `confirm` says asr-golos must hear it too.
-#[derive(Debug, PartialEq)]
 pub struct Heard {
     pub word: String,
     pub confirm: bool,
+    /// The stock second stage, tried before asr-golos.
+    pub verifier: Option<Arc<Verifier>>,
 }
 
 /// Runs `models` on the microphone `live` in place of maind's spotter,
@@ -316,6 +337,7 @@ pub fn listen(
                     let heard = Heard {
                         word: word.to_owned(),
                         confirm: *confirm,
+                        verifier: d.verifier.clone(),
                     };
                     if tx.send(heard).is_err() {
                         return;
@@ -498,6 +520,7 @@ impl Model {
             smooth: 1,
             dither: 0.0,
             zero_after_hit: false,
+            verifier: None,
         }
     }
 }
@@ -576,12 +599,12 @@ mod tests {
 
     #[test]
     fn hears_the_word_unless_the_microphones_are_off() {
-        let word = Heard {
-            word: "алиса".into(),
-            confirm: true,
-        };
-        assert_eq!(heard(|| false), [word]);
-        assert_eq!(heard(|| true), []);
+        let words: Vec<_> = heard(|| false)
+            .into_iter()
+            .map(|h| (h.word, h.confirm, h.verifier.is_some()))
+            .collect();
+        assert_eq!(words, [("алиса".to_owned(), true, false)]);
+        assert!(heard(|| true).is_empty());
     }
 
     #[test]

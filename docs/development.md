@@ -6,6 +6,7 @@
 README.md
 docs/                     документация
 asr-golos/asr-golos.c     офлайн-распознаватель на колонке (C, 32-битный ARM)
+wake-verify/wake-verify.c штатный верификатор слова на NPU (C, 32-битный ARM)
 vqe-capture/vqe-capture.c микрофон с подавлением эха без maind (C, 32-битный ARM)
 stationd/
   Cargo.toml, Cargo.lock
@@ -129,6 +130,20 @@ zig cc -target arm-linux-gnueabihf.2.36 -O2 -s -o vqe-capture vqe-capture/vqe-ca
 
 ```sh
 vqe-capture -f запись.wav -p 19851
+```
+
+### Второй этап слова: wake-verify
+
+`wake-verify` грузит штатный верификатор споттера
+(`spotter_models/activation/alisa/verifier-model/model.nb`, NBG VeriSilicon)
+через `libnnsdk.so` колонки (32 бита, `aml_module_create`/`input_set`/
+`output_get`, NPU `/dev/galcore`) и больше ничего: признаки считает
+stationd. Запрос на stdin — float32 [208][40] log-mel fbank, ответ на
+stdout — float32 `logit1 − logit0`, ~8 мс на прогон. Сборка — как у
+asr-golos:
+
+```sh
+zig cc -target arm-linux-gnueabihf.2.36 -O2 -s -o wake-verify wake-verify/wake-verify.c -ldl
 ```
 
 ## Тесты

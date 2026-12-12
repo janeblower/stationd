@@ -616,11 +616,16 @@ fn own_wake_models(platform: &config::Platform) -> Vec<(wake::Model, bool)> {
     let models: Vec<_> = platform
         .wake
         .iter()
-        .filter_map(|name| match wake::Model::load(name) {
-            Ok(model) => Some((model, platform.wake_confirm.contains(name))),
-            Err(err) => {
-                log(format_args!("wake: {err:#}"));
-                None
+        .filter_map(|name| {
+            match wake::Model::load(name).and_then(|model| match &platform.wake_verify {
+                Some(helper) => model.with_verifier(name, helper),
+                None => Ok(model),
+            }) {
+                Ok(model) => Some((model, platform.wake_confirm.contains(name))),
+                Err(err) => {
+                    log(format_args!("wake: {err:#}"));
+                    None
+                }
             }
         })
         .collect();

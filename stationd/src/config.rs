@@ -138,6 +138,10 @@ pub struct Platform {
     /// the log: it records the room, so only for tuning.
     #[serde(default)]
     pub wake_samples: bool,
+    /// The `wake-verify` helper that runs a model's stock second stage
+    /// (`verifier-model/`) on the NPU before asr-golos is asked.
+    #[serde(default)]
+    pub wake_verify: Option<PathBuf>,
 }
 
 impl Default for Platform {
@@ -148,6 +152,7 @@ impl Default for Platform {
             wake_confirm: default_wake_confirm(),
             commands: default_commands(),
             wake_samples: false,
+            wake_verify: None,
         }
     }
 }
