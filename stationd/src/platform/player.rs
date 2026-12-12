@@ -160,10 +160,13 @@ fn failure_sound(hls: bool, started: bool, stopped: bool) -> Option<&'static str
 
 /// hostingradio.ru binds a station's session to the headers its playlist
 /// was asked with; a `Referer` from the redirect to it breaks that.
+/// SHOUTcast v1 answers `ICY 200 OK`, which only passes as HTTP/0.9: its
+/// headers then lead the body, and the decoder skips them as junk.
 fn http_client() -> reqwest::Result<reqwest::Client> {
     reqwest::Client::builder()
         .user_agent(crate::providers::USER_AGENT)
         .referer(false)
+        .http09_responses()
         .build()
 }
 
@@ -338,7 +341,9 @@ impl Read for Pipe {
     }
 }
 
-/// A file fetched in [`RANGE`]s, as they arrive.
+/// A file fetched in [`RANGE`]s, as they arrive; an Icecast station that
+/// serves ranges of a made-up length in one request instead, or each range
+/// would start over from the live edge.
 async fn ranges(
     client: reqwest::Client,
     url: Url,
@@ -354,6 +359,13 @@ async fn ranges(
             .send()
             .await?
             .error_for_status()?;
+        let live = answer
+            .headers()
+            .keys()
+            .any(|k| k.as_str().starts_with("icy-"));
+        if live && answer.status() == StatusCode::PARTIAL_CONTENT {
+            answer = client.get(url.clone()).send().await?.error_for_status()?;
+        }
         let total = match answer.status() {
             StatusCode::PARTIAL_CONTENT => total_length(answer.headers()),
             // The whole file, ranges or not.
@@ -489,6 +501,54 @@ mod tests {
         let (fetched, got) = tokio::join!(ranges(client(), url, tx), drain(rx));
         fetched.unwrap();
         assert_eq!(got, file);
+    }
+
+    #[tokio::test]
+    async fn an_icecast_station_is_one_request() {
+        let server = MockServer::start().await;
+        Mock::given(path("/live"))
+            .and(wiremock::matchers::header_exists("range"))
+            .respond_with(
+                ResponseTemplate::new(206)
+                    .insert_header("icy-br", "128")
+                    .insert_header("content-range", "bytes 0-2/1073741823")
+                    .set_body_bytes(b"abc".to_vec()),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(path("/live"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("icy-br", "128")
+                    .set_body_bytes(b"the whole stream".to_vec()),
+            )
+            .mount(&server)
+            .await;
+        let url = format!("{}/live", server.uri()).parse().unwrap();
+        let (tx, rx) = mpsc::channel(AHEAD);
+        let (fetched, got) = tokio::join!(ranges(client(), url, tx), drain(rx));
+        fetched.unwrap();
+        assert_eq!(got, b"the whole stream");
+    }
+
+    #[tokio::test]
+    async fn a_shoutcast_v1_answer_is_played() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/;", listener.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0; 1024];
+            let _ = socket.read(&mut request).await;
+            let answer = b"ICY 200 OK\r\nicy-br:128\r\n\r\nmp3";
+            socket.write_all(answer).await.unwrap();
+        });
+        let (tx, rx) = mpsc::channel(AHEAD);
+        let (fetched, got) = tokio::join!(ranges(client(), url, tx), drain(rx));
+        fetched.unwrap();
+        assert!(got.ends_with(b"\r\n\r\nmp3"), "{got:?}");
     }
 
     /// `STATIOND_PLAYER_SAMPLE=<file> cargo test -- --ignored decodes_a_sample`:
