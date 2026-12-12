@@ -120,7 +120,8 @@ zig cc $L -o wake-verify64 wake-verify/wake-verify.c -ldl
 
 `asr-golos` повторяет NNSDK-бэкенд maind своими силами: Kaldi fbank,
 куски по 52 кадра → свёрточный subsampler на CPU → encoder на NPU
-(`encoder_npu.nb`, dfp16, с KV-кэшем на входе и выходе) → жадный RNN-T
+(`encoder_npu.nb`, dfp16, с KV-кэшем на входе и выходе; кэш — int16 NBG
+между кусками, без перевода во float) → жадный RNN-T
 с LSTM-decoder и joint на CPU. CPU-часть (`rnnt.c`) — свой код на float32
 без TFLite; веса — `cpu_parts.bin`, экспорт из TFLite-графов модели
 (`asr-distill/tools/npu/export_cpu.py`, int8 деквантованы). Один процесс
