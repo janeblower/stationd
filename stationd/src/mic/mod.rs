@@ -3,6 +3,7 @@
 //! references 4-7) to the 16 kHz mono maind serves as `vqe_gain`.
 
 pub mod aec;
+pub mod clips;
 
 use std::f32::consts::PI;
 

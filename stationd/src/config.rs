@@ -138,6 +138,11 @@ pub struct Platform {
     /// the log: it records the room, so only for tuning.
     #[serde(default)]
     pub wake_samples: bool,
+    /// Keep the raw microphones around every wake word in tmpfs, up to
+    /// this many MB: for comparing microphone chains, with `stationd
+    /// --capture` only. 0 keeps none.
+    #[serde(default)]
+    pub mic_clips_mb: u64,
 }
 
 impl Default for Platform {
@@ -148,6 +153,7 @@ impl Default for Platform {
             wake_confirm: default_wake_confirm(),
             commands: default_commands(),
             wake_samples: false,
+            mic_clips_mb: 0,
         }
     }
 }
@@ -706,6 +712,7 @@ mod tests {
         assert_eq!(config.platform.wake_confirm, [PathBuf::from("yandex")]);
         assert!(config.platform.commands.iter().any(|w| w == "стоп"));
         assert!(!config.platform.wake_samples);
+        assert_eq!(config.platform.mic_clips_mb, 0);
         config.validate().unwrap();
     }
 

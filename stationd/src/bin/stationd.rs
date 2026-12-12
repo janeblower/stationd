@@ -235,6 +235,9 @@ async fn main() -> anyhow::Result<()> {
                     let brain = brain.clone();
                     async move { brain.hear_first(audio).await }
                 };
+                if own_platform.mic_clips_mb > 0 {
+                    stationd::mic::clips::enable(own_platform.mic_clips_mb);
+                }
                 let samples = std::env::var_os("STATIOND_LOG")
                     .filter(|_| own_platform.wake_samples)
                     .map(|log| PathBuf::from(log).with_file_name("wake-samples"));
