@@ -1,8 +1,9 @@
 #!/bin/sh
 # No-maind mode, on unless $optout exists. At boot quasar_launcher2 gets
 # the stock launch.json without maind --platformd/--mediad and bulbik,
-# vqe-capture serves stationd's microphone on :9850 and a watchdog goes back
-# to maind until the next boot when stationd stops hearing it. stationd
+# vqe-capture (stationd --capture if $own exists) serves stationd's microphone
+# on :9850 and a watchdog goes back to maind until the next boot when
+# stationd stops hearing it. stationd
 # itself brings Wi-Fi back, so a network loss is no reason to roll back.
 
 # Seconds without a pulse from stationd (or a manual touch) before a rollback.
@@ -22,6 +23,10 @@ launch=$root/tmp/nomaind-launch.json
 conf=$dir/nomaind/config.json
 log=$dir/nomaind.log
 vqe=$dir/vqe-capture/vqe-capture
+# If there, stationd's own microphone chain runs in place of vqe-capture.
+own=$dir/mic-own
+bin=$dir/bin/stationd
+micpid=$root/tmp/nomaind-mic.pid
 quasar=$root/system/vendor/quasar
 stock=$quasar/launch.json
 # STATIOND_PULSE in S96stationd.
@@ -110,10 +115,17 @@ start_quasar() {
 		setsid ./run.sh </dev/null >/dev/null 2>&1)
 }
 
+# Stops the microphone's program; capture(), if running, starts one again.
+stop_mic() {
+	p=$(cat "$micpid" 2>/dev/null) && [ -n "$p" ] &&
+		grep -q capture "$root/proc/$p/cmdline" 2>/dev/null && kill "$p"
+}
+
 # Back to maind until the next boot.
 rollback() {
 	say "rollback: $1"
 	[ -n "${capid:-}" ] && kill "$capid" 2>/dev/null
+	stop_mic
 	killall vqe-capture 2>/dev/null
 	stop_quasar
 	if mounted && ! umount "$stock" && ! umount -l "$stock"; then
@@ -145,8 +157,11 @@ rollback() {
 capture() {
 	mkdir -p "${vqelog%/*}"
 	while :; do
-		"$vqe" >>"$vqelog" 2>&1 </dev/null
-		say "vqe-capture exited ($?)"
+		if [ -f "$own" ]; then set -- "$bin" --capture; else set -- "$vqe"; fi
+		"$@" >>"$vqelog" 2>&1 </dev/null &
+		echo $! >"$micpid"
+		wait $!
+		say "${1##*/}${2:+ $2} exited ($?)"
 		sleep 5
 	done
 }
@@ -180,7 +195,7 @@ start() {
 		say "rolled back before the reboot, stock mode"
 		return 0
 	fi
-	if [ ! -x "$vqe" ]; then
+	if [ ! -x "$vqe" ] && [ ! -f "$own" ]; then
 		say "missing $vqe, stock mode"
 		return 0
 	fi
@@ -203,6 +218,7 @@ status() {
 	if mounted; then echo "launch.json: no-maind"; else echo "launch.json: stock"; fi
 	if running; then echo "watchdog: $pid"; else echo "watchdog: stopped"; fi
 	if maind_up; then echo "maind --platformd: running"; else echo "maind --platformd: stopped"; fi
+	if [ -f "$own" ]; then echo "microphone: stationd --capture"; else echo "microphone: vqe-capture"; fi
 	if m=$(date -r "$pulse" +%s 2>/dev/null); then echo "pulse: $(($(date +%s) - m))s ago"; fi
 	tail -n 5 "$log" 2>/dev/null
 }
@@ -218,11 +234,13 @@ rollback)
 	rm -f "$pidfile"
 	rollback "by hand"
 	;;
+# After creating or removing $own: capture() picks the other program.
+mic) stop_mic ;;
 run)
 	capture &
 	capid=$!
 	watch
 	rm -f "$pidfile"
 	;;
-*) echo "usage: $0 start|stop|status|rollback" >&2; exit 1 ;;
+*) echo "usage: $0 start|stop|status|rollback|mic" >&2; exit 1 ;;
 esac

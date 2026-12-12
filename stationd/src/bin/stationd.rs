@@ -10,6 +10,7 @@
 //! beside its spotter and logs how they agree, sending nothing to maind.
 //! `stationd --say CONFIG.json TEXT...`: speaks the text through the
 //! configured voices on the speaker itself and exits.
+//! `stationd --capture`: the microphone without maind, see `mic::serve`.
 //! `stationd --unblock`: lets aliced answer the wake word again after
 //! `voice.mode = "own"` and exits.
 //!
@@ -92,6 +93,11 @@ async fn main() -> anyhow::Result<()> {
         stationd::maind::run(Listener::Watch, models, None).await;
         return Ok(());
     }
+    if let [_, flag, options @ ..] = args.as_slice()
+        && flag == "--capture"
+    {
+        return stationd::mic::serve::run(options);
+    }
     if let [_, flag, config_path, phrases @ ..] = args.as_slice()
         && flag == "--ask"
     {
@@ -111,7 +117,7 @@ async fn main() -> anyhow::Result<()> {
     }
     let [_, config_path] = args.as_slice() else {
         bail!(
-            "usage: stationd CONFIG.json | stationd --mcp-tools URL KEY_FILE |              stationd --ask CONFIG.json PHRASE... | stationd --say CONFIG.json TEXT... | stationd --wake MODEL FILE.wav... | stationd --wake-shadow MODEL... |              stationd --unblock"
+            "usage: stationd CONFIG.json | stationd --mcp-tools URL KEY_FILE |              stationd --ask CONFIG.json PHRASE... | stationd --say CONFIG.json TEXT... | stationd --wake MODEL FILE.wav... | stationd --wake-shadow MODEL... |              stationd --capture [-p PORT] [-f FILE.wav [-o OUT.wav]] | stationd --unblock"
         );
     };
     stationd::journal::to_file_from_env().context("STATIOND_LOG")?;
@@ -204,6 +210,7 @@ async fn main() -> anyhow::Result<()> {
                 let volume = Arc::new(Volume::speaker().with_cue(cue));
                 let mute = Arc::new(MicMute::default());
                 let (button, listen) = mpsc::unbounded_channel();
+                let shown = ring.shown();
                 platform::start(
                     volume.clone(),
                     mute.clone(),
@@ -212,7 +219,7 @@ async fn main() -> anyhow::Result<()> {
                     button,
                     ring,
                 );
-                tokio::spawn(platform::clock::run(tz, clock));
+                tokio::spawn(platform::clock::run(tz, clock, shown));
                 let player = Arc::new(platform::Player::new(schedule.clone())?);
                 let commands = command_model(&own_platform).map(|model| {
                     let (words, heard) = mpsc::unbounded_channel();
@@ -235,6 +242,9 @@ async fn main() -> anyhow::Result<()> {
                     let brain = brain.clone();
                     async move { brain.hear_first(audio).await }
                 };
+                if own_platform.mic_clips_mb > 0 {
+                    stationd::mic::clips::enable(own_platform.mic_clips_mb);
+                }
                 let samples = std::env::var_os("STATIOND_LOG")
                     .filter(|_| own_platform.wake_samples)
                     .map(|log| PathBuf::from(log).with_file_name("wake-samples"));
@@ -616,11 +626,16 @@ fn own_wake_models(platform: &config::Platform) -> Vec<(wake::Model, bool)> {
     let models: Vec<_> = platform
         .wake
         .iter()
-        .filter_map(|name| match wake::Model::load(name) {
-            Ok(model) => Some((model, platform.wake_confirm.contains(name))),
-            Err(err) => {
-                log(format_args!("wake: {err:#}"));
-                None
+        .filter_map(|name| {
+            match wake::Model::load(name).and_then(|model| match &platform.wake_verify {
+                Some(helper) => model.with_verifier(name, helper),
+                None => Ok(model),
+            }) {
+                Ok(model) => Some((model, platform.wake_confirm.contains(name))),
+                Err(err) => {
+                    log(format_args!("wake: {err:#}"));
+                    None
+                }
             }
         })
         .collect();
