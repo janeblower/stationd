@@ -276,6 +276,59 @@ $SSH 'cd /data/opt/stationd/log && grep -v "full config" vqe-capture.log | tail;
 `maind --platformd: running`; дальше — проверки из
 [«После перезагрузки»](#после-перезагрузки).
 
+## NPU-помощники: 64 или 32 бита
+
+`asr-golos` и `wake-verify` по умолчанию 64-битные, со своим рантаймом
+`/data/opt/stationd/lib64` и без библиотек Яндекса
+([development.md](development.md#npu-помощники-lib64)). Прежние
+32-битные (`libtflite.so` и `libnnsdk.so` прошивки) лежат рядом для
+отката. Выбор делает `S96stationd` при запуске:
+
+| | 64 бита (по умолчанию) | 32 бита |
+|---|---|---|
+| условие | есть `lib64/ld-linux-aarch64.so.1`, нет файла `npu32` | есть файл `/data/opt/stationd/npu32` |
+| `asr-golos` | один процесс `asr-golos/asr-golos64 … 2700 2701` | два `asr-golos/asr-golos -t 2 … 2700` и `… 2701` |
+| `wake-verify` | ссылка `wake-verify/wake-verify` → `wake-verify64` | → `wake-verify32` |
+
+`platform.wake_verify` в конфиге не меняется: stationd запускает
+`wake-verify/wake-verify`, а ссылку переставляет `S96stationd`. Если там
+обычный файл, а не ссылка, он не трогается.
+
+Откат на 32 бита и обратно — одной командой, stationd перезапускается
+(несколько секунд):
+
+```sh
+$SSH 'touch /data/opt/stationd/npu32 && /etc/init.d/S96stationd restart'   # 32 бита
+$SSH 'rm -f /data/opt/stationd/npu32 && /etc/init.d/S96stationd restart'   # снова 64
+```
+
+Установка 64-битных: `lib64` из `fetch-lib64.sh` целиком в
+`/data/opt/stationd/lib64` (владелец root, права 755), модель и
+`asr-golos64` — [speech-engines.md](speech-engines.md#golos-на-самой-колонке-asr-golos),
+`wake-verify64` — в `/data/opt/stationd/wake-verify/`, 32-битный
+помощник там же переименовать в `wake-verify32`:
+
+```sh
+$SSH 'tar xf - -C /data/opt/stationd && chown -R root:root /data/opt/stationd/lib64 && chmod 755 /data/opt/stationd/lib64/*' <lib64.tar
+$SSH 'cd /data/opt/stationd/wake-verify && cat >wake-verify64 && chmod 755 wake-verify64 \
+  && { [ -L wake-verify ] || mv wake-verify wake-verify32; }' <wake-verify64
+$SSH /etc/init.d/S96stationd restart
+```
+
+Проверка:
+
+```sh
+$SSH 'ps w | grep -E "[a]sr-golos|[w]ake-verify"; ls -l /data/opt/stationd/wake-verify/'
+# asr-golos64 … 2700 2701; wake-verify -> wake-verify64 (процесс — после первого слова)
+$SSH 'grep asr-golos /data/opt/stationd/log/stderr.log | tail -n 3'
+# "listening on 127.0.0.1:2700", "…:2701"; на фразу — "… ms after eof, N chunks, … ms NPU"
+```
+
+Ошибки 64-битных помощников: `asr-golos: aml_module_create failed`,
+`… does not match this model`, `wrong ELF class` — в `stderr.log`,
+`wake: «…» not verified: …` — в журнале stationd. При них — откат на 32
+бита и разбор.
+
 ## Финальная проверка: сборка без maind
 
 Одна сессия у колонки, лучше вечером: пункт 4.8 — в тёмной комнате.
@@ -288,7 +341,8 @@ maind, включение режима без maind, проверки в нём 
 ### 1. Деплой (maind работает)
 
 Сборка — [development.md](development.md): `stationd` (zigbuild
-aarch64-musl), `asr-golos` и `vqe-capture` (`zig cc`, 32-битный ARM).
+aarch64-musl), `asr-golos` (`zig cc`, aarch64 с `lib64`, см.
+[NPU-помощники](#npu-помощники-64-или-32-бита)) и `vqe-capture` (`zig cc`, 32-битный ARM).
 
 ```sh
 $SSH 'cp /data/opt/stationd/config.json /data/opt/stationd/config.json.before-all'

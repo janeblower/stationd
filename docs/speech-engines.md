@@ -141,35 +141,45 @@ sherpa-onnx-offline-websocket-server --port=6006 \
 ## Golos на самой колонке (`asr-golos`)
 
 `asr-golos` — маленький сервер с протоколом Vosk, который распознаёт
-нашей моделью Golos (RNN-T, TFLite) прямо на колонке через её же
-`libtflite.so`. Сеть ему не нужна. В режиме `own` офлайн-распознаватель
-maind не работает, и без `asr-golos` каждая фраза идёт в облако.
+нашей моделью Golos (RNN-T) прямо на колонке: encoder — на NPU, как у
+maind, остальное — свой код на CPU, без библиотек Яндекса. Сеть ему не
+нужна. В режиме `own` офлайн-распознаватель maind не работает, и без
+`asr-golos` каждая фраза идёт в облако.
 
-Сборка — [development.md](development.md#офлайн-распознаватель-asr-golos).
+Сборка и рантайм `lib64` — [development.md](development.md#npu-помощники-lib64).
 Модель — папка `1-combined-qat` релиза моделей `asr-distill`
-(2026-12-08). Модель maind на колонке
-(`/data/quasar/data/custom_asr_lingware_models/<id>`) не подходит: в
-ней encoder для NPU (`encoder_npu.nb`), а `encoder_fp32_opt_pc.tflite`
-нет. Decoder, joint и словарь у них общие.
+(2026-12-08): из неё словарь, encoder для NPU — `encoder_npu.nb`
+(`runs/npu-c/nb/sub16i.nb`, encoder без subsampler, dfp16, вход float),
+веса subsampler, decoder и joint — `cpu_parts.bin`
+(`tools/npu/export_cpu.py`). TFLite-файлы нужны только 32-битному
+`asr-golos` для отката.
 
 ```sh
 SSH="ssh -p 2222 -i КЛЮЧ root@АДРЕС_КОЛОНКИ"
 D=/data/opt/stationd/asr-golos
-M=путь/к/1-combined-qat
-$SSH "mkdir -p $D/model && cat >$D/asr-golos && chmod 755 $D/asr-golos" <asr-golos
-tar cf - -C $M rnnt_recognizer/encoder_fp32_opt_pc.tflite \
-  rnnt_recognizer/decoder_fp32_opt_pc.tflite rnnt_recognizer/joint_fp32_opt_pc.tflite \
-  rnnt_recognizer/subword_dict.txt | $SSH "tar xf - -C $D/model"
+$SSH "mkdir -p $D/model/rnnt_recognizer && cat >$D/asr-golos64 && chmod 755 $D/asr-golos64" <asr-golos64
+$SSH "cat >$D/model/rnnt_recognizer/encoder_npu.nb" <sub16i.nb
+$SSH "cat >$D/model/rnnt_recognizer/cpu_parts.bin" <cpu_parts.bin
+$SSH "cat >$D/model/rnnt_recognizer/subword_dict.txt" <1-combined-qat/rnnt_recognizer/subword_dict.txt
 $SSH /etc/init.d/S96stationd restart
 ```
 
-`S96stationd` запускает `$D/asr-golos -t 2 $D/model 2700` (фразы) и
-второй на 2701 (проверка слова активации в `platform.own`, `check_url`:
-сервер обслуживает одно соединение, и проверка не ждёт фразу), если файл
-есть, и перезапускает каждый через 1 с после выхода; вывод — в
-`/tmp/stationd/stderr.log`, строка на запрос:
-`asr-golos: 2.40 s audio, 104 ms after eof, score -0.82`. Старый
-`S96stationd` на колонке обновляет `install.sh`.
+Если есть `$D/asr-golos64` и `/data/opt/stationd/lib64`, `S96stationd`
+запускает один процесс `$D/asr-golos64 $D/model 2700 2701`: 2700 — фразы,
+2701 — проверка слова активации в `platform.own` (`check_url`), чтобы
+проверка не ждала фразу. Иначе (или с файлом `/data/opt/stationd/npu32`,
+[operations.md](operations.md#npu-помощники-64-или-32-бита)) — два
+32-битных `$D/asr-golos -t 2 $D/model 2700` и `… 2701` с TFLite-моделью
+(`encoder_fp32_opt_pc.tflite`, `decoder_…`, `joint_…` в той же папке).
+Упавший процесс перезапускается через 1 с; вывод — в `stderr.log` рядом
+с журналом, строка на запрос:
+`asr-golos: 3.46 s audio, 101 ms after eof, 9 chunks, 636 ms NPU, score -5.11`.
+Кусок 400 мс — ~95 мс (из них NPU ~65), ядра CPU на секунду звука —
+0,16 с против 0,53 у 32-битного с `-t 2`; память ~30 МБ на оба порта
+против двух по ~49 МБ. Точность та же: Golos crowd/farfield WER
+0,107/0,205 против 0,109/0,207, на записях колонки текст совпал в 182
+из 187 фраз.
+Старый `S96stationd` на колонке обновляет `install.sh`.
 
 ```json
 "providers": {"golos": {"kind": "websocket", "url": "ws://127.0.0.1:2700",
@@ -195,12 +205,14 @@ $SSH /etc/init.d/S96stationd restart
   готов через ~0,1 с после конца фразы. Облачным маршрутам и следующим в
   цепочке фраза по-прежнему уходит целиком после конца; `timeout_ms`
   первого маршрута отсчитывается от конца фразы. В `uniproxy` и `shadow`
-  звук приходит целиком, и ответ готов через ~0,3 длины фразы (2,4 с —
-  ~0,65 с при `-t 2`).
-- Только 16 кГц, один запрос за раз, слова без цифр и знаков.
-- Смещение скрытого конструктора в `libtflite.so` зашито под сборку
-  прошивки (sha256 `a288d60d…7203`). На другой сборке `asr-golos`
-  выходит с `unknown libtflite.so build`, и всё распознаёт облако.
+  звук приходит целиком, и ответ готов через ~0,3 длины фразы.
+- Только 16 кГц, один запрос за раз на порт, слова без цифр и знаков.
+- 64-битный стек NPU (`lib64`) подобран под драйвер `galcore` прошивки
+  (6.4.8.7). После обновления прошивки с другим драйвером — откат на
+  32-битные помощники (`npu32`). У 32-битного `asr-golos` смещение
+  скрытого конструктора в `libtflite.so` зашито под сборку прошивки
+  (sha256 `a288d60d…7203`); на другой сборке он выходит с
+  `unknown libtflite.so build`, и всё распознаёт облако.
 
 ## whisper.cpp
 

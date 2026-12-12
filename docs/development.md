@@ -5,8 +5,10 @@
 ```
 README.md
 docs/                     документация
-asr-golos/asr-golos.c     офлайн-распознаватель на колонке (C, 32-битный ARM)
-wake-verify/wake-verify.c штатный верификатор слова на NPU (C, 32-битный ARM)
+asr-golos/                офлайн-распознаватель на колонке (C, aarch64, encoder на NPU)
+  asr-golos.c             сервер, fbank, NPU; rnnt.c — subsampler, decoder, joint на CPU
+wake-verify/wake-verify.c штатный верификатор слова на NPU (C, aarch64 или 32-битный ARM)
+npu/nnsdk.h               объявления libnnsdk.so для обоих помощников NPU
 vqe-capture/vqe-capture.c микрофон с подавлением эха без maind (C, 32-битный ARM)
 stationd/
   Cargo.toml, Cargo.lock
@@ -86,24 +88,65 @@ zig служит компоновщиком и C-компилятором для
 Для запуска на компьютере достаточно `cargo build`; `stationd` принимает
 один аргумент — путь к конфигу.
 
+### NPU-помощники: lib64
+
+`asr-golos` и `wake-verify` работают с NPU через `libnnsdk.so`. Штатная
+библиотека колонки 32-битная, поэтому оба собираются 64-битными
+(`aarch64`, glibc) под свой рантайм в `/data/opt/stationd/lib64`: NPU-стек
+Khadas `aml-npu` той же сборки, что драйвер `galcore` колонки (6.4.8.7),
+и glibc из Debian bookworm. Библиотеки VeriSilicon/Amlogic распространять
+нельзя, их в репозитории нет — их скачивает скрипт со сверкой sha256
+(нужны `curl`, `ar`, `tar` с xz, например в WSL):
+
+```sh
+sh stationd/deploy/fetch-lib64.sh lib64 lib64-debs   # 17 файлов, ~15 МБ
+```
+
+Сборка помощника: путь к загрузчику и `rpath` — `lib64` колонки.
+Зависимости самой `libnnsdk.so` `rpath` не находит (zig пишет только
+`DT_RUNPATH`), поэтому помощник при старте один раз перезапускает себя с
+`LD_LIBRARY_PATH` (`lib64_reexec` в `npu/nnsdk.h`).
+
+```sh
+L="-target aarch64-linux-gnu.2.17 -O3 -s -Wl,--dynamic-linker=/data/opt/stationd/lib64/ld-linux-aarch64.so.1 -Wl,-rpath,/data/opt/stationd/lib64"
+zig cc $L -o asr-golos64 asr-golos/asr-golos.c asr-golos/rnnt.c -ldl -lm -lpthread
+zig cc $L -o wake-verify64 wake-verify/wake-verify.c -ldl
+```
+
+Подойдёт и zig из pip: `python -m ziglang cc …`; в Git Bash на Windows —
+с `MSYS_NO_PATHCONV=1`, иначе пути `/data/…` испортятся.
+
 ### Офлайн-распознаватель asr-golos
 
-`asr-golos` загружает `libtflite.so` колонки (её же берёт maind), а это
-32-битная библиотека под glibc. Поэтому он, в отличие от `stationd`,
-собирается динамически под `arm-linux-gnueabihf` с glibc не новее
-колоночной (2.36):
+`asr-golos` повторяет NNSDK-бэкенд maind своими силами: Kaldi fbank,
+куски по 52 кадра → свёрточный subsampler на CPU → encoder на NPU
+(`encoder_npu.nb`, dfp16, с KV-кэшем на входе и выходе) → жадный RNN-T
+с LSTM-decoder и joint на CPU. CPU-часть (`rnnt.c`) — свой код на float32
+без TFLite; веса — `cpu_parts.bin`, экспорт из TFLite-графов модели
+(`asr-distill/tools/npu/export_cpu.py`, int8 деквантованы). Один процесс
+слушает все порты из командной строки, по потоку на порт; NPU-контекст
+общий, куски идут на него по одному.
+
+Проверка CPU-части против numpy-эталона того же экспорта (`cpu_ref.bin`)
+— на компьютере или на колонке:
 
 ```sh
-zig cc -target arm-linux-gnueabihf.2.36 -O2 -s -o asr-golos asr-golos/asr-golos.c -ldl -lm
+zig cc -O2 -o test_rnnt asr-golos/test_rnnt.c asr-golos/rnnt.c
+./test_rnnt cpu_parts.bin cpu_ref.bin   # ... ok
 ```
 
-Подойдёт и zig из pip: `python -m ziglang cc …`. Проверка на колонке
-без stationd — распознать WAV (16 кГц, моно, 16 бит), на строку файла:
-имя, секунды звука, мс, мс CPU, оценка, текст:
+Проверка на колонке без stationd — распознать WAV (16 кГц, моно, 16 бит),
+на строку файла: имя, секунды звука, мс, мс CPU, мс на NPU, кусков,
+оценка, текст:
 
 ```sh
-asr-golos [-t потоки] /data/opt/stationd/asr-golos/model -f фраза.wav
+asr-golos64 /data/opt/stationd/asr-golos/model -f фраза.wav
 ```
+
+Прежний 32-битный `asr-golos` с `libtflite.so` прошивки (весь encoder на
+CPU) остаётся на колонке для отката; его исходник —
+`git show 5d5225a:asr-golos/asr-golos.c`, сборка
+`zig cc -target arm-linux-gnueabihf.2.36 -O2 -s -o asr-golos asr-golos.c -ldl -lm`.
 
 Установка и конфиг — [speech-engines.md](speech-engines.md#golos-на-самой-колонке-asr-golos).
 
@@ -119,7 +162,7 @@ asr-golos [-t потоки] /data/opt/stationd/asr-golos/model -f фраза.wav
 stderr строками `lib E|W|I|T:`. `SetSpeakerVolume` и `SetASRMode` не
 вызываются: в пресете `cucumber` пусты `volumePresets` и
 `speakerVolumeAmplifier`, `doAdaptationForASR` выключен, и офлайн выход
-совпадает с maind без них. Сборка — как у asr-golos:
+совпадает с maind без них. Сборка (32-битная, как прежний asr-golos):
 
 ```sh
 zig cc -target arm-linux-gnueabihf.2.36 -O2 -s -o vqe-capture vqe-capture/vqe-capture.c -ldl
@@ -136,14 +179,15 @@ vqe-capture -f запись.wav -p 19851
 
 `wake-verify` грузит штатный верификатор споттера
 (`spotter_models/activation/alisa/verifier-model/model.nb`, NBG VeriSilicon)
-через `libnnsdk.so` колонки (32 бита, `aml_module_create`/`input_set`/
-`output_get`, NPU `/dev/galcore`) и больше ничего: признаки считает
-stationd. Запрос на stdin — float32 [208][40] log-mel fbank, ответ на
-stdout — float32 `logit1 − logit0`, ~8 мс на прогон. Сборка — как у
-asr-golos:
+через `libnnsdk.so` (`aml_module_create`/`input_set`/`output_get`, NPU
+`/dev/galcore`) и больше ничего: признаки считает stationd. Запрос на
+stdin — float32 [208][40] log-mel fbank, ответ на stdout — float32
+`logit1 − logit0`, ~8 мс на прогон. 64-битная сборка — выше, с `lib64`;
+32-битная грузит `libnnsdk.so` колонки (раскладка структур другая, обе в
+`npu/nnsdk.h`) и остаётся для отката:
 
 ```sh
-zig cc -target arm-linux-gnueabihf.2.36 -O2 -s -o wake-verify wake-verify/wake-verify.c -ldl
+zig cc -target arm-linux-gnueabihf.2.36 -O2 -s -o wake-verify32 wake-verify/wake-verify.c -ldl
 ```
 
 ## Тесты
