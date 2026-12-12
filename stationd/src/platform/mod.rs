@@ -224,6 +224,9 @@ where
                 log(format_args!("wake word ignored: microphones off"));
                 continue;
             }
+            if !spot.button {
+                crate::mic::clips::request();
+            }
             if let Some(confirm) = spot.confirm.take() {
                 let (clip, heard) = mpsc::unbounded_channel();
                 let first = confirm.first;
