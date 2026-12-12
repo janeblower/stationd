@@ -30,6 +30,7 @@ stationd/
     voices.rs             выбор голоса (voice_policy)
     dialog.rs             память разговора и сборка промпта
     local_asr.rs          чтение фраз офлайн-распознавателя из maind.log
+    mic/                  своя обработка микрофонов (stationd --capture): децимация, подавление эха, сервер :9850, сырые клипы
     maind/                сокеты maind: споттер (:9875), микрофон (:9850), кадры IPC, BLOCK, режимы shadow и own
     platform/             platform.own: громкость, кнопки, Wi-Fi, табло часов вместо maind --platformd, плеер вместо --mediad
     wake/                 штатные модели слова активации и команд: fbank, nnet3, пороги; wake_shadow и детектор platform.own
@@ -130,6 +131,26 @@ zig cc -target arm-linux-gnueabihf.2.36 -O2 -s -o vqe-capture vqe-capture/vqe-ca
 ```sh
 vqe-capture -f запись.wav -p 19851
 ```
+
+### Своя обработка: stationd --capture
+
+То же, что `vqe-capture`, без библиотеки колонки: `stationd --capture
+[-p порт]` читает `hw:0,2` через штатный `arecord` (32-битный libasound из
+статического aarch64 не загрузить), обрабатывает в `mic/` и отдаёт
+`vqe_gain` кадрами maind по 512 сэмплов. Включение на колонке —
+[operations.md](operations.md#своя-обработка-микрофонов). С файлом той же
+раскладки (WAV, S16, 8 каналов, 96 кГц; `-` — stdin):
+
+```sh
+stationd --capture -f запись.wav -p 19851    # как vqe-capture -f
+stationd --capture -f запись.wav -o выход.wav # результат в WAV 16 кГц, без сети
+```
+
+Второй вариант работает и на ПК (`cargo run --release -- --capture …`):
+так сравнивают цепочки на записях. Тесты `mic/`: синтетическое эхо двух
+динамиков (ERLE > 40 дБ), речь без эталона и поверх эха, 8 с записи радио
+с колонки (`mic/fixtures/radio.s16`: микрофон и два эталона после
+децимации; ERLE > 28 дБ).
 
 ## Тесты
 
