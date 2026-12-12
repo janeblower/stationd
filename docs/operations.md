@@ -110,11 +110,12 @@ $SSH 'grep "first audio" /tmp/stationd/stationd.log | tail'
 | Таймер или радио: «колонка не подключена» | `aliced` не подключён к `stationd` в этот момент (не в `own`) |
 | `own`: радио или громкость не срабатывают | Строки `maind directives …: <ошибка>` в журнале; в `maind.log` — `addDirectives` и `routeDirective` |
 | `platform.own`: громкость или кнопки не работают | Строки `volume: …`, `buttons …` в журнале; `amixer cget name='Master Playback Volume'` |
-| `platform.own`: радио или музыка не играют | Строки `player: …` в журнале: ошибка HTTP, `no audio variant`, `encrypted HLS`, `unsupported …` (кодек, например HE-AAC без варианта AAC-LC), `cannot start aplay`; `player: <id> ended` — поток кончился или оборвался |
+| `platform.own`: радио или музыка не играют | Строки `player: …` в журнале: ошибка HTTP, `no audio variant`, `SAMPLE-AES encrypted HLS`, `unsupported …` (кодек, например HE-AAC без варианта AAC-LC), `cannot start aplay`; `player: <id> ended` — поток кончился или оборвался |
 | `platform.own`: колонка не слышит слово | `wake word ignored: microphones off` — выключены микрофоны кнопкой; `wake: own spotter: […]` при старте — какие модели загружены, `wake: no model, only the action button listens` — ни одной |
 | `wake: «…» heard, score S` / `heard «…», pre-roll …` | `platform.own`: свой детектор услышал слово |
+| `wake: «…» verified, score S` / `not verified, score S` / `not verified: …` | `platform.wake_verify`: оценка штатного NPU-верификатора (порог 1,085); `verified` — слово принято сразу, иначе решает `asr-golos`; `not verified: …` — сбой помощника `wake-verify` (перезапускается при следующем слове) |
 | `wake: «…» confirmed: […]` / `not confirmed: […]` / `not checked: …` | `platform.own`: что `asr-golos` распознал вокруг слова; не подтверждённое отброшено без кольца и звука (`own: dropped, the wake word was not heard`); `wake check: …, again on …` — сервер проверки (`check_url`) не ответил, повтор на `url`; `not checked` — не ответили оба, слово принято (кроме `wake_confirm` и пока stationd звучит). С `platform.wake_samples` звук — `log/wake-samples/<время>-<слово>-yes/no/unchecked.wav` |
-| `commands: «…» over Ring/Player`, `commands: «…», volume N` | `platform.commands`: слово без «Алисы» оборвало звонок, поставило плеер на паузу или сменило громкость; `does nothing over …` — слову нечего делать (например, «дальше»); `commands: …: No such file` при старте — модели нет, команд не будет |
+| `commands: «…» over Ring/Player`, `commands: «…», volume N` | `platform.commands`: слово без «Алисы» оборвало звонок, поставило плеер на паузу, сменило громкость или ответило «Следующего трека нет» на «дальше»/«следующий»; `does nothing over …` — слову нечего делать (например, «тише» над звонком); `commands: …: No such file` при старте — модели нет, команд не будет |
 | `action button, pre-roll …` / `own: stopped by the button` | `platform.own`: «действие» запустило слушание / оборвало ответ или звонок |
 | `platform.own`: часы не идут или не в том поясе | Строки `clock: …` в журнале; `timezone` в конфиге |
 | `platform.own`: пропадает связь | Строки `wifi: offline` и шаги восстановления `wifi: wpa_cli …`, `wifi: ip link …`, `wifi: /etc/init.d/S41dhcpcd …` |
@@ -261,6 +262,43 @@ $SSH 'cd /data/opt/stationd/log && grep -v "full config" vqe-capture.log | tail;
 Ошибки `vqe-capture` в журнале (`read:` — xrun, `lib E:`) и нагрузка
 (`top -b -n 1 | grep vqe-capture`, ~30–45 % ядра).
 
+### Своя обработка микрофонов
+
+Вместо `vqe-capture` (32 бита, библиотека колонки) микрофон может отдавать
+сам `stationd` — [`stationd --capture`](development.md#своя-обработка-stationd---capture):
+своё подавление эха, тот же поток на `127.0.0.1:9850`. По умолчанию
+выключено. Включить и вернуть — без перезагрузки, колонка глуха ~7 с:
+
+```sh
+# включить
+$SSH 'touch /data/opt/stationd/mic-own && /etc/init.d/S95nomaind mic'
+# вернуть vqe-capture
+$SSH 'rm /data/opt/stationd/mic-own && /etc/init.d/S95nomaind mic'
+```
+
+`S95nomaind mic` останавливает работающего помощника, цикл сторожа через
+5 с запускает того, на кого указывает файл; после перезагрузки выбор тот
+же. `S95nomaind status` — строка `microphone: …`. Журнал — тот же
+`log/vqe-capture.log`: `capture: /dev/snd/pcmC0D2c, listening on
+127.0.0.1:9850` и строка с периодом и буфером, затем тихо; `…: Broken
+pipe, restarting` — переполнение буфера, захват перезапущен; `… stopped`
+— устройство закрыто и через 1 с открыто заново (обработка продолжает с
+прежним состоянием), `capture: microphones
+in use: […]` — микрофон, чей уровень отличается от остальных больше чем
+на 10 дБ, исключён из среднего (вернётся, когда разница станет меньше 7 дБ). Первые 2 с после открытия устройства не
+отдаются (щелчок). Нагрузка: `top -b -n 1 | grep capture`,
+~16 % ядра у `stationd --capture`
+(у `vqe-capture` 30–45 %). Сторож и пульс
+работают как раньше: если `stationd` не слышит микрофон 10 минут — откат
+к maind.
+
+Сырой звук для сравнения цепочек: `"mic_clips_mb": 64` в `platform`
+[конфига](setup.md#platform) — на каждое услышанное
+слово активации помощник пишет в `/tmp/stationd/mic-clips/` 10 с сырых
+8 каналов 96 кГц (6 с до слова и 4 после, 15 МБ на клип), пока папка
+меньше лимита. Это память (tmpfs): забрать `scp` и удалить; после
+перезагрузки их нет. Работает только со своей обработкой.
+
 ### Вернуть maind
 
 - До следующей загрузки: `$SSH /etc/init.d/S95nomaind rollback` — сразу,
@@ -275,6 +313,59 @@ $SSH 'cd /data/opt/stationd/log && grep -v "full config" vqe-capture.log | tail;
 `maind --platformd: running`; дальше — проверки из
 [«После перезагрузки»](#после-перезагрузки).
 
+## NPU-помощники: 64 или 32 бита
+
+`asr-golos` и `wake-verify` по умолчанию 64-битные, со своим рантаймом
+`/data/opt/stationd/lib64` и без библиотек Яндекса
+([development.md](development.md#npu-помощники-lib64)). Прежние
+32-битные (`libtflite.so` и `libnnsdk.so` прошивки) лежат рядом для
+отката. Выбор делает `S96stationd` при запуске:
+
+| | 64 бита (по умолчанию) | 32 бита |
+|---|---|---|
+| условие | есть `lib64/ld-linux-aarch64.so.1`, нет файла `npu32` | есть файл `/data/opt/stationd/npu32` |
+| `asr-golos` | один процесс `asr-golos/asr-golos64 … 2700 2701` | два `asr-golos/asr-golos -t 2 … 2700` и `… 2701` |
+| `wake-verify` | ссылка `wake-verify/wake-verify` → `wake-verify64` | → `wake-verify32` |
+
+`platform.wake_verify` в конфиге не меняется: stationd запускает
+`wake-verify/wake-verify`, а ссылку переставляет `S96stationd`. Если там
+обычный файл, а не ссылка, он не трогается.
+
+Откат на 32 бита и обратно — одной командой, stationd перезапускается
+(несколько секунд):
+
+```sh
+$SSH 'touch /data/opt/stationd/npu32 && /etc/init.d/S96stationd restart'   # 32 бита
+$SSH 'rm -f /data/opt/stationd/npu32 && /etc/init.d/S96stationd restart'   # снова 64
+```
+
+Установка 64-битных: `lib64` из `fetch-lib64.sh` целиком в
+`/data/opt/stationd/lib64` (владелец root, права 755), модель и
+`asr-golos64` — [speech-engines.md](speech-engines.md#golos-на-самой-колонке-asr-golos),
+`wake-verify64` — в `/data/opt/stationd/wake-verify/`, 32-битный
+помощник там же переименовать в `wake-verify32`:
+
+```sh
+$SSH 'tar xf - -C /data/opt/stationd && chown -R root:root /data/opt/stationd/lib64 && chmod 755 /data/opt/stationd/lib64/*' <lib64.tar
+$SSH 'cd /data/opt/stationd/wake-verify && cat >wake-verify64 && chmod 755 wake-verify64 \
+  && { [ -L wake-verify ] || mv wake-verify wake-verify32; }' <wake-verify64
+$SSH /etc/init.d/S96stationd restart
+```
+
+Проверка:
+
+```sh
+$SSH 'ps w | grep -E "[a]sr-golos|[w]ake-verify"; ls -l /data/opt/stationd/wake-verify/'
+# asr-golos64 … 2700 2701; wake-verify -> wake-verify64 (процесс — после первого слова)
+$SSH 'grep asr-golos /data/opt/stationd/log/stderr.log | tail -n 3'
+# "listening on 127.0.0.1:2700", "…:2701"; на фразу — "… ms after eof, N chunks, … ms NPU"
+```
+
+Ошибки 64-битных помощников: `asr-golos: aml_module_create failed`,
+`… does not match this model`, `wrong ELF class` — в `stderr.log`,
+`wake: «…» not verified: …` — в журнале stationd. При них — откат на 32
+бита и разбор.
+
 ## Финальная проверка: сборка без maind
 
 Одна сессия у колонки, лучше вечером: пункт 4.8 — в тёмной комнате.
@@ -287,7 +378,8 @@ maind, включение режима без maind, проверки в нём 
 ### 1. Деплой (maind работает)
 
 Сборка — [development.md](development.md): `stationd` (zigbuild
-aarch64-musl), `asr-golos` и `vqe-capture` (`zig cc`, 32-битный ARM).
+aarch64-musl), `asr-golos` (`zig cc`, aarch64 с `lib64`, см.
+[NPU-помощники](#npu-помощники-64-или-32-бита)) и `vqe-capture` (`zig cc`, 32-битный ARM).
 
 ```sh
 $SSH 'cp /data/opt/stationd/config.json /data/opt/stationd/config.json.before-all'
