@@ -150,6 +150,7 @@ static void load_model(const char *dir) {
   npu.joint_scale = ldexpf(1, -t->info[OUT_JOINT].fixed_point_pos);
   npu.ctx = create(&cfg);
   if (!npu.ctx) die("aml_module_create failed");
+  free((void *)cfg.pdata);  // the library keeps its own copy: 46 MB less
   // maind runs the graph once on zeros before any audio.
   static float x[ENC_FRAMES][DIM], kv[KV], joint[ENC_FRAMES][DIM];
   if (npu_run(x, 0, kv, joint)) die("encoder_npu.nb does not match this model");
