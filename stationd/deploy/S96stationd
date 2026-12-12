@@ -3,15 +3,16 @@
 dir=/data/opt/stationd
 bin=$dir/bin/stationd
 conf=$dir/config.json
-# With S95nomaind's flag: this config if made by hand, else config.json
+# In S95nomaind's mode: this config if made by hand, else config.json
 # with platform.own forced on, so that the panel still edits config.json.
 nomaind_conf=$dir/nomaind/config.json
-flag=$dir/no-maind
+# S95nomaind's launch.json is mounted until a rollback.
+nomaind() { grep -q ' /system/vendor/quasar/launch.json ' /proc/mounts; }
 # In tmpfs: the history outlives a restart of stationd, not a reboot.
 logdir=/tmp/stationd
 logkb=4096
 # Without maind a rollback may reboot: keep the log on flash, smaller.
-if [ -f "$flag" ]; then logdir=$dir/log logkb=1024; fi
+if nomaind; then logdir=$dir/log logkb=1024; fi
 # stationd writes and rotates this itself: 4 files of STATIOND_LOG_KB at most.
 log=$logdir/stationd.log
 # Panics and whatever is printed before the log opens.
@@ -52,7 +53,7 @@ supervise() {
 		rotate
 		t0=$(date +%s)
 		c=$conf own=
-		if [ -f "$flag" ]; then
+		if nomaind; then
 			if [ -f "$nomaind_conf" ]; then c=$nomaind_conf; else own=1; fi
 		fi
 		STATIOND_OWN_PLATFORM=$own "$bin" "$c" >>"$errlog" 2>&1 </dev/null

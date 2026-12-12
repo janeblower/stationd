@@ -9,8 +9,7 @@
 | `yap-index.sh` | Запускается в CI | Пишет `index.json` реестра yse |
 | `S96stationd` | `/etc/init.d/S96stationd` | Автозапуск `stationd` и, если установлен, `asr-golos` |
 | `S71netblock` | `/etc/init.d/S71netblock` | Сетевая блокировка Яндекса |
-| `S95nomaind` | `/etc/init.d/S95nomaind` | Режим без maind по файлу-флагу, сторож отката |
-| `nomaind-launch.json` | `/data/opt/stationd/nomaind/launch.json` | Список процессов Quasar в режиме без maind |
+| `S95nomaind` | `/etc/init.d/S95nomaind` | Режим без maind (по умолчанию), сторож отката |
 | `yandex-nets` | `/data/opt/netblock/yandex-nets` | Сети AS13238 для блокировки |
 
 Полная установка — [docs/setup.md](../../docs/setup.md), блокировка —
@@ -29,9 +28,7 @@ sh stationd/deploy/install.sh -p 2222 -i station_ed25519 root@192.168.x.x
 
 - кладёт `yandex-nets` в `/data/opt/netblock/`;
 - ставит `S71netblock`, `S95nomaind` и `S96stationd` в `/etc/init.d/`
-  (временно монтируя корневую ФС на запись), `nomaind-launch.json` — в
-  `/data/opt/stationd/nomaind/launch.json`; без флага `S95nomaind` ничего
-  не делает;
+  (временно монтируя корневую ФС на запись);
 - меняет в `/etc/chrony.conf` `ntp.yantp.net` на `ru.pool.ntp.org`;
 - ставит в `/system/vendor/quasar/quasar.cfg` `aliced.uniProxyUrl` =
   `ws://127.0.0.1:8443/uni.ws` и пустой `uniProxyQuicUrl`; исходный файл
@@ -101,13 +98,16 @@ PID надзирателя — в `/tmp/stationd-supervisor.pid`.
 
 ## S95nomaind
 
-Пробный режим без `maind --platformd`/`--mediad` со сторожем отката:
-включается файлом `/data/opt/stationd/no-maind` при загрузке, без него
-ничего не делает. Пока флаг стоит, `S96stationd` запускает `stationd` с
+Режим без `maind --platformd`/`--mediad` со сторожем отката, включён по
+умолчанию: при загрузке собирает из штатного `launch.json` список без
+`maind --platformd`, `--mediad` и `bulbik` в `/tmp/nomaind-launch.json` и
+монтирует его поверх штатного. Файл `/data/opt/stationd/with-maind` или
+отсутствие `vqe-capture` — штатная загрузка с maind. Пока режим включён,
+`S96stationd` запускает `stationd` с
 `config.json` и `STATIOND_OWN_PLATFORM=1` (`platform.own` только в памяти,
 панель правит `config.json`; ручной `nomaind/config.json`, если есть,
 важнее), журналы при этом пишутся в `/data/opt/stationd/log/`. Порядок включения и отката —
-[docs/operations.md](../../docs/operations.md#режим-без-maind-проба).
+[docs/operations.md](../../docs/operations.md#режим-без-maind).
 
 ```sh
 /etc/init.d/S95nomaind status|rollback
