@@ -62,14 +62,20 @@ static double clock_ms(clockid_t id) {
 // The encoder NBG; its inputs and outputs in ONNX order: fbanks (the
 // subsampler's output), rope, mask, kv in; logits, kv, joint_proj out.
 // The outputs are int16 fixed point; read raw, they skip the library's
-// slow conversion to float.
+// slow conversion to float. The kv input is int16 with the kv output's
+// fixed point, in our own buffer: the cache stays raw between chunks.
+// libnnsdk's raw input types are unusable for it (BINARY copies only
+// 1960 bytes, QTENSOR reads 4 bytes per value).
+#define IN_KV 3
 #define OUT_KV 1
 #define OUT_JOINT 2
 static struct {
   void *ctx;
   int (*input_set)(void *, nn_input *);
   nn_output *(*output_get)(void *, aml_output_config_t);
-  float kv_scale, joint_scale;
+  int (*flush)(void *, int);
+  int16_t *kv;
+  float joint_scale;
   pthread_mutex_t lock;
 } npu = {.lock = PTHREAD_MUTEX_INITIALIZER};
 
@@ -78,23 +84,23 @@ static void dequant(const nn_output *o, int k, float scale, float *out, int n) {
   for (int i = 0; i < n; i++) out[i] = q[i] * scale;
 }
 
-static int npu_run(const float x[ENC_FRAMES][DIM], int chunk, float *kv, float joint[ENC_FRAMES][DIM]) {
+static int npu_run(const float x[ENC_FRAMES][DIM], int chunk, int16_t *kv, float joint[ENC_FRAMES][DIM]) {
   float rope[ROPE] = {0}, mask[MASK] = {0};
   rope[chunk < ROPE - 1 ? chunk : ROPE - 1] = 1;
   mask[chunk < MASK - 1 ? chunk : MASK - 1] = 1;
-  nn_input in[4] = {{sizeof *in, 0, ENC_FRAMES * DIM * sizeof(float), (unsigned char *)x, TENSOR_RAW_DATA},
-                    {sizeof *in, 1, sizeof rope, (unsigned char *)rope, TENSOR_RAW_DATA},
-                    {sizeof *in, 2, sizeof mask, (unsigned char *)mask, TENSOR_RAW_DATA},
-                    {sizeof *in, 3, KV * sizeof(float), (unsigned char *)kv, TENSOR_RAW_DATA}};
+  nn_input in[IN_KV] = {{sizeof *in, 0, ENC_FRAMES * DIM * sizeof(float), (unsigned char *)x, TENSOR_RAW_DATA},
+                        {sizeof *in, 1, sizeof rope, (unsigned char *)rope, TENSOR_RAW_DATA},
+                        {sizeof *in, 2, sizeof mask, (unsigned char *)mask, TENSOR_RAW_DATA}};
   aml_output_config_t oc = {sizeof oc, 0, 0, AML_OUTDATA_RAW};
   int rc = -1;
   pthread_mutex_lock(&npu.lock);
   int i = 0;
-  while (i < 4 && !npu.input_set(npu.ctx, &in[i])) i++;
-  nn_output *o = i == 4 ? npu.output_get(npu.ctx, oc) : NULL;
+  while (i < IN_KV && !npu.input_set(npu.ctx, &in[i])) i++;
+  memcpy(npu.kv, kv, KV * sizeof *kv);
+  nn_output *o = i == IN_KV && !npu.flush(npu.ctx, AML_INPUT_TENSOR) ? npu.output_get(npu.ctx, oc) : NULL;
   if (o && o->num == 3 && o->out[OUT_KV].size >= KV * sizeof(int16_t) &&
       o->out[OUT_JOINT].size >= ENC_FRAMES * DIM * sizeof(int16_t)) {
-    dequant(o, OUT_KV, npu.kv_scale, kv, KV);
+    memcpy(kv, o->out[OUT_KV].buf, KV * sizeof *kv);
     dequant(o, OUT_JOINT, npu.joint_scale, &joint[0][0], ENC_FRAMES * DIM);
     rc = 0;
   }
@@ -135,8 +141,12 @@ static void load_model(const char *dir) {
   void *(*create)(aml_config *) = dlsym(lib, "aml_module_create");
   npu.input_set = dlsym(lib, "aml_module_input_set");
   npu.output_get = dlsym(lib, "aml_module_output_get");
+  npu.flush = dlsym(lib, "aml_util_flushTensorHandle");
+  unsigned char *(*malloc_aligned)(int) = dlsym(lib, "aml_util_mallocAlignedBuffer");
+  tensor_info *(*inputs)(const char *) = dlsym(lib, "aml_util_getInputTensorInfo");
   tensor_info *(*outputs)(const char *) = dlsym(lib, "aml_util_getOutputTensorInfo");
-  if (!create || !npu.input_set || !npu.output_get || !outputs) die("not an NNSDK library");
+  if (!create || !npu.input_set || !npu.output_get || !npu.flush || !malloc_aligned || !inputs || !outputs)
+    die("not an NNSDK library");
   snprintf(path, sizeof path, "%s/rnnt_recognizer/encoder_npu.nb", dir);
   static aml_config cfg;
   long len;
@@ -146,13 +156,21 @@ static void load_model(const char *dir) {
   for (int k = OUT_KV; k <= OUT_JOINT; k++)
     if (t->info[k].data_format != NN_BUFFER_FORMAT_INT16 || t->info[k].quant_format != NN_BUFFER_QUANTIZE_DYNAMIC_FIXED_POINT)
       die("encoder_npu.nb outputs are not int16 fixed point");
-  npu.kv_scale = ldexpf(1, -t->info[OUT_KV].fixed_point_pos);
+  tensor_info *ti = inputs(cfg.pdata);
+  if (!ti || ti->num != 4 || ti->info[IN_KV].data_format != NN_BUFFER_FORMAT_INT16 ||
+      ti->info[IN_KV].quant_format != NN_BUFFER_QUANTIZE_DYNAMIC_FIXED_POINT ||
+      ti->info[IN_KV].fixed_point_pos != t->info[OUT_KV].fixed_point_pos)
+    die("encoder_npu.nb kv input is not int16 like its kv output");
   npu.joint_scale = ldexpf(1, -t->info[OUT_JOINT].fixed_point_pos);
+  npu.kv = (int16_t *)malloc_aligned(KV * sizeof *npu.kv);
+  if (!npu.kv) die("out of memory");
+  cfg.inOut.in[IN_KV] = (unsigned char *)npu.kv;
   npu.ctx = create(&cfg);
   if (!npu.ctx) die("aml_module_create failed");
   free((void *)cfg.pdata);  // the library keeps its own copy: 46 MB less
   // maind runs the graph once on zeros before any audio.
-  static float x[ENC_FRAMES][DIM], kv[KV], joint[ENC_FRAMES][DIM];
+  static float x[ENC_FRAMES][DIM], joint[ENC_FRAMES][DIM];
+  static int16_t kv[KV];
   if (npu_run(x, 0, kv, joint)) die("encoder_npu.nb does not match this model");
 }
 
@@ -225,7 +243,8 @@ typedef struct {
   int nwave;
   float feats[CHUNK][MELS];
   int nfeats, chunk;
-  float kv[KV], state[STATE], dec[DIM];
+  int16_t kv[KV];
+  float state[STATE], dec[DIM];
   int tokens[MAX_TOKENS], ntokens;
   double score, npu_ms;
   long samples;

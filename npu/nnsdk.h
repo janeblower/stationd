@@ -64,6 +64,7 @@ typedef struct {
 #define AML_OUTDATA_RAW 1  // int16 as the NBG computes it, half the buffer
 #define NN_BUFFER_FORMAT_INT16 5
 #define NN_BUFFER_QUANTIZE_DYNAMIC_FIXED_POINT 1
+#define AML_INPUT_TENSOR 0  // aml_util_flushTensorHandle: inputs given in inOut
 typedef struct {
   unsigned dims, sizes[6], data_format, data_type, quant_format;
   int fixed_point_pos;
