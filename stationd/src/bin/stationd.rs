@@ -210,6 +210,7 @@ async fn main() -> anyhow::Result<()> {
                 let volume = Arc::new(Volume::speaker().with_cue(cue));
                 let mute = Arc::new(MicMute::default());
                 let (button, listen) = mpsc::unbounded_channel();
+                let shown = ring.shown();
                 platform::start(
                     volume.clone(),
                     mute.clone(),
@@ -218,7 +219,7 @@ async fn main() -> anyhow::Result<()> {
                     button,
                     ring,
                 );
-                tokio::spawn(platform::clock::run(tz, clock));
+                tokio::spawn(platform::clock::run(tz, clock, shown));
                 let player = Arc::new(platform::Player::new(schedule.clone())?);
                 let commands = command_model(&own_platform).map(|model| {
                     let (words, heard) = mpsc::unbounded_channel();

@@ -11,7 +11,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::mpsc;
 
-use crate::device::{audio_stop_directive, player_pause_directives, stop_directive};
+use crate::device::{audio_stop_directive, player_pause_directives, say_directive, stop_directive};
 use crate::eou;
 use crate::journal::log;
 use crate::maind::{CONFIRM_BEFORE, Confirm, Spot};
@@ -145,6 +145,8 @@ pub fn volume_cue(ring: Arc<Ring>, clock: mpsc::UnboundedSender<u32>) -> volume:
     })
 }
 
+const NO_NEXT_TRACK: &str = "Следующего трека нет";
+
 /// What a command word does.
 #[derive(Debug, PartialEq)]
 enum Command {
@@ -154,7 +156,8 @@ enum Command {
 
 /// «стоп» ends a ring, as the action button does; over the player it
 /// pauses, as «Алиса, стоп» does, so that «продолжи» can resume it.
-/// Nothing comes after a station or a track: «дальше» does nothing.
+/// Nothing comes after a station or a track: «дальше» says so rather
+/// than leave the word unanswered.
 fn command(word: &str, heeding: Heeding) -> Option<Command> {
     Some(match (heeding, word) {
         (Heeding::Ring, "стоп" | "хватит") => Command::Send(vec![stop_directive()]),
@@ -163,6 +166,9 @@ fn command(word: &str, heeding: Heeding) -> Option<Command> {
         }
         (Heeding::Player, "тише") => Command::Volume(-VOLUME_STEP),
         (Heeding::Player, "громче") => Command::Volume(VOLUME_STEP),
+        (Heeding::Player, "дальше" | "следующий") => {
+            Command::Send(vec![say_directive(NO_NEXT_TRACK)])
+        }
         _ => return None,
     })
 }
@@ -488,8 +494,10 @@ mod tests {
         }
         assert_eq!(command("тише", Heeding::Player), Some(Command::Volume(-1)));
         assert_eq!(command("громче", Heeding::Player), Some(Command::Volume(1)));
-        assert_eq!(command("дальше", Heeding::Player), None);
-        assert_eq!(command("следующий", Heeding::Player), None);
+        let no_next = Some(Command::Send(vec![say_directive(NO_NEXT_TRACK)]));
+        assert_eq!(command("дальше", Heeding::Player), no_next);
+        assert_eq!(command("следующий", Heeding::Player), no_next);
+        assert_eq!(command("дальше", Heeding::Ring), None);
     }
 
     #[test]

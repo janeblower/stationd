@@ -10,7 +10,7 @@ use tokio::process::Command;
 
 use crate::journal::log;
 
-const CHECK_EVERY: Duration = Duration::from_secs(30);
+const CHECK_EVERY: Duration = Duration::from_secs(10);
 /// maind's `noInternet`.
 const OFFLINE_FOR: Duration = Duration::from_secs(120);
 /// maind's `wifiReseter` runs no more often.
@@ -18,6 +18,8 @@ const STEP_GAP: Duration = Duration::from_secs(120);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 /// By address: DNS may be what is broken.
 const PROBES: [&str; 3] = ["1.1.1.1:443", "8.8.8.8:443", "9.9.9.9:443"];
+const FLAGS: &str = "/sys/class/net/wlan0/flags";
+const LINK_UP: [&str; 5] = ["ip", "link", "set", "wlan0", "up"];
 
 const STEPS: [&[&[&str]]; 3] = [
     &[&["wpa_cli", "-i", "wlan0", "reconfigure"]],
@@ -69,14 +71,25 @@ async fn online() -> bool {
     false
 }
 
+/// Whether `/sys/class/net/*/flags` lacks IFF_UP: nothing but `ip link
+/// set up` helps then, and the ladder would reach it only minutes later.
+fn admin_down(flags: &str) -> bool {
+    let hex = flags.trim().trim_start_matches("0x");
+    u32::from_str_radix(hex, 16).is_ok_and(|flags| flags & 1 == 0)
+}
+
+async fn run(argv: &[&str]) {
+    let line = argv.join(" ");
+    match Command::new(argv[0]).args(&argv[1..]).status().await {
+        Ok(status) if status.success() => log(format_args!("wifi: {line}")),
+        Ok(status) => log(format_args!("wifi: {line}: {status}")),
+        Err(err) => log(format_args!("wifi: {line}: {err}")),
+    }
+}
+
 async fn run_step(step: usize) {
     for argv in STEPS[step] {
-        let line = argv.join(" ");
-        match Command::new(argv[0]).args(&argv[1..]).status().await {
-            Ok(status) if status.success() => log(format_args!("wifi: {line}")),
-            Ok(status) => log(format_args!("wifi: {line}: {status}")),
-            Err(err) => log(format_args!("wifi: {line}: {err}")),
-        }
+        run(argv).await;
     }
 }
 
@@ -85,6 +98,12 @@ pub async fn watch() {
     let mut ladder = Ladder::default();
     let mut was_online = true;
     loop {
+        if tokio::fs::read_to_string(FLAGS)
+            .await
+            .is_ok_and(|flags| admin_down(&flags))
+        {
+            run(&LINK_UP).await;
+        }
         let online = online().await;
         if online != was_online {
             log(format_args!(
@@ -103,6 +122,13 @@ pub async fn watch() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_downed_link_is_seen_from_its_flags() {
+        assert!(!admin_down("0x1043\n"));
+        assert!(admin_down("0x1002\n"));
+        assert!(!admin_down("garbage"));
+    }
 
     #[test]
     fn climbs_the_ladder_while_offline_and_starts_over_online() {
