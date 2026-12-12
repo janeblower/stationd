@@ -23,12 +23,17 @@
 
 // zig links only DT_RUNPATH, which does not reach libnnsdk's own
 // dependencies, and the speaker's /usr/lib holds their 32-bit namesakes:
-// run again with LD_LIBRARY_PATH, which does. Call first in main.
+// run again with LD_LIBRARY_PATH, which does. By the real path, not
+// /proc/self/exe, so that ps and pidof see the helper's name. Call first
+// in main.
 static void lib64_reexec(char **argv) {
   const char *p = getenv("LD_LIBRARY_PATH");
-  if (p && !strcmp(p, LIB64)) return;
+  char self[4096];
+  ssize_t n = readlink("/proc/self/exe", self, sizeof self - 1);
+  if ((p && !strcmp(p, LIB64)) || n <= 0) return;
+  self[n] = 0;
   setenv("LD_LIBRARY_PATH", LIB64, 1);
-  execv("/proc/self/exe", argv);
+  execv(self, argv);
 }
 typedef struct {
   int typeSize;
