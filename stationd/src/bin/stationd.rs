@@ -10,6 +10,7 @@
 //! beside its spotter and logs how they agree, sending nothing to maind.
 //! `stationd --say CONFIG.json TEXT...`: speaks the text through the
 //! configured voices on the speaker itself and exits.
+//! `stationd --capture`: the microphone without maind, see `mic::serve`.
 //! `stationd --unblock`: lets aliced answer the wake word again after
 //! `voice.mode = "own"` and exits.
 //!
@@ -92,6 +93,11 @@ async fn main() -> anyhow::Result<()> {
         stationd::maind::run(Listener::Watch, models, None).await;
         return Ok(());
     }
+    if let [_, flag, options @ ..] = args.as_slice()
+        && flag == "--capture"
+    {
+        return stationd::mic::serve::run(options);
+    }
     if let [_, flag, config_path, phrases @ ..] = args.as_slice()
         && flag == "--ask"
     {
@@ -111,7 +117,7 @@ async fn main() -> anyhow::Result<()> {
     }
     let [_, config_path] = args.as_slice() else {
         bail!(
-            "usage: stationd CONFIG.json | stationd --mcp-tools URL KEY_FILE |              stationd --ask CONFIG.json PHRASE... | stationd --say CONFIG.json TEXT... | stationd --wake MODEL FILE.wav... | stationd --wake-shadow MODEL... |              stationd --unblock"
+            "usage: stationd CONFIG.json | stationd --mcp-tools URL KEY_FILE |              stationd --ask CONFIG.json PHRASE... | stationd --say CONFIG.json TEXT... | stationd --wake MODEL FILE.wav... | stationd --wake-shadow MODEL... |              stationd --capture [-p PORT] [-f FILE.wav [-o OUT.wav]] | stationd --unblock"
         );
     };
     stationd::journal::to_file_from_env().context("STATIOND_LOG")?;

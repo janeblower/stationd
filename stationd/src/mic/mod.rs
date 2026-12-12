@@ -4,6 +4,7 @@
 
 pub mod aec;
 pub mod clips;
+pub mod serve;
 
 use std::f32::consts::PI;
 
