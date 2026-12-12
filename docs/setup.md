@@ -304,7 +304,7 @@ $SSH 'sh -s -- --archive /data/opt/tmp/stationd-0.1.0-aarch64.tar.gz' <install-s
 |---|---|---|
 | `wyoming` | `address` — строка `хост:порт`, обязательное | `stt`, `tts` |
 | `home_assistant` | `connection` — id подключения к HA, по умолчанию `home_assistant` | `stt`, `tts` |
-| `websocket` | `url` — `ws(s)://`, обязательное; `protocol` — `vosk` (по умолчанию), `sherpa`, `sherpa_offline`; `sample_rate` — число, 16000 | `stt` |
+| `websocket` | `url` — `ws(s)://`, обязательное; `protocol` — `vosk` (по умолчанию), `sherpa`, `sherpa_offline`; `sample_rate` — число, 16000; `check_url` — второй сервер того же распознавателя для проверки слова активации (при сбое — `url`) | `stt` |
 | `http` | `connection` — id HTTP-подключения, обязательное; `stt` и/или `tts` — шаблоны запросов, хотя бы один | то, для чего задан шаблон |
 | `alice` | `enabled`, сеть и поведение — см. [alice.md](alice.md#поля); модель `alice` | `stt`, `llm`, `tts` |
 

@@ -47,6 +47,9 @@ const SECONDS_PER_DAY: i64 = 86_400;
 const MAX_TOOL_ROUNDS: usize = 3;
 const TOOL_LOG_CHARS: usize = 160;
 const WARM_UP_TIMEOUT: Duration = Duration::from_secs(5);
+/// A wake word check takes about 0.45 s, 0.3 s of it the clip's tail;
+/// it is tried twice, and the ring waits for it.
+const WAKE_CHECK_WITHIN: Duration = Duration::from_millis(1500);
 /// Below this share of free-model requests left, the router puts free
 /// decision models last.
 const FREE_LOW: f64 = 0.1;
@@ -222,16 +225,16 @@ impl Brain {
         audio: mpsc::UnboundedReceiver<Arc<[i16]>>,
     ) -> Result<String, String> {
         let route = self.config.stt.first().ok_or("no stt route")?;
-        let mut live = self
-            .listen_live(audio, crate::maind::mic::SAMPLE_RATE)
-            .ok_or("the first stt route does not stream now")?;
-        let within = Duration::from_millis(route.timeout_ms);
-        let heard = tokio::time::timeout(within, &mut live.0)
+        let Some(Provider::Websocket(p)) = self.config.providers.get(&route.provider) else {
+            return Err("the first stt route is no websocket".into());
+        };
+        if !speech::websocket::streams(p, crate::maind::mic::SAMPLE_RATE) {
+            return Err("the first stt route does not stream".into());
+        }
+        speech::websocket::transcribe_check(p, audio, WAKE_CHECK_WITHIN)
             .await
-            .map_err(|_| "timed out")?
-            .map_err(|e| e.to_string())?
-            .map_err(|e| e.to_string())?;
-        Ok(heard.text)
+            .map(|t| t.text)
+            .map_err(|e| e.to_string())
     }
 
     /// A scored phrase below the `local_asr` thresholds is passed over, as
@@ -2164,6 +2167,7 @@ mod tests {
                 url: "ws://127.0.0.1:1".into(),
                 protocol: crate::config::WsProtocol::Vosk,
                 sample_rate: 16_000,
+                check_url: None,
             }),
         );
         let golos = SttRoute {

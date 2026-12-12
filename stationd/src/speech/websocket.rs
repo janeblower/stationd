@@ -197,6 +197,51 @@ async fn exchange(
     Ok(transcript.text())
 }
 
+/// Recognizes the short `audio` on `check_url` within `within`, and once
+/// more on `url` if that fails: the wake word check must not hang on one
+/// server, nor wait behind a phrase on the other.
+pub async fn transcribe_check(
+    p: &WebsocketProvider,
+    mut audio: mpsc::UnboundedReceiver<Arc<[i16]>>,
+    within: std::time::Duration,
+) -> Result<providers::Transcript, ProviderError> {
+    let (tx, first) = mpsc::unbounded_channel();
+    let kept = async {
+        let tx = tx;
+        let mut kept = Vec::new();
+        while let Some(block) = audio.recv().await {
+            kept.push(block.clone());
+            // The first server may have failed already.
+            let _ = tx.send(block);
+        }
+        kept
+    };
+    let on = |url: &str| WebsocketProvider {
+        url: url.to_owned(),
+        ..p.clone()
+    };
+    let check = on(p.check_url.as_deref().unwrap_or(&p.url));
+    let tried = tokio::time::timeout(within, transcribe_live(&check, first));
+    let (kept, tried) = tokio::join!(kept, tried);
+    let err = match tried {
+        Ok(Ok(heard)) => return Ok(heard),
+        Ok(Err(err)) => err,
+        Err(_) => ProviderError::Transport("timed out".into()),
+    };
+    crate::journal::log(format_args!(
+        "wake check: {}: {err}, again on {}",
+        check.url, p.url
+    ));
+    let (tx, again) = mpsc::unbounded_channel();
+    kept.into_iter().for_each(|block| {
+        let _ = tx.send(block);
+    });
+    drop(tx);
+    tokio::time::timeout(within, transcribe_live(&on(&p.url), again))
+        .await
+        .map_err(|_| ProviderError::Transport("timed out".into()))?
+}
+
 /// Whether the server takes a WebSocket connection.
 pub async fn probe(p: &WebsocketProvider) -> Result<String, ProviderError> {
     let mut socket = connect(&p.url).await?;
