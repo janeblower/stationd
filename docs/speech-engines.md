@@ -149,7 +149,9 @@ maind, остальное — свой код на CPU, без библиоте�
 Сборка и рантайм `lib64` — [development.md](development.md#npu-помощники-lib64).
 Модель — папка `1-combined-qat` релиза моделей `asr-distill`
 (2026-12-08): из неё словарь, encoder для NPU — `encoder_npu.nb`
-(`runs/npu-c/nb/sub16i.nb`, encoder без subsampler, dfp16, вход float),
+(`runs/npu-c/nb/sub16k.nb`, encoder без subsampler, dfp16, входы float,
+кроме кэша — он int16; с прежним `sub16i.nb` новый `asr-golos64` не
+стартует: `kv input is not int16`),
 веса subsampler, decoder и joint — `cpu_parts.bin`
 (`tools/npu/export_cpu.py`). TFLite-файлы нужны только 32-битному
 `asr-golos` для отката.
@@ -158,7 +160,7 @@ maind, остальное — свой код на CPU, без библиоте�
 SSH="ssh -p 2222 -i КЛЮЧ root@АДРЕС_КОЛОНКИ"
 D=/data/opt/stationd/asr-golos
 $SSH "mkdir -p $D/model/rnnt_recognizer && cat >$D/asr-golos64 && chmod 755 $D/asr-golos64" <asr-golos64
-$SSH "cat >$D/model/rnnt_recognizer/encoder_npu.nb" <sub16i.nb
+$SSH "cat >$D/model/rnnt_recognizer/encoder_npu.nb" <sub16k.nb
 $SSH "cat >$D/model/rnnt_recognizer/cpu_parts.bin" <cpu_parts.bin
 $SSH "cat >$D/model/rnnt_recognizer/subword_dict.txt" <1-combined-qat/rnnt_recognizer/subword_dict.txt
 $SSH /etc/init.d/S96stationd restart
@@ -174,7 +176,7 @@ $SSH /etc/init.d/S96stationd restart
 Упавший процесс перезапускается через 1 с; вывод — в `stderr.log` рядом
 с журналом, строка на запрос:
 `asr-golos: 3.46 s audio, 101 ms after eof, 9 chunks, 636 ms NPU, score -5.11`.
-Кусок 400 мс — ~95 мс (из них NPU ~65), ядра CPU на секунду звука —
+Кусок 400 мс — ~72 мс (из них NPU ~42), ядра CPU на секунду звука —
 0,16 с против 0,53 у 32-битного с `-t 2`; память ~30 МБ на оба порта
 против двух по ~49 МБ. Точность та же: Golos crowd/farfield WER
 0,107/0,205 против 0,109/0,207, на записях колонки текст совпал в 182
