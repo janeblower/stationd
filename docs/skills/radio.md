@@ -57,7 +57,7 @@
 - С `platform.own` играет и Icecast/Shoutcast (MP3 или AAC в ADTS, без
   ICY-метаданных; ответ `ICY 200 OK` Shoutcast v1 тоже). HLS — сегменты
   MPEG-TS, ADTS или fMP4 (`EXT-X-MAP`, `EXT-X-BYTERANGE`), вариант AAC-LC
-  (HE-AAC `symphonia` не декодирует), без шифрования; звук только из
+  (HE-AAC `symphonia` не декодирует), шифрование AES-128 (не SAMPLE-AES); звук только из
   самого варианта, отдельные аудиодорожки `EXT-X-MEDIA` не берутся. Все 6 станций по умолчанию проверены с ПК, на
   колонке — нет.
 
