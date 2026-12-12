@@ -284,6 +284,11 @@ impl Sounding {
         self.playing.load(Ordering::Relaxed) || self.speaking.try_lock().is_err()
     }
 
+    /// Sounding, or a phrase is still being heard or answered.
+    pub fn busy(&self) -> bool {
+        self.now() || self.answering.load(Ordering::Relaxed)
+    }
+
     /// A ring, or the player with nothing said over it: a phrase after the
     /// wake word holds its own commands, and stationd's answer would have
     /// to be heard through.
@@ -389,10 +394,30 @@ async fn answer<M: Mouth>(
     let _answering = Raised::new(&sounding.answering);
     let _duck = mouth.duck();
     let ring = mouth.ring(Show::Listening);
-    let live = mouth.listen(spot.audio);
+    let Spot {
+        phrase,
+        audio,
+        verdict,
+        ..
+    } = spot;
+    // The phrase goes to asr-golos after the word: it hears one at a time.
+    let confirmed = async {
+        let heard = match verdict {
+            Some(verdict) => verdict.await,
+            None => true,
+        };
+        if heard {
+            Ok(mouth.listen(audio))
+        } else {
+            Err(())
+        }
+    };
     // A stuck aplay must not keep the phrase from being heard.
     let earcon = tokio::time::timeout(EARCON_MAX, mouth.earcon());
-    let (phrase, _) = tokio::join!(spot.phrase, earcon);
+    let heard = async { Ok(tokio::join!(phrase, earcon)) };
+    let Ok((live, (phrase, _))) = tokio::try_join!(confirmed, heard) else {
+        return log(format_args!("own: dropped, the wake word was not heard"));
+    };
     let phrase = match phrase {
         Ok(phrase) => phrase,
         Err(err) => return log(format_args!("own: no phrase: {err}")),
@@ -706,8 +731,36 @@ mod tests {
             phrase: Box::pin(async move { Ok(phrase) }),
             audio: mpsc::unbounded_channel().1,
             confirm: None,
+            verdict: None,
             button: false,
         }
+    }
+
+    #[tokio::test]
+    async fn a_word_asr_did_not_hear_is_dropped_before_the_phrase_ends() {
+        let mouth = Arc::new(Fake::default());
+        let (spots, rx) = mpsc::unbounded_channel();
+        let (_push, pushes) = broadcast::channel(4);
+        let running = tokio::spawn(run(mouth.clone(), rx, pushes, Arc::default()));
+        spots
+            .send(Spot {
+                phrase: Box::pin(std::future::pending()),
+                verdict: Some(Box::pin(async { false })),
+                ..spot(End::Spoken)
+            })
+            .unwrap();
+        until(|| mouth.earcons.load(Ordering::SeqCst) == 1 && mouth.master() == 82).await;
+        assert_eq!(mouth.shown.borrow().1, Show::Off);
+        spots
+            .send(Spot {
+                verdict: Some(Box::pin(async { true })),
+                ..spot(End::Spoken)
+            })
+            .unwrap();
+        until(|| mouth.seen().len() >= 3).await;
+        assert_eq!(mouth.seen(), ["answer, none", "play answer", "play over"]);
+        drop(spots);
+        running.await.unwrap();
     }
 
     #[tokio::test]
