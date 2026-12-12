@@ -4,7 +4,8 @@
 //! chips' current: it starts from maind's saved clock settings and then
 //! follows the light sensor, together with the ring's backlight. A volume
 //! change shows its level for a while instead, as maind's
-//! `sc_led_number_animation` does.
+//! `sc_led_number_animation` does. While a timer or alarm rings, maind's
+//! ringing animation plays instead.
 
 use std::collections::BTreeSet;
 use std::time::Duration;
@@ -12,11 +13,13 @@ use std::time::Duration;
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use serde::Deserialize;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use crate::journal::log;
+use crate::ring::Show;
 
 mod light;
+mod ringing;
 
 const LED: &str = "/sys/class/leds/cucumber:white:clock-";
 static CURRENTS: [&str; 2] = [
@@ -84,9 +87,14 @@ pub fn number(n: u32) -> BTreeSet<String> {
     on
 }
 
-/// Draws the time every minute, and each of `numbers` for a while; leaves
-/// the clock alone when maind's settings turned it off.
-pub async fn run(tz: TimeZone, mut numbers: mpsc::UnboundedReceiver<u32>) {
+/// Draws the time every minute, each of `numbers` for a while, and the
+/// ringing animation while `shown` rings; leaves the clock alone when
+/// maind's settings turned it off.
+pub async fn run(
+    tz: TimeZone,
+    mut numbers: mpsc::UnboundedReceiver<u32>,
+    mut shown: watch::Receiver<(u64, Show)>,
+) {
     let settings = std::fs::read(SETTINGS)
         .ok()
         .and_then(|s| serde_json::from_slice::<Settings>(&s).ok());
@@ -104,16 +112,29 @@ pub async fn run(tz: TimeZone, mut numbers: mpsc::UnboundedReceiver<u32>) {
         }
     }
     tokio::spawn(light::run(Some((&CURRENTS, current))));
+    let animation = ringing::load().map(std::sync::Arc::new);
     let mut face = Face::default();
     loop {
         let now = Timestamp::now().to_zoned_datetime(tz.clone());
         face.show(lit(&now.strftime("%H:%M").to_string()));
         let past = u64::try_from(now.second()).unwrap_or(0);
         let minute = tokio::time::sleep(Duration::from_secs(60 - past.min(59)));
-        let Some(mut n) = (tokio::select! {
+        let woke = tokio::select! {
             () = minute => None,
-            Some(n) = numbers.recv() => Some(n),
-        }) else {
+            Some(n) = numbers.recv() => Some(Some(n)),
+            Ok(()) = shown.changed() => Some(None),
+        };
+        let Some(woke) = woke else { continue };
+        let Some(mut n) = woke else {
+            let rings = shown.borrow_and_update().1 == Show::Ringing;
+            if let Some(frames) = animation.clone().filter(|_| rings) {
+                face.show(BTreeSet::new());
+                let shown = shown.clone();
+                let played =
+                    tokio::task::spawn_blocking(move || ringing::play(&frames, &shown, LED));
+                let _ = played.await;
+                face.shown = None;
+            }
             continue;
         };
         loop {
