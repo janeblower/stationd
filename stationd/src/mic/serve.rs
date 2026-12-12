@@ -9,22 +9,18 @@
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
-use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 use anyhow::{Context, bail, ensure};
 
 use super::aec::BLOCK;
 use super::clips::{self, Ring};
+use super::pcm::{self, Pcm};
 use super::{CHANNELS, Chain, FACTOR, IN_RATE, OUT_RATE};
 use crate::journal::log;
 use crate::maind::mic;
 use crate::speech::convert::wav;
 
-/// The speaker's own 32-bit `arecord`: stationd is static aarch64-musl and
-/// cannot load the 32-bit libasound.
-const ARECORD: &str = "arecord";
-const DEVICE: &str = "hw:0,2";
 const PORT: u16 = 9850;
 /// Bytes of one block of the canceller, 16 ms.
 const CHUNK: usize = BLOCK * FACTOR * CHANNELS * 2;
@@ -79,7 +75,8 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
 fn live(port: u16) -> anyhow::Result<()> {
     let mut clients = Clients::listen(port, false)?;
     log(format_args!(
-        "capture: {DEVICE}, listening on 127.0.0.1:{port}"
+        "capture: {}, listening on 127.0.0.1:{port}",
+        pcm::PATH
     ));
     let mut device = Device::default();
     let mut ring = Ring::new(clips::DIR);
@@ -146,63 +143,40 @@ fn skip_wav_header(input: &mut dyn Read) -> anyhow::Result<()> {
     }
 }
 
-/// `arecord` on the device, started again whenever it stops.
+/// The device, opened again whenever it fails.
 #[derive(Default)]
 struct Device {
-    arecord: Option<Child>,
+    pcm: Option<Pcm>,
     skip: usize,
 }
 
 impl Device {
     /// Fills `chunk`, however long it takes. The chain keeps its state
-    /// over a restart: the microphones and the references share the frames.
+    /// over a reopening: the microphones and the references share the frames.
     fn read(&mut self, chunk: &mut [u8]) {
         loop {
-            let Some(child) = &mut self.arecord else {
-                match Self::start() {
-                    Ok(child) => {
-                        self.arecord = Some(child);
+            let Some(pcm) = &mut self.pcm else {
+                match Pcm::open(chunk.len() / (2 * CHANNELS)) {
+                    Ok(pcm) => {
+                        self.pcm = Some(pcm);
                         self.skip = SKIPPED;
                     }
                     Err(err) => {
-                        log(format_args!("capture: {ARECORD}: {err}"));
+                        log(format_args!("capture: {}: {err}", pcm::PATH));
                         std::thread::sleep(RETRY);
                     }
                 }
                 continue;
             };
-            let read = child.stdout.as_mut().map(|out| out.read_exact(chunk));
-            if !matches!(read, Some(Ok(()))) {
-                let _ = child.kill();
-                let status = child.wait();
-                log(format_args!("capture: {ARECORD} stopped: {status:?}"));
-                self.arecord = None;
+            if let Err(err) = pcm.read(chunk) {
+                log(format_args!("capture: {} stopped: {err}", pcm::PATH));
+                self.pcm = None;
                 std::thread::sleep(RETRY);
             } else if self.skip > 0 {
                 self.skip -= 1;
             } else {
                 return;
             }
-        }
-    }
-
-    fn start() -> std::io::Result<Child> {
-        let rate = IN_RATE.to_string();
-        let channels = CHANNELS.to_string();
-        Command::new(ARECORD)
-            .args(["-q", "-D", DEVICE, "-c", &channels, "-r", &rate])
-            .args(["-f", "S16_LE", "-t", "raw"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .spawn()
-    }
-}
-
-impl Drop for Device {
-    fn drop(&mut self) {
-        if let Some(child) = &mut self.arecord {
-            let _ = child.kill();
-            let _ = child.wait();
         }
     }
 }
