@@ -12,8 +12,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
 
 use crate::device::{audio_stop_directive, player_pause_directives, stop_directive};
+use crate::eou;
 use crate::journal::log;
-use crate::maind::{Confirm, Spot};
+use crate::maind::{CONFIRM_BEFORE, Confirm, Spot};
 use crate::playback;
 use crate::proto::Directive;
 use crate::ring::{Flash, Ring};
@@ -245,25 +246,55 @@ where
     rx
 }
 
-/// Whether `text`, heard in the clip passed on to `heard`, holds the
-/// word; `None` when it could not be heard.
+/// Whether the word is in the clip: the stock verifier says so, or else
+/// asr-golos finds it in `text`, heard in the clip passed on to `heard`;
+/// `None` when neither could tell.
 async fn verdict(
     confirm: Confirm,
     heard: mpsc::UnboundedSender<Arc<[i16]>>,
     text: impl Future<Output = Result<String, String>>,
     samples: Option<PathBuf>,
 ) -> Option<bool> {
-    let Confirm { word, mut clip, .. } = confirm;
+    let Confirm {
+        word,
+        mut clip,
+        verifier,
+        ..
+    } = confirm;
     let mut pcm = Vec::new();
-    let tee = async {
-        let heard = heard;
-        while let Some(block) = clip.recv().await {
-            pcm.extend_from_slice(&block);
-            // asr-golos may have failed already: the clip is still kept.
-            let _ = heard.send(block);
+    // The first block ends at the hit.
+    let mut hit = None;
+    let mut verifier = verifier;
+    let mut heard = Some(heard);
+    let mut text = std::pin::pin!(text);
+    let text = loop {
+        tokio::select! {
+            block = clip.recv(), if heard.is_some() => {
+                let Some(block) = block else {
+                    heard = None;
+                    continue;
+                };
+                let golos = if hit.is_none() {
+                    hit = Some(block.len());
+                    let skip = block.len().saturating_sub(eou::samples(CONFIRM_BEFORE));
+                    Arc::from(&block[skip..])
+                } else {
+                    block.clone()
+                };
+                pcm.extend_from_slice(&block);
+                // asr-golos may have failed already: the clip is still kept.
+                let _ = heard.as_ref().map(|h| h.send(golos));
+                let Some(at) = hit else { continue };
+                if let Some(v) = verifier.take_if(|v| pcm.len() >= at + v.after())
+                    && verified(&word, v, &pcm, at).await
+                {
+                    keep(samples, pcm, word, Some(true));
+                    return Some(true);
+                }
+            }
+            text = &mut text => break text,
         }
     };
-    let ((), text) = tokio::join!(tee, text);
     let verdict = match text {
         Ok(text) if crate::wake::confirms(&text, &word) => {
             log(format_args!("wake: «{word}» confirmed: [{text}]"));
@@ -278,10 +309,52 @@ async fn verdict(
             None
         }
     };
+    keep(samples, pcm, word, verdict);
+    verdict
+}
+
+/// Whether the stock verifier passes the hit at `at` in `pcm`; when it
+/// cannot tell, asr-golos decides alone.
+async fn verified(word: &str, v: Arc<crate::wake::Verifier>, pcm: &[i16], at: usize) -> bool {
+    let Some(window) = at
+        .checked_sub(v.before())
+        .and_then(|start| pcm.get(start..at + v.after()))
+        .map(<[i16]>::to_vec)
+    else {
+        log(format_args!("wake: «{word}» too little audio to verify"));
+        return false;
+    };
+    let scored = tokio::task::spawn_blocking(move || {
+        let score = v.score(&window)?;
+        Ok::<_, anyhow::Error>((score, v.passes(score)))
+    })
+    .await;
+    match scored {
+        Ok(Ok((score, true))) => {
+            log(format_args!("wake: «{word}» verified, score {score:.2}"));
+            true
+        }
+        Ok(Ok((score, false))) => {
+            log(format_args!(
+                "wake: «{word}» not verified, score {score:.2}"
+            ));
+            false
+        }
+        Ok(Err(err)) => {
+            log(format_args!("wake: «{word}» not verified: {err:#}"));
+            false
+        }
+        Err(err) => {
+            log(format_args!("wake: «{word}» not verified: {err}"));
+            false
+        }
+    }
+}
+
+fn keep(samples: Option<PathBuf>, pcm: Vec<i16>, word: String, verdict: Option<bool>) {
     if let Some(dir) = samples {
         keep_sample(dir, pcm, word, verdict);
     }
-    verdict
 }
 
 /// Keeps a wake word's clip, named by the time of its log line and its
@@ -342,6 +415,7 @@ mod tests {
                 Confirm {
                     word: word.to_owned(),
                     clip: rx,
+                    verifier: None,
                     first,
                 }
             }),
