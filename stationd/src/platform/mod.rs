@@ -1,5 +1,5 @@
 //! `platform.own`: what `maind --platformd` did that the speaker needs
-//! without maind. Wi-Fi recovery, the volume at start, the buttons, the
+//! without maind. Wi-Fi recovery and setup, the volume at start, the buttons, the
 //! segment clock, the clock file and the TCP congestion control; and the
 //! player of `maind --mediad`.
 
@@ -17,7 +17,7 @@ use crate::journal::log;
 use crate::maind::{CONFIRM_BEFORE, Confirm, Spot};
 use crate::playback;
 use crate::proto::Directive;
-use crate::ring::{Flash, Ring};
+use crate::ring::{Flash, Ring, Show};
 use crate::schedule::Schedule;
 use crate::voice::{Heeding, Sounding};
 
@@ -25,8 +25,10 @@ pub mod buttons;
 pub mod clock;
 mod hls;
 pub mod player;
+pub mod setup;
 pub mod volume;
 pub mod wifi;
+pub mod wpa;
 
 /// The most the wake word clips of [`gate`] take on disk: about 350.
 const SAMPLES_MAX: u64 = 16 << 20;
@@ -41,11 +43,18 @@ const MONOTONIC_TIME: &str = "/data/quasar/data/monotonic_time";
 const MONOTONIC_EVERY: Duration = Duration::from_secs(3600);
 const CONGESTION: &str = "/proc/sys/net/ipv4/tcp_congestion_control";
 const VOLUME_STEP: i8 = 1;
+/// The action button held this long brings up the Wi-Fi setup network,
+/// or takes it down, as on the stock speaker.
+const SETUP_HOLD: Duration = Duration::from_secs(5);
+/// How often the ring is checked to still show the setup network.
+const SETUP_SHOW_EVERY: Duration = Duration::from_secs(5);
 
 /// Starts everything. `sounding.playing` says the player plays: the action button
 /// stops it, and otherwise asks for a phrase on `listen`, as the stock
 /// speaker does. The microphone button shows on `ring`. The clock is
-/// [`clock::run`].
+/// [`clock::run`]. Holding the action button asks `wifi` for the setup
+/// network, shown on `ring` and told by `announce` once.
+#[allow(clippy::too_many_arguments)]
 pub fn start(
     volume: Arc<Volume>,
     mute: Arc<MicMute>,
@@ -53,6 +62,8 @@ pub fn start(
     sounding: Arc<Sounding>,
     listen: mpsc::UnboundedSender<()>,
     ring: Arc<Ring>,
+    wifi: Arc<setup::Wifi>,
+    announce: impl Fn() + Send + 'static,
 ) {
     match volume.restore() {
         Ok((level, muted)) => log(format_args!(
@@ -64,10 +75,12 @@ pub fn start(
     if let Err(err) = std::fs::write(CONGESTION, "bbr") {
         log(format_args!("{CONGESTION}: {err}"));
     }
-    tokio::spawn(wifi::watch());
+    tokio::spawn(wifi::watch(wifi.state.clone()));
+    tokio::spawn(show_setup(wifi.state.clone(), ring.clone(), announce));
     tokio::spawn(keep_monotonic_time());
     let muted = mute.clone();
     let held = Arc::new(AtomicU64::new(0));
+    let action_held = Arc::new(AtomicU64::new(0));
     buttons::follow(
         buttons::KEYS,
         move |press| match press {
@@ -84,7 +97,17 @@ pub fn start(
             buttons::Press::VolumeReleased => {
                 held.fetch_add(1, Ordering::SeqCst);
             }
+            buttons::Press::ActionReleased => {
+                action_held.fetch_add(1, Ordering::SeqCst);
+            }
             buttons::Press::Action => {
+                let wifi = wifi.clone();
+                buttons::after_hold(&action_held, SETUP_HOLD, move || {
+                    log(format_args!("buttons: action held"));
+                    if let Err(err) = wifi.ask(setup::Ask::Toggle) {
+                        log(format_args!("buttons: {err}"));
+                    }
+                });
                 // Closed only when stationd is going down.
                 if !muted.muted()
                     && !sounding.playing.load(Ordering::Relaxed)
@@ -122,6 +145,47 @@ pub fn start(
         },
         Some(mute),
     );
+}
+
+/// The setup network and a switch on the ring, taken back whenever
+/// something else drew over it and let go; `announce` once each time the
+/// setup network comes up from a client.
+async fn show_setup(
+    mut state: tokio::sync::watch::Receiver<setup::State>,
+    ring: Arc<Ring>,
+    announce: impl Fn(),
+) {
+    let shown = ring.shown();
+    let mut hold: Option<(Show, crate::ring::Hold)> = None;
+    let mut announced = false;
+    loop {
+        let mode = state.borrow_and_update().mode;
+        let want = match mode {
+            setup::Mode::Client => None,
+            setup::Mode::Trying => Some(Show::Connecting),
+            setup::Mode::Setup => Some(Show::Setup),
+        };
+        if mode == setup::Mode::Client {
+            announced = false;
+        }
+        if mode == setup::Mode::Setup && !std::mem::replace(&mut announced, true) {
+            announce();
+        }
+        match want {
+            None => hold = None,
+            Some(show) => {
+                let stale = hold.as_ref().is_none_or(|(held, _)| *held != show)
+                    || shown.borrow().1 == Show::Off;
+                if stale {
+                    hold = Some((show, ring.show(show)));
+                }
+            }
+        }
+        tokio::select! {
+            changed = state.changed() => if changed.is_err() { return },
+            () = tokio::time::sleep(SETUP_SHOW_EVERY) => {}
+        }
+    }
 }
 
 /// A volume change shown on `ring` and the clock, and heard at the new

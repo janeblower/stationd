@@ -7,12 +7,13 @@ export const PAGES = {
   skills: "Навыки",
   connections: "Подключения",
   providers: "Провайдеры",
+  wifi: "Wi-Fi",
   settings: "Настройки",
 };
 export const GROUPS = [
   ["Наблюдение", ["overview", "talks"]],
   ["Настройка", ["path", "skills", "connections", "providers"]],
-  ["Система", ["settings"]],
+  ["Система", ["wifi", "settings"]],
 ];
 // Links saved before the sections were merged keep working.
 const ALIASES = { chains: "path", router: "path/route", tools: "skills/tools", log: "talks" };

@@ -119,6 +119,8 @@ $SSH 'grep "first audio" /tmp/stationd/stationd.log | tail'
 | `action button, pre-roll …` / `own: stopped by the button` | `platform.own`: «действие» запустило слушание / оборвало ответ или звонок |
 | `platform.own`: часы не идут или не в том поясе | Строки `clock: …` в журнале; `timezone` в конфиге |
 | `platform.own`: пропадает связь | Строки `wifi: offline` и шаги восстановления `wifi: wpa_cli …`, `wifi: ip link …`, `wifi: /etc/init.d/S41dhcpcd …` |
+| `wifi: no known network for 180 s`, `wifi: setup network asked for`, `wifi: setup network Station-setup-XXXX up` | Поднята [точка настройки](#настройка-wi-fi-через-точку-настройки): нет известной сети 3 мин или зажата кнопка «действие» |
+| `wifi: Подключено к …` / `Не удалось подключиться к … за 60 с: прежние сети возвращены` / `Известные сети недоступны` | Итог переключения из панели или со страницы точки; `wifi: setup network: …` — точку поднять не удалось, колонка осталась клиентом |
 | Радио не играет | Ссылка не HLS: в `/data/quasar/daemons_logs/maind.log` будет `Missing decoder: ICY` |
 | Короткую команду поняли неверно | `stt … via local asr, score …`; поднимите `local_asr.command_min_score` к −2 (для `asr-golos` — `golos_min_score`, `golos_command_min_score`) |
 | Wi-Fi переподключается, колонка перезагружается | Сначала `/etc/init.d/S71netblock stop`, см. [device.md](device.md#сетевая-блокировка-яндекса) |
@@ -312,6 +314,76 @@ in use: […]` — микрофон, чей уровень отличается 
 После отката: `S95nomaind status` — `launch.json: stock`,
 `maind --platformd: running`; дальше — проверки из
 [«После перезагрузки»](#после-перезагрузки).
+
+## Настройка Wi-Fi через точку настройки
+
+Нужен режим без maind (`platform.own`) и hostapd: штатный
+`wpa_supplicant` собран без режима точки доступа («AP mode support not
+included in the build»), поэтому точку держит hostapd из Debian bookworm
+на 64-битной glibc из [NPU-помощников](#npu-помощники-64-или-32-бита)
+(`lib64` должна стоять). Поставить один раз, пока сеть есть (на Linux
+или в WSL — нужны `ar` и `tar` с xz):
+
+```sh
+sh stationd/deploy/fetch-hostapd.sh hostapd hostapd-debs
+tar -cf - -C hostapd . | $SSH 'mkdir -p /data/opt/stationd/hostapd && tar -xf - -C /data/opt/stationd/hostapd'
+$SSH '/data/opt/stationd/lib64/ld-linux-aarch64.so.1 --library-path /data/opt/stationd/hostapd:/data/opt/stationd/lib64 /data/opt/stationd/hostapd/hostapd -v'
+```
+
+Без него точка не поднимается (`wifi: setup network: нет …/hostapd`),
+колонка остаётся клиентом, остальное (страница Wi-Fi в панели) работает.
+
+Когда колонка не видит ни одной
+известной сети 3 минуты (`platform.wifi_setup_after_min`), или если
+зажать кнопку «действие» на 5 секунд, она сама становится точкой доступа
+`Station-setup-XXXX` (XXXX — конец MAC-адреса `wlan0`):
+
+- кольцо горит штатным узором настройки (`configure.led`), во время
+  попытки подключиться — `connecting_to_network.led`;
+- табло по очереди показывает `SEt` и пароль точки — 8 цифр двумя
+  половинами (он же на странице «Wi-Fi» панели и в
+  `/data/opt/stationd/keys/wifi-setup`, создаётся при первом запуске);
+- один раз звучит «Нет сети. Подключитесь к точке Station setup…» —
+  фраза записывается заранее, пока сеть есть (`phrases/no_wifi.ogg`),
+  а без неё — штатное `no_internet.mp3`.
+
+С нуля:
+
+1. Подключите телефон к `Station-setup-XXXX` с паролем с табло.
+2. Телефон сам предложит «Войти в сеть» (страница настройки); если нет —
+   откройте `http://10.42.0.1/`. Колонка раздаёт адреса
+   `10.42.0.10–250` и отвечает своим адресом на любое имя, поэтому
+   проверка интернета телефона попадает на эту страницу. Это простой
+   HTTP только внутри точки, без остальной панели.
+3. Выберите сеть из списка (он снят перед подъёмом точки) или впишите имя,
+   введите пароль, «Подключить».
+4. Точка выключается, колонка пробует сеть 60 с. Получилось — сеть
+   сохранена, кольцо гаснет. Нет — изменения отброшены, через ~1 мин
+   точка появляется снова, на странице — причина; подключитесь и
+   проверьте пароль.
+
+Пока точка поднята и ею никто не пользуется 5 мин, колонка пробует
+известные сети (точка на минуту пропадает) — после возврата роутера она
+подключится сама. Зажатая на 5 с кнопка при поднятой точке делает то же
+сразу. Восстановление Wi-Fi (`wifi: wpa_cli …`) в это время `wlan0` не
+трогает. Точка никогда не сохраняется в `wpa_supplicant.conf`:
+перезапуск `stationd` её снимает, перезагрузка — тоже.
+
+Драйвер колонки умеет AP только на том же `wlan0` (`iw list`: interface
+combinations are not supported), поэтому точка и клиент по очереди: на
+время точки `wpa_supplicant` останавливается (`TERMINATE`), `dhcpcd` —
+тоже (`S41dhcpcd stop`); hostapd запускается с
+`/tmp/stationd-hostapd.conf` (WPA2, канал 6) и pid-файлом
+`/tmp/stationd-hostapd.pid`. При выключении точки hostapd убивается, а
+`wpa_supplicant` и `dhcpcd` запускаются, как их запускает `S40wifi` и
+`S41dhcpcd`.
+
+Если точка не поднялась (`wifi: setup network: …`) — колонка остаётся
+клиентом и пробует снова через 3 мин. Вернуть сеть руками по USB (adb):
+`start-stop-daemon -K -p /tmp/stationd-hostapd.pid; ip addr flush dev
+wlan0; /etc/init.d/S40wifi restart; /etc/init.d/S41dhcpcd restart`, в
+крайнем случае перезагрузка — при загрузке `S40wifi` поднимает клиента.
+Перезапуск `stationd` с поднятой точкой сам её снимает.
 
 ## NPU-помощники: 64 или 32 бита
 
