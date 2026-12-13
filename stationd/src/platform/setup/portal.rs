@@ -226,6 +226,7 @@ mod tests {
             seen: vec![Seen {
                 ssid: "<Дом>".into(),
                 signal: -40,
+                quality: 100,
                 freq: 2412,
                 secured: true,
             }],
