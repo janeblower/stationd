@@ -35,7 +35,7 @@ stationd/
     local_asr.rs          чтение фраз офлайн-распознавателя из maind.log
     mic/                  своя обработка микрофонов (stationd --capture): децимация, подавление эха, сервер :9850, сырые клипы
     maind/                сокеты maind: споттер (:9875), микрофон (:9850), кадры IPC, BLOCK, режимы shadow и own
-    platform/             platform.own: громкость, кнопки, Wi-Fi, табло часов вместо maind --platformd, плеер вместо --mediad
+    platform/             platform.own: громкость, кнопки, Wi-Fi и точка настройки (setup/, wpa.rs), табло часов вместо maind --platformd, плеер вместо --mediad
     wake/                 штатные модели слова активации и команд: fbank, nnet3, пороги; wake_shadow и детектор platform.own
     eou.rs                конец фразы после слова активации по энергии vqe_gain
     playback.rs           свой вывод речи: Ogg/Opus → PCM → aplay (dmix maind), звук «слушаю»

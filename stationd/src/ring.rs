@@ -59,6 +59,10 @@ pub enum Show {
     Thinking,
     Speaking,
     Ringing,
+    /// The setup network is up.
+    Setup,
+    /// Joining a Wi-Fi network.
+    Connecting,
 }
 
 /// Shown once over whatever is shown, then the ring goes back to it.
@@ -156,6 +160,8 @@ struct Patterns {
     thinking: Option<Pattern>,
     speaking: Option<Pattern>,
     ringing: Option<Pattern>,
+    setup: Option<Pattern>,
+    connecting: Option<Pattern>,
     volume: Option<Pattern>,
     mute: Option<Pattern>,
     unmute: Option<Pattern>,
@@ -174,6 +180,8 @@ impl Patterns {
             thinking: load("alice_thinking"),
             speaking: own_load("alice_speaking"),
             ringing: own_load("timer"),
+            setup: own_load("configure"),
+            connecting: own_load("connecting_to_network"),
             volume: own_load("volume"),
             mute: own_load("mute"),
             unmute: own_load("unmute"),
@@ -190,6 +198,8 @@ impl Patterns {
             thinking: load("alice_thinking"),
             speaking: load("alice_speaking"),
             ringing: load("timer"),
+            setup: load("configure"),
+            connecting: load("connecting_to_network"),
             cancel: load("alice_listening_out"),
             muted: Some(LOGO_MUTED.repeat(LOGO_LEDS)),
             ..Self::default()
@@ -203,6 +213,8 @@ impl Patterns {
             &self.thinking,
             &self.speaking,
             &self.ringing,
+            &self.setup,
+            &self.connecting,
             &self.volume,
             &self.mute,
             &self.unmute,
@@ -223,6 +235,8 @@ impl Patterns {
             Show::Thinking => self.thinking.as_ref(),
             Show::Speaking => self.speaking.as_ref(),
             Show::Ringing => self.ringing.as_ref(),
+            Show::Setup => self.setup.as_ref(),
+            Show::Connecting => self.connecting.as_ref(),
         }
     }
 

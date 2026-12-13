@@ -2,11 +2,16 @@
 //! wpa_supplicant and dhcpcd keep the link up by themselves, but a stuck
 //! driver or lease needs a push. Each step waits [`STEP_GAP`] for its
 //! effect; after the last one the ladder starts over, never rebooting.
+//! While [`super::setup`] switches networks or runs the setup network,
+//! wlan0 is left to it.
 
 use std::time::{Duration, Instant};
 
 use tokio::net::TcpStream;
 use tokio::process::Command;
+use tokio::sync::watch;
+
+use super::setup::{Mode, State};
 
 use crate::journal::log;
 
@@ -94,10 +99,15 @@ async fn run_step(step: usize) {
 }
 
 /// Watches the connection for good.
-pub async fn watch() {
+pub async fn watch(setup: watch::Receiver<State>) {
     let mut ladder = Ladder::default();
     let mut was_online = true;
     loop {
+        if setup.borrow().mode != Mode::Client {
+            ladder = Ladder::default();
+            tokio::time::sleep(CHECK_EVERY).await;
+            continue;
+        }
         if tokio::fs::read_to_string(FLAGS)
             .await
             .is_ok_and(|flags| admin_down(&flags))
