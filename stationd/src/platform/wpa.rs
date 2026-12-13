@@ -210,6 +210,8 @@ pub struct Network {
     pub priority: i32,
     pub current: bool,
     pub disabled: bool,
+    /// Needs a password.
+    pub secured: bool,
 }
 
 /// `LIST_NETWORKS`; priorities are asked for one by one afterwards.
@@ -229,6 +231,7 @@ fn parse_networks(text: &str) -> Vec<Network> {
                 priority: 0,
                 current: flags.contains("[CURRENT]"),
                 disabled: flags.contains("[DISABLED]"),
+                secured: true,
             })
         })
         .collect()
@@ -240,13 +243,22 @@ pub struct Seen {
     pub ssid: String,
     /// dBm.
     pub signal: i32,
+    /// Percent, from [`quality`].
+    pub quality: u8,
     pub freq: u32,
     /// Needs a password.
     pub secured: bool,
 }
 
-/// `SCAN_RESULTS`, the strongest of each name once, strongest first;
-/// hidden networks left out.
+/// Link quality in percent from dBm: Windows' WLAN_SIGNAL_QUALITY, linear
+/// from -100 dBm (0) to -50 dBm (100), the scale NetworkManager shows too.
+pub fn quality(dbm: i32) -> u8 {
+    // The clamp keeps the result within 0..=100.
+    ((dbm.clamp(-100, -50) + 100) * 2) as u8
+}
+
+/// `SCAN_RESULTS`, the strongest of each name once, best first; hidden
+/// networks left out.
 pub fn parse_scan(text: &str) -> Vec<Seen> {
     let mut seen: Vec<Seen> = Vec::new();
     for line in text.lines().skip(1) {
@@ -267,6 +279,7 @@ pub fn parse_scan(text: &str) -> Vec<Seen> {
                 .any(|k| flags.contains(k)),
             ssid,
             signal,
+            quality: quality(signal),
             freq,
         };
         match seen.iter_mut().find(|s| s.ssid == one.ssid) {
@@ -275,7 +288,7 @@ pub fn parse_scan(text: &str) -> Vec<Seen> {
             None => seen.push(one),
         }
     }
-    seen.sort_by_key(|s| std::cmp::Reverse(s.signal));
+    seen.sort_by_key(|s| std::cmp::Reverse(s.quality));
     seen
 }
 
@@ -452,6 +465,11 @@ impl<S: System> Supplicant<S> {
                 .request(&format!("GET_NETWORK {} priority", n.id))
                 .await?;
             n.priority = reply.trim().parse().unwrap_or(0);
+            let reply = self
+                .system
+                .request(&format!("GET_NETWORK {} key_mgmt", n.id))
+                .await?;
+            n.secured = reply.trim() != "NONE";
         }
         Ok(networks)
     }
@@ -1016,7 +1034,16 @@ mod tests {
         );
         assert_eq!(seen.len(), 2, "{seen:?}");
         assert_eq!((seen[0].ssid.as_str(), seen[0].signal), ("JOPA", -40));
+        assert_eq!((seen[0].quality, seen[1].quality), (100, 80));
         assert!(!seen[1].secured);
+    }
+
+    #[test]
+    fn quality_is_linear_between_the_ends() {
+        assert_eq!(
+            [-120, -100, -75, -67, -50, -30].map(quality),
+            [0, 0, 50, 66, 100, 100]
+        );
     }
 
     #[test]
