@@ -379,6 +379,7 @@ impl Wifi {
             "state": state,
             "status": status,
             "signal": signal,
+            "quality": signal.map(crate::platform::wpa::quality),
             "networks": networks,
             "setup": { "ssid": self.ap.ssid, "password": self.ap.password, "address": AP_IP.to_string() },
         })
