@@ -1,10 +1,59 @@
 import { createSignal, For, Show, onCleanup, onSettled } from "solid-js";
 import { api } from "./api.js";
+import { Ico } from "./chains.jsx";
 import { ErrorText, Modal, ask, say, useAction } from "./dialog.jsx";
 import { Check, Num, Text } from "./fields.jsx";
 
 const POLL_MS = 3000;
 const MODES = { client: "Клиент сети", trying: "Переключение…", setup: "Точка настройки" };
+const D = {
+  connect: "M10 17l5-5-5-5M15 12H3M14 4h5a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1h-5",
+  edit: "M4 20h4L19 9l-4-4L4 16zM13 7l4 4",
+  remove: "M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3",
+  add: "M12 5v14M5 12h14",
+  help: "M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18zM9.5 9.5a2.5 2.5 0 1 1 3.5 2.3c-.6.3-1 .9-1 1.6v.6M12 17h.01",
+};
+const ARCS = ["M12 19.5h.01", "M9 16a5 5 0 0 1 6 0", "M5.5 12.5a10 10 0 0 1 13 0", "M2 9a15 15 0 0 1 20 0"];
+
+const band = (freq) => (freq >= 5925 ? "6 ГГц" : freq >= 4900 ? "5 ГГц" : "2,4 ГГц");
+
+// Quality is a percent from the backend: a quarter of it per bar.
+function Bars(props) {
+  const on = () => Math.max(1, Math.ceil(props.quality / 25));
+  const label = () => `Качество ${props.quality}%, ${props.signal} дБм`;
+  return (
+    <span class="wbars" role="img" aria-label={label()} title={label()}>
+      <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+        <For each={ARCS}>{(d, i) => <path d={d} class={i() < on() ? undefined : "off"} />}</For>
+      </svg>
+    </span>
+  );
+}
+
+function Lock(props) {
+  const label = () => (props.secured ? "С паролем" : "Открытая");
+  return (
+    <span class={props.secured ? "wlock ok" : "wlock warn"} role="img" aria-label={label()} title={label()}>
+      <Ico d={props.secured ? "M6 11h12v9H6zM8 11V8a4 4 0 0 1 8 0v3" : "M6 11h12v9H6zM8 11V8a4 4 0 0 1 7.7-1.5"} />
+    </span>
+  );
+}
+
+const IconButton = (props) => (
+  <button type="button" class={`ghost icon-btn ${props.class ?? ""}`} aria-label={props.label} title={props.label} disabled={props.disabled} onClick={props.onClick}>
+    <Ico d={props.d} />
+  </button>
+);
+
+// A popover closes itself on a click elsewhere and on Esc; scrolling would leave it adrift.
+function placeHelp(e) {
+  if (e.newState !== "open") return;
+  const pop = e.currentTarget;
+  const r = document.querySelector(`[popovertarget="${pop.id}"]`).getBoundingClientRect();
+  pop.style.bottom = `${innerHeight - r.top + 6}px`;
+  pop.style.right = `${Math.max(8, innerWidth - r.right)}px`;
+  addEventListener("scroll", () => pop.hidePopover(), { once: true, capture: true });
+}
 
 // A switch cuts the panel off for up to a minute: the page keeps polling and catches up.
 export function Wifi(props) {
@@ -59,9 +108,11 @@ export function Wifi(props) {
             <div class="grid">
               <section class="card">
                 <h2>Подключение</h2>
-                <p>
+                <p class="wline">
                   <b>{v().status?.ssid ?? "нет"}</b>
-                  <Show when={v().signal != null}> · {v().signal} дБм</Show>
+                  <Show when={v().quality != null}>
+                    <Bars quality={v().quality} signal={v().signal} />
+                  </Show>
                   <Show when={v().status?.ip}> · {v().status.ip}</Show>
                 </p>
                 <p class="hint">
@@ -76,14 +127,18 @@ export function Wifi(props) {
                 <p>
                   <b>{v().setup.ssid}</b> · пароль <code>{v().setup.password}</code>
                 </p>
-                <p class="hint">
-                  Поднимается сама, если известных сетей нет 3 минуты, или по кнопке «действие», зажатой 5 секунд. Пароль
-                  виден и на табло. Страница настройки — http://{v().setup.address}/
-                </p>
                 <div class="bar">
                   <button onClick={setup} disabled={v().state.mode === "trying"}>
                     {v().state.mode === "setup" ? "Выключить точку" : "Поднять точку"}
                   </button>
+                  <span class="grow" />
+                  <button type="button" class="ghost icon-btn" popovertarget="setup-help" aria-label="Подробнее" title="Подробнее">
+                    <Ico d={D.help} />
+                  </button>
+                </div>
+                <div id="setup-help" class="wifi-help" popover onToggle={placeHelp}>
+                  Поднимается сама, если известных сетей нет 3 минуты, или по кнопке «действие», зажатой 5 секунд. Пароль
+                  виден и на табло. Страница настройки — http://{v().setup.address}/
                 </div>
               </section>
             </div>
@@ -92,21 +147,25 @@ export function Wifi(props) {
               <For each={v().networks} fallback={<p class="hint">Нет ни одной</p>}>
                 {(n) => (
                   <div class="bar">
-                    <span class="grow">
+                    <span class="grow wline">
+                      <Lock secured={n.secured} />
                       <b>{n.ssid}</b>
-                      <Show when={n.bssid}> · {n.bssid}</Show> · приоритет {n.priority}
-                      <Show when={n.current}> · сейчас</Show>
-                      <Show when={n.disabled}> · выключена</Show>
+                      <span class="badge" role="img" title={`Приоритет ${n.priority}`} aria-label={`Приоритет ${n.priority}`}>
+                        {n.priority}
+                      </span>
+                      <Show when={n.bssid}>
+                        <span class="hint">{n.bssid}</span>
+                      </Show>
+                      <Show when={n.current}>
+                        <span class="badge ok">сейчас</span>
+                      </Show>
+                      <Show when={n.disabled}>
+                        <span class="badge">выключена</span>
+                      </Show>
                     </span>
-                    <button class="ghost" disabled={busy() || n.current} onClick={() => change({ action: "connect", id: n.id })}>
-                      Подключиться
-                    </button>
-                    <button class="ghost" disabled={busy()} onClick={() => setEditing({ id: n.id, ssid: n.ssid, priority: n.priority })}>
-                      Изменить
-                    </button>
-                    <button class="ghost" disabled={busy()} onClick={() => remove(n)}>
-                      Удалить
-                    </button>
+                    <IconButton label="Подключиться" d={D.connect} disabled={busy() || n.current} onClick={() => change({ action: "connect", id: n.id })} />
+                    <IconButton label="Изменить" d={D.edit} disabled={busy()} onClick={() => setEditing({ id: n.id, ssid: n.ssid, priority: n.priority })} />
+                    <IconButton label="Удалить" class="danger" d={D.remove} disabled={busy()} onClick={() => remove(n)} />
                   </div>
                 )}
               </For>
@@ -122,12 +181,15 @@ export function Wifi(props) {
                 <For each={seen()} fallback={<p class="hint">Ничего не слышно</p>}>
                   {(s) => (
                     <div class="bar">
-                      <span class="grow">
-                        {s.ssid} · {s.signal} дБм · {s.freq} МГц{s.secured ? "" : " · открытая"}
+                      <span class="grow wline">
+                        <Bars quality={s.quality} signal={s.signal} />
+                        {s.ssid}
+                        <span class="badge" title={`${s.freq} МГц`}>
+                          {band(s.freq)}
+                        </span>
+                        <Lock secured={s.secured} />
                       </span>
-                      <button class="ghost" disabled={busy()} onClick={() => setEditing({ ssid: s.ssid, connect: true })}>
-                        Добавить
-                      </button>
+                      <IconButton label={`Добавить «${s.ssid}»`} d={D.add} disabled={busy()} onClick={() => setEditing({ ssid: s.ssid, connect: true })} />
                     </div>
                   )}
                 </For>
