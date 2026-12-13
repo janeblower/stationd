@@ -31,11 +31,12 @@ a256e03cc3abd7243ac5c6ee91a9deb56478221ef0d3c2b0748551e13140c0bf $debian/o/opens
 LIST
 
 cp "$x/usr/sbin/hostapd" "$out/"
-for l in libnl-3.so.200 libnl-genl-3.so.200 libnl-route-3.so.200; do
-	cp -L "$x/lib/aarch64-linux-gnu/$l" "$out/"
-done
-for l in libssl.so.3 libcrypto.so.3; do
-	cp -L "$x/usr/lib/aarch64-linux-gnu/$l" "$out/"
+# Debian puts some of these under /lib and some under /usr/lib.
+for l in libnl-3.so.200 libnl-genl-3.so.200 libnl-route-3.so.200 libssl.so.3 libcrypto.so.3; do
+	for d in lib usr/lib; do
+		[ -e "$x/$d/aarch64-linux-gnu/$l" ] && cp -L "$x/$d/aarch64-linux-gnu/$l" "$out/"
+	done
+	[ -e "$out/$l" ] || { echo "missing $l" >&2; exit 1; }
 done
 chmod 755 "$out"/*
 echo "$out: $(ls "$out" | wc -l) files"
