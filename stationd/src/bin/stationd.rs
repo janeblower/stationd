@@ -62,6 +62,8 @@ const OWN_PLATFORM: &str = "STATIOND_OWN_PLATFORM";
 const NIGHT_CHECK_INTERVAL: Duration = Duration::from_secs(3);
 /// Filler audio the voice refused, as when rate-limited, is tried again then.
 const FILLER_CHECK_INTERVAL: Duration = Duration::from_secs(600);
+/// The stock words for a speaker without a network, an MP3.
+const NO_INTERNET: &str = "/system/vendor/quasar/sounds/ru-RU/no_internet.mp3";
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -134,6 +136,7 @@ async fn main() -> anyhow::Result<()> {
     let ui_settings = config.ui.clone();
     let voice_mode = config.voice.mode;
     let own_platform = config.platform.clone();
+    let keys_dir = config.dir.join("keys");
     let wake_shadow = config.voice.wake_shadow.clone();
     let local = config.local_asr.clone().map(|settings| {
         let words = std::fs::read_to_string(&settings.command_words).unwrap_or_else(|err| {
@@ -186,6 +189,7 @@ async fn main() -> anyhow::Result<()> {
         put_back_ring();
     }
     let mut own_wake = None;
+    let mut wifi = None;
     let wake = match voice_mode {
         VoiceMode::Uniproxy => None,
         VoiceMode::Shadow => Some(Listener::Shadow {
@@ -211,6 +215,10 @@ async fn main() -> anyhow::Result<()> {
                 let mute = Arc::new(MicMute::default());
                 let (button, listen) = mpsc::unbounded_channel();
                 let shown = ring.shown();
+                let lost = Duration::from_secs(own_platform.wifi_setup_after_min * 60);
+                let setup = platform::setup::Wifi::start(&keys_dir, lost);
+                wifi = Some(setup.clone());
+                let password = setup.ap.password.clone();
                 platform::start(
                     volume.clone(),
                     mute.clone(),
@@ -218,8 +226,10 @@ async fn main() -> anyhow::Result<()> {
                     Arc::clone(&sounding),
                     button,
                     ring,
+                    setup,
+                    announce_setup(brain.clone()),
                 );
-                tokio::spawn(platform::clock::run(tz, clock, shown));
+                tokio::spawn(platform::clock::run(tz, clock, shown, password));
                 let player = Arc::new(platform::Player::new(schedule.clone())?);
                 let commands = command_model(&own_platform).map(|model| {
                     let (words, heard) = mpsc::unbounded_channel();
@@ -286,7 +296,7 @@ async fn main() -> anyhow::Result<()> {
     let restart = Arc::new(Notify::new());
     if let Some(settings) = ui_settings {
         let path = PathBuf::from(config_path);
-        if let Err(err) = start_ui(settings, path, brain.clone(), restart.clone()).await {
+        if let Err(err) = start_ui(settings, path, brain.clone(), restart.clone(), wifi).await {
             log(format_args!("ui off: {err:#}"));
         }
     }
@@ -341,6 +351,7 @@ async fn start_ui(
     config_path: PathBuf,
     brain: Arc<Brain>,
     restart: Arc<Notify>,
+    wifi: Option<Arc<platform::setup::Wifi>>,
 ) -> anyhow::Result<()> {
     let password = std::fs::read_to_string(&settings.password_file)
         .with_context(|| format!("read {}", settings.password_file))?;
@@ -354,6 +365,7 @@ async fn start_ui(
         .await
         .with_context(|| format!("bind {}", settings.listen))?;
     let mut server = ui::Server::new(config_path.clone(), password, brain);
+    server.wifi = wifi;
     match &tls {
         Some(tls) => {
             log(format_args!("ui on https://{}", settings.listen));
@@ -385,8 +397,32 @@ fn reexec() -> anyhow::Error {
     anyhow::anyhow!("config saved; start stationd again to apply it")
 }
 
+/// Says how to set up Wi-Fi, in the words recorded while there was a
+/// network, else with the stock «no internet».
+fn announce_setup(brain: Arc<Brain>) -> impl Fn() + Send + 'static {
+    move || {
+        let brain = brain.clone();
+        tokio::spawn(async move {
+            let played = match brain.phrase(Phrase::NoWifi).await {
+                Ok(reply) => match stationd::playback::Player::spawn(None) {
+                    Ok(mut player) => match player.push(&reply.audio).await {
+                        Ok(()) => player.finish().await.map_err(|e| e.to_string()),
+                        Err(err) => Err(err.to_string()),
+                    },
+                    Err(err) => Err(err.to_string()),
+                },
+                Err(err) => Err(err.to_string()),
+            };
+            if let Err(err) = played {
+                log(format_args!("wifi setup phrase: {err}"));
+                stationd::playback::play_stock(NO_INTERNET).await;
+            }
+        });
+    }
+}
+
 async fn prepare_phrases(brain: Arc<Brain>) {
-    for phrase in [Phrase::Error, Phrase::NoBalance] {
+    for phrase in [Phrase::Error, Phrase::NoBalance, Phrase::NoWifi] {
         if let Err(err) = brain.phrase(phrase).await {
             log(format_args!("{phrase:?} phrase not ready yet: {err}"));
         }

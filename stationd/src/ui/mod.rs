@@ -53,6 +53,8 @@ pub struct Server {
     save_gate: std::sync::Mutex<()>,
     /// Of the TLS certificate, shown so a person can check it.
     pub fingerprint: Option<String>,
+    /// With `platform.own`: the Wi-Fi page.
+    pub wifi: Option<Arc<crate::platform::setup::Wifi>>,
 }
 
 #[derive(Deserialize)]
@@ -134,6 +136,7 @@ impl Server {
             login_gate: tokio::sync::Mutex::new(()),
             save_gate: std::sync::Mutex::new(()),
             fingerprint: None,
+            wifi: None,
         }
     }
 
@@ -198,7 +201,59 @@ impl Server {
             ("POST", "/api/speech/check") => self.check_speech(req).await,
             ("POST", "/api/speech/health") => self.speech_health(req).await,
             ("POST", "/api/speech/ha") => self.ha_speech_entities(req).await,
+            ("GET", "/api/wifi") => match &self.wifi {
+                Some(wifi) => Response::json(200, &wifi.view().await),
+                None => no_wifi(),
+            },
+            ("POST", "/api/wifi/scan") => self.wifi_scan().await,
+            ("POST", "/api/wifi/change") => self.wifi_change(req),
+            ("POST", "/api/wifi/setup") => match &self.wifi {
+                Some(wifi) => match wifi.ask(crate::platform::setup::Ask::Toggle) {
+                    Ok(()) => Response::json(202, &json!({})),
+                    Err(err) => Response::error(503, &err),
+                },
+                None => no_wifi(),
+            },
             _ => Response::error(404, "not found"),
+        }
+    }
+
+    async fn wifi_scan(&self) -> Response {
+        let Some(wifi) = &self.wifi else {
+            return no_wifi();
+        };
+        if wifi.mode() != crate::platform::setup::Mode::Client {
+            return Response::error(409, "Wi-Fi is busy switching");
+        }
+        match wifi.wpa.scan().await {
+            Ok(seen) => Response::json(200, &json!({ "seen": seen })),
+            Err(err) => Response::error(502, &format!("{err:#}")),
+        }
+    }
+
+    /// Hands a change to the Wi-Fi task; the page follows it on `/api/wifi`.
+    fn wifi_change(&self, req: &Request) -> Response {
+        let Some(wifi) = &self.wifi else {
+            return no_wifi();
+        };
+        let change: crate::platform::wpa::Change = match serde_json::from_slice(&req.body) {
+            Ok(change) => change,
+            Err(err) => return Response::error(400, &err.to_string()),
+        };
+        if let Err(err) = change.check() {
+            return Response::error(400, &err);
+        }
+        let password = matches!(&change,
+            crate::platform::wpa::Change::Save { password: Some(p), .. } if !p.is_empty());
+        if password && !req.private() {
+            return Response::error(403, "a Wi-Fi password is sent over HTTPS only");
+        }
+        if wifi.mode() != crate::platform::setup::Mode::Client {
+            return Response::error(409, "Wi-Fi is busy switching");
+        }
+        match wifi.ask(crate::platform::setup::Ask::Change(change)) {
+            Ok(()) => Response::json(202, &json!({})),
+            Err(err) => Response::error(503, &err),
         }
     }
 
@@ -636,6 +691,10 @@ impl Server {
             }),
         )
     }
+}
+
+fn no_wifi() -> Response {
+    Response::error(404, "Wi-Fi is managed by stationd only with platform.own")
 }
 
 /// Serves the UI until the listener fails; `restart` is notified after a

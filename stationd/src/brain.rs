@@ -72,7 +72,13 @@ const CLAIM_CORRECTION: &str = "Ты сообщила о действии, но 
 pub enum Phrase {
     Error,
     NoBalance,
+    /// Said when the Wi-Fi setup network comes up: recorded while the
+    /// network still works.
+    NoWifi,
 }
+
+const NO_WIFI_PHRASE: &str =
+    "Нет сети. Подключитесь к точке Station setup, чтобы настроить вай-фай.";
 
 impl Phrase {
     /// The phrase that explains why `err` happened.
@@ -88,6 +94,7 @@ impl Phrase {
         match self {
             Self::Error => "error",
             Self::NoBalance => "no_balance",
+            Self::NoWifi => "no_wifi",
         }
     }
 }
@@ -130,6 +137,7 @@ pub struct Brain {
     conversation_seed: AtomicU64,
     error_phrase: OnceCell<Reply>,
     no_balance_phrase: OnceCell<Reply>,
+    no_wifi_phrase: OnceCell<Reply>,
     fillers: Store,
     /// One filler maker at a time.
     filler_gate: tokio::sync::Mutex<()>,
@@ -185,6 +193,7 @@ impl Brain {
             conversation_seed: AtomicU64::new(random_u64()),
             error_phrase: OnceCell::new(),
             no_balance_phrase: OnceCell::new(),
+            no_wifi_phrase: OnceCell::new(),
             recognized: watch::Sender::new(None),
             commands: std::sync::OnceLock::new(),
         }
@@ -1143,11 +1152,15 @@ impl Brain {
     /// The canned reply, from memory, from disk, or synthesized and saved.
     pub async fn phrase(&self, phrase: Phrase) -> Result<Reply, PhraseError> {
         let (cell, text) = match phrase {
-            Phrase::Error => (&self.error_phrase, &self.config.assistant.error_phrase),
+            Phrase::Error => (
+                &self.error_phrase,
+                self.config.assistant.error_phrase.as_str(),
+            ),
             Phrase::NoBalance => (
                 &self.no_balance_phrase,
-                &self.config.assistant.no_balance_phrase,
+                self.config.assistant.no_balance_phrase.as_str(),
             ),
+            Phrase::NoWifi => (&self.no_wifi_phrase, NO_WIFI_PHRASE),
         };
         cell.get_or_try_init(|| self.load_or_record(phrase.file_stem(), text))
             .await
