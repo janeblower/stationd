@@ -120,7 +120,7 @@ impl<S: System> Machine<S> {
 
     pub async fn run(self, mut asks: mpsc::UnboundedReceiver<Ask>) {
         // A stationd that stopped with the setup network up left it so.
-        if self.wpa.status().await.is_ok_and(|s| s.ap()) {
+        if self.wpa.ap_left().await {
             log(format_args!("wifi: setup network left up, taking it down"));
             self.wpa.ap_down().await;
         }
@@ -236,10 +236,11 @@ impl<S: System> Machine<S> {
     async fn setup(&self, asks: &mut mpsc::UnboundedReceiver<Ask>) -> bool {
         let seen = self.wpa.scan().await.unwrap_or_default();
         self.state.send_modify(|s| s.seen = seen);
+        // wpa_supplicant is not there to ask while the setup network is up.
+        let mut known = self.wpa.known().await;
         loop {
             if let Err(err) = self.wpa.ap_up(&self.ap).await {
                 log(format_args!("wifi: setup network: {err:#}"));
-                self.wpa.ap_down().await;
                 self.set(
                     Mode::Client,
                     Some(format!("Точка настройки не поднялась: {err:#}")),
@@ -260,9 +261,7 @@ impl<S: System> Machine<S> {
                         Some(Ask::Change(change)) => break Some(change),
                     },
                     () = tokio::time::sleep_until(retry) => {
-                        if self.activity.within(self.timing.retry)
-                            || self.wpa.known(&self.ap).await == 0
-                        {
+                        if self.activity.within(self.timing.retry) || known == 0 {
                             retry = Instant::now() + self.timing.retry;
                             continue;
                         }
@@ -299,6 +298,7 @@ impl<S: System> Machine<S> {
             if let Some(note) = &note {
                 log(format_args!("wifi: {note}"));
             }
+            known = self.wpa.known().await;
             if joined {
                 log(format_args!("wifi: setup network down, joined"));
                 self.set(Mode::Client, note);

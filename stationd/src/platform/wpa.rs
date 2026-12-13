@@ -2,6 +2,11 @@
 //! without a shell, and without a password among a process's arguments.
 //! Changes stay in wpa_supplicant's memory until [`Supplicant::keep`]
 //! saves them; [`Supplicant::revert`] reads the file back instead.
+//!
+//! The speaker's wpa_supplicant is built without AP mode («AP mode support
+//! not included in the build»), and the driver runs one interface at a
+//! time: the setup network is hostapd from Debian (deploy/fetch-hostapd.sh)
+//! on wlan0 while wpa_supplicant is stopped.
 
 use std::collections::BTreeSet;
 use std::future::Future;
@@ -23,12 +28,19 @@ const CONFIGS: [&str; 2] = [
 ];
 const BACKUP: &str = ".stationd.bak";
 const SCAN_WAIT: Duration = Duration::from_secs(4);
-/// What wpa_supplicant waits for before it starts beaconing.
-const AP_WAIT: Duration = Duration::from_secs(15);
-const AP_POLL: Duration = Duration::from_millis(500);
-/// The setup network's channel: 6, allowed everywhere.
-const AP_FREQUENCY: &str = "2437";
+/// How long a started wpa_supplicant may take to open its socket.
+const WPA_WAIT: Duration = Duration::from_secs(10);
+const WPA_POLL: Duration = Duration::from_millis(500);
 const IFACE: &str = "wlan0";
+/// hostapd runs on the glibc of fetch-lib64.sh.
+const LOADER: &str = "/data/opt/stationd/lib64/ld-linux-aarch64.so.1";
+const HOSTAPD_LIBS: &str = "/data/opt/stationd/hostapd:/data/opt/stationd/lib64";
+const HOSTAPD: &str = "/data/opt/stationd/hostapd/hostapd";
+const HOSTAPD_CONF: &str = "/tmp/stationd-hostapd.conf";
+const HOSTAPD_PID: &str = "/tmp/stationd-hostapd.pid";
+/// As S40wifi starts it.
+const WPA_SUPPLICANT: &str = "/usr/sbin/wpa_supplicant";
+const WPA_PID: &str = "/var/run/wpa_supplicant.pid";
 const SECRET_FIELDS: [&str; 4] = ["psk", "sae_password", "password", "wep_key0"];
 const PRIORITY_RANGE: std::ops::RangeInclusive<i32> = -100_000..=100_000;
 /// A WPA passphrase: 8 to 63 printable ASCII characters.
@@ -39,8 +51,10 @@ const SSID_MAX: usize = 32;
 pub trait System: Send + Sync + 'static {
     /// One control socket request and its reply.
     fn request(&self, cmd: &str) -> impl Future<Output = anyhow::Result<String>> + Send;
-    /// Runs a command; a failure is logged, not returned.
-    fn run(&self, argv: &[&str]) -> impl Future<Output = ()> + Send;
+    /// Runs a command and logs it; its output if it succeeded.
+    fn run(&self, argv: &[&str]) -> impl Future<Output = Option<String>> + Send;
+    /// Writes a file only root may read.
+    fn write_private(&self, path: &str, text: &str) -> anyhow::Result<()>;
 }
 
 /// The speaker's own wpa_supplicant and shell.
@@ -53,17 +67,39 @@ impl System for Speaker {
             .with_context(|| format!("wpa_supplicant {}", redact(cmd)))
     }
 
-    async fn run(&self, argv: &[&str]) {
+    async fn run(&self, argv: &[&str]) -> Option<String> {
         let line = argv.join(" ");
         match tokio::process::Command::new(argv[0])
             .args(&argv[1..])
-            .status()
+            .output()
             .await
         {
-            Ok(status) if status.success() => log(format_args!("wifi: {line}")),
-            Ok(status) => log(format_args!("wifi: {line}: {status}")),
-            Err(err) => log(format_args!("wifi: {line}: {err}")),
+            Ok(out) if out.status.success() => {
+                log(format_args!("wifi: {line}"));
+                Some(String::from_utf8_lossy(&out.stdout).into_owned())
+            }
+            Ok(out) => {
+                let said = String::from_utf8_lossy(&out.stdout);
+                let said = said.lines().last().unwrap_or_default();
+                log(format_args!("wifi: {line}: {}: {said}", out.status));
+                None
+            }
+            Err(err) => {
+                log(format_args!("wifi: {line}: {err}"));
+                None
+            }
         }
+    }
+
+    fn write_private(&self, path: &str, text: &str) -> anyhow::Result<()> {
+        use std::io::Write;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut file = options.open(path).with_context(|| path.to_owned())?;
+        file.write_all(text.as_bytes())
+            .with_context(|| path.to_owned())
     }
 }
 
@@ -161,10 +197,6 @@ impl Status {
     /// Joined with an address: what a switch waits for.
     pub fn connected(&self) -> bool {
         self.associated() && self.ip.is_some()
-    }
-
-    pub fn ap(&self) -> bool {
-        self.mode == "AP"
     }
 }
 
@@ -429,6 +461,13 @@ impl<S: System> Supplicant<S> {
         // FAIL-BUSY: a scan of wpa_supplicant's own is under way, as good.
         let _ = self.system.request("SCAN").await?;
         tokio::time::sleep(SCAN_WAIT).await;
+        let seen = parse_scan(&self.system.request("SCAN_RESULTS").await?);
+        if seen.len() > 1 {
+            return Ok(seen);
+        }
+        // A scan wpa_supplicant ran for the known names alone was seen
+        // to leave one result: the full one is a few seconds behind.
+        tokio::time::sleep(SCAN_WAIT).await;
         Ok(parse_scan(&self.system.request("SCAN_RESULTS").await?))
     }
 
@@ -560,68 +599,124 @@ impl<S: System> Supplicant<S> {
         self.ok("RECONFIGURE").await
     }
 
-    /// Turns wlan0 into the setup network at `ap.address`. Never saved:
-    /// [`Supplicant::ap_down`] and a restart of wpa_supplicant both end it.
+    /// Turns wlan0 into the setup network at `ap.address`: wpa_supplicant
+    /// stops and hostapd takes the interface. [`Supplicant::ap_down`]
+    /// undoes it all.
     pub async fn ap_up(&self, ap: &Ap) -> anyhow::Result<()> {
+        if self.system.run(&["test", "-x", HOSTAPD]).await.is_none() {
+            bail!("нет {HOSTAPD}: поставьте его deploy/fetch-hostapd.sh");
+        }
+        let started = self.start_ap(ap).await;
+        if started.is_err() {
+            self.ap_down().await;
+        }
+        started
+    }
+
+    async fn start_ap(&self, ap: &Ap) -> anyhow::Result<()> {
         // It would ask for an address on the network the speaker now is.
         self.system.run(&["/etc/init.d/S41dhcpcd", "stop"]).await;
-        let reply = self.system.request("ADD_NETWORK").await?;
-        let id: u32 = reply.trim().parse().context("ADD_NETWORK")?;
-        self.set(id, "ssid", &hex(ap.ssid.as_bytes())).await?;
-        for (field, value) in [
-            ("mode", "2"),
-            ("frequency", AP_FREQUENCY),
-            ("key_mgmt", "WPA-PSK"),
-            ("proto", "RSN"),
-            ("pairwise", "CCMP"),
-            ("group", "CCMP"),
-        ] {
-            self.set(id, field, value).await?;
-        }
-        self.set(id, "psk", &format!("\"{}\"", ap.password)).await?;
-        self.ok(&format!("SELECT_NETWORK {id}")).await?;
+        self.system.write_private(HOSTAPD_CONF, &hostapd_conf(ap))?;
+        self.ok("TERMINATE").await?;
         self.system
             .run(&["ip", "addr", "flush", "dev", IFACE])
             .await;
+        // -B returns once the interface is set up, or fails.
+        let started = self
+            .system
+            .run(&[
+                LOADER,
+                "--library-path",
+                HOSTAPD_LIBS,
+                HOSTAPD,
+                "-B",
+                "-P",
+                HOSTAPD_PID,
+                HOSTAPD_CONF,
+            ])
+            .await;
+        if started.is_none() {
+            bail!("hostapd не запустился ({HOSTAPD})");
+        }
         self.system
             .run(&["ip", "addr", "add", &ap.address, "dev", IFACE])
             .await;
-        let deadline = tokio::time::Instant::now() + AP_WAIT;
-        loop {
-            if self
-                .status()
-                .await
-                .is_ok_and(|s| s.ap() && s.state == "COMPLETED")
-            {
-                return Ok(());
-            }
-            if tokio::time::Instant::now() >= deadline {
-                bail!("точка доступа не поднялась за {} с", AP_WAIT.as_secs());
-            }
-            tokio::time::sleep(AP_POLL).await;
+        let info = self.system.run(&["iw", "dev", IFACE, "info"]).await;
+        if !info.is_some_and(|i| i.lines().any(|l| l.trim() == "type AP")) {
+            bail!("wlan0 не стал точкой доступа");
         }
+        Ok(())
+    }
+
+    /// Whether hostapd of [`Supplicant::ap_up`] still runs: a stationd
+    /// that stopped with the setup network up leaves it so.
+    pub async fn ap_left(&self) -> bool {
+        self.system
+            .run(&["start-stop-daemon", "-K", "-t", "-p", HOSTAPD_PID])
+            .await
+            .is_some()
     }
 
     /// Back to a client of the saved networks.
     pub async fn ap_down(&self) {
-        if let Err(err) = self.revert().await {
-            log(format_args!("wifi: {err:#}"));
-        }
+        self.system
+            .run(&["start-stop-daemon", "-K", "-p", HOSTAPD_PID])
+            .await;
         self.system
             .run(&["ip", "addr", "flush", "dev", IFACE])
             .await;
+        let config = CONFIGS
+            .iter()
+            .find(|p| Path::new(p).parent().is_some_and(Path::exists))
+            .unwrap_or(&CONFIGS[1]);
+        let config = format!("-c{config}");
+        if self.status().await.is_err() {
+            self.system
+                .run(&[
+                    "start-stop-daemon",
+                    "-S",
+                    "-x",
+                    WPA_SUPPLICANT,
+                    "--",
+                    "-sd",
+                    "-B",
+                    "-Dnl80211",
+                    "-iwlan0",
+                    &config,
+                    "-P",
+                    WPA_PID,
+                ])
+                .await;
+        } else if let Err(err) = self.revert().await {
+            log(format_args!("wifi: {err:#}"));
+        }
+        self.selected_away
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        let deadline = tokio::time::Instant::now() + WPA_WAIT;
+        while self.status().await.is_err() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(WPA_POLL).await;
+        }
         self.system.run(&["/etc/init.d/S41dhcpcd", "start"]).await;
     }
 
-    /// Networks known apart from the setup one.
-    pub async fn known(&self, ap: &Ap) -> usize {
-        self.system.request("LIST_NETWORKS").await.map_or(0, |r| {
-            parse_networks(&r)
-                .iter()
-                .filter(|n| n.ssid != ap.ssid)
-                .count()
-        })
+    /// Networks known.
+    pub async fn known(&self) -> usize {
+        self.system
+            .request("LIST_NETWORKS")
+            .await
+            .map_or(0, |r| parse_networks(&r).len())
     }
+}
+
+/// WPA2 on channel 6, allowed everywhere.
+fn hostapd_conf(ap: &Ap) -> String {
+    format!(
+        "interface={IFACE}\ndriver=nl80211\nssid={}\nhw_mode=g\nchannel=6\n\
+         wpa=2\nwpa_key_mgmt=WPA-PSK\nrsn_pairwise=CCMP\nwpa_passphrase={}\n",
+        ap.ssid, ap.password
+    )
 }
 
 #[cfg(test)]
@@ -668,6 +763,9 @@ pub mod fake {
         pub air: Vec<(String, String)>,
         pub requests: Vec<String>,
         pub runs: Vec<String>,
+        /// wpa_supplicant was told to TERMINATE and not started again.
+        pub stopped: bool,
+        pub hostapd: bool,
     }
 
     impl State {
@@ -696,6 +794,22 @@ pub mod fake {
                 .filter(|(_, n)| !n.disabled && self.joins(n))
                 .max_by_key(|(_, n)| n.priority())
                 .map(|(id, _)| *id);
+        }
+
+        fn run(&mut self, argv: &[&str]) -> Option<String> {
+            self.runs.push(argv.join(" "));
+            match argv {
+                [_, "--library-path", ..] => self.hostapd = self.stopped,
+                ["iw", ..] => return self.hostapd.then(|| "\ttype AP\n".to_owned()),
+                ["start-stop-daemon", "-K", "-t", ..] => return self.hostapd.then(String::new),
+                ["start-stop-daemon", "-K", ..] => self.hostapd = false,
+                ["start-stop-daemon", "-S", ..] => {
+                    self.stopped = false;
+                    self.reply("RECONFIGURE");
+                }
+                _ => {}
+            }
+            Some(String::new())
         }
 
         fn reply(&mut self, cmd: &str) -> String {
@@ -802,6 +916,11 @@ pub mod fake {
                     out
                 }
                 "SIGNAL_POLL" => "RSSI=-50\n".to_owned(),
+                "TERMINATE" => {
+                    self.stopped = true;
+                    self.current = None;
+                    ok(true)
+                }
                 _ => "UNKNOWN COMMAND".to_owned(),
             }
         }
@@ -831,11 +950,17 @@ pub mod fake {
         async fn request(&self, cmd: &str) -> anyhow::Result<String> {
             let mut state = self.lock().unwrap();
             state.requests.push(super::redact(cmd));
+            anyhow::ensure!(!state.stopped, "no wpa_supplicant");
             Ok(state.reply(cmd))
         }
 
-        async fn run(&self, argv: &[&str]) {
-            self.lock().unwrap().runs.push(argv.join(" "));
+        async fn run(&self, argv: &[&str]) -> Option<String> {
+            self.lock().unwrap().run(argv)
+        }
+
+        fn write_private(&self, path: &str, _: &str) -> anyhow::Result<()> {
+            self.lock().unwrap().runs.push(format!("write {path}"));
+            Ok(())
         }
     }
 }
@@ -975,29 +1100,64 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_setup_network_is_never_saved() {
-        let wpa = wpa(&[("A", "password")], &[]);
+    async fn the_setup_network_stops_wpa_supplicant_and_brings_it_back() {
+        let wpa = wpa(&[("A", "password")], &[("A", "password")]);
         let ap = Ap {
             ssid: "Station-setup-42E2".into(),
             password: "12345678".into(),
             address: "10.42.0.1/24".into(),
         };
+        assert!(!wpa.ap_left().await);
         wpa.ap_up(&ap).await.unwrap();
-        assert!(wpa.status().await.unwrap().ap());
-        assert_eq!(wpa.known(&ap).await, 1);
+        assert!(wpa.status().await.is_err(), "wpa_supplicant stopped");
+        assert!(wpa.ap_left().await);
         wpa.ap_down().await;
+        assert!(wpa.status().await.unwrap().connected());
         let state = wpa.system.lock().unwrap();
-        assert_eq!(state.held.len(), 1);
         assert!(!state.requests.iter().any(|r| r.contains("SAVE_CONFIG")));
+        let runs: Vec<&str> = state
+            .runs
+            .iter()
+            .map(|r| r.split(' ').next().unwrap())
+            .collect();
         assert_eq!(
-            state.runs,
+            runs,
             [
-                "/etc/init.d/S41dhcpcd stop",
-                "ip addr flush dev wlan0",
-                "ip addr add 10.42.0.1/24 dev wlan0",
-                "ip addr flush dev wlan0",
-                "/etc/init.d/S41dhcpcd start",
+                "start-stop-daemon",
+                "test",
+                "/etc/init.d/S41dhcpcd",
+                "write",
+                "ip",
+                LOADER,
+                "ip",
+                "iw",
+                "start-stop-daemon",
+                "start-stop-daemon",
+                "ip",
+                "start-stop-daemon",
+                "/etc/init.d/S41dhcpcd",
             ]
         );
+        assert!(state.runs[4].ends_with("flush dev wlan0"));
+        assert!(state.runs[5].contains("-B -P /tmp/stationd-hostapd.pid"));
+        assert!(state.runs[11].contains("-S -x /usr/sbin/wpa_supplicant"));
+    }
+
+    #[test]
+    fn the_hostapd_config_is_wpa2_on_channel_6() {
+        let conf = hostapd_conf(&Ap {
+            ssid: "Station-setup-42E2".into(),
+            password: "12345678".into(),
+            address: String::new(),
+        });
+        for line in [
+            "interface=wlan0",
+            "ssid=Station-setup-42E2",
+            "channel=6",
+            "wpa=2",
+            "wpa_passphrase=12345678",
+        ] {
+            assert!(conf.lines().any(|l| l == line), "{line} in {conf}");
+        }
     }
 }
