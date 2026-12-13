@@ -11,6 +11,7 @@ import { Providers } from "./providers.jsx";
 import { Settings } from "./settings.jsx";
 import { Skills } from "./skills.jsx";
 import { Talks } from "./talks.jsx";
+import { Wifi } from "./wifi.jsx";
 import { cfg, changedUnder, changes, loaded, newConnKeys, newKeys, revision } from "./state.js";
 import { THEME_NAMES, cycleTheme, theme } from "./theme.js";
 
@@ -36,6 +37,7 @@ const ICONS = {
       <path d="M12 2v3M12 19v3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M2 12h3M19 12h3M4.9 19.1L7 17M17 7l2.1-2.1" />
     </>
   ),
+  wifi: () => <path d="M2 9a15 15 0 0 1 20 0M5.5 12.5a10 10 0 0 1 13 0M9 16a5 5 0 0 1 6 0M12 19.5h.01" />,
   more: () => (
     <>
       <circle cx="5" cy="12" r="1.3" />
@@ -270,6 +272,9 @@ export function App() {
                     </Match>
                     <Match when={page() === "providers"}>
                       <Providers guard={guard} />
+                    </Match>
+                    <Match when={page() === "wifi"}>
+                      <Wifi guard={guard} />
                     </Match>
                     <Match when={page() === "settings"}>
                       <Settings />

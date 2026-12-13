@@ -40,6 +40,7 @@ pub enum Press {
     MuteSwitch(bool),
     /// A volume key let go.
     VolumeReleased,
+    ActionReleased,
     /// The microphones' state read at start: see [`MicMute::muted`].
     MuteRead,
 }
@@ -52,6 +53,7 @@ pub fn press(event: &[u8; EVENT_SIZE]) -> Option<Press> {
     match (kind, code) {
         (EV_SW, SW_MUTE_DEVICE) => Some(Press::MuteSwitch(value != 0)),
         (EV_KEY, KEY_VOLUMEUP | KEY_VOLUMEDOWN) if value == RELEASED => Some(Press::VolumeReleased),
+        (EV_KEY, KEY_VOICECOMMAND) if value == RELEASED => Some(Press::ActionReleased),
         (EV_KEY, _) if value != PRESSED => None,
         (EV_KEY, KEY_VOLUMEUP) => Some(Press::VolumeUp),
         (EV_KEY, KEY_VOLUMEDOWN) => Some(Press::VolumeDown),
@@ -146,6 +148,24 @@ pub fn repeat(
     }
 }
 
+/// Does `act` once `after` has passed, unless `held` moved on (the key was
+/// let go) by then.
+pub fn after_hold(held: &Arc<AtomicU64>, after: Duration, act: impl FnOnce() + Send + 'static) {
+    let press = held.fetch_add(1, Ordering::SeqCst) + 1;
+    let held = held.clone();
+    let spawned = std::thread::Builder::new()
+        .name("buttons hold".into())
+        .spawn(move || {
+            std::thread::sleep(after);
+            if held.load(Ordering::SeqCst) == press {
+                act();
+            }
+        });
+    if let Err(err) = spawned {
+        log(format_args!("buttons: {err}"));
+    }
+}
+
 /// Hands each press on `device` to `on_press` until the device fails.
 pub fn read(mut device: File, mut on_press: impl FnMut(Press)) -> io::Result<()> {
     let mut event = [0u8; EVENT_SIZE];
@@ -203,7 +223,7 @@ mod tests {
         assert_eq!(press(&event(EV_KEY, 582, 1)), Some(Press::Action));
         assert_eq!(press(&event(EV_KEY, 113, 1)), Some(Press::MuteKey));
         assert_eq!(press(&event(EV_KEY, 115, 0)), Some(Press::VolumeReleased));
-        assert_eq!(press(&event(EV_KEY, 582, 0)), None);
+        assert_eq!(press(&event(EV_KEY, 582, 0)), Some(Press::ActionReleased));
         assert_eq!(press(&event(EV_KEY, 115, 2)), None);
         assert_eq!(press(&event(EV_SW, 14, 1)), Some(Press::MuteSwitch(true)));
         assert_eq!(press(&event(EV_SW, 14, 0)), Some(Press::MuteSwitch(false)));
@@ -229,6 +249,22 @@ mod tests {
         assert!(
             count.load(Ordering::SeqCst) <= after + 1,
             "stops when let go"
+        );
+    }
+
+    #[test]
+    fn a_hold_acts_only_if_not_let_go() {
+        let held = Arc::new(AtomicU64::new(0));
+        let ms = Duration::from_millis;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let short = tx.clone();
+        after_hold(&held, ms(30), move || short.send("short").unwrap());
+        held.fetch_add(1, Ordering::SeqCst);
+        after_hold(&held, ms(30), move || tx.send("long").unwrap());
+        assert_eq!(rx.recv_timeout(ms(500)), Ok("long"));
+        assert!(
+            rx.recv_timeout(ms(60)).is_err(),
+            "the short press did nothing"
         );
     }
 

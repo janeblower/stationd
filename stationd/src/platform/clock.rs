@@ -5,7 +5,9 @@
 //! follows the light sensor, together with the ring's backlight. A volume
 //! change shows its level for a while instead, as maind's
 //! `sc_led_number_animation` does. While a timer or alarm rings, maind's
-//! ringing animation plays instead.
+//! ringing animation plays instead. While the Wi-Fi setup network is up,
+//! the clock says `SEt` and then the network's password, four digits at a
+//! time.
 
 use std::collections::BTreeSet;
 use std::time::Duration;
@@ -31,6 +33,8 @@ const ON: &str = "255";
 const OFF: &str = "0";
 /// How long a number stays before the time comes back.
 const NUMBER_HOLD: Duration = Duration::from_secs(2);
+const SETUP_HOLD: Duration = Duration::from_secs(2);
+const SETUP_WORD: &str = "SEt";
 
 const LOCATIONS: [&str; 45] = [
     "a1", "b1", "c1", "d1", "e1", "f1", "g1", "a2", "b2", "c2", "d2", "e2", "f2", "g2", "a3", "b3",
@@ -57,6 +61,9 @@ fn segments(digit: char) -> &'static str {
         '7' => "abc",
         '8' => "abcdefg",
         '9' => "abcdfg",
+        'S' => "acdfg",
+        'E' => "adefg",
+        't' => "defg",
         _ => "",
     }
 }
@@ -87,13 +94,36 @@ pub fn number(n: u32) -> BTreeSet<String> {
     on
 }
 
-/// Draws the time every minute, each of `numbers` for a while, and the
-/// ringing animation while `shown` rings; leaves the clock alone when
-/// maind's settings turned it off.
+/// The LEDs lit for up to four characters of [`segments`], left-aligned.
+pub fn word(text: &str) -> BTreeSet<String> {
+    let mut on = BTreeSet::new();
+    for (position, c) in text.chars().take(4).enumerate() {
+        on.extend(segments(c).chars().map(|s| format!("{s}{}", position + 1)));
+    }
+    on
+}
+
+/// What the clock cycles through while the setup network is up.
+fn setup_faces(password: &str) -> Vec<BTreeSet<String>> {
+    let digits: Vec<char> = password.chars().collect();
+    std::iter::once(word(SETUP_WORD))
+        .chain(
+            digits
+                .chunks(4)
+                .map(|c| word(&c.iter().collect::<String>())),
+        )
+        .collect()
+}
+
+/// Draws the time every minute, each of `numbers` for a while, the
+/// ringing animation while `shown` rings and the setup network's
+/// `password` while it shows that; leaves the clock alone when maind's
+/// settings turned it off.
 pub async fn run(
     tz: TimeZone,
     mut numbers: mpsc::UnboundedReceiver<u32>,
     mut shown: watch::Receiver<(u64, Show)>,
+    password: String,
 ) {
     let settings = std::fs::read(SETTINGS)
         .ok()
@@ -126,7 +156,19 @@ pub async fn run(
         };
         let Some(woke) = woke else { continue };
         let Some(mut n) = woke else {
-            let rings = shown.borrow_and_update().1 == Show::Ringing;
+            if shown.borrow_and_update().1 == Show::Setup {
+                'setup: for face_now in setup_faces(&password).into_iter().cycle() {
+                    face.show(face_now);
+                    tokio::select! {
+                        () = tokio::time::sleep(SETUP_HOLD) => {}
+                        _ = shown.changed() => break 'setup,
+                    }
+                }
+                // What it changed to is drawn next time round.
+                shown.mark_changed();
+                continue;
+            }
+            let rings = shown.borrow().1 == Show::Ringing;
             if let Some(frames) = animation.clone().filter(|_| rings) {
                 face.show(BTreeSet::new());
                 let shown = shown.clone();
@@ -207,6 +249,15 @@ mod tests {
         );
         assert_eq!(lit("08:27").len(), 6 + 7 + 5 + 3 + 2);
         assert!(lit("00:00").iter().all(|l| LOCATIONS.contains(&l.as_str())));
+    }
+
+    #[test]
+    fn the_setup_word_and_password_take_turns() {
+        let faces = setup_faces("12345678");
+        assert_eq!(faces.len(), 3);
+        assert_eq!(faces[0], set("a1 c1 d1 f1 g1 a2 d2 e2 f2 g2 d3 e3 f3 g3"));
+        assert_eq!(faces[2], word("5678"));
+        assert_eq!(faces[1], number(1234));
     }
 
     #[test]

@@ -147,6 +147,11 @@ pub struct Platform {
     /// --capture` only. 0 keeps none.
     #[serde(default)]
     pub mic_clips_mb: u64,
+    /// With no known Wi-Fi network for this many minutes the speaker
+    /// becomes the setup network, when `own`; 0 leaves that to the action
+    /// button held for 5 s.
+    #[serde(default = "default_wifi_setup_after_min")]
+    pub wifi_setup_after_min: u64,
 }
 
 impl Default for Platform {
@@ -159,8 +164,13 @@ impl Default for Platform {
             wake_samples: false,
             wake_verify: None,
             mic_clips_mb: 0,
+            wifi_setup_after_min: default_wifi_setup_after_min(),
         }
     }
+}
+
+fn default_wifi_setup_after_min() -> u64 {
+    3
 }
 
 fn default_wake() -> Vec<PathBuf> {
