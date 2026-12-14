@@ -453,7 +453,11 @@ fn keep_sample(dir: PathBuf, pcm: Vec<i16>, word: String, verdict: Option<bool>)
 
 async fn keep_monotonic_time() {
     loop {
-        if let Err(err) = save_time(Path::new(MONOTONIC_TIME), SystemTime::now()) {
+        // On flash: a stalled write must not hold a runtime worker.
+        let saved =
+            tokio::task::spawn_blocking(|| save_time(Path::new(MONOTONIC_TIME), SystemTime::now()))
+                .await;
+        if let Ok(Err(err)) = saved {
             log(format_args!("{MONOTONIC_TIME}: {err}"));
         }
         tokio::time::sleep(MONOTONIC_EVERY).await;
