@@ -28,6 +28,9 @@ sh stationd/deploy/install.sh -p 2222 -i station_ed25519 root@192.168.x.x
 он работает на самой колонке (так его зовёт `stationd-setup`). Скрипт:
 
 - кладёт `yandex-nets` в `/data/opt/netblock/`;
+- кладёт базу регионов Wi-Fi `regdb/regulatory.db` и подпись `.p7s` в
+  `/data/firmware/` (путь прошивок ядра): wireless-regdb 2023.09.01 —
+  последний выпуск, подписанный ключом, который есть в ядре колонки;
 - ставит `S71netblock`, `S95nomaind` и `S96stationd` в `/etc/init.d/`
   (временно монтируя корневую ФС на запись);
 - меняет в `/etc/chrony.conf` `ntp.yantp.net` на `ru.pool.ntp.org`;
@@ -67,7 +70,9 @@ sh stationd/deploy/package.sh stationd/target/aarch64-unknown-linux-musl/release
 Запускает `stationd` из `/data/opt/stationd` в цикле с перезапуском: после
 падения пауза 1 с, удваивается до 60 с, сбрасывается после минуты работы.
 Журнал — в tmpfs, `/tmp/stationd/`: переживает перезапуск `stationd`, стирается при перезагрузке колонки (в режиме без maind — `/data/opt/stationd/log/`, по 1 МБ). `stationd` пишет `stationd.log` сам и при 4 МБ сдвигает его в `.1`, `.2`, `.3` (`STATIOND_LOG_KB` в `S96stationd`), всего не больше 16 МБ; сообщения надзирателя — туда же. Паники и вывод до открытия журнала — в `stderr.log`, больше 256 КБ копируется в `stderr.log.1` и обнуляется (проверка раз в минуту). Старый `/data/opt/stationd/stationd.log` больше не пишется и не удаляется. Без бинарника или конфига `start`
-завершается с ошибкой.
+завершается с ошибкой. В режиме без maind надзиратель перезапускает
+`stationd`, если его пульс (`/tmp/stationd/alive`) не обновлялся 2 минуты
+(`STATIOND_STALE`), и пишет состояние системы в `log/hang.txt`.
 
 ```sh
 /etc/init.d/S96stationd start|stop|restart|status
