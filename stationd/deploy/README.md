@@ -11,6 +11,7 @@
 | `fetch-lib64.sh` | Запускается на компьютере | Скачивает 64-битный рантайм NPU (`lib64`) со сверкой sha256 |
 | `S71netblock` | `/etc/init.d/S71netblock` | Сетевая блокировка Яндекса |
 | `S95nomaind` | `/etc/init.d/S95nomaind` | Режим без maind (по умолчанию), сторож отката |
+| `S98watchdog` | `/etc/init.d/S98watchdog` | Перезагрузка колонки, если встал флэш или надзиратель `stationd` |
 | `yandex-nets` | `/data/opt/netblock/yandex-nets` | Сети AS13238 для блокировки |
 
 Полная установка — [docs/setup.md](../../docs/setup.md), блокировка —
@@ -31,7 +32,7 @@ sh stationd/deploy/install.sh -p 2222 -i station_ed25519 root@192.168.x.x
 - кладёт базу регионов Wi-Fi `regdb/regulatory.db` и подпись `.p7s` в
   `/data/firmware/` (путь прошивок ядра): wireless-regdb 2023.09.01 —
   последний выпуск, подписанный ключом, который есть в ядре колонки;
-- ставит `S71netblock`, `S95nomaind` и `S96stationd` в `/etc/init.d/`
+- ставит `S71netblock`, `S95nomaind`, `S96stationd` и `S98watchdog` в `/etc/init.d/`
   (временно монтируя корневую ФС на запись);
 - меняет в `/etc/chrony.conf` `ntp.yantp.net` на `ru.pool.ntp.org`;
 - ставит в `/system/vendor/quasar/quasar.cfg` `aliced.uniProxyUrl` =
@@ -122,6 +123,17 @@ PID надзирателя — в `/tmp/stationd-supervisor.pid`.
 `mic` перезапускает помощника микрофона: `vqe-capture` или, если есть
 `/data/opt/stationd/mic-own`, `stationd --capture`.
 
+## S98watchdog
+
+Через 5 минут после загрузки раз в 10 с проверяет, что запись на `/data`
+не застряла и надзиратель `S96stationd` жив; 60 с без этого — паника ядра
+и перезагрузка. Выключить — файл `/data/opt/stationd/no-watchdog`.
+Подробно — [docs/operations.md](../../docs/operations.md#сторож-системы).
+
+```sh
+/etc/init.d/S98watchdog start|stop|restart|status|reset|dry
+```
+
 ## Удаление
 
 Снять блокировку насовсем:
@@ -140,9 +152,9 @@ sync; mount -o remount,ro /
 блокировку:
 
 ```sh
-/etc/init.d/S96stationd stop
+/etc/init.d/S98watchdog stop; /etc/init.d/S96stationd stop
 mount -o remount,rw / && cat /data/opt/backup/quasar.cfg.orig >/system/vendor/quasar/quasar.cfg \
-  && rm /etc/init.d/S96stationd; sync; mount -o remount,ro /
+  && rm /etc/init.d/S96stationd /etc/init.d/S98watchdog; sync; mount -o remount,ro /
 reboot
 ```
 

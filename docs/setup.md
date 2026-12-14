@@ -75,7 +75,8 @@ cd stationd/ui && npm ci && npm run build
    sh stationd/deploy/install.sh -p 2222 -i station_ed25519 root@192.168.x.x
    ```
 
-   Скрипт ставит `/etc/init.d/S96stationd` и `/etc/init.d/S71netblock`,
+   Скрипт ставит `/etc/init.d/S96stationd`, `/etc/init.d/S71netblock`,
+   `S95nomaind` и [`S98watchdog`](operations.md#сторож-системы),
    кладёт список сетей в `/data/opt/netblock/yandex-nets`, переключает
    chrony на `ru.pool.ntp.org` и направляет `aliced` на `stationd`:
    `aliced.uniProxyUrl` в `/system/vendor/quasar/quasar.cfg` становится
