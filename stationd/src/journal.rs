@@ -9,7 +9,10 @@ use std::collections::{HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{SyncSender, TrySendError};
+use std::sync::{Mutex, OnceLock, PoisonError};
+use std::time::Duration;
 
 const KEPT_LINES: usize = 300;
 /// Rotated files kept besides the current one: `.1`, `.2`, `.3`.
@@ -18,8 +21,20 @@ const DEFAULT_FILE_KB: u64 = 4096;
 /// Read from the end of a file at a time when paging through talks.
 const CHUNK: u64 = 64 * 1024;
 
+/// Lines waiting for the file before new ones are dropped.
+const QUEUED: usize = 1024;
+const FLUSH_WAIT: Duration = Duration::from_secs(2);
+
 static RECENT: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
-static SINK: Mutex<Option<Sink>> = Mutex::new(None);
+/// The file is written on a thread of its own: a write that stalls on
+/// flash must not hold up the runtime's workers.
+static WRITER: OnceLock<(PathBuf, SyncSender<Entry>)> = OnceLock::new();
+static DROPPED: AtomicU64 = AtomicU64::new(0);
+
+enum Entry {
+    Line(String),
+    Flushed(SyncSender<()>),
+}
 
 struct Sink {
     path: PathBuf,
@@ -86,16 +101,52 @@ pub fn to_file_from_env() -> std::io::Result<()> {
         .and_then(|v| v.parse::<u64>().ok())
         .filter(|kb| *kb > 0)
         .unwrap_or(DEFAULT_FILE_KB);
-    let sink = Sink::open(PathBuf::from(path), kb * 1024)?;
-    *lock(&SINK) = Some(sink);
+    let path = PathBuf::from(path);
+    let mut sink = Sink::open(path.clone(), kb * 1024)?;
+    let (tx, rx) = std::sync::mpsc::sync_channel(QUEUED);
+    std::thread::Builder::new()
+        .name("journal".into())
+        .spawn(move || {
+            for entry in rx {
+                match entry {
+                    Entry::Line(line) => sink.write(&line),
+                    Entry::Flushed(done) => {
+                        let _ = done.send(());
+                    }
+                }
+                let dropped = DROPPED.swap(0, Ordering::Relaxed);
+                if dropped > 0 {
+                    sink.write(&format!(
+                        "journal: {dropped} lines dropped, the file lagged"
+                    ));
+                }
+            }
+        })?;
+    let _ = WRITER.set((path, tx));
     Ok(())
+}
+
+/// Waits a little for the queued lines to reach the file, as before an exec.
+pub fn flush() {
+    let Some((_, tx)) = WRITER.get() else {
+        return;
+    };
+    let (done, wait) = std::sync::mpsc::sync_channel(1);
+    if tx.try_send(Entry::Flushed(done)).is_ok() {
+        let _ = wait.recv_timeout(FLUSH_WAIT);
+    }
 }
 
 pub fn log(msg: std::fmt::Arguments<'_>) {
     let now = jiff::Timestamp::now().strftime("%H:%M:%S%.3f");
     let line = format!("{now} {msg}");
-    match lock(&SINK).as_mut() {
-        Some(sink) => sink.write(&line),
+    match WRITER.get() {
+        Some((_, tx)) => match tx.try_send(Entry::Line(line.clone())) {
+            Ok(()) | Err(TrySendError::Disconnected(_)) => {}
+            Err(TrySendError::Full(_)) => {
+                DROPPED.fetch_add(1, Ordering::Relaxed);
+            }
+        },
         None => eprintln!("{line}"),
     }
     let mut recent = lock(&RECENT);
@@ -113,11 +164,10 @@ pub fn recent() -> Vec<String> {
 /// About the last `bytes` of the log on disk across rotated files, oldest
 /// line first, and whether more is left; the lines in memory without a file.
 pub fn tail(bytes: u64) -> (Vec<String>, bool) {
-    let path = match lock(&SINK).as_ref() {
-        Some(sink) => sink.path.clone(),
-        None => return (recent(), false),
-    };
-    tail_of(&path, bytes)
+    match WRITER.get() {
+        Some((path, _)) => tail_of(path, bytes),
+        None => (recent(), false),
+    }
 }
 
 fn tail_of(path: &Path, bytes: u64) -> (Vec<String>, bool) {
@@ -168,9 +218,8 @@ fn tail_of(path: &Path, bytes: u64) -> (Vec<String>, bool) {
 /// older ones are left. Reads the log from its end, so a page costs about
 /// what lies between it and the end.
 pub fn talks(n: usize, before: Option<&str>) -> (Vec<String>, Option<String>) {
-    let path = lock(&SINK).as_ref().map(|sink| sink.path.clone());
-    match path {
-        Some(path) => page(lines_back(&path), n, before),
+    match WRITER.get() {
+        Some((path, _)) => page(lines_back(path), n, before),
         None => page(recent().into_iter().rev(), n, before),
     }
 }
