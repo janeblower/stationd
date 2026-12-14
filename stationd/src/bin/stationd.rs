@@ -216,6 +216,7 @@ async fn main() -> anyhow::Result<()> {
                 let (button, listen) = mpsc::unbounded_channel();
                 let shown = ring.shown();
                 let lost = Duration::from_secs(own_platform.wifi_setup_after_min * 60);
+                tokio::spawn(platform::wifi::set_country(
                     own_platform.wifi_country.clone(),
                 ));
                 let setup = platform::setup::Wifi::start(&keys_dir, lost);

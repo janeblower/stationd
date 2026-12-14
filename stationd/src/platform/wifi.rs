@@ -98,6 +98,31 @@ async fn run_step(step: usize) {
     }
 }
 
+/// Sets the Wi-Fi region. The kernel looked for its regulatory.db at boot,
+/// before `/data/firmware` (its firmware path) was mounted: it is loaded
+/// again first.
+pub async fn set_country(country: String) {
+    run(&["iw", "reg", "reload"]).await;
+    run(&["iw", "reg", "set", &country]).await;
+    let got = match Command::new("iw").args(["reg", "get"]).output().await {
+        Ok(out) => String::from_utf8_lossy(&out.stdout).into_owned(),
+        Err(err) => err.to_string(),
+    };
+    if region(&got) != Some(country.as_str()) {
+        log(format_args!(
+            "wifi: region {country} not taken, still {}",
+            region(&got).unwrap_or("unknown")
+        ));
+    }
+}
+
+/// The global region in `iw reg get`.
+fn region(reg: &str) -> Option<&str> {
+    reg.lines()
+        .find_map(|l| l.strip_prefix("country "))
+        .and_then(|l| l.split(':').next())
+}
+
 /// Watches the connection for good.
 pub async fn watch(setup: watch::Receiver<State>) {
     let mut ladder = Ladder::default();
@@ -132,6 +157,14 @@ pub async fn watch(setup: watch::Receiver<State>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_region_is_read_from_iw() {
+        let world = "global\ncountry 00: DFS-UNSET\n\t(2402 - 2472 @ 40), (6, 20), (N/A)\n";
+        assert_eq!(region(world), Some("00"));
+        assert_eq!(region("global\ncountry RU: DFS-UNSET\n"), Some("RU"));
+        assert_eq!(region("command failed"), None);
+    }
 
     #[test]
     fn a_downed_link_is_seen_from_its_flags() {
