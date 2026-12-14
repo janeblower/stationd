@@ -1,0 +1,212 @@
+#!/bin/sh
+# Watchdog: a speaker whose flash or stationd supervisor stalls resets
+# itself (docs/operations.md). Stationd itself hanging is S96stationd's job.
+# The hardware watchdog cannot be opened: Amlogic's kernel feeds it and
+# returns EBUSY, so it resets only a frozen kernel. Here, after $grace
+# seconds unhealthy, the kernel is panicked on purpose and panic_timeout
+# reboots; the next boot shows reboot_mode=kernel_panic. A panic needs no
+# flash, a reboot would wait for it.
+# A prefix for the paths below, for tests.
+root=${STATIOND_ROOT:-}
+dir=$root/data/opt/stationd
+trigger=${WATCHDOG_TRIGGER:-$root/proc/sysrq-trigger}
+off=$dir/no-watchdog
+# Watchdog resets in a row; at $trips the watchdog stays off until reset.
+count=$dir/watchdog.boots
+trips=3
+# Exists on flash while the watchdog is armed: found at boot, the last boot
+# did not end with a stop.
+armed=$dir/watchdog.armed
+probe=$dir/watchdog.probe
+# On flash: arming, resets and trips. Every change of state goes to tmpfs.
+plog=$dir/log/watchdog.log
+tlog=$root/tmp/stationd/watchdog.log
+pidfile=$root/tmp/watchdog.pid
+counted=$root/tmp/watchdog.counted
+pulse=$root/tmp/stationd/alive
+svpid=$root/tmp/stationd-supervisor.pid
+# Seconds of uptime before the watchdog is armed: a broken boot must
+# leave time to log in and create $off.
+delay=${WATCHDOG_DELAY:-300}
+every=${WATCHDOG_EVERY:-10}
+grace=${WATCHDOG_GRACE:-60}
+probe_every=${WATCHDOG_PROBE_EVERY:-60}
+probe_limit=${WATCHDOG_PROBE_LIMIT:-60}
+# S96stationd restarts stationd after 120 s without a pulse.
+stale=${WATCHDOG_STALE:-300}
+# Armed this long, the resets before no longer count as a loop.
+settle=${WATCHDOG_SETTLE:-3600}
+
+up() {
+	read -r u _ <"$root/proc/uptime"
+	echo "${u%.*}"
+}
+
+say() {
+	line="$(date '+%F %T') $*"
+	echo "$line" >>"$tlog"
+	[ -z "$dry" ] || echo "$line"
+}
+
+# Flash may be what stalls: never wait for it.
+note() {
+	say "$*"
+	echo "$line" >>"$plog" &
+}
+
+running() {
+	pid=$(cat "$pidfile" 2>/dev/null) && [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+}
+
+boots() {
+	n=$(cat "$count" 2>/dev/null)
+	case $n in '' | *[!0-9]*) n=0 ;; esac
+}
+
+# Once a boot: a stop removes $armed, a restart must not count again.
+count_boot() {
+	boots
+	[ -f "$counted" ] && return
+	: >"$counted"
+	mode=$(sed -n 's/.*reboot_mode=\([^ ]*\).*/\1/p' "$root/proc/cmdline" 2>/dev/null)
+	# A plain reboot is "normal"; a power cut while armed counts too.
+	if [ "$mode" = watchdog_reboot ] || { [ -f "$armed" ] && [ "$mode" != normal ]; }; then
+		n=$((n + 1))
+		note "boot after a watchdog reset ($mode), $n in a row"
+		[ "$n" -eq $trips ] && note "$trips resets in a row: off until 'S98watchdog reset'"
+	elif [ "$n" -lt $trips ]; then
+		n=0
+	fi
+	echo "$n" >"$count"
+	rm -f "$armed"
+}
+
+flash_ok() {
+	if [ -n "$pp" ] && kill -0 "$pp" 2>/dev/null; then
+		[ $(($1 - pp_at)) -lt "$probe_limit" ] && return 0
+		why="flash: a write has not finished in $(($1 - pp_at))s"
+		return 1
+	fi
+	# A full or read-only /data is not a reason to reset.
+	if [ -n "$pp" ]; then wait "$pp" || say "flash: probe write failed"; fi
+	pp=
+	if [ -z "$pp_at" ] || [ $(($1 - pp_at)) -ge "$probe_every" ]; then
+		(echo "$1" | dd of="$probe" conv=fsync 2>/dev/null) &
+		pp=$! pp_at=$1
+	fi
+	return 0
+}
+
+stationd_ok() {
+	m=$(date -r "$pulse" +%s 2>/dev/null)
+	# Any change counts: the clock may be stepped either way.
+	if [ -z "$pm_at" ] || { [ -n "$m" ] && [ "$m" != "$pm" ]; }; then pm=$m pm_at=$1; fi
+	# No pid file: stationd was stopped by hand.
+	[ -f "$svpid" ] || return 0
+	p=$(cat "$svpid" 2>/dev/null)
+	[ -n "$p" ] && kill -0 "$p" 2>/dev/null && return 0
+	[ $(($1 - pm_at)) -lt "$stale" ] && return 0
+	why="stationd: supervisor gone, no pulse for $(($1 - pm_at))s"
+	return 1
+}
+
+arm() {
+	on=1 armed_at=$(up)
+	[ -n "$dry" ] || echo "$armed_at" | dd of="$armed" conv=fsync 2>/dev/null
+	note "armed: reset after ${grace}s unhealthy"
+}
+
+disarm() {
+	[ -n "$on" ] || return 0
+	on=
+	[ -n "$dry" ] || rm -f "$armed"
+	note "stopped"
+}
+
+fire() {
+	bad_at=$1
+	if [ -n "$dry" ]; then say "would reset now"; return; fi
+	note "reset: $why"
+	# Time for the note to reach flash, if flash still works.
+	sleep 2
+	echo c >>"$trigger"
+}
+
+run() {
+	trap 'disarm; exit 0' TERM INT
+	echo -1000 >/proc/$$/oom_score_adj 2>/dev/null
+	w=$((delay - $(up)))
+	if [ $w -gt 0 ]; then
+		sleep $w &
+		wait $!
+	fi
+	boots
+	state=ok pp='' pp_at='' pm='' pm_at='' on='' bad_at=''
+	while :; do
+		if [ -f "$off" ]; then
+			note "$off created"
+			disarm
+			exit 0
+		fi
+		t=$(up)
+		if flash_ok "$t" && stationd_ok "$t"; then
+			[ -n "$on" ] || arm
+			[ $state = ok ] || say "healthy again"
+			state=ok
+		elif [ -n "$on" ]; then
+			if [ $state = ok ]; then
+				note "unhealthy: $why"
+				state=bad bad_at=$t
+			fi
+			[ $((t - bad_at)) -lt "$grace" ] || fire "$t"
+		fi
+		if [ -n "$on" ] && [ "$n" -gt 0 ] && [ $((t - armed_at)) -ge "$settle" ] && [ -z "$dry" ]; then
+			n=0
+			echo 0 >"$count" &
+		fi
+		sleep "$every" &
+		wait $!
+	done
+}
+
+start() {
+	running && return 0
+	mkdir -p "$dir/log" "$root/tmp/stationd"
+	count_boot
+	if [ -f "$off" ]; then echo "watchdog: off, $off exists"; return 0; fi
+	if [ "$n" -ge $trips ]; then echo "watchdog: off after $n resets in a row; S98watchdog reset" >&2; return 0; fi
+	if [ ! -w "$trigger" ]; then echo "watchdog: no $trigger" >&2; return 1; fi
+	setsid sh "$0" run </dev/null >/dev/null 2>&1 &
+	echo $! >"$pidfile"
+	echo "watchdog: armed from ${delay}s of uptime"
+}
+
+stop() {
+	if ! running; then rm -f "$pidfile"; return 0; fi
+	kill -TERM "$pid"
+	i=0
+	while kill -0 "$pid" 2>/dev/null && [ $i -lt 15 ]; do sleep 1; i=$((i + 1)); done
+	kill -KILL "$pid" 2>/dev/null
+	rm -f "$pidfile"
+}
+
+case "$1" in
+start) start ;;
+stop) stop ;;
+restart) stop && start ;;
+status)
+	boots
+	if running; then echo "watchdog running ($pid), $n resets in a row"
+	elif [ -f "$off" ]; then echo "watchdog off: $off"; exit 3
+	elif [ "$n" -ge $trips ]; then echo "watchdog off: $n resets in a row"; exit 3
+	else echo "watchdog stopped"; exit 3; fi
+	;;
+reset) echo 0 >"$count" && echo "watchdog: count reset; S98watchdog start" ;;
+# The health checks without the watchdog: prints each change of state.
+dry)
+	dry=1 delay=0
+	run
+	;;
+run) run ;;
+*) echo "usage: $0 start|stop|restart|status|reset|dry" >&2; exit 1 ;;
+esac

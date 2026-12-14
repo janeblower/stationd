@@ -1,6 +1,6 @@
 #!/bin/sh
 # Usage: sh install.sh [<ssh args...>]
-# Installs S96stationd, S71netblock and S95nomaind, the Wi-Fi regions,
+# Installs S96stationd, S71netblock, S95nomaind and S98watchdog, the Wi-Fi regions,
 # points aliced at stationd, moves a
 # leftover Quasar Bridge hook out of the boot order and points chrony away
 # from Yandex NTP. Without arguments it runs on
@@ -8,7 +8,7 @@
 set -eu
 d=$(dirname "$0")
 if [ $# -gt 0 ]; then
-	tar -cf - -C "$d" install.sh S71netblock S95nomaind S96stationd yandex-nets regdb |
+	tar -cf - -C "$d" install.sh S71netblock S95nomaind S96stationd S98watchdog yandex-nets regdb |
 		ssh "$@" 'set -e; t=/tmp/stationd-deploy; rm -rf $t; mkdir $t; tar -xf - -C $t
 trap "rm -rf $t" EXIT
 sh $t/install.sh'
@@ -22,7 +22,7 @@ mkdir -p /data/firmware
 cp "$d/regdb/regulatory.db" "$d/regdb/regulatory.db.p7s" /data/firmware/
 mount -o remount,rw /
 trap 'sync; mount -o remount,ro /' EXIT
-for s in S71netblock S95nomaind S96stationd; do
+for s in S71netblock S95nomaind S96stationd S98watchdog; do
 	cat "$d/$s" >/etc/init.d/$s
 	chmod 755 /etc/init.d/$s
 done
