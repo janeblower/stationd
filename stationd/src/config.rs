@@ -152,6 +152,10 @@ pub struct Platform {
     /// button held for 5 s.
     #[serde(default = "default_wifi_setup_after_min")]
     pub wifi_setup_after_min: u64,
+    /// The Wi-Fi region set at start when `own`: the driver comes up in
+    /// the world one, which only listens on most 5 GHz channels.
+    #[serde(default = "default_wifi_country")]
+    pub wifi_country: String,
 }
 
 impl Default for Platform {
@@ -165,8 +169,13 @@ impl Default for Platform {
             wake_verify: None,
             mic_clips_mb: 0,
             wifi_setup_after_min: default_wifi_setup_after_min(),
+            wifi_country: default_wifi_country(),
         }
     }
+}
+
+fn default_wifi_country() -> String {
+    "RU".into()
 }
 
 fn default_wifi_setup_after_min() -> u64 {
@@ -519,6 +528,12 @@ impl Config {
         if jiff::tz::TimeZone::get(&self.timezone).is_err() {
             return invalid(format!("unknown timezone {}", self.timezone));
         }
+        let country = &self.platform.wifi_country;
+        if country.len() != 2 || !country.bytes().all(|b| b.is_ascii_uppercase()) {
+            return invalid(format!(
+                "platform.wifi_country {country}: two capital letters, as RU"
+            ));
+        }
         for (name, p) in &self.providers {
             p.validate(&self.plugins)
                 .or_else(|e| invalid(format!("provider {name}: {e}")))?;
@@ -728,7 +743,11 @@ mod tests {
         assert!(config.platform.commands.iter().any(|w| w == "стоп"));
         assert!(!config.platform.wake_samples);
         assert_eq!(config.platform.mic_clips_mb, 0);
+        assert_eq!(config.platform.wifi_country, "RU");
         config.validate().unwrap();
+        let mut lower = config.clone();
+        lower.platform.wifi_country = "ru".into();
+        assert!(lower.validate().is_err());
     }
 
     #[test]
