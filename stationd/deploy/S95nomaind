@@ -6,7 +6,9 @@
 # stationd stops hearing it. stationd
 # itself brings Wi-Fi back, so a network loss is no reason to roll back.
 
-# Seconds without a pulse from stationd (or a manual touch) before a rollback.
+# Seconds without a pulse from stationd (or a manual touch) before a
+# rollback: S96stationd restarts stationd after 120 s of it, several times
+# over within this, so only restarts that do not help roll back.
 PULSE_TIMEOUT=${PULSE_TIMEOUT:-600}
 CHECK_EVERY=${CHECK_EVERY:-30}
 # Seconds for maind --platformd to come back after a rollback, then a reboot.
