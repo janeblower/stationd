@@ -118,6 +118,9 @@ $SSH 'grep "first audio" /tmp/stationd/stationd.log | tail'
 | `commands: «…» over Ring/Player`, `commands: «…», volume N` | `platform.commands`: слово без «Алисы» оборвало звонок, поставило плеер на паузу, сменило громкость или ответило «Следующего трека нет» на «дальше»/«следующий»; `does nothing over …` — слову нечего делать (например, «тише» над звонком); `commands: …: No such file` при старте — модели нет, команд не будет |
 | `action button, pre-roll …` / `own: stopped by the button` | `platform.own`: «действие» запустило слушание / оборвало ответ или звонок |
 | `platform.own`: часы не идут или не в том поясе | Строки `clock: …` в журнале; `timezone` в конфиге |
+| `wifi: region RU not taken, still 00` | Регион Wi-Fi (`platform.wifi_country`) не применился: нет `/data/firmware/regulatory.db` (повторите `install.sh`) или в базе нет такой страны; `wifi: iw reg reload: …` — база не прочитана |
+| `supervisor: no pulse for N s, stationd killed` | Режим без maind: `stationd` жив, но его runtime 2 минуты не подтверждал, что слышит микрофон; надзиратель его перезапустил. Состояние системы в этот момент (память, `top`, `dmesg`) — в `log/hang.txt` |
+| `journal: N lines dropped, the file lagged` | Запись журнала на флэш отстала, строки из очереди отброшены; `stationd` при этом не ждёт |
 | `platform.own`: пропадает связь | Строки `wifi: offline` и шаги восстановления `wifi: wpa_cli …`, `wifi: ip link …`, `wifi: /etc/init.d/S41dhcpcd …` |
 | `wifi: no known network for 180 s`, `wifi: setup network asked for`, `wifi: setup network Station-setup-XXXX up` | Поднята [точка настройки](#настройка-wi-fi-через-точку-настройки): нет известной сети 3 мин или зажата кнопка «действие» |
 | `wifi: Подключено к …` / `Не удалось подключиться к … за 60 с: прежние сети возвращены` / `Известные сети недоступны` | Итог переключения из панели или со страницы точки; `wifi: setup network: …` — точку поднять не удалось, колонка осталась клиентом |
@@ -216,10 +219,13 @@ $SSH 'tail -n 5 /tmp/stationd/stationd.log'
 
 Сторож возвращает maind до следующей загрузки, если:
 
-- `stationd` не слышит микрофон 10 минут: пока идут кадры с `:9850`, он
-  раз в минуту обновляет `/tmp/stationd/alive` (`STATIOND_PULSE` в
-  `S96stationd`); `touch /tmp/stationd/alive` вручную тоже продлевает
-  срок;
+- пульса нет 10 минут: раз в 30 с, пока кадры с `:9850` доходят до задач
+  runtime `stationd`, отдельная задача обновляет `/tmp/stationd/alive`
+  (`STATIOND_PULSE` в `S96stationd`); `touch /tmp/stationd/alive` вручную
+  тоже продлевает срок. Раньше, через 2 минуты без пульса, `S96stationd`
+  перезапускает сам `stationd` (`supervisor: no pulse …` в журнале,
+  `STATIOND_STALE`), так что откат бывает, только если перезапуски не
+  помогли;
 - появился файл `with-maind`.
 
 Пропажа сети отката не вызывает: Wi-Fi восстанавливает сам `stationd`, а

@@ -27,7 +27,11 @@ const CONFIGS: [&str; 2] = [
     "/data/wpa_supplicant.conf",
 ];
 const BACKUP: &str = ".stationd.bak";
-const SCAN_WAIT: Duration = Duration::from_secs(4);
+/// The longest a scan may take: a passive one over every 5 GHz channel.
+const SCAN_WAIT: Duration = Duration::from_secs(10);
+/// Scans whose results are merged: one misses networks now and then,
+/// most often those on channels it only listens on.
+const SCANS: usize = 2;
 /// How long a started wpa_supplicant may take to open its socket.
 const WPA_WAIT: Duration = Duration::from_secs(10);
 const WPA_POLL: Duration = Duration::from_millis(500);
@@ -51,6 +55,8 @@ const SSID_MAX: usize = 32;
 pub trait System: Send + Sync + 'static {
     /// One control socket request and its reply.
     fn request(&self, cmd: &str) -> impl Future<Output = anyhow::Result<String>> + Send;
+    /// Asks for a scan and waits until it ends, at most [`SCAN_WAIT`].
+    fn scan(&self) -> impl Future<Output = anyhow::Result<()>> + Send;
     /// Runs a command and logs it; its output if it succeeded.
     fn run(&self, argv: &[&str]) -> impl Future<Output = Option<String>> + Send;
     /// Writes a file only root may read.
@@ -65,6 +71,10 @@ impl System for Speaker {
         socket::request(cmd)
             .await
             .with_context(|| format!("wpa_supplicant {}", redact(cmd)))
+    }
+
+    async fn scan(&self) -> anyhow::Result<()> {
+        socket::scan(SCAN_WAIT).await.context("wpa_supplicant SCAN")
     }
 
     async fn run(&self, argv: &[&str]) -> Option<String> {
@@ -123,23 +133,54 @@ mod socket {
         }
     }
 
-    pub async fn request(cmd: &str) -> anyhow::Result<String> {
+    /// A socket of its own: wpa_supplicant answers to the address the
+    /// request came from.
+    fn open() -> anyhow::Result<(UnixDatagram, Bound)> {
         static N: AtomicU64 = AtomicU64::new(0);
         let n = N.fetch_add(1, Ordering::Relaxed);
-        // wpa_supplicant answers to the address the request came from.
         let path = std::env::temp_dir().join(format!("stationd-wpa-{}-{n}", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let sock = UnixDatagram::bind(&path)?;
         let bound = Bound(path);
         sock.connect(super::CTRL)?;
-        sock.send(cmd.as_bytes()).await?;
+        Ok((sock, bound))
+    }
+
+    async fn recv(sock: &UnixDatagram, wait: Duration) -> anyhow::Result<String> {
         let mut reply = vec![0; REPLY_MAX];
-        let n = tokio::time::timeout(TIMEOUT, sock.recv(&mut reply))
+        let n = tokio::time::timeout(wait, sock.recv(&mut reply))
             .await
             .context("no reply")??;
-        drop(bound);
         reply.truncate(n);
         Ok(String::from_utf8_lossy(&reply).into_owned())
+    }
+
+    pub async fn request(cmd: &str) -> anyhow::Result<String> {
+        let (sock, _bound) = open()?;
+        sock.send(cmd.as_bytes()).await?;
+        recv(&sock, TIMEOUT).await
+    }
+
+    /// SCAN on an attached socket, then its events until the results are
+    /// in or `wait` is up; FAIL-BUSY is a scan already under way, as good.
+    pub async fn scan(wait: Duration) -> anyhow::Result<()> {
+        let (sock, _bound) = open()?;
+        sock.send(b"ATTACH").await?;
+        let reply = recv(&sock, TIMEOUT).await?;
+        anyhow::ensure!(reply.trim() == "OK", "ATTACH: {}", reply.trim());
+        sock.send(b"SCAN").await?;
+        let deadline = tokio::time::Instant::now() + wait;
+        loop {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let Ok(said) = recv(&sock, left).await else {
+                break;
+            };
+            if super::scan_ended(&said)? {
+                break;
+            }
+        }
+        let _ = sock.send(b"DETACH").await;
+        Ok(())
     }
 }
 
@@ -148,6 +189,21 @@ mod socket {
     pub async fn request(_: &str) -> anyhow::Result<String> {
         anyhow::bail!("no wpa_supplicant here")
     }
+
+    pub async fn scan(_: std::time::Duration) -> anyhow::Result<()> {
+        anyhow::bail!("no wpa_supplicant here")
+    }
+}
+
+/// Whether a message on an attached socket ends the scan asked for; a
+/// refused SCAN is an error.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn scan_ended(said: &str) -> anyhow::Result<bool> {
+    let said = said.trim();
+    if said.starts_with("FAIL") && said != "FAIL-BUSY" {
+        bail!("SCAN: {said}");
+    }
+    Ok(said.contains("CTRL-EVENT-SCAN-RESULTS") || said.contains("CTRL-EVENT-SCAN-FAILED"))
 }
 
 /// `cmd` fit for the log: a password set is shown as `***`.
@@ -474,19 +530,15 @@ impl<S: System> Supplicant<S> {
         Ok(networks)
     }
 
-    /// Asks for a scan and reads what it heard.
+    /// Scans [`SCANS`] times and merges what was heard.
     pub async fn scan(&self) -> anyhow::Result<Vec<Seen>> {
-        // FAIL-BUSY: a scan of wpa_supplicant's own is under way, as good.
-        let _ = self.system.request("SCAN").await?;
-        tokio::time::sleep(SCAN_WAIT).await;
-        let seen = parse_scan(&self.system.request("SCAN_RESULTS").await?);
-        if seen.len() > 1 {
-            return Ok(seen);
+        let mut heard = String::new();
+        for _ in 0..SCANS {
+            self.system.scan().await?;
+            heard += &self.system.request("SCAN_RESULTS").await?;
+            heard.push('\n');
         }
-        // A scan wpa_supplicant ran for the known names alone was seen
-        // to leave one result: the full one is a few seconds behind.
-        tokio::time::sleep(SCAN_WAIT).await;
-        Ok(parse_scan(&self.system.request("SCAN_RESULTS").await?))
+        Ok(parse_scan(&heard))
     }
 
     async fn set(&self, id: u32, field: &str, value: &str) -> anyhow::Result<()> {
@@ -779,6 +831,10 @@ pub mod fake {
         pub current: Option<u32>,
         /// Name and quoted password of each network on the air.
         pub air: Vec<(String, String)>,
+        /// Name and dBm of what each next scan hears in place of `air`.
+        pub scans: std::collections::VecDeque<Vec<(String, i32)>>,
+        /// The scan heard so far, once `scans` was taken from.
+        pub heard: Option<Vec<(String, i32)>>,
         pub requests: Vec<String>,
         pub runs: Vec<String>,
         /// wpa_supplicant was told to TERMINATE and not started again.
@@ -923,12 +979,23 @@ pub mod fake {
                     self.settle();
                     ok(true)
                 }
-                "SCAN" => ok(true),
+                "SCAN" => {
+                    if let Some(next) = self.scans.pop_front() {
+                        self.heard = Some(next);
+                    }
+                    ok(true)
+                }
                 "SCAN_RESULTS" => {
+                    let heard = self.heard.clone().unwrap_or_else(|| {
+                        self.air
+                            .iter()
+                            .map(|(ssid, _)| (ssid.clone(), -50))
+                            .collect()
+                    });
                     let mut out = "bssid / frequency / signal level / flags / ssid\n".to_owned();
-                    for (ssid, _) in &self.air {
+                    for (ssid, dbm) in heard {
                         out.push_str(&format!(
-                            "00:11:22:33:44:55\t2412\t-50\t[WPA2-PSK-CCMP]\t{ssid}\n"
+                            "00:11:22:33:44:55\t2412\t{dbm}\t[WPA2-PSK-CCMP]\t{ssid}\n"
                         ));
                     }
                     out
@@ -970,6 +1037,10 @@ pub mod fake {
             state.requests.push(super::redact(cmd));
             anyhow::ensure!(!state.stopped, "no wpa_supplicant");
             Ok(state.reply(cmd))
+        }
+
+        async fn scan(&self) -> anyhow::Result<()> {
+            self.request("SCAN").await.map(drop)
         }
 
         async fn run(&self, argv: &[&str]) -> Option<String> {
@@ -1036,6 +1107,35 @@ mod tests {
         assert_eq!((seen[0].ssid.as_str(), seen[0].signal), ("JOPA", -40));
         assert_eq!((seen[0].quality, seen[1].quality), (100, 80));
         assert!(!seen[1].secured);
+    }
+
+    #[tokio::test]
+    async fn a_scan_merges_what_each_round_heard() {
+        let wpa = wpa(&[], &[]);
+        wpa.system.lock().unwrap().scans = [
+            vec![("A".to_owned(), -70)],
+            vec![("B".to_owned(), -60), ("A".to_owned(), -50)],
+            vec![],
+        ]
+        .into();
+        let seen = wpa.scan().await.unwrap();
+        let got: Vec<(&str, i32)> = seen.iter().map(|s| (s.ssid.as_str(), s.signal)).collect();
+        assert_eq!(got, [("A", -50), ("B", -60)]);
+        let state = wpa.system.lock().unwrap();
+        assert_eq!(
+            state.requests.iter().filter(|r| *r == "SCAN").count(),
+            SCANS
+        );
+    }
+
+    #[test]
+    fn a_scan_ends_with_its_results_and_fails_when_refused() {
+        assert!(!scan_ended("OK\n").unwrap());
+        assert!(!scan_ended("FAIL-BUSY\n").unwrap());
+        assert!(!scan_ended("<3>CTRL-EVENT-SCAN-STARTED ").unwrap());
+        assert!(scan_ended("<2>CTRL-EVENT-SCAN-RESULTS ").unwrap());
+        assert!(scan_ended("<3>CTRL-EVENT-SCAN-FAILED ret=-16").unwrap());
+        assert!(scan_ended("FAIL\n").is_err());
     }
 
     #[test]

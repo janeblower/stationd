@@ -4,7 +4,7 @@
 //! the speaker's directives in place of aliced.
 
 use std::future::Future;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -41,9 +41,11 @@ const LIVE_BLOCKS: usize = 64;
 const SEND_TIMEOUT: Duration = Duration::from_secs(3);
 /// maind answers a frame within milliseconds.
 const QUIET: Duration = Duration::from_millis(300);
-/// How often `STATIOND_PULSE` is touched while the microphone is heard:
-/// without it the no-maind watchdog (`S95nomaind`) rolls back to maind.
-const PULSE_EVERY: Duration = Duration::from_secs(60);
+/// How often `STATIOND_PULSE` is touched while the runtime hears the
+/// microphone: S96stationd restarts a stationd whose pulse stops, and
+/// S95nomaind rolls back to maind when restarts do not bring it back.
+const PULSE_EVERY: Duration = Duration::from_secs(30);
+const PULSE_WRITE: Duration = Duration::from_secs(5);
 /// The audio around an own wake word that asr-golos must find it in: the
 /// hit comes about as the word ends. Measured best on Golos farfield
 /// (75/76 hits kept, none of 34 false ones) over [-2 s, +0.5 s] (71/76).
@@ -153,6 +155,9 @@ async fn run_at(
     let listener = Arc::new(listener);
     let heard = Arc::new(watch::Sender::new(false));
     let maind_spots = own.is_none();
+    if let Some(path) = std::env::var_os("STATIOND_PULSE") {
+        tokio::spawn(keep_pulse(PathBuf::from(path), lock(&mic).live.subscribe()));
+    }
     if let Some(own) = own {
         tokio::spawn(own_spots(own, mic.clone(), listener.clone()));
     }
@@ -508,22 +513,21 @@ async fn hear(
     heard: Arc<watch::Sender<bool>>,
 ) -> std::io::Result<()> {
     stream.write_all(&mic::subscribe()).await?;
-    let pulse_path = std::env::var_os("STATIOND_PULSE").map(PathBuf::from);
-    let mut last_pulse = None;
     let result = async {
         while let Some(env) = frame::read(&mut stream).await? {
             let block = mic::samples(&env).map_err(std::io::Error::other)?;
             if let Some(block) = block {
                 heard.send_if_modified(|h| !std::mem::replace(h, true));
-                if let Some(path) = &pulse_path {
-                    pulse(path, &mut last_pulse, Instant::now());
-                }
-                let mut m = lock(&mic);
-                if m.ring.push(&block, Instant::now()) {
+                let paused = {
+                    let mut m = lock(&mic);
+                    let paused = m.ring.push(&block, Instant::now());
+                    // No phrase being taken is no receiver; that is not an error.
+                    let _ = m.live.send(block.into());
+                    paused
+                };
+                if paused {
                     log(format_args!("maind {MIC}: stream paused, audio dropped"));
                 }
-                // No phrase being taken is no receiver; that is not an error.
-                let _ = m.live.send(block.into());
             }
         }
         Ok(())
@@ -534,13 +538,36 @@ async fn hear(
     result
 }
 
-fn pulse(path: &Path, last: &mut Option<Instant>, now: Instant) {
-    if last.is_some_and(|t| now.duration_since(t) < PULSE_EVERY) {
-        return;
+/// Touches `path` every [`PULSE_EVERY`] in which the microphone's blocks
+/// reached this task. It runs beside the wake spotter's tasks, not on the
+/// socket that reads the stream: a stalled runtime stops it.
+async fn keep_pulse(path: PathBuf, mut live: broadcast::Receiver<Arc<[i16]>>) {
+    loop {
+        tokio::time::sleep(PULSE_EVERY).await;
+        let Some(heard) = heard_since(&mut live) else {
+            return;
+        };
+        if !heard {
+            continue;
+        }
+        match tokio::time::timeout(PULSE_WRITE, tokio::fs::write(&path, b"")).await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => log(format_args!("pulse {}: {err}", path.display())),
+            Err(_) => log(format_args!("pulse {}: timed out", path.display())),
+        }
     }
-    *last = Some(now);
-    if let Err(err) = std::fs::write(path, b"") {
-        log(format_args!("pulse {}: {err}", path.display()));
+}
+
+/// Whether any block came since the last call, all of them taken; `None`
+/// once the stream's sender is gone.
+fn heard_since(live: &mut broadcast::Receiver<Arc<[i16]>>) -> Option<bool> {
+    let mut heard = false;
+    loop {
+        match live.try_recv() {
+            Ok(_) | Err(broadcast::error::TryRecvError::Lagged(_)) => heard = true,
+            Err(broadcast::error::TryRecvError::Empty) => return Some(heard),
+            Err(broadcast::error::TryRecvError::Closed) => return None,
+        }
     }
 }
 
@@ -554,18 +581,16 @@ mod tests {
     use crate::speech::convert::ogg_to_pcm;
 
     #[test]
-    fn pulses_once_a_minute() {
-        let path = std::env::temp_dir().join(format!("stationd-pulse-{}", uuid::Uuid::new_v4()));
-        let t0 = Instant::now();
-        let mut last = None;
-        pulse(&path, &mut last, t0);
-        assert!(path.exists());
-        std::fs::remove_file(&path).unwrap();
-        pulse(&path, &mut last, t0 + Duration::from_secs(59));
-        assert!(!path.exists());
-        pulse(&path, &mut last, t0 + PULSE_EVERY);
-        assert!(path.exists());
-        std::fs::remove_file(&path).unwrap();
+    fn the_pulse_needs_blocks_since_the_last_beat() {
+        let (tx, mut live) = broadcast::channel::<Arc<[i16]>>(2);
+        assert_eq!(heard_since(&mut live), Some(false));
+        for _ in 0..5 {
+            tx.send(Arc::from(&[0i16; 4][..])).unwrap();
+        }
+        assert_eq!(heard_since(&mut live), Some(true), "lagging is hearing too");
+        assert_eq!(heard_since(&mut live), Some(false));
+        drop(tx);
+        assert_eq!(heard_since(&mut live), None);
     }
 
     #[tokio::test]

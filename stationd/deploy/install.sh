@@ -1,6 +1,6 @@
 #!/bin/sh
 # Usage: sh install.sh [<ssh args...>]
-# Installs S96stationd, S71netblock and S95nomaind,
+# Installs S96stationd, S71netblock and S95nomaind, the Wi-Fi regions,
 # points aliced at stationd, moves a
 # leftover Quasar Bridge hook out of the boot order and points chrony away
 # from Yandex NTP. Without arguments it runs on
@@ -8,7 +8,7 @@
 set -eu
 d=$(dirname "$0")
 if [ $# -gt 0 ]; then
-	tar -cf - -C "$d" install.sh S71netblock S95nomaind S96stationd yandex-nets |
+	tar -cf - -C "$d" install.sh S71netblock S95nomaind S96stationd yandex-nets regdb |
 		ssh "$@" 'set -e; t=/tmp/stationd-deploy; rm -rf $t; mkdir $t; tar -xf - -C $t
 trap "rm -rf $t" EXIT
 sh $t/install.sh'
@@ -16,6 +16,10 @@ sh $t/install.sh'
 fi
 mkdir -p /data/opt/netblock
 cat "$d/yandex-nets" >/data/opt/netblock/yandex-nets
+# The kernel's firmware path: stationd loads the Wi-Fi regions from it.
+# Signed by the key the kernel holds (sforshee), not by newer releases' one.
+mkdir -p /data/firmware
+cp "$d/regdb/regulatory.db" "$d/regdb/regulatory.db.p7s" /data/firmware/
 mount -o remount,rw /
 trap 'sync; mount -o remount,ro /' EXIT
 for s in S71netblock S95nomaind S96stationd; do
