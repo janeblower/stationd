@@ -321,6 +321,62 @@ in use: […]` — микрофон, чей уровень отличается 
 `maind --platformd: running`; дальше — проверки из
 [«После перезагрузки»](#после-перезагрузки).
 
+## Сторож системы
+
+`S98watchdog` перезагружает колонку, если встала система, а не только
+`stationd`: застрял флэш или пропал надзиратель `S96stationd`. Зависший
+`stationd` по-прежнему перезапускает `S96stationd`, откат к maind — `S95nomaind`.
+
+Аппаратный watchdog колонки (`meson-gxbb-wdt`, 60 с) кормит само ядро
+(`feeding watchdog mode: [kernel]`), а открыть `/dev/watchdog` из
+userspace нельзя — `EBUSY`. Он перезагружает только намертво вставшее ядро.
+Поэтому сторож — процесс, который раз в 10 с проверяет:
+
+- запись с `fsync` маленького файла `/data/opt/stationd/watchdog.probe`
+  (раз в минуту) кончается меньше чем за 60 с; ошибка записи (диск полон,
+  только чтение) — не повод;
+- надзиратель `S96stationd` жив или пульс `/tmp/stationd/alive` моложе
+  5 минут. Если `stationd` остановлен вручную (`S96stationd stop`, файла
+  `/tmp/stationd-supervisor.pid` нет), проверяется только флэш.
+
+Не здоров 60 с подряд — запись причины в журнал (если флэш отвечает),
+паника ядра через `/proc/sysrq-trigger` и перезагрузка через 5 с
+(`panic_timeout`); панике флэш не нужен. После неё в `/proc/cmdline`
+`reboot_mode=kernel_panic`, `pstore` пуст.
+
+Защита от цикла перезагрузок:
+
+- сторож включается не раньше 5 минут после загрузки: есть время зайти
+  по SSH и выключить его;
+- файл `/data/opt/stationd/no-watchdog` выключает его — при загрузке и
+  сразу, если создан на ходу;
+- перезагрузка, когда сторож был включён (метка `watchdog.armed`), кроме
+  обычного `reboot`, считается в `watchdog.boots`; после 3 подряд сторож
+  не включается до ручного сброса. Час работы без происшествий обнуляет
+  счёт.
+
+Журнал: `/data/opt/stationd/log/watchdog.log` (включение, перезагрузки,
+выключение) и `/tmp/stationd/watchdog.log` (каждая смена состояния).
+Сроки — переменные в начале `/etc/init.d/S98watchdog`.
+
+```sh
+$SSH /etc/init.d/S98watchdog status    # watchdog running (<pid>), N resets in a row
+$SSH /etc/init.d/S98watchdog dry       # проверки без перезагрузки, Ctrl-C — выход
+# выключить насовсем
+$SSH 'touch /data/opt/stationd/no-watchdog && sync'
+# включить снова
+$SSH 'rm /data/opt/stationd/no-watchdog && /etc/init.d/S98watchdog start'
+```
+
+Если колонка перезагружается по кругу: зайти по SSH в первые 5 минут после
+загрузки и создать `no-watchdog`. Иначе после третьей перезагрузки сторож
+выключится сам (`watchdog: off after 3 resets in a row` в `status`).
+Причина — в `log/watchdog.log` (`unhealthy: …`, `reset: …`); вернуть:
+
+```sh
+$SSH '/etc/init.d/S98watchdog reset && /etc/init.d/S98watchdog start'
+```
+
 ## Настройка Wi-Fi через точку настройки
 
 Нужен режим без maind (`platform.own`) и hostapd: штатный
