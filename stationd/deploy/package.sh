@@ -15,9 +15,9 @@ p=$stage/$name
 mkdir -p "$p/bin" "$p/deploy" "$out"
 cp "$bin" "$p/bin/stationd"
 cp "$d/stationd-setup" "$p/bin/"
-cp "$d/install.sh" "$d/S71netblock" "$d/S95nomaind" "$d/S96stationd" "$d/yandex-nets" "$d/README.md" "$p/deploy/"
+cp "$d/install.sh" "$d/S71netblock" "$d/S95nomaind" "$d/S96stationd" "$d/S98watchdog" "$d/yandex-nets" "$d/README.md" "$p/deploy/"
 cp -r "$d/regdb" "$p/deploy/"
-chmod 755 "$p/bin/stationd" "$p/bin/stationd-setup" "$p/deploy/install.sh" "$p/deploy/S71netblock" "$p/deploy/S95nomaind" "$p/deploy/S96stationd"
+chmod 755 "$p/bin/stationd" "$p/bin/stationd-setup" "$p/deploy/install.sh" "$p/deploy/S71netblock" "$p/deploy/S95nomaind" "$p/deploy/S96stationd" "$p/deploy/S98watchdog"
 cat >"$p/plugin.toml" <<EOF
 id = "stationd"
 name = "stationd"
