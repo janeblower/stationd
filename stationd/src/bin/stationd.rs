@@ -216,6 +216,9 @@ async fn main() -> anyhow::Result<()> {
                 let (button, listen) = mpsc::unbounded_channel();
                 let shown = ring.shown();
                 let lost = Duration::from_secs(own_platform.wifi_setup_after_min * 60);
+                tokio::spawn(platform::wifi::set_country(
+                    own_platform.wifi_country.clone(),
+                ));
                 let setup = platform::setup::Wifi::start(&keys_dir, lost);
                 wifi = Some(setup.clone());
                 let password = setup.ap.password.clone();
@@ -300,10 +303,12 @@ async fn main() -> anyhow::Result<()> {
             log(format_args!("ui off: {err:#}"));
         }
     }
-    tokio::select! {
+    let result = tokio::select! {
         result = accept(listener, brain, schedule, local, capture, voice_mode) => result,
         () = restart.notified() => Err(reexec()),
-    }
+    };
+    stationd::journal::flush();
+    result
 }
 
 /// A stationd that died while answering left maind's player turned down.
@@ -388,6 +393,7 @@ fn reexec() -> anyhow::Error {
     let Some(program) = args.next() else {
         return anyhow::anyhow!("restart: no argv[0]");
     };
+    stationd::journal::flush();
     let err = std::process::Command::new(program).args(args).exec();
     anyhow::Error::new(err).context("restart")
 }

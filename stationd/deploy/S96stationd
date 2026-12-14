@@ -1,15 +1,17 @@
 #!/bin/sh
 # stationd boot hook: runs stationd under a restarting supervisor.
-dir=/data/opt/stationd
+# A prefix for the paths below, for tests.
+root=${STATIOND_ROOT:-}
+dir=$root/data/opt/stationd
 bin=$dir/bin/stationd
 conf=$dir/config.json
 # In S95nomaind's mode: this config if made by hand, else config.json
 # with platform.own forced on, so that the panel still edits config.json.
 nomaind_conf=$dir/nomaind/config.json
 # S95nomaind's launch.json is mounted until a rollback.
-nomaind() { grep -q ' /system/vendor/quasar/launch.json ' /proc/mounts; }
+nomaind() { grep -q " $root/system/vendor/quasar/launch.json " "$root/proc/mounts"; }
 # In tmpfs: the history outlives a restart of stationd, not a reboot.
-logdir=/tmp/stationd
+logdir=$root/tmp/stationd
 logkb=4096
 # Without maind a rollback may reboot: keep the log on flash, smaller.
 if nomaind; then logdir=$dir/log logkb=1024; fi
@@ -18,10 +20,15 @@ log=$logdir/stationd.log
 # Panics and whatever is printed before the log opens.
 errlog=$logdir/stderr.log
 maxerr=262144
-export STATIOND_LOG=$log STATIOND_LOG_KB=$logkb
-# Touched while the microphone is heard; S95nomaind watches it.
-export STATIOND_PULSE=/tmp/stationd/alive
-pidfile=/tmp/stationd-supervisor.pid
+export STATIOND_LOG="$log" STATIOND_LOG_KB=$logkb
+# Touched every 30 s while stationd's runtime hears the microphone.
+pulse=$root/tmp/stationd/alive
+export STATIOND_PULSE="$pulse"
+# In S95nomaind's mode, seconds without a pulse before stationd is
+# restarted; S95nomaind rolls back to maind later, if restarts do not help.
+stale=${STATIOND_STALE:-120}
+pidfile=$root/tmp/stationd-supervisor.pid
+stpid=$root/tmp/stationd.pid
 # Optional offline recognizer for the stt chain (docs/speech-engines.md).
 asr=$dir/asr-golos
 # stationd starts the wake word verifier itself, by this link.
@@ -29,6 +36,11 @@ verify=$dir/wake-verify
 # The NPU helpers are 64-bit when lib64 is installed; this file brings
 # back the 32-bit ones (docs/operations.md).
 npu32=$dir/npu32
+
+uptime_s() {
+	read -r up _ </proc/uptime
+	echo "${up%.*}"
+}
 
 listening() { grep -q ':20FB 00000000:0000 0A' /proc/net/tcp; }
 
@@ -43,10 +55,36 @@ rotate() {
 	fi
 }
 
+# Restarts a stationd that lives on with its pulse stopped. Killed first,
+# logged after: the log is on flash, and flash may be what stalls.
+guard() {
+	seen=$(uptime_s) last='' known=''
+	while sleep "${GUARD_EVERY:-30}"; do
+		rotate
+		nomaind || continue
+		t=$(uptime_s)
+		p=$(cat "$stpid" 2>/dev/null)
+		# Each new stationd gets the whole time to start pulsing.
+		if [ "$p" != "$known" ]; then known=$p seen=$t; fi
+		# Any change counts: the clock may be stepped either way.
+		m=$(date -r "$pulse" +%s 2>/dev/null)
+		if [ -n "$m" ] && [ "$m" != "$last" ]; then last=$m seen=$t; fi
+		if [ -n "$p" ] && [ $((t - seen)) -ge "$stale" ] && kill -0 "$p" 2>/dev/null; then
+			kill -TERM "$p"
+			sleep 5
+			kill -KILL "$p" 2>/dev/null
+			echo "supervisor: no pulse for $((t - seen))s, stationd killed" >>"$log"
+			{ date; cat /proc/loadavg; grep -E '^(MemAvailable|Dirty|Writeback):' /proc/meminfo
+				top -b -n 1 | head -n 25; dmesg | tail -n 40; } >"$logdir/hang.txt" 2>&1
+			seen=$t
+		fi
+	done
+}
+
 supervise() {
 	cd "$dir" || exit 1
-	mkdir -p "$logdir" /tmp/stationd
-	while sleep 60; do rotate; done &
+	mkdir -p "$logdir" "$root/tmp/stationd"
+	guard &
 	bits=32
 	[ ! -e "$npu32" ] && [ -x "$dir/lib64/ld-linux-aarch64.so.1" ] && bits=64
 	# A plain file there is a helper installed by hand: left alone.
@@ -69,8 +107,11 @@ supervise() {
 		if nomaind; then
 			if [ -f "$nomaind_conf" ]; then c=$nomaind_conf; else own=1; fi
 		fi
-		STATIOND_OWN_PLATFORM=$own "$bin" "$c" >>"$errlog" 2>&1 </dev/null
+		STATIOND_OWN_PLATFORM=$own "$bin" "$c" >>"$errlog" 2>&1 </dev/null &
+		echo $! >"$stpid"
+		wait $!
 		rc=$?
+		rm -f "$stpid"
 		unblock
 		[ $(($(date +%s) - t0)) -ge 60 ] && delay=1
 		echo "supervisor: stationd exited ($rc), restart in ${delay}s" >>"$log"
