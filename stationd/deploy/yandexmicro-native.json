@@ -1,0 +1,36 @@
+{
+  "listen": "127.0.0.1:8443",
+  "timezone": "Asia/Barnaul",
+  "voice": {
+    "mode": "own"
+  },
+  "platform": {
+    "own": true,
+    "model": "yandexmicro",
+    "led_color": "beige",
+    "wake": [
+      "/system/vendor/quasar/spotter_models/activation/alisa"
+    ],
+    "wake_confirm": [],
+    "commands": [
+      "стоп",
+      "хватит",
+      "пауза",
+      "тише",
+      "громче",
+      "дальше",
+      "следующий"
+    ]
+  },
+  "yandex": {
+    "enabled": true,
+    "backend_url": "https://quasar.yandex.net",
+    "uniproxy_url": "wss://uniproxy.alice.yandex.net/uni.ws",
+    "music_ws_url": "wss://ws.api.music.yandex.net/quasar/websocket",
+    "keymaster_socket": "/dev/keymaster_svc",
+    "account_storage": "/data/quasar/account_storage.dat",
+    "api_key": "51ae06cc-5c8f-48dc-93ae-7214517679e6",
+    "software_version": "0.369.1.46.4778262442.20261013.297",
+    "device_name": "Яндекс.Станция Лайт"
+  }
+}

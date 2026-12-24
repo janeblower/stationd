@@ -141,6 +141,8 @@ async fn main() -> anyhow::Result<()> {
     let ui_settings = config.ui.clone();
     let voice_mode = config.voice.mode;
     let own_platform = config.platform.clone();
+    let yandex_cfg = config.yandex.clone();
+    let timezone_name = config.timezone.clone();
     let hw = platform::profile::init(own_platform.model);
     log(format_args!("hardware profile: {}", hw.device_type));
     let keys_dir = config.dir.join("keys");
@@ -235,7 +237,7 @@ async fn main() -> anyhow::Result<()> {
                     schedule.clone(),
                     Arc::clone(&sounding),
                     button,
-                    ring,
+                    ring.clone(),
                     setup,
                     announce_setup(brain.clone()),
                 );
@@ -279,13 +281,35 @@ async fn main() -> anyhow::Result<()> {
             } else {
                 (heard, None)
             };
-            tokio::spawn(stationd::maind::execute(schedule.subscribe(), own));
-            tokio::spawn(stationd::voice::run(
-                speaker,
-                heard,
-                pushes,
-                Arc::clone(&sounding),
-            ));
+            let yandex_active = yandex_cfg.as_ref().is_some_and(|y| y.enabled);
+            if yandex_active && let Some((ref volume, ref player)) = own {
+                let ycfg = yandex_cfg.clone().unwrap();
+                let deps = stationd::yandex::runtime::YandexDeps {
+                    volume: volume.clone(),
+                    player: player.clone(),
+                    schedule: schedule.clone(),
+                    ring: ring.clone(),
+                    ducker: ducker.clone(),
+                    sounding: Arc::clone(&sounding),
+                    bluetooth: Arc::new(platform::bluetooth::BluetoothController::speaker()),
+                    lang: "ru-RU".into(),
+                    timezone: timezone_name.clone(),
+                };
+                if let Err(err) =
+                    stationd::yandex::runtime::start(ycfg, http_client()?, deps, heard)
+                {
+                    log(format_args!("yandex runtime failed to start: {err:#}"));
+                }
+                tokio::spawn(stationd::maind::execute(schedule.subscribe(), own));
+            } else {
+                tokio::spawn(stationd::maind::execute(schedule.subscribe(), own));
+                tokio::spawn(stationd::voice::run(
+                    speaker,
+                    heard,
+                    pushes,
+                    Arc::clone(&sounding),
+                ));
+            }
             Some(Listener::Own(spots, sounding))
         }
     };

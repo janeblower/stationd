@@ -11,6 +11,7 @@ pub mod identity;
 pub mod keymaster;
 pub mod mdns;
 pub mod music;
+pub mod runtime;
 pub mod uniproxy;
 pub mod uniproxy_proto;
 
