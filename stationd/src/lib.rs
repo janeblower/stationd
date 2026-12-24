@@ -33,6 +33,7 @@ pub mod voice_features;
 pub mod voices;
 pub mod wake;
 pub mod wire;
+pub mod yandex;
 
 #[cfg(test)]
 mod fixtures;

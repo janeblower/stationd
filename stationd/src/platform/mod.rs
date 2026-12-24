@@ -25,6 +25,7 @@ pub mod buttons;
 pub mod clock;
 mod hls;
 pub mod player;
+pub mod profile;
 pub mod setup;
 pub mod volume;
 pub mod wifi;
@@ -78,11 +79,18 @@ pub fn start(
     tokio::spawn(wifi::watch(wifi.state.clone()));
     tokio::spawn(show_setup(wifi.state.clone(), ring.clone(), announce));
     tokio::spawn(keep_monotonic_time());
+    let spec = profile::active();
+    let keys_dev = buttons::keys_device(spec.default_keys_dev);
+    let mute_dev = buttons::mute_device(spec.default_mute_dev);
+    log(format_args!(
+        "platform: {} (keys {keys_dev}, mute {mute_dev})",
+        spec.device_type
+    ));
     let muted = mute.clone();
     let held = Arc::new(AtomicU64::new(0));
     let action_held = Arc::new(AtomicU64::new(0));
     buttons::follow(
-        buttons::KEYS,
+        keys_dev,
         move |press| match press {
             buttons::Press::VolumeUp | buttons::Press::VolumeDown => {
                 let delta = if press == buttons::Press::VolumeUp {
@@ -129,7 +137,7 @@ pub fn start(
     );
     let follower = mute.clone();
     buttons::follow(
-        buttons::MUTE,
+        mute_dev,
         move |press| {
             if press == buttons::Press::MuteRead {
                 return ring.mute(follower.muted());

@@ -75,6 +75,7 @@ impl Model {
             &String::from_utf8_lossy(&read("words.txt")?),
             flag("commands").unwrap_or("1"),
             flag("thresholds").context("no thresholds in flags.txt")?,
+            flag("string-representations"),
         )?;
         Ok(Self {
             words,
@@ -116,7 +117,12 @@ fn dir_of(dir: &Path) -> PathBuf {
 /// The one-word commands of `flags.txt`'s `commands` (word numbers of
 /// `words.txt`, phrases joined by commas), each with its threshold.
 /// Phrases of several words are left out.
-fn words(names: &str, commands: &str, thresholds: &str) -> Result<Vec<Word>> {
+fn words(
+    names: &str,
+    commands: &str,
+    thresholds: &str,
+    representations: Option<&str>,
+) -> Result<Vec<Word>> {
     let names: HashMap<usize, &str> = names
         .lines()
         .filter_map(|l| {
@@ -124,17 +130,23 @@ fn words(names: &str, commands: &str, thresholds: &str) -> Result<Vec<Word>> {
             Some((n.parse().ok()?, name))
         })
         .collect();
+    let reps: Vec<&str> = representations
+        .map(|s| s.split(':').map(str::trim).collect())
+        .unwrap_or_default();
     let thresholds = thresholds.split(':');
     let mut words = Vec::new();
-    for (command, threshold) in commands.split(':').zip(thresholds) {
+    for (idx, (command, threshold)) in commands.split(':').zip(thresholds).enumerate() {
         let Ok(output) = command.parse::<usize>() else {
             continue;
         };
-        let name = names
-            .get(&output)
+        let name = reps
+            .get(idx)
+            .copied()
+            .filter(|r| !r.is_empty())
+            .or_else(|| names.get(&output).copied())
             .with_context(|| format!("no word {output} in words.txt"))?;
         words.push(Word {
-            name: (*name).to_owned(),
+            name: name.to_owned(),
             output,
             threshold: threshold.parse().context("bad threshold")?,
         });
@@ -610,7 +622,7 @@ mod tests {
     #[test]
     fn reads_the_one_word_commands() {
         let names = "SIL 0\nдальше 1\nназад 2\nвключи 3\nсвет 4\n";
-        let got = words(names, "1:2:3,4", "0.4:0.5:0.9").unwrap();
+        let got = words(names, "1:2:3,4", "0.4:0.5:0.9", None).unwrap();
         let want = |name: &str, output, threshold| Word {
             name: name.into(),
             output,
@@ -618,10 +630,15 @@ mod tests {
         };
         assert_eq!(got, [want("дальше", 1, 0.4), want("назад", 2, 0.5)]);
         assert_eq!(
-            words("алиса 1\n", "1", "0.74").unwrap(),
+            words("алиса 1\n", "1", "0.74", None).unwrap(),
             [want("алиса", 1, 0.74)]
         );
-        assert!(words(names, "7", "0.5").is_err());
+        // Station Lite alisa model uses phonemes in words.txt and string-representations in flags.txt
+        assert_eq!(
+            words("filler 0\nа 1\nл 2\n", "1", "0.44", Some("алиса")).unwrap(),
+            [want("алиса", 1, 0.44)]
+        );
+        assert!(words(names, "7", "0.5", None).is_err());
     }
 
     #[test]

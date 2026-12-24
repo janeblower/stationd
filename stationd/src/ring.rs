@@ -25,6 +25,7 @@ use std::time::Duration;
 use tokio::sync::watch;
 
 use crate::journal::log;
+use crate::platform::profile::{self, HardwareSpec, LedKind};
 
 pub const FB: &str = "/dev/fb0";
 pub const PATTERNS: &str = "/system/vendor/quasar/ledpatterns/ring";
@@ -33,8 +34,11 @@ pub const LEFT: &str = "/tmp/stationd-ring";
 pub const LOGO_FB: &str = "/dev/fb1";
 pub const LOGO_PATTERNS: &str = "/system/vendor/quasar/ledpatterns/oknix";
 pub const LOGO_LEFT: &str = "/tmp/stationd-logo";
+pub const MICRO_PATTERNS: &str = "/system/vendor/quasar/ledpatterns";
+pub const MICRO_LED_ROOT: &str = "/sys/class/leds";
 const LEDS: usize = 24;
 const LOGO_LEDS: usize = 6;
+const MICRO_LEDS: usize = 3;
 #[cfg(test)]
 const FRAME_BYTES: usize = LEDS * 3;
 /// The logo while the microphones are off; the framebuffer's order.
@@ -89,12 +93,20 @@ impl Pattern {
         Self::parse_for(text, LEDS)
     }
 
-    fn parse_for(text: &str, leds: usize) -> Option<Self> {
+    pub fn parse_for(text: &str, leds: usize) -> Option<Self> {
         let mut frames = Vec::new();
         let mut looped = None;
+        let mut gamma = false;
         for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
-            // Hints to maind's loader, not frames.
-            if line == "no_size_optimization" || line.starts_with("smooth ") {
+            // Comments and hints to maind's loader, not frames.
+            if line.starts_with('#')
+                || line == "no_size_optimization"
+                || line.starts_with("smooth ")
+            {
+                continue;
+            }
+            if line == "gammacorrection" {
+                gamma = true;
                 continue;
             }
             if line == "loop" {
@@ -102,15 +114,46 @@ impl Pattern {
                 continue;
             }
             let words: Vec<&str> = line.split_whitespace().collect();
+            if words.first() == Some(&"rotate") {
+                let (ms, colours) = words[1..].split_last()?;
+                if colours.len() != leds {
+                    return None;
+                }
+                let dur = Duration::from_millis(ms.parse().ok()?);
+                let mut base = Vec::with_capacity(leds);
+                for colour in colours {
+                    base.push(parse_bgr(colour, gamma)?);
+                }
+                for shift in 0..leds {
+                    let mut frame = vec![0; leds * 3];
+                    for (i, pixel) in frame.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+                        pixel.copy_from_slice(&base[(i + leds - shift) % leds]);
+                    }
+                    frames.push((frame, dur));
+                }
+                continue;
+            }
+            if words.first() == Some(&"gradient") {
+                // `gradient <led1> <RRGGBB> <led2> <RRGGBB> <ms>`
+                if words.len() != 6 {
+                    return None;
+                }
+                let led1: usize = words[1].parse().ok()?;
+                let c1 = parse_bgr(words[2], gamma)?;
+                let led2: usize = words[3].parse().ok()?;
+                let c2 = parse_bgr(words[4], gamma)?;
+                let dur = Duration::from_millis(words[5].parse().ok()?);
+                let frame = gradient_frame(leds, led1, c1, led2, c2);
+                frames.push((frame, dur));
+                continue;
+            }
             let (ms, colours) = words.split_last()?;
             if colours.len() != leds {
                 return None;
             }
             let mut frame = vec![0; leds * 3];
             for (pixel, colour) in frame.as_chunks_mut::<3>().0.iter_mut().zip(colours) {
-                let rgb = u32::from_str_radix(colour, 16).ok()?.to_be_bytes();
-                // The framebuffer holds blue, green, red.
-                pixel.copy_from_slice(&[rgb[3], rgb[2], rgb[1]]);
+                pixel.copy_from_slice(&parse_bgr(colour, gamma)?);
             }
             frames.push((frame, Duration::from_millis(ms.parse().ok()?)));
         }
@@ -206,6 +249,25 @@ impl Patterns {
         }
     }
 
+    /// Station Lite (`yandexmicro`): 3 RGB LEDs on AW9110.
+    fn micro(dir: &Path, own: bool) -> Self {
+        let load = |name| Pattern::load(dir, name, MICRO_LEDS);
+        let own_load = |name| own.then(|| load(name)).flatten();
+        Self {
+            listening: load("alice_listening"),
+            thinking: load("alice_thinking"),
+            speaking: own_load("alice_speaking"),
+            ringing: own_load("timer"),
+            setup: own_load("configure"),
+            connecting: own_load("connecting_to_network"),
+            volume: own_load("volume"),
+            mute: own_load("mute"),
+            unmute: own_load("unmute"),
+            cancel: own_load("alice_listening_out"),
+            muted: own.then(|| LOGO_MUTED.repeat(MICRO_LEDS)),
+        }
+    }
+
     /// Every lit frame stationd may leave on the screen.
     fn lit(&self) -> HashSet<Frame> {
         let all = [
@@ -281,42 +343,74 @@ impl Ring {
         Self::spawn_on(vec![(fb, left, LEDS, Patterns::load(patterns, own))])
     }
 
-    /// The ring, and the logo with `own`.
+    /// The ring, and the logo with `own`, using the active hardware profile.
     pub fn speaker(own: bool) -> Arc<Self> {
-        let ring = (
-            Path::new(FB),
-            Path::new(LEFT),
-            LEDS,
-            Patterns::load(Path::new(PATTERNS), own),
-        );
-        let logo = (
-            Path::new(LOGO_FB),
-            Path::new(LOGO_LEFT),
-            LOGO_LEDS,
-            Patterns::logo(Path::new(LOGO_PATTERNS)),
-        );
-        Self::spawn_on(if own { vec![ring, logo] } else { vec![ring] })
+        Self::speaker_for(profile::active(), own, None)
+    }
+
+    /// Starts the LED animator for a specific hardware profile.
+    pub fn speaker_for(spec: &HardwareSpec, own: bool, led_color: Option<&str>) -> Arc<Self> {
+        match spec.led_kind {
+            LedKind::Framebuffer => {
+                let ring = (
+                    Path::new(FB),
+                    Path::new(LEFT),
+                    LEDS,
+                    Patterns::load(Path::new(PATTERNS), own),
+                );
+                let logo = (
+                    Path::new(LOGO_FB),
+                    Path::new(LOGO_LEFT),
+                    LOGO_LEDS,
+                    Patterns::logo(Path::new(LOGO_PATTERNS)),
+                );
+                Self::spawn_on(if own { vec![ring, logo] } else { vec![ring] })
+            }
+            LedKind::SysfsAw9110 => {
+                let matrix = led_color
+                    .and_then(|color| {
+                        let path = Path::new(spec.led_configs_dir).join(format!("{color}.json"));
+                        ColorMatrix::load(&path)
+                    })
+                    .unwrap_or_default();
+                let patterns = Patterns::micro(Path::new(spec.led_patterns_dir), own);
+                Self::spawn_outputs(vec![(
+                    Output::Aw9110(Aw9110Screen::new(PathBuf::from(MICRO_LED_ROOT), matrix)),
+                    patterns,
+                )])
+            }
+        }
     }
 
     fn spawn_on(screens: Vec<(&Path, &Path, usize, Patterns)>) -> Arc<Self> {
+        let outputs = screens
+            .into_iter()
+            .map(|(fb, left, leds, shows)| {
+                if let Err(err) = restore_left(fb, left) {
+                    log(format_args!("ring: {err}"));
+                }
+                let mut screen = Screen::new(fb.into(), left.into(), leds);
+                screen.ours = shows.lit();
+                (Output::Framebuffer(screen), shows)
+            })
+            .collect();
+        Self::spawn_outputs(outputs)
+    }
+
+    fn spawn_outputs(outputs: Vec<(Output, Patterns)>) -> Arc<Self> {
         let (wanted, rx) = watch::channel((0, Show::Off));
         let (flashes, flashed) = watch::channel((0, None));
         let (muted, mute) = watch::channel(false);
-        for (fb, left, leds, shows) in screens {
-            if let Err(err) = restore_left(fb, left) {
-                log(format_args!("ring: {err}"));
-            }
-            let mut screen = Screen::new(fb.into(), left.into(), leds);
-            screen.ours = shows.lit();
+        for (output, shows) in outputs {
             let (rx, flashed, mute) = (rx.clone(), flashed.clone(), mute.clone());
-            // Each fb0 read and write waits for the LEDs' I2C, 3 to 15 ms: on
+            // Each fb0/sysfs read and write waits for the LEDs' I2C, 3 to 15 ms: on
             // the runtime they held up the player, and a busy runtime froze the ring.
             let drawn = std::thread::Builder::new().name("ring".into()).spawn(|| {
                 match tokio::runtime::Builder::new_current_thread()
                     .enable_time()
                     .build()
                 {
-                    Ok(rt) => rt.block_on(draw(screen, shows, rx, flashed, mute)),
+                    Ok(rt) => rt.block_on(draw(output, shows, rx, flashed, mute)),
                     Err(err) => log(format_args!("ring: {err}")),
                 }
             });
@@ -410,7 +504,7 @@ impl Drop for Hold {
 }
 
 async fn draw(
-    mut screen: Screen,
+    mut screen: Output,
     patterns: Patterns,
     mut wanted: watch::Receiver<Wanted>,
     mut flashes: watch::Receiver<Flashed>,
@@ -473,6 +567,180 @@ async fn draw(
                 return screen.release();
             }
             break;
+        }
+    }
+}
+
+fn parse_bgr(colour: &str, gamma: bool) -> Option<[u8; 3]> {
+    if colour.len() != 6 {
+        return None;
+    }
+    let rgb = u32::from_str_radix(colour, 16).ok()?.to_be_bytes();
+    let apply = |v: u8| {
+        if gamma {
+            ((f64::from(v) / 255.0).powf(2.2) * 255.0).round() as u8
+        } else {
+            v
+        }
+    };
+    // Frame order is blue, green, red.
+    Some([apply(rgb[3]), apply(rgb[2]), apply(rgb[1])])
+}
+
+fn gradient_frame(leds: usize, led1: usize, c1: [u8; 3], led2: usize, c2: [u8; 3]) -> Frame {
+    let mut frame = vec![0u8; leds * 3];
+    for (i, pixel) in frame.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+        let t = if led1 == led2 || c1 == c2 {
+            0.0
+        } else if led2 > led1 {
+            (i.clamp(led1, led2) - led1) as f64 / (led2 - led1) as f64
+        } else {
+            (led1 - i.clamp(led2, led1)) as f64 / (led1 - led2) as f64
+        };
+        for ch in 0..3 {
+            let v = f64::from(c1[ch]) * (1.0 - t) + f64::from(c2[ch]) * t;
+            pixel[ch] = v.round().clamp(0.0, 255.0) as u8;
+        }
+    }
+    frame
+}
+
+/// 3x3 RGB calibration matrix loaded from `/system/vendor/quasar/ledconfigs/<color>.json`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ColorMatrix {
+    pub matrix: [[f64; 3]; 3],
+}
+
+impl Default for ColorMatrix {
+    fn default() -> Self {
+        Self {
+            matrix: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        }
+    }
+}
+
+impl ColorMatrix {
+    pub fn load(path: &Path) -> Option<Self> {
+        #[derive(serde::Deserialize)]
+        struct FileMatrix {
+            matrix: [[f64; 3]; 3],
+        }
+        let text = std::fs::read_to_string(path).ok()?;
+        let parsed: FileMatrix = serde_json::from_str(&text).ok()?;
+        Some(Self {
+            matrix: parsed.matrix,
+        })
+    }
+
+    pub fn apply_rgb(&self, r: u8, g: u8, b: u8) -> [u8; 3] {
+        let v = [f64::from(r), f64::from(g), f64::from(b)];
+        let mut out = [0u8; 3];
+        for (i, row) in self.matrix.iter().enumerate() {
+            let sum = row[0] * v[0] + row[1] * v[1] + row[2] * v[2];
+            out[i] = sum.round().clamp(0.0, 255.0) as u8;
+        }
+        out
+    }
+}
+
+enum Output {
+    Framebuffer(Screen),
+    Aw9110(Aw9110Screen),
+}
+
+impl Output {
+    fn show(&mut self, frame: &[u8]) {
+        match self {
+            Self::Framebuffer(s) => s.show(frame),
+            Self::Aw9110(s) => s.show(frame),
+        }
+    }
+
+    fn release(&mut self) {
+        match self {
+            Self::Framebuffer(s) => s.release(),
+            Self::Aw9110(s) => s.release(),
+        }
+    }
+
+    fn keep(&mut self, frame: &[u8]) {
+        match self {
+            Self::Framebuffer(s) => s.keep(frame),
+            Self::Aw9110(s) => s.keep(frame),
+        }
+    }
+
+    fn again(&mut self) {
+        if let Self::Framebuffer(s) = self {
+            s.again();
+        }
+    }
+}
+
+/// Station Lite (`yandexmicro`) 3-LED RGB ring via AW9110 sysfs brightness files:
+/// `<root>/micro:{red,green,blue}:ring{1,2,3}/brightness`.
+struct Aw9110Screen {
+    root: PathBuf,
+    matrix: ColorMatrix,
+    drawn: Option<Frame>,
+    failed: bool,
+}
+
+impl Aw9110Screen {
+    fn new(root: PathBuf, matrix: ColorMatrix) -> Self {
+        Self {
+            root,
+            matrix,
+            drawn: None,
+            failed: false,
+        }
+    }
+
+    fn show(&mut self, frame: &[u8]) {
+        if self.drawn.as_deref() == Some(frame) {
+            return;
+        }
+        if let Err(err) = self.write_frame(frame) {
+            self.fail(&err);
+        } else {
+            self.drawn = Some(frame.to_vec());
+        }
+    }
+
+    fn keep(&mut self, frame: &[u8]) {
+        self.show(frame);
+    }
+
+    fn release(&mut self) {
+        if self.drawn.is_none() {
+            return;
+        }
+        let dark = [0u8; MICRO_LEDS * 3];
+        if let Err(err) = self.write_frame(&dark) {
+            self.fail(&err);
+        }
+        self.drawn = None;
+    }
+
+    fn write_frame(&self, frame: &[u8]) -> io::Result<()> {
+        for (idx, pixel) in frame.as_chunks::<3>().0.iter().take(MICRO_LEDS).enumerate() {
+            // Internal frame order is BGR; sysfs channels are red, green, blue.
+            let [r, g, b] = self.matrix.apply_rgb(pixel[2], pixel[1], pixel[0]);
+            let ring = idx + 1;
+            for (color, val) in [("red", r), ("green", g), ("blue", b)] {
+                let path = self
+                    .root
+                    .join(format!("micro:{color}:ring{ring}"))
+                    .join("brightness");
+                std::fs::write(&path, format!("{val}\n"))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn fail(&mut self, err: &io::Error) {
+        if !std::mem::replace(&mut self.failed, true) {
+            log(format_args!("ring: {}: {err}", self.root.display()));
         }
     }
 }
@@ -937,5 +1205,63 @@ mod tests {
         second.think();
         drop(second);
         assert_eq!(rx.borrow().1, Show::Off);
+    }
+
+    #[test]
+    fn parses_yandexmicro_patterns_with_gamma_gradient_rotate_and_comments() {
+        let timer = "\
+            loop\r\n\
+            gammacorrection\r\n\
+            # divider\r\n\
+            gradient 0 000000 1 000000 180\r\n\
+            smooth 0\r\n\
+            gradient 0 00ff45 1 00ff45 131\r\n";
+        let p = Pattern::parse_for(timer, MICRO_LEDS).unwrap();
+        assert_eq!(p.frames.len(), 2);
+        assert_eq!(p.looped, Some(0));
+        assert_eq!(p.frame(0).1, Duration::from_millis(180));
+        // Gamma-corrected 0x45 (~27% -> ~5.6% = 14) on blue, 0xff -> 0xff on green
+        assert_eq!(&p.frame(1).0[0..3], &[14, 255, 0]);
+        assert_eq!(&p.frame(1).0[3..6], &[14, 255, 0]);
+
+        let rot = "rotate FF0000 00FF00 0000FF 200\n";
+        let r = Pattern::parse_for(rot, MICRO_LEDS).unwrap();
+        assert_eq!(r.frames.len(), 3);
+        assert_eq!(&r.frame(0).0[0..3], &[0, 0, 255]); // LED1 = red
+        assert_eq!(&r.frame(1).0[3..6], &[0, 0, 255]); // shifted: LED2 = red
+        assert_eq!(&r.frame(2).0[6..9], &[0, 0, 255]); // shifted: LED3 = red
+    }
+
+    #[test]
+    fn aw9110_screen_writes_calibrated_rgb_brightness_and_clears_on_release() {
+        let dir = temp();
+        for ring in 1..=3 {
+            for color in ["red", "green", "blue"] {
+                std::fs::create_dir_all(dir.join(format!("micro:{color}:ring{ring}"))).unwrap();
+            }
+        }
+        let matrix = ColorMatrix {
+            matrix: [[0.5, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        };
+        let mut screen = Aw9110Screen::new(dir.clone(), matrix);
+        // Frame in BGR: LED1=(B=10,G=20,R=200), LED2=(0,0,0), LED3=(255,0,0)
+        screen.show(&[10, 20, 200, 0, 0, 0, 255, 0, 0]);
+        let read = |c: &str, r: usize| {
+            std::fs::read_to_string(dir.join(format!("micro:{c}:ring{r}/brightness")))
+                .unwrap()
+                .trim()
+                .to_owned()
+        };
+        assert_eq!(
+            (read("red", 1), read("green", 1), read("blue", 1)),
+            ("100".into(), "20".into(), "10".into())
+        );
+        assert_eq!(
+            (read("red", 3), read("green", 3), read("blue", 3)),
+            ("0".into(), "0".into(), "255".into())
+        );
+        screen.release();
+        assert_eq!((read("red", 1), read("blue", 3)), ("0".into(), "0".into()));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

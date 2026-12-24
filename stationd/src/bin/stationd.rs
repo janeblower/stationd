@@ -117,6 +117,11 @@ async fn main() -> anyhow::Result<()> {
         put_back_ring();
         return stationd::maind::unblock().await.context("unblock");
     }
+    if let [_, flag] = args.as_slice()
+        && flag == "--yandex-probe"
+    {
+        return yandex_probe().await;
+    }
     let [_, config_path] = args.as_slice() else {
         bail!(
             "usage: stationd CONFIG.json | stationd --mcp-tools URL KEY_FILE |              stationd --ask CONFIG.json PHRASE... | stationd --say CONFIG.json TEXT... | stationd --wake MODEL FILE.wav... | stationd --wake-shadow MODEL... |              stationd --capture [-p PORT] [-f FILE.wav [-o OUT.wav]] | stationd --unblock"
@@ -136,6 +141,8 @@ async fn main() -> anyhow::Result<()> {
     let ui_settings = config.ui.clone();
     let voice_mode = config.voice.mode;
     let own_platform = config.platform.clone();
+    let hw = platform::profile::init(own_platform.model);
+    log(format_args!("hardware profile: {}", hw.device_type));
     let keys_dir = config.dir.join("keys");
     let wake_shadow = config.voice.wake_shadow.clone();
     let local = config.local_asr.clone().map(|settings| {
@@ -198,7 +205,7 @@ async fn main() -> anyhow::Result<()> {
         }),
         VoiceMode::Own => {
             let (spots, heard) = mpsc::unbounded_channel();
-            let ring = Ring::speaker(own_platform.own);
+            let ring = Ring::speaker_for(hw, own_platform.own, own_platform.led_color.as_deref());
             let speaker = Arc::new(Speaker {
                 brain: brain.clone(),
                 capture: capture.clone(),
@@ -232,7 +239,11 @@ async fn main() -> anyhow::Result<()> {
                     setup,
                     announce_setup(brain.clone()),
                 );
-                tokio::spawn(platform::clock::run(tz, clock, shown, password));
+                if hw.has_clock {
+                    tokio::spawn(platform::clock::run(tz, clock, shown, password));
+                } else {
+                    drop((clock, shown, password));
+                }
                 let player = Arc::new(platform::Player::new(schedule.clone())?);
                 let commands = command_model(&own_platform).map(|model| {
                     let (words, heard) = mpsc::unbounded_channel();
@@ -309,6 +320,68 @@ async fn main() -> anyhow::Result<()> {
     };
     stationd::journal::flush();
     result
+}
+
+/// Non-destructive live check of Station Lite hardware identity, OP-TEE
+/// `/dev/keymaster_svc`, `account_storage.dat`, `quasar.yandex.net/get_sync_info`,
+/// and `uniproxy.alice.yandex.net` `SynchronizeState`. Never prints tokens.
+async fn yandex_probe() -> anyhow::Result<()> {
+    use stationd::yandex::{
+        YandexConfig,
+        auth::{AuthEndpoints, AuthManager},
+        backend::BackendClient,
+        identity::DeviceIdentity,
+        keymaster::{KeymasterClient, sign_v2_headers},
+        uniproxy::{UniProxyHandle, UniProxySettings},
+    };
+    let cfg = YandexConfig::default();
+    let hw = platform::profile::init(platform::profile::HardwareModel::Auto);
+    println!(
+        "hardware: {} (led={:?}, clock={})",
+        hw.device_type, hw.led_kind, hw.has_clock
+    );
+    let id = DeviceIdentity::load(
+        &cfg.software_version,
+        Path::new(stationd::device::QUASAR_DATA),
+    )?;
+    println!(
+        "identity: device_id={} type={} uuid={}",
+        id.device_id, id.device_type, id.uuid
+    );
+
+    let km = Arc::new(KeymasterClient::new(&cfg.keymaster_socket));
+    let hdrs = sign_v2_headers(km.as_ref(), "probe=1").await?;
+    println!(
+        "keymaster: ok ({}={}, sig_len={})",
+        hdrs[1].0,
+        hdrs[1].1,
+        hdrs[2].1.len()
+    );
+
+    let http = http_client()?;
+    let auth = AuthManager::new(
+        http.clone(),
+        AuthEndpoints::default(),
+        &id.device_id,
+        &cfg.account_storage,
+    );
+    let creds = auth
+        .credentials()
+        .context("no active credentials in account_storage.dat")?;
+    println!("auth: uid={} (token redacted)", creds.uid);
+
+    let backend = BackendClient::new(http, &cfg.backend_url, id.clone(), km);
+    let sync = backend.get_sync_info(&creds.auth_token).await?;
+    println!("backend /get_sync_info: status={:?}", sync.status);
+
+    let settings = UniProxySettings {
+        url: cfg.uniproxy_url,
+        api_key: cfg.api_key,
+        ..UniProxySettings::default()
+    };
+    let (_handle, session_id) = UniProxyHandle::connect(settings, id, creds).await?;
+    println!("uniproxy: connected, session_id={session_id}");
+    Ok(())
 }
 
 /// A stationd that died while answering left maind's player turned down.

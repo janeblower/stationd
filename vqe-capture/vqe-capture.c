@@ -4,7 +4,9 @@
 // through the speaker's own libyandex_evil.so with maind's preset and serves
 // `vqe_gain` on 127.0.0.1:PORT in maind's :9850 framing.
 //
-// Usage: vqe-capture [-d DEVICE | -f FILE.wav|-] [-p PORT]
+// Usage: vqe-capture [-P PRESET] [-d DEVICE | -f FILE.wav|-] [-p PORT] [-c CH_TYPE]
+//   -P  VQE preset ("cucumber" or "yandexmicro"; auto-detected if omitted)
+//   -c  VQE output channel type enum (default: auto, tries vqe_gain=9 then 1..8)
 //   -f  read a file instead of ALSA: waits for the first client, then sends
 //       as fast as the clients take it and exits at the end of the file.
 #define _GNU_SOURCE
@@ -23,15 +25,12 @@
 
 #define LIBS "/system/vendor/quasar/libs/"
 #define MODELS "/system/vendor/quasar/vqe_models"
-#define PRESET "cucumber"
 #define OUT_VQE_GAIN 9
 #define TYPE_IO_AUDIO_CHANNELS_DATA 158
 #define MAX_CLIENTS 8
 #define MAX_BLOCK 4096
 // ~1 s of failed Process calls in a row: start the library over.
 #define MAX_ERRORS 30
-// maind's ALSA buffer: 16384 frames at 96 kHz.
-#define LATENCY_US 170667
 
 // alsa/pcm.h values
 #define SND_PCM_STREAM_CAPTURE 1
@@ -43,6 +42,7 @@ static struct {
   P (*cfg_preset)(const char *, P *);
   void (*cfg_free)(P);
   uint32_t (*mics)(P), (*spks)(P), (*in_rate)(P), (*out_rate)(P), (*chunk)(P);
+  uint32_t (*out_ch_count)(P, unsigned);
   P (*create)(P, const char *, size_t, const void *, P *);
   void (*free)(P);
   P (*process)(P, const float *, size_t, const float *, size_t);
@@ -63,10 +63,27 @@ static struct {
 } alsa;
 
 static uint32_t mics, spks, in_rate, out_rate, chunk;
-static const char *device = "hw:0,2";
+static const char *preset = NULL;
+static const char *device = NULL;
+static unsigned out_ch_type = 0;
 static FILE *file;
 static P pcm;
 static int listener = -1, clients[MAX_CLIENTS], nclients;
+
+static const char *detect_preset(void) {
+  if (access("/sys/class/leds/micro:red:ring1", F_OK) == 0) return "yandexmicro";
+  FILE *f = fopen("/proc/device-tree/compatible", "rb");
+  if (f) {
+    char buf[256];
+    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+    fclose(f);
+    buf[n] = '\0';
+    for (size_t i = 0; i < n; i++)
+      if (buf[i] == '\0') buf[i] = ' ';
+    if (strstr(buf, "yandexmicro") || strstr(buf, "axg")) return "yandexmicro";
+  }
+  return "cucumber";
+}
 
 static void die(const char *what) {
   fprintf(stderr, "vqe-capture: %s\n", what);
@@ -105,6 +122,7 @@ static void load_vqe(void) {
   *(P *)&vqe.in_rate = sym(l, "YandexVqeC_Config_GetInputSamplingRate");
   *(P *)&vqe.out_rate = sym(l, "YandexVqeC_Config_GetOutputSamplingRate");
   *(P *)&vqe.chunk = sym(l, "YandexVqeC_Config_GetInputChunkSize");
+  *(P *)&vqe.out_ch_count = dlsym(l, "YandexVqeC_Config_GetOutputChannelCount");
   *(P *)&vqe.create = sym(l, "YandexVqeC_Create");
   *(P *)&vqe.free = sym(l, "YandexVqeC_Free");
   *(P *)&vqe.process = sym(l, "YandexVqeC_Process");
@@ -117,9 +135,24 @@ static void load_vqe(void) {
 
 static P create_vqe(void) {
   P cfg = NULL, h = NULL;
-  if (failed("Config_CreateFromPreset", vqe.cfg_preset(PRESET, &cfg))) exit(1);
+  if (failed("Config_CreateFromPreset", vqe.cfg_preset(preset, &cfg))) exit(1);
   mics = vqe.mics(cfg), spks = vqe.spks(cfg), in_rate = vqe.in_rate(cfg);
   out_rate = vqe.out_rate(cfg), chunk = vqe.chunk(cfg);
+  if (!out_ch_type) {
+    out_ch_type = OUT_VQE_GAIN;
+    if (vqe.out_ch_count && vqe.out_ch_count(cfg, OUT_VQE_GAIN) == 0) {
+      // Fall back to first available VQE channel (e.g. vqe_0 on yandexmicro).
+      static const unsigned order[] = {2, 1, 3, 5, 6, 7, 8, 4};
+      for (size_t i = 0; i < sizeof(order) / sizeof(order[0]); i++) {
+        if (vqe.out_ch_count(cfg, order[i]) > 0) {
+          out_ch_type = order[i];
+          break;
+        }
+      }
+    }
+  }
+  fprintf(stderr, "vqe-capture: preset=%s mics=%u spks=%u in=%u out=%u chunk=%u ch_type=%u\n",
+          preset, mics, spks, in_rate, out_rate, chunk, out_ch_type);
   P err = vqe.create(cfg, MODELS, 0, NULL, &h);
   vqe.cfg_free(cfg);
   if (failed("Create", err)) exit(1);
@@ -140,11 +173,12 @@ static void load_alsa(void) {
 
 // Retries until the device opens: it stays busy while maind holds it.
 static void open_pcm(void) {
+  unsigned latency_us = (in_rate == 48000) ? 160000 : 170667;
   for (int tries = 0;; tries++) {
     int err = alsa.open(&pcm, device, SND_PCM_STREAM_CAPTURE, 0);
     if (!err) {
       err = alsa.set_params(pcm, SND_PCM_FORMAT_S16_LE, SND_PCM_ACCESS_RW_INTERLEAVED, mics + spks, in_rate, 0,
-                            LATENCY_US);
+                            latency_us);
       // set_params puts the capture start threshold at the whole buffer,
       // more than one chunk: readi alone would never start the stream.
       if (!err) err = alsa.start(pcm);
@@ -279,15 +313,19 @@ static size_t encode_block(uint8_t *out, const int16_t *pcm16, size_t n) {
 int main(int argc, char **argv) {
   const char *path = NULL;
   int port = 9850, opt;
-  while ((opt = getopt(argc, argv, "d:f:p:")) != -1) {
-    if (opt == 'd') device = optarg;
+  while ((opt = getopt(argc, argv, "P:d:f:p:c:")) != -1) {
+    if (opt == 'P') preset = optarg;
+    else if (opt == 'd') device = optarg;
     else if (opt == 'f') path = optarg;
     else if (opt == 'p') port = atoi(optarg);
+    else if (opt == 'c') out_ch_type = (unsigned)atoi(optarg);
     else {
-      fprintf(stderr, "usage: %s [-d device | -f file.wav|-] [-p port]\n", argv[0]);
+      fprintf(stderr, "usage: %s [-P preset] [-d device | -f file.wav|-] [-p port] [-c ch_type]\n", argv[0]);
       return 2;
     }
   }
+  if (!preset) preset = detect_preset();
+  if (!device) device = strcmp(preset, "yandexmicro") == 0 ? "default" : "hw:0,2";
   if (port <= 0 || port > 65535) die("bad port");
   signal(SIGPIPE, SIG_IGN);
   load_vqe();
@@ -319,7 +357,7 @@ int main(int argc, char **argv) {
     const float *y = NULL;
     size_t n = 0;
     if (failed("Process", vqe.process(h, mic, mics * chunk, spk, spks * chunk)) ||
-        failed("GetOutputChannelData", vqe.output(h, OUT_VQE_GAIN, 0, &y, &n)) || !y || n > MAX_BLOCK) {
+        failed("GetOutputChannelData", vqe.output(h, out_ch_type, 0, &y, &n)) || !y || n > MAX_BLOCK) {
       if (++errors >= MAX_ERRORS) {
         fprintf(stderr, "vqe-capture: %d errors in a row, starting the library over\n", errors);
         vqe.free(h);
