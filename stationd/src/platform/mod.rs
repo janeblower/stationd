@@ -88,6 +88,7 @@ pub fn start(
         spec.device_type
     ));
     let muted = mute.clone();
+    let mute_schedule = schedule.clone();
     let held = Arc::new(AtomicU64::new(0));
     let action_held = Arc::new(AtomicU64::new(0));
     buttons::follow(
@@ -148,6 +149,9 @@ pub fn start(
                     "microphones {}",
                     if muted { "off" } else { "on" }
                 ));
+                if muted {
+                    let _ = mute_schedule.send(vec![stop_directive()]);
+                }
                 ring.flash(if muted { Flash::Mute } else { Flash::Unmute });
                 ring.mute(muted);
             }

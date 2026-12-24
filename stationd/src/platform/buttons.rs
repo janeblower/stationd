@@ -95,11 +95,21 @@ pub enum Press {
 
 /// The press in one `input_event`, if it is one of ours.
 pub fn press(event: &[u8; EVENT_SIZE]) -> Option<Press> {
+    press_with_mute_mode(event, crate::platform::profile::active().mute_key_is_state)
+}
+
+/// Like [`press`], with explicit `mute_key_is_state` for testing both hardware modes:
+/// - `false` (Station Midi): `KEY_MUTE` press toggles mute unless `SW_MUTE_DEVICE` spoke.
+/// - `true` (Station Lite `btn_mute_state`): `KEY_MUTE` value 1 = muted, value 0 = unmuted.
+pub fn press_with_mute_mode(event: &[u8; EVENT_SIZE], mute_key_is_state: bool) -> Option<Press> {
     let kind = u16::from_ne_bytes([event[16], event[17]]);
     let code = u16::from_ne_bytes([event[18], event[19]]);
     let value = i32::from_ne_bytes([event[20], event[21], event[22], event[23]]);
     match (kind, code) {
         (EV_SW, SW_MUTE_DEVICE) => Some(Press::MuteSwitch(value != 0)),
+        (EV_KEY, KEY_MUTE) if mute_key_is_state && (value == PRESSED || value == RELEASED) => {
+            Some(Press::MuteSwitch(value == PRESSED))
+        }
         (EV_KEY, KEY_VOLUMEUP | KEY_VOLUMEDOWN) if value == RELEASED => Some(Press::VolumeReleased),
         (EV_KEY, KEY_VOICECOMMAND) if value == RELEASED => Some(Press::ActionReleased),
         (EV_KEY, _) if value != PRESSED => None,
@@ -140,11 +150,41 @@ impl MicMute {
     /// The switch's state at start, read from the device. It does not stop
     /// the key from toggling: a switch that never moves reads off too.
     pub fn read_switch(&self, device: &File) {
+        if crate::platform::profile::active().mute_key_is_state {
+            match key_mute_on(device) {
+                Ok(on) => {
+                    self.muted.store(on, Ordering::Relaxed);
+                    self.switch.store(true, Ordering::Relaxed);
+                }
+                Err(err) => log(format_args!("buttons: mute key state: {err}")),
+            }
+            return;
+        }
         match switch_on(device) {
             Ok(on) => self.muted.store(on, Ordering::Relaxed),
             Err(err) => log(format_args!("buttons: mute switch: {err}")),
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn key_mute_on(device: &File) -> io::Result<bool> {
+    use std::os::fd::AsRawFd;
+    const BYTES: usize = 96;
+    // EVIOCGKEY(len) = _IOC(_IOC_READ, 'E', 0x18, len).
+    const EVIOCGKEY: u64 = (2 << 30) | ((BYTES as u64) << 16) | ((b'E' as u64) << 8) | 0x18;
+    let mut bits = [0u8; BYTES];
+    // SAFETY: the fd is open and `bits` has `BYTES` capacity.
+    let r = unsafe { libc::ioctl(device.as_raw_fd(), EVIOCGKEY as _, bits.as_mut_ptr()) };
+    if r < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(bits[usize::from(KEY_MUTE / 8)] & (1 << (KEY_MUTE % 8)) != 0)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn key_mute_on(_: &File) -> io::Result<bool> {
+    Err(io::Error::from(io::ErrorKind::Unsupported))
 }
 
 #[cfg(target_os = "linux")]
@@ -277,6 +317,14 @@ mod tests {
         assert_eq!(press(&event(EV_KEY, 115, 2)), None);
         assert_eq!(press(&event(EV_SW, 14, 1)), Some(Press::MuteSwitch(true)));
         assert_eq!(press(&event(EV_SW, 14, 0)), Some(Press::MuteSwitch(false)));
+        assert_eq!(
+            press_with_mute_mode(&event(EV_KEY, 113, 1), true),
+            Some(Press::MuteSwitch(true))
+        );
+        assert_eq!(
+            press_with_mute_mode(&event(EV_KEY, 113, 0), true),
+            Some(Press::MuteSwitch(false))
+        );
         assert_eq!(press(&event(0, 0, 0)), None);
     }
 

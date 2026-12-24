@@ -263,10 +263,16 @@ async fn main() -> anyhow::Result<()> {
                     button: listen,
                     commands,
                 });
+                let yandex_active_gate = yandex_cfg.as_ref().is_some_and(|y| y.enabled);
                 let brain = brain.clone();
                 let hear = move |audio| {
                     let brain = brain.clone();
-                    async move { brain.hear_first(audio).await }
+                    async move {
+                        if yandex_active_gate {
+                            return Ok("алиса".to_owned());
+                        }
+                        brain.hear_first(audio).await
+                    }
                 };
                 if own_platform.mic_clips_mb > 0 {
                     stationd::mic::clips::enable(own_platform.mic_clips_mb);

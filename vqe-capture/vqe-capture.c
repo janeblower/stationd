@@ -25,6 +25,7 @@
 
 #define LIBS "/system/vendor/quasar/libs/"
 #define MODELS "/system/vendor/quasar/vqe_models"
+#define OUT_VQE_0 2
 #define OUT_VQE_GAIN 9
 #define TYPE_IO_AUDIO_CHANNELS_DATA 158
 #define MAX_CLIENTS 8
@@ -150,10 +151,12 @@ static P create_vqe(void) {
   mics = vqe.mics(cfg), spks = vqe.spks(cfg), in_rate = vqe.in_rate(cfg);
   out_rate = vqe.out_rate(cfg), chunk = vqe.chunk(cfg);
   if (!out_ch_type) {
-    out_ch_type = OUT_VQE_GAIN;
-    if (vqe.out_ch_count && query_out_ch_count(cfg, OUT_VQE_GAIN) == 0) {
-      // Fall back to first available VQE channel (e.g. vqe_0 on yandexmicro).
-      static const unsigned order[] = {2, 1, 3, 5, 6, 7, 8, 4};
+    // Stock yandexmicro quasar.cfg uses mainChannel=spotterChannelName="vqe_0" (type 2, 0 dB);
+    // ch_type 9 (vqe_gain) applies +34 dB (50x) on yandexmicro and clips speech.
+    unsigned preferred = (strcmp(preset, "yandexmicro") == 0) ? OUT_VQE_0 : OUT_VQE_GAIN;
+    out_ch_type = preferred;
+    if (vqe.out_ch_count && query_out_ch_count(cfg, preferred) == 0) {
+      static const unsigned order[] = {2, 9, 1, 3, 5, 6, 7, 8, 4};
       for (size_t i = 0; i < sizeof(order) / sizeof(order[0]); i++) {
         if (query_out_ch_count(cfg, order[i]) > 0) {
           out_ch_type = order[i];

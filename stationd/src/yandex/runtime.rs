@@ -405,14 +405,39 @@ async fn uniproxy_supervisor(shared: Arc<SharedState>) {
 
 async fn voice_loop(shared: Arc<SharedState>, mut spots: mpsc::UnboundedReceiver<Spot>) {
     let mut active: Option<JoinHandle<()>> = None;
-    while let Some(spot) = spots.recv().await {
-        if let Some(prev) = active.take() {
-            prev.abort();
+    let mut pushes = shared.deps.schedule.subscribe_local();
+    loop {
+        tokio::select! {
+            spot = spots.recv() => {
+                let Some(spot) = spot else { break };
+                let was_busy = active.as_ref().is_some_and(|j| !j.is_finished());
+                if let Some(prev) = active.take() {
+                    prev.abort();
+                }
+                if spot.button && was_busy {
+                    log(format_args!("yandex voice: stopped by button"));
+                    shared.set_alice_state("IDLE");
+                    continue;
+                }
+                let shared = shared.clone();
+                active = Some(tokio::spawn(async move {
+                    handle_voice_turn(shared, spot).await;
+                }));
+            }
+            pushed = pushes.recv() => {
+                if let Ok(directives) = pushed
+                    && directives.iter().any(|d| d.name == crate::device::STOP_ACTION)
+                    && let Some(prev) = active.take()
+                {
+                    log(format_args!("yandex voice: cancelled"));
+                    prev.abort();
+                    shared.set_alice_state("IDLE");
+                }
+            }
         }
-        let shared = shared.clone();
-        active = Some(tokio::spawn(async move {
-            handle_voice_turn(shared, spot).await;
-        }));
+    }
+    if let Some(prev) = active {
+        prev.abort();
     }
 }
 
@@ -455,11 +480,15 @@ async fn handle_voice_turn(shared: Arc<SharedState>, mut spot: Spot) {
     let voice_msg_id = voice.message_id.clone();
     let voice_req_id = voice.request_id.clone();
 
-    // 2. Stream PCM -> Ogg/Opus frames while watching server SpotterValidation & EOU.
+    // 2. Drive `spot.phrase` so `utterance()` actually feeds PCM into `spot.audio`!
+    let phrase_task = tokio::spawn(spot.phrase);
+
+    // Stream PCM -> Ogg/Opus frames while watching server SpotterValidation & EOU.
     let mut opus = match OggOpusStream::new(voice.stream_id) {
         Ok(s) => s,
         Err(err) => {
             log(format_args!("yandex voice: opus init: {err}"));
+            phrase_task.abort();
             let _ = voice.cancel();
             drop(ring_hold);
             shared.set_alice_state("IDLE");
@@ -473,12 +502,13 @@ async fn handle_voice_turn(shared: Arc<SharedState>, mut spot: Spot) {
     let mut tts_task: Option<JoinHandle<()>> = None;
     let mut got_response = false;
     let mut rejected = false;
+    let mut sent_audio_bytes = 0usize;
     let deadline = tokio::time::Instant::now() + TURN_TIMEOUT;
 
     loop {
         tokio::select! {
             _ = tokio::time::sleep_until(deadline) => {
-                log(format_args!("yandex voice: turn timeout"));
+                log(format_args!("yandex voice: turn timeout (sent {sent_audio_bytes}B audio)"));
                 let _ = voice.cancel();
                 break;
             }
@@ -487,6 +517,7 @@ async fn handle_voice_turn(shared: Arc<SharedState>, mut spot: Spot) {
                     Some(pcm) => {
                         match opus.push(&pcm, mic::SAMPLE_RATE) {
                             Ok(bytes) if !bytes.is_empty() => {
+                                sent_audio_bytes += bytes.len();
                                 if voice.send_audio(&bytes).is_err() {
                                     break;
                                 }
@@ -502,10 +533,11 @@ async fn handle_voice_turn(shared: Arc<SharedState>, mut spot: Spot) {
                         if let Ok(tail) = opus.finish()
                             && !tail.is_empty()
                         {
+                            sent_audio_bytes += tail.len();
                             let _ = voice.send_audio(&tail);
                         }
-                        let _ = voice.send_spotter_end();
                         let _ = voice.close(CloseReason::Ok);
+                        log(format_args!("yandex voice: local EOU, sent {sent_audio_bytes}B opus"));
                         ring_hold = Some(shared.deps.ring.show(Show::Thinking));
                         shared.set_alice_state("THINKING");
                         break;
@@ -527,14 +559,20 @@ async fn handle_voice_turn(shared: Arc<SharedState>, mut spot: Spot) {
                     Ok(UniProxyEvent::AsrResult { ref_message_id, result })
                         if ref_message_id == voice_msg_id =>
                     {
+                        if let Some(text) = result.recognition.first().and_then(|r| r.normalized.as_deref()) {
+                            log(format_args!("yandex asr (eou={:?}): {text}", result.end_of_utt));
+                        }
                         if result.end_of_utt == Some(true) {
                             if let Ok(tail) = opus.finish()
                                 && !tail.is_empty()
                             {
+                                sent_audio_bytes += tail.len();
                                 let _ = voice.send_audio(&tail);
                             }
-                            let _ = voice.send_spotter_end();
                             let _ = voice.close(CloseReason::Ok);
+                            log(format_args!(
+                                "yandex voice: server EOU, sent {sent_audio_bytes}B opus"
+                            ));
                             ring_hold = Some(shared.deps.ring.show(Show::Thinking));
                             shared.set_alice_state("THINKING");
                             break;
@@ -559,6 +597,7 @@ async fn handle_voice_turn(shared: Arc<SharedState>, mut spot: Spot) {
             }
         }
     }
+    phrase_task.abort();
 
     if rejected {
         drop(ring_hold);
@@ -1063,24 +1102,12 @@ mod tests {
                 _ => panic!(),
             };
             let mut saw_audio = false;
-            let mut saw_spotter_end = false;
             while let Some(Ok(Message::Binary(frame))) = ws.next().await {
                 match decode_client(&frame).unwrap() {
                     ClientFrame::Audio { data, .. } if data.starts_with(b"OggS") => {
                         saw_audio = true;
                     }
                     ClientFrame::Proto(m) => {
-                        if matches!(
-                            m.message,
-                            Some(client_message::Message::StreamControl(
-                                crate::proto::StreamControl {
-                                    action: Some(stream_control::Action::SpotterEnd(_)),
-                                    ..
-                                }
-                            ))
-                        ) {
-                            saw_spotter_end = true;
-                        }
                         if matches!(
                             m.message,
                             Some(client_message::Message::StreamControl(
@@ -1096,7 +1123,7 @@ mod tests {
                     _ => {}
                 }
             }
-            assert!(saw_audio && saw_spotter_end);
+            assert!(saw_audio);
 
             ws.send(Message::binary(server_event(
                 EventHeader {

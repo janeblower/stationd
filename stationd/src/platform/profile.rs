@@ -63,6 +63,9 @@ pub struct HardwareSpec {
     pub softvol_min_db: f32,
     /// ALSA value for platform volume 1 (49 on Midi, 0 = linear 0..255 on Lite).
     pub alsa_at_1: u32,
+    /// True when `KEY_MUTE` reports absolute hardware latch state (1 = muted,
+    /// 0 = unmuted), as `gpio-keys-filter` (`btn_mute_state`) on Station Lite.
+    pub mute_key_is_state: bool,
 }
 
 pub const CUCUMBER: HardwareSpec = HardwareSpec {
@@ -85,6 +88,7 @@ pub const CUCUMBER: HardwareSpec = HardwareSpec {
     led_configs_dir: "/system/vendor/quasar/ledconfigs",
     softvol_min_db: -60.0,
     alsa_at_1: 49,
+    mute_key_is_state: false,
 };
 
 pub const YANDEXMICRO: HardwareSpec = HardwareSpec {
@@ -107,6 +111,7 @@ pub const YANDEXMICRO: HardwareSpec = HardwareSpec {
     led_configs_dir: "/system/vendor/quasar/ledconfigs",
     softvol_min_db: -51.0,
     alsa_at_1: 0,
+    mute_key_is_state: true,
 };
 
 static ACTIVE: OnceLock<HardwareSpec> = OnceLock::new();
