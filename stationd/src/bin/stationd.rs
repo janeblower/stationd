@@ -373,14 +373,103 @@ async fn yandex_probe() -> anyhow::Result<()> {
     let backend = BackendClient::new(http, &cfg.backend_url, id.clone(), km);
     let sync = backend.get_sync_info(&creds.auth_token).await?;
     println!("backend /get_sync_info: status={:?}", sync.status);
+    let glagol = backend.glagol_device_list(&creds.auth_token).await?;
+    println!(
+        "backend /glagol/device_list: status={:?} devices={}",
+        glagol.status,
+        glagol.devices.len()
+    );
 
     let settings = UniProxySettings {
         url: cfg.uniproxy_url,
         api_key: cfg.api_key,
         ..UniProxySettings::default()
     };
-    let (_handle, session_id) = UniProxyHandle::connect(settings, id, creds).await?;
+    let (handle, session_id) = UniProxyHandle::connect(settings, id.clone(), creds.clone()).await?;
     println!("uniproxy: connected, session_id={session_id}");
+
+    let mut rx = handle.subscribe();
+    let (msg_id, req_id) = handle.send_text_input(
+        &creds.auth_token,
+        "привет",
+        stationd::yandex::uniproxy_proto::DeviceStateFull {
+            device_id: id.device_id.clone(),
+            sound_level: 5,
+            sound_muted: false,
+            is_tv_plugged_in: false,
+            alarms_state: String::new(),
+            audio_player: None,
+        },
+    )?;
+    let reply = tokio::time::timeout(std::time::Duration::from_secs(8), async {
+        let mut text = String::new();
+        let mut tts_bytes = 0usize;
+        let mut tts_stream = None;
+        while let Ok(ev) = rx.recv().await {
+            match ev {
+                stationd::yandex::uniproxy::UniProxyEvent::AliceResponse {
+                    ref_message_id,
+                    response,
+                } if ref_message_id == msg_id => {
+                    if let Some(speech) = response
+                        .voice_response
+                        .as_ref()
+                        .and_then(|v| v.output_speech.as_ref())
+                        .and_then(|o| o.text.as_deref())
+                    {
+                        text = speech.to_owned();
+                    }
+                    if text.is_empty()
+                        && let Some(resp) = response.response.as_ref()
+                    {
+                        text = resp
+                            .cards
+                            .iter()
+                            .filter_map(|c| c.text.as_deref())
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                    }
+                }
+                stationd::yandex::uniproxy::UniProxyEvent::DeferredResponse { response }
+                    if response.request_id == req_id =>
+                {
+                    if let Some(t) = response.answer.map(|a| a.text)
+                        && !t.is_empty()
+                    {
+                        text = t;
+                    }
+                }
+                stationd::yandex::uniproxy::UniProxyEvent::TtsStart {
+                    ref_message_id,
+                    stream_id,
+                    ..
+                } if ref_message_id == msg_id => {
+                    tts_stream = Some(stream_id as u32);
+                }
+                stationd::yandex::uniproxy::UniProxyEvent::TtsAudio { stream_id, data }
+                    if tts_stream == Some(stream_id) =>
+                {
+                    tts_bytes += data.len();
+                }
+                stationd::yandex::uniproxy::UniProxyEvent::StreamClosed { stream_id }
+                    if tts_stream == Some(stream_id as u32) =>
+                {
+                    break;
+                }
+                _ => {}
+            }
+        }
+        (text, tts_bytes)
+    })
+    .await;
+    match reply {
+        Ok((text, tts_bytes)) => {
+            println!("uniproxy TextInput(\"привет\"): reply={text:?}, tts_bytes={tts_bytes}");
+        }
+        Err(_) => {
+            println!("uniproxy TextInput(\"привет\"): timeout waiting for reply");
+        }
+    }
     Ok(())
 }
 

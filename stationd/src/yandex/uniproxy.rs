@@ -34,7 +34,7 @@ use crate::yandex::uniproxy_proto::{
 };
 
 const USER_AGENT: &str = "WebSocket++/0.8.2";
-const SPEECHKIT_VERSION: &str = "4.0.0";
+const SPEECHKIT_VERSION: &str = "4.16.1";
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 const PING_EVERY: Duration = Duration::from_secs(30);
 
@@ -102,16 +102,19 @@ impl Default for UniProxySettings {
     }
 }
 
-/// Builds the exact `X-UPRX-*` WebSocket handshake headers spoken by `aliced`.
+/// Builds the exact `X-UPRX-*` + `Accept: application/protobuf` WebSocket
+/// handshake headers spoken by `aliced` (verified at `maind` `0xb82954` + live trace).
 pub fn build_handshake_headers(
     identity: &DeviceIdentity,
     creds: &Credentials,
     api_key: &str,
+    ssid: &str,
 ) -> Vec<(&'static str, String)> {
     vec![
         ("User-Agent", USER_AGENT.into()),
+        ("Accept", "application/protobuf".into()),
         ("X-UPRX-APP-ID", identity.app_id.clone()),
-        ("X-UPRX-APP-TYPE", "standalone".into()),
+        ("X-UPRX-APP-TYPE", String::new()),
         ("X-UPRX-APP-VERSION", identity.app_version.clone()),
         ("X-UPRX-AUTH-TOKEN", api_key.to_owned()),
         ("X-UPRX-OAUTH-TOKEN", creds.auth_token.clone()),
@@ -121,7 +124,10 @@ pub fn build_handshake_headers(
         ("X-UPRX-FIRMWARE", identity.software_version.clone()),
         ("X-UPRX-OS-VERSION", identity.os_version.clone()),
         ("X-UPRX-PLATFORM", identity.os.clone()),
+        ("X-UPRX-RETRY-COUNT", "0".into()),
         ("X-UPRX-SPEECHKIT-VERSION", SPEECHKIT_VERSION.into()),
+        ("X-UPRX-CONNECTION-PRIORITY", "UserAction".into()),
+        ("X-UPRX-SSID", ssid.to_owned()),
         ("X-UPRX-UUID", identity.uuid.clone()),
         ("X-UPRX-UID", creds.uid.to_string()),
     ]
@@ -183,12 +189,13 @@ impl UniProxyHandle {
         identity: DeviceIdentity,
         creds: Credentials,
     ) -> Result<(Self, String)> {
+        let ssid = new_id();
         let mut request = settings
             .url
             .as_str()
             .into_client_request()
             .context("build UniProxy WS request")?;
-        for (name, val) in build_handshake_headers(&identity, &creds, &settings.api_key) {
+        for (name, val) in build_handshake_headers(&identity, &creds, &settings.api_key, &ssid) {
             if let (Ok(hname), Ok(hval)) = (HeaderName::try_from(name), HeaderValue::from_str(&val))
             {
                 request.headers_mut().insert(hname, hval);
@@ -202,6 +209,7 @@ impl UniProxyHandle {
         let sync_frame = encode_sync_state(
             &sync_id,
             &creds.auth_token,
+            creds.uid,
             &settings.api_key,
             &identity,
             &settings.lang,
@@ -214,10 +222,30 @@ impl UniProxyHandle {
         let session_id = tokio::time::timeout(HELLO_TIMEOUT, async {
             while let Some(msg) = ws.next().await {
                 let msg = msg.context("read SynchronizeStateResponse")?;
-                if let Message::Binary(data) = msg
-                    && let Some(UniProxyEvent::Connected { session_id }) = decode_incoming(&data)
-                {
-                    return Ok::<_, anyhow::Error>(session_id);
+                match msg {
+                    Message::Binary(data) => {
+                        if let Some(UniProxyEvent::Connected { session_id }) =
+                            decode_incoming(&data)
+                        {
+                            return Ok::<_, anyhow::Error>(session_id);
+                        }
+                        let preview_len = data.len().min(64);
+                        log(format_args!(
+                            "uniproxy hello binary ({}B): {:02x?}",
+                            data.len(),
+                            &data[..preview_len]
+                        ));
+                    }
+                    Message::Text(text) => {
+                        bail!("UniProxy replied with text during hello: {text}");
+                    }
+                    Message::Close(frame) => {
+                        bail!("UniProxy closed during hello: {frame:?}");
+                    }
+                    Message::Ping(p) => {
+                        let _ = ws.send(Message::Pong(p)).await;
+                    }
+                    _ => {}
                 }
             }
             bail!("UniProxy closed before SynchronizeStateResponse")

@@ -6,7 +6,7 @@
 //! `TDeviceState`, `TGoAway`) verified against `maind` and `crate::fixtures`.
 
 use prost::Message;
-use prost_types::{Struct, Value, value::Kind};
+use prost_types::Struct;
 
 use crate::proto::{
     AliceEvent, AliceRequestHeader, AudioPlayer, ClientEvent, ClientMessage, Close, CloseReason,
@@ -20,6 +20,13 @@ use crate::yandex::identity::DeviceIdentity;
 pub const EVENT_TYPE_VOICE_INPUT: i32 = 1;
 pub const EVENT_TYPE_TEXT_INPUT: i32 = 2;
 pub const EVENT_TYPE_SERVER_ACTION: i32 = 8;
+
+/// `TSynchronizeStateRequest.supported_proto_alice_api_events` (field 7, packed).
+/// Captured from live Station Lite `maind` (`4778262442`): without this field,
+/// `wss://uniproxy.alice.yandex.net/uni.ws` does not emit AAPI protobuf replies.
+pub const SUPPORTED_PROTO_ALICE_API_EVENTS: &[u32] = &[
+    3, 5, 6, 7, 9, 13, 15, 17, 18, 20, 21, 23, 25, 27, 28, 30, 37, 38, 41, 49, 60, 62, 67,
+];
 
 /// Default `supportedFeatures` from Station Lite (`yandexmicro`) `quasar.cfg`.
 pub const YANDEXMICRO_SUPPORTED_FEATURES: &[&str] = &[
@@ -93,6 +100,16 @@ pub struct Application {
     pub device_model: String,
     #[prost(string, tag = "12")]
     pub device_manufacturer: String,
+    #[prost(string, tag = "16")]
+    pub quasar_platform: String,
+    #[prost(string, tag = "17")]
+    pub quasar_env: String,
+    #[prost(string, tag = "19")]
+    pub firmware_version: String,
+    #[prost(string, tag = "21")]
+    pub device_vendor: String,
+    #[prost(uint32, tag = "23")]
+    pub client_type: u32,
 }
 
 impl Application {
@@ -111,8 +128,43 @@ impl Application {
             timestamp: now.as_second().to_string(),
             device_model: id.device_type.clone(),
             device_manufacturer: id.manufacturer.clone(),
+            quasar_platform: "production".into(),
+            quasar_env: "production".into(),
+            firmware_version: id.software_version.clone(),
+            device_vendor: "Amlogic".into(),
+            client_type: 1,
         }
     }
+}
+
+/// `NAlice.TExperimentsProto`: map of experiment name -> `TValue { tag 1 = string }`.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct ExperimentsProto {
+    #[prost(message, repeated, tag = "1")]
+    pub storage: Vec<ExperimentEntry>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct ExperimentEntry {
+    #[prost(string, tag = "1")]
+    pub key: String,
+    #[prost(message, optional, tag = "2")]
+    pub value: Option<ExperimentValue>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct ExperimentValue {
+    #[prost(string, tag = "1")]
+    pub string: String,
+}
+
+/// `TSynchronizeStateRequest.TUserAccount` (field 8).
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct SyncUserAccount {
+    #[prost(string, tag = "1")]
+    pub oauth_token: String,
+    #[prost(string, tag = "2")]
+    pub uid: String,
 }
 
 /// Full `NAlice.NAliceApi.TSynchronizeStateRequest`.
@@ -127,7 +179,11 @@ pub struct SynchronizeStateRequestFull {
     #[prost(string, repeated, tag = "4")]
     pub supported_features: Vec<String>,
     #[prost(message, optional, tag = "6")]
-    pub experiments: Option<Struct>,
+    pub experiments: Option<ExperimentsProto>,
+    #[prost(uint32, repeated, tag = "7")]
+    pub supported_proto_alice_api_events: Vec<u32>,
+    #[prost(message, repeated, tag = "8")]
+    pub user_accounts: Vec<SyncUserAccount>,
 }
 
 /// `NAlice.NAliceApi.TDeviceState` with speaker volume, mute, and audio player.
@@ -175,11 +231,13 @@ pub struct FullAliceRequestBody {
     #[prost(message, optional, tag = "1")]
     pub event: Option<FullAliceEvent>,
     #[prost(message, optional, tag = "3")]
-    pub experiments: Option<Struct>,
+    pub experiments: Option<ExperimentsProto>,
     #[prost(message, optional, tag = "4")]
     pub device_state: Option<DeviceStateFull>,
     #[prost(message, optional, tag = "5")]
     pub additional_options: Option<AdditionalOptions>,
+    #[prost(bool, tag = "6")]
+    pub voice_session: bool,
 }
 
 /// Full `NAlice.NAliceApi.TAliceRequestProto` for `TextInput` / `VoiceInput`.
@@ -249,17 +307,13 @@ struct AckPayload {
     header: Option<EventHeader>,
 }
 
-pub fn experiments_struct(flags: &[&str]) -> Struct {
-    Struct {
-        fields: flags
+pub fn experiments_proto(flags: &[&str]) -> ExperimentsProto {
+    ExperimentsProto {
+        storage: flags
             .iter()
-            .map(|&f| {
-                (
-                    f.to_owned(),
-                    Value {
-                        kind: Some(Kind::StringValue("1".into())),
-                    },
-                )
+            .map(|&f| ExperimentEntry {
+                key: f.to_owned(),
+                value: Some(ExperimentValue { string: "1".into() }),
             })
             .collect(),
     }
@@ -273,28 +327,38 @@ fn encode_aapi(msg: &OutClientMessage) -> Vec<u8> {
 }
 
 /// Encodes a complete standalone `SynchronizeStateRequest` AAPI frame.
+#[allow(clippy::too_many_arguments)]
 pub fn encode_sync_state(
     message_id: &str,
     oauth_token: &str,
+    uid: u64,
     api_key: &str,
     identity: &DeviceIdentity,
     lang: &str,
     timezone: &str,
 ) -> Vec<u8> {
+    let mut app = Application::from_identity(identity, lang, timezone);
+    app.lang.clear();
     let sync = SynchronizeStateRequestFull {
         oauth_token: oauth_token.to_owned(),
         api_key: api_key.to_owned(),
-        application: Some(Application::from_identity(identity, lang, timezone)),
+        application: Some(app),
         supported_features: YANDEXMICRO_SUPPORTED_FEATURES
             .iter()
             .map(|s| (*s).to_owned())
             .collect(),
-        experiments: Some(experiments_struct(YANDEXMICRO_EXPERIMENTS)),
+        experiments: Some(experiments_proto(YANDEXMICRO_EXPERIMENTS)),
+        supported_proto_alice_api_events: SUPPORTED_PROTO_ALICE_API_EVENTS.to_vec(),
+        user_accounts: vec![SyncUserAccount {
+            oauth_token: oauth_token.to_owned(),
+            uid: uid.to_string(),
+        }],
     };
     encode_aapi(&OutClientMessage {
         message: Some(out_client_message::Message::Event(OutClientEvent {
             header: Some(EventHeader {
                 message_id: message_id.to_owned(),
+                rt_log_id: Some(message_id.to_owned()),
                 ..Default::default()
             }),
             event: Some(out_client_event::Event::SynchronizeStateRequest(Box::new(
@@ -331,7 +395,7 @@ pub fn encode_voice_input(
                 payload: None,
                 name: None,
             }),
-            experiments: Some(experiments_struct(YANDEXMICRO_EXPERIMENTS)),
+            experiments: Some(experiments_proto(YANDEXMICRO_EXPERIMENTS)),
             device_state: Some(device_state),
             additional_options: Some(AdditionalOptions {
                 oauth_token: oauth_token.to_owned(),
@@ -340,6 +404,7 @@ pub fn encode_voice_input(
                     .map(|s| (*s).to_owned())
                     .collect(),
             }),
+            voice_session: true,
         }),
         lang: lang.to_owned(),
         topic: topic.to_owned(),
@@ -350,6 +415,7 @@ pub fn encode_voice_input(
             header: Some(EventHeader {
                 message_id: message_id.to_owned(),
                 stream_id: Some(stream_id),
+                rt_log_id: Some(request_id.to_owned()),
                 ..Default::default()
             }),
             event: Some(out_client_event::Event::VoiceInput(Box::new(req))),
@@ -370,6 +436,7 @@ pub fn encode_text_or_action(
     topic: &str,
     event: FullAliceEvent,
 ) -> Vec<u8> {
+    let voice_session = event.event_type != EVENT_TYPE_SERVER_ACTION;
     let req = FullAliceRequest {
         header: Some(AliceRequestHeader {
             request_id: Some(request_id.to_owned()),
@@ -379,7 +446,7 @@ pub fn encode_text_or_action(
         application: Some(Application::from_identity(identity, lang, timezone)),
         request: Some(FullAliceRequestBody {
             event: Some(event),
-            experiments: Some(experiments_struct(YANDEXMICRO_EXPERIMENTS)),
+            experiments: Some(experiments_proto(YANDEXMICRO_EXPERIMENTS)),
             device_state: Some(device_state),
             additional_options: Some(AdditionalOptions {
                 oauth_token: oauth_token.to_owned(),
@@ -388,15 +455,21 @@ pub fn encode_text_or_action(
                     .map(|s| (*s).to_owned())
                     .collect(),
             }),
+            voice_session,
         }),
         lang: lang.to_owned(),
         topic: topic.to_owned(),
-        format: String::new(),
+        format: if voice_session {
+            "audio/opus".into()
+        } else {
+            String::new()
+        },
     };
     encode_aapi(&OutClientMessage {
         message: Some(out_client_message::Message::Event(OutClientEvent {
             header: Some(EventHeader {
                 message_id: message_id.to_owned(),
+                rt_log_id: Some(request_id.to_owned()),
                 ..Default::default()
             }),
             event: Some(out_client_event::Event::TextInput(Box::new(req))),
@@ -538,6 +611,7 @@ mod tests {
         let sync = encode_sync_state(
             "m-sync",
             "oauth-tok",
+            42,
             "api-key",
             &id,
             "ru-RU",

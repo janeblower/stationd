@@ -38,7 +38,7 @@ pub enum LedKind {
 }
 
 /// Static hardware capabilities for the active speaker model.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HardwareSpec {
     pub model: ResolvedModel,
     pub device_type: &'static str,
@@ -59,6 +59,10 @@ pub struct HardwareSpec {
     pub capture_spks: usize,
     pub led_patterns_dir: &'static str,
     pub led_configs_dir: &'static str,
+    /// ALSA softvol minimum dB (from `amixer cget`: `-60.0` on Midi, `-51.0` on Lite).
+    pub softvol_min_db: f32,
+    /// ALSA value for platform volume 1 (49 on Midi, 0 = linear 0..255 on Lite).
+    pub alsa_at_1: u32,
 }
 
 pub const CUCUMBER: HardwareSpec = HardwareSpec {
@@ -79,6 +83,8 @@ pub const CUCUMBER: HardwareSpec = HardwareSpec {
     capture_spks: 4,
     led_patterns_dir: "/system/vendor/quasar/ledpatterns/ring",
     led_configs_dir: "/system/vendor/quasar/ledconfigs",
+    softvol_min_db: -60.0,
+    alsa_at_1: 49,
 };
 
 pub const YANDEXMICRO: HardwareSpec = HardwareSpec {
@@ -99,6 +105,8 @@ pub const YANDEXMICRO: HardwareSpec = HardwareSpec {
     capture_spks: 2,
     led_patterns_dir: "/system/vendor/quasar/ledpatterns",
     led_configs_dir: "/system/vendor/quasar/ledconfigs",
+    softvol_min_db: -51.0,
+    alsa_at_1: 0,
 };
 
 static ACTIVE: OnceLock<HardwareSpec> = OnceLock::new();
@@ -143,7 +151,7 @@ fn detect_from(
     }
     if let Ok(bytes) = std::fs::read(compatible_path) {
         let text = String::from_utf8_lossy(&bytes).to_ascii_lowercase();
-        if text.contains("yandexmicro") || text.contains("axg") {
+        if text.contains("yandexmicro") || text.contains("station-micro") || text.contains("axg") {
             return YANDEXMICRO;
         }
         if text.contains("cucumber") {

@@ -74,14 +74,16 @@ pub struct AccountStorage {
 }
 
 /// `quasar.proto.AccountInfo` — tokens are NEVER printed in `Debug`.
+/// Verified against live `/data/quasar/account_storage.dat` and `quasar.yandex.net`:
+/// tag 2 is `x_token` (Passport client), tag 3 is `auth_token` (Quasar/Alice client).
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct AccountInfo {
     #[prost(uint64, tag = "1")]
     pub id: u64,
     #[prost(string, tag = "2")]
-    pub auth_token: String,
-    #[prost(string, tag = "3")]
     pub x_token: String,
+    #[prost(string, tag = "3")]
+    pub auth_token: String,
     #[prost(string, tag = "4")]
     pub refresh_token: String,
     #[prost(uint64, tag = "5")]
