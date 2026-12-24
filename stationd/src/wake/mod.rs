@@ -105,13 +105,47 @@ impl Model {
     }
 }
 
-/// `dir`, or the model of that name under [`ACTIVATION`].
+/// `dir`, or the model of that name under `/data/quasar/data/spotter.json`
+/// (latest OTA model downloaded by stock Yandex firmware, e.g. `activation/alisa`)
+/// with fallback to [`ACTIVATION`].
 fn dir_of(dir: &Path) -> PathBuf {
     if dir.components().count() == 1 {
+        let name = dir.to_string_lossy();
+        if let Some(custom) = lookup_custom_spotter(
+            Path::new("/data/quasar/data/spotter.json"),
+            &format!("activation/{name}"),
+        ) {
+            return custom;
+        }
         Path::new(ACTIVATION).join(dir)
     } else {
         dir.to_owned()
     }
+}
+
+/// Resolves a model `type` (e.g. `"activation/alisa"` or `"command"`) from
+/// `spotter.json` when the referenced directory exists on disk.
+fn lookup_custom_spotter(config_path: &Path, model_type: &str) -> Option<PathBuf> {
+    #[derive(serde::Deserialize)]
+    struct SpotterConfig {
+        #[serde(default)]
+        models: Vec<SpotterEntry>,
+    }
+    #[derive(serde::Deserialize)]
+    struct SpotterEntry {
+        #[serde(default, rename = "type")]
+        kind: String,
+        #[serde(default)]
+        path: String,
+    }
+    let text = std::fs::read_to_string(config_path).ok()?;
+    let parsed: SpotterConfig = serde_json::from_str(&text).ok()?;
+    parsed
+        .models
+        .into_iter()
+        .find(|m| m.kind == model_type && !m.path.is_empty())
+        .map(|m| PathBuf::from(m.path))
+        .filter(|p| p.join("acoustic_model.nnet").is_file())
 }
 
 /// The one-word commands of `flags.txt`'s `commands` (word numbers of
@@ -654,5 +688,30 @@ mod tests {
             hits.extend(s.frame(p).map(|score| (s.frames, score)));
         }
         assert_eq!(hits, [(2, 0.5), (REFRACTORY + 9, 0.5)]);
+    }
+
+    #[test]
+    fn resolves_custom_spotter_from_spotter_json() {
+        let dir = std::env::temp_dir().join(format!("stationd-spotter-{}", uuid::Uuid::new_v4()));
+        let model_dir = dir.join("m1");
+        std::fs::create_dir_all(&model_dir).unwrap();
+        std::fs::write(model_dir.join("acoustic_model.nnet"), b"").unwrap();
+        let cfg = dir.join("spotter.json");
+        std::fs::write(
+            &cfg,
+            serde_json::json!({
+                "models": [
+                    { "type": "activation/alisa", "path": model_dir.to_string_lossy() }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            lookup_custom_spotter(&cfg, "activation/alisa"),
+            Some(model_dir)
+        );
+        assert_eq!(lookup_custom_spotter(&cfg, "activation/yandex"), None);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

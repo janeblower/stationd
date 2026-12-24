@@ -9,7 +9,7 @@
     "model": "yandexmicro",
     "led_color": "beige",
     "wake": [
-      "/system/vendor/quasar/spotter_models/activation/alisa"
+      "alisa"
     ],
     "wake_confirm": [],
     "commands": [
