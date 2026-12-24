@@ -42,7 +42,7 @@ static struct {
   P (*cfg_preset)(const char *, P *);
   void (*cfg_free)(P);
   uint32_t (*mics)(P), (*spks)(P), (*in_rate)(P), (*out_rate)(P), (*chunk)(P);
-  uint32_t (*out_ch_count)(P, unsigned);
+  P (*out_ch_count)(P, unsigned, uint32_t *);
   P (*create)(P, const char *, size_t, const void *, P *);
   void (*free)(P);
   P (*process)(P, const float *, size_t, const float *, size_t);
@@ -133,6 +133,17 @@ static void load_vqe(void) {
   failed("SetLoggerHandler", vqe.set_logger(lib_log));
 }
 
+static uint32_t query_out_ch_count(P cfg, unsigned ch_type) {
+  if (!vqe.out_ch_count) return 0;
+  uint32_t n = 0;
+  P err = vqe.out_ch_count(cfg, ch_type, &n);
+  if (err) {
+    vqe.error_free(err);
+    return 0;
+  }
+  return n;
+}
+
 static P create_vqe(void) {
   P cfg = NULL, h = NULL;
   if (failed("Config_CreateFromPreset", vqe.cfg_preset(preset, &cfg))) exit(1);
@@ -140,11 +151,11 @@ static P create_vqe(void) {
   out_rate = vqe.out_rate(cfg), chunk = vqe.chunk(cfg);
   if (!out_ch_type) {
     out_ch_type = OUT_VQE_GAIN;
-    if (vqe.out_ch_count && vqe.out_ch_count(cfg, OUT_VQE_GAIN) == 0) {
+    if (vqe.out_ch_count && query_out_ch_count(cfg, OUT_VQE_GAIN) == 0) {
       // Fall back to first available VQE channel (e.g. vqe_0 on yandexmicro).
       static const unsigned order[] = {2, 1, 3, 5, 6, 7, 8, 4};
       for (size_t i = 0; i < sizeof(order) / sizeof(order[0]); i++) {
-        if (vqe.out_ch_count(cfg, order[i]) > 0) {
+        if (query_out_ch_count(cfg, order[i]) > 0) {
           out_ch_type = order[i];
           break;
         }
