@@ -27,6 +27,7 @@ use crate::device::{played_directive, stream_field};
 use crate::journal::log;
 use crate::proto::Directive;
 use crate::schedule::Schedule;
+use crate::yandex::music::{Aes128Ctr, AesCtrReader, DspChain};
 
 /// mediad's caps on `default`.
 const RATE: u32 = 48_000;
@@ -45,6 +46,7 @@ pub struct Player {
     client: reqwest::Client,
     schedule: Arc<Schedule>,
     now: Mutex<Option<Playing>>,
+    eq_gains: Arc<Mutex<([f64; 5], f64)>>,
 }
 
 /// A stream being played; dropping it stops it at once.
@@ -74,7 +76,13 @@ impl Player {
             client: http_client()?,
             schedule,
             now: Mutex::default(),
+            eq_gains: Arc::new(Mutex::new(([0.0; 5], 0.0))),
         })
+    }
+
+    /// Sets the 5-band equalizer gains (dB, ±12) and preamp (dB).
+    pub fn set_equalizer(&self, bands: [f64; 5], preamp_db: f64) {
+        *lock(&self.eq_gains) = (bands, preamp_db);
     }
 
     /// Carries out a player directive; `None` for any other. A pause
@@ -102,6 +110,10 @@ impl Player {
             Some(Kind::NumberValue(n)) => n.max(0.0) as u64,
             _ => 0,
         };
+        let encryption_key = text("encryption_key");
+        let norm_db = normalization_from_directive(d);
+        let (eq_bands, preamp_db) = *lock(&self.eq_gains);
+        let mut dsp = DspChain::new(RATE, eq_bands, norm_db + preamp_db, 0);
         let mut now = lock(&self.now);
         now.take();
         let (tx, rx) = mpsc::channel(AHEAD);
@@ -122,11 +134,23 @@ impl Player {
         let (stopped, out, schedule) = (stop.clone(), aplay.clone(), self.schedule.clone());
         let rt = tokio::runtime::Handle::try_current().ok();
         std::thread::spawn(move || {
-            let source = ReadOnlySource::new(Pipe::new(rx));
             let mut output = Output::default();
-            let played = decode(source, offset_ms, &stopped, &mut |stereo| {
-                output.write(stereo, &out)
-            });
+            let mut write_fn = |stereo: &[i16]| {
+                let mut processed = stereo.to_vec();
+                dsp.process_stereo(&mut processed);
+                output.write(&processed, &out)
+            };
+            let played = match encryption_key.as_deref().map(Aes128Ctr::from_hex_key) {
+                Some(Ok(ctr)) => {
+                    let source = ReadOnlySource::new(AesCtrReader::new(Pipe::new(rx), ctr));
+                    decode(source, offset_ms, &stopped, &mut write_fn)
+                }
+                Some(Err(err)) => Err(err),
+                None => {
+                    let source = ReadOnlySource::new(Pipe::new(rx));
+                    decode(source, offset_ms, &stopped, &mut write_fn)
+                }
+            };
             let started = output.stdin.is_some();
             let played = played.and_then(|()| output.finish(&out));
             let failed = failure_sound(hls, started, stopped.load(Ordering::Relaxed));
@@ -149,6 +173,21 @@ impl Player {
         });
         *now = Some(Playing { stop, aplay, fetch });
         Ok(())
+    }
+}
+
+/// Extracts ReplayGain normalization dB from `stream.normalization` if present.
+fn normalization_from_directive(d: &Directive) -> f64 {
+    let Some(Kind::StructValue(norm)) = stream_field(d, "normalization") else {
+        return 0.0;
+    };
+    let num = |k: &str| match norm.fields.get(k)?.kind.as_ref()? {
+        Kind::NumberValue(n) => Some(*n),
+        _ => None,
+    };
+    match (num("integrated_loudness"), num("true_peak")) {
+        (Some(lufs), peak) => DspChain::normalization_db(lufs, peak.unwrap_or(0.0)),
+        _ => 0.0,
     }
 }
 

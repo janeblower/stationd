@@ -4,9 +4,13 @@
 
 pub mod auth;
 pub mod backend;
+pub mod ble_setup;
 pub mod directives;
+pub mod glagol;
 pub mod identity;
 pub mod keymaster;
+pub mod mdns;
+pub mod music;
 pub mod uniproxy;
 pub mod uniproxy_proto;
 
