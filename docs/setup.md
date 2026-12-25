@@ -347,7 +347,7 @@ $SSH 'sh -s -- --archive /data/opt/tmp/stationd-0.1.0-aarch64.tar.gz' <install-s
 | `timeout_ms` | 6000 | Таймаут попытки |
 | `max_tokens` | нет | Предел длины ответа. В раундах с вызовом инструментов используется не меньше 1024 |
 | `temperature` | нет | Температура |
-| `responses` | `false` | Спрашивать через `/responses` вместо `/chat/completions`. Нужно моделям, у которых рассуждения отключаются только там: `google/gemini-helium` в CommandCode с `"extra": {"reasoning": {"effort": "none"}}` |
+| `api` | `chat` | Каким API спрашивать модель: `chat` — `/chat/completions`, `responses` — `/responses`, `messages` — `/messages` (Anthropic). В CommandCode рассуждения у `google/gemini-helium` отключаются только через `responses` с `"extra": {"reasoning": {"effort": "none"}}`, а модели Claude доступны только через `messages`: `"extra": {"thinking": {"type": "disabled"}}` |
 | `extra` | `{}` | Поля, которые добавляются в тело запроса как есть, например `{"reasoning_effort": "off"}` |
 
 ### `tts[]`
