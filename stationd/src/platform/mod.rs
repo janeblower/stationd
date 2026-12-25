@@ -21,6 +21,7 @@ use crate::ring::{Flash, Ring, Show};
 use crate::schedule::Schedule;
 use crate::voice::{Heeding, Sounding};
 
+pub mod bluetooth;
 pub mod buttons;
 pub mod clock;
 mod hls;
