@@ -47,9 +47,13 @@ pub struct Config {
     pub listen: String,
     /// IANA zone used for the time the assistant reports; the device clock is UTC.
     pub timezone: String,
+    #[serde(default)]
     pub providers: BTreeMap<String, Provider>,
+    #[serde(default)]
     pub stt: Vec<SttRoute>,
+    #[serde(default)]
     pub llm: Vec<LlmRoute>,
+    #[serde(default)]
     pub tts: Vec<TtsRoute>,
     /// Picks the preferred voice; without it the `tts` order is used as is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -61,6 +65,7 @@ pub struct Config {
     /// recognizer; without it nothing is kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capture: Option<crate::capture::Settings>,
+    #[serde(default)]
     pub assistant: Assistant,
     /// Bounds each tool call; a slow tool returns an error to the model.
     #[serde(default = "default_tool_timeout")]
@@ -88,6 +93,10 @@ pub struct Config {
     /// nothing, maind does it.
     #[serde(default, skip_serializing_if = "Platform::is_default")]
     pub platform: Platform,
+    /// Native Yandex cloud integration (Keymaster, OAuth2, Quasar backend,
+    /// persistent Alice UniProxy).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub yandex: Option<crate::yandex::YandexConfig>,
     /// The web UI for editing this config; without it the UI is off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ui: Option<Ui>,
@@ -416,10 +425,13 @@ pub struct TtsRoute {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Assistant {
+    #[serde(default)]
     pub system_prompt: String,
     /// Spoken when no answer could be produced.
+    #[serde(default)]
     pub error_phrase: String,
     /// Spoken when a request failed because a provider balance ran out.
+    #[serde(default)]
     pub no_balance_phrase: String,
     /// Where the synthesized phrases are kept so they play without network.
     #[serde(default = "default_phrases_dir")]
@@ -428,6 +440,19 @@ pub struct Assistant {
     pub history_turns: usize,
     #[serde(default = "default_history_ttl")]
     pub history_ttl_s: u64,
+}
+
+impl Default for Assistant {
+    fn default() -> Self {
+        Self {
+            system_prompt: String::new(),
+            error_phrase: String::new(),
+            no_balance_phrase: String::new(),
+            phrases_dir: default_phrases_dir(),
+            history_turns: default_history_turns(),
+            history_ttl_s: default_history_ttl(),
+        }
+    }
 }
 
 fn default_stt_timeout() -> u64 {
@@ -588,8 +613,12 @@ impl Config {
                 self.tts.iter().map(|r| &r.provider).collect(),
             ),
         ];
+        let yandex_native = self.yandex.as_ref().is_some_and(|y| y.enabled);
         for (name, stage, providers) in chains {
             if providers.is_empty() {
+                if yandex_native {
+                    continue;
+                }
                 return invalid(format!("{name}: at least one route is required"));
             }
             for p in providers {
