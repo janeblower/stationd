@@ -13,7 +13,8 @@ use crate::duck::{Amixer, Mixer};
 use crate::proto::Directive;
 
 const MAX_LEVEL: u8 = 10;
-/// maind's `platformToAlsaMap`: 0 → 0, 1 → 49, 20 → 255, linear between.
+/// maind's `platformToAlsaMap` on Station Midi (`cucumber`): 0 → 0, 1 → 49, 20 → 255.
+#[cfg(test)]
 const ALSA_AT_1: u32 = 49;
 const ALSA_MAX: u32 = 255;
 const PLATFORM_MAX: u32 = 20;
@@ -115,14 +116,22 @@ impl Volume {
     }
 }
 
-/// Master's value for maind's volume 0–20.
+/// Master's value for maind's volume 0–20 using the active hardware profile.
 fn alsa(platform: u32) -> u8 {
+    alsa_with_min(platform, crate::platform::profile::active().alsa_at_1)
+}
+
+fn alsa_with_min(platform: u32, alsa_at_1: u32) -> u8 {
     let platform = platform.min(PLATFORM_MAX);
     if platform == 0 {
         return 0;
     }
-    let span = ALSA_MAX - ALSA_AT_1;
-    let value = ALSA_AT_1 + ((platform - 1) * span + (PLATFORM_MAX - 1) / 2) / (PLATFORM_MAX - 1);
+    if alsa_at_1 == 0 {
+        let value = (platform * ALSA_MAX + PLATFORM_MAX / 2) / PLATFORM_MAX;
+        return u8::try_from(value).unwrap_or(u8::MAX);
+    }
+    let span = ALSA_MAX - alsa_at_1;
+    let value = alsa_at_1 + ((platform - 1) * span + (PLATFORM_MAX - 1) / 2) / (PLATFORM_MAX - 1);
     u8::try_from(value).unwrap_or(u8::MAX)
 }
 
@@ -179,8 +188,24 @@ mod tests {
     #[test]
     fn maps_the_scale_as_maind_does() {
         assert_eq!(
-            [alsa(0), alsa(1), alsa(6), alsa(20), alsa(40)],
+            [
+                alsa_with_min(0, ALSA_AT_1),
+                alsa_with_min(1, ALSA_AT_1),
+                alsa_with_min(6, ALSA_AT_1),
+                alsa_with_min(20, ALSA_AT_1),
+                alsa_with_min(40, ALSA_AT_1),
+            ],
             [0, 49, 103, 255, 255]
+        );
+        // Station Lite (`yandexmicro`): linear 0..20 -> 0..255 (`7 -> 89` measured live).
+        assert_eq!(
+            [
+                alsa_with_min(0, 0),
+                alsa_with_min(7, 0),
+                alsa_with_min(10, 0),
+                alsa_with_min(20, 0),
+            ],
+            [0, 89, 128, 255]
         );
     }
 

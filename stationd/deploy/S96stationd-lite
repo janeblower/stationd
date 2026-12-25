@@ -1,0 +1,111 @@
+#!/bin/sh
+# stationd supervisor for Yandex Station Lite (yandexmicro).
+# Does NOT install netblock rules and preserves S99zdropbear + keymaster_svc.
+root=${STATIOND_ROOT:-}
+dir=$root/data/opt/stationd
+bin=$dir/bin/stationd
+conf=$dir/config.json
+nomaind_conf=$dir/nomaind/config.json
+nomaind() { grep -q " $root/system/vendor/quasar/launch.json " "$root/proc/mounts"; }
+logdir=$root/tmp/stationd
+logkb=2048
+if nomaind; then logdir=$dir/log logkb=1024; fi
+log=$logdir/stationd.log
+errlog=$logdir/stderr.log
+maxerr=262144
+export STATIOND_LOG="$log" STATIOND_LOG_KB=$logkb STATIOND_MODEL="yandexmicro"
+pulse=$root/tmp/stationd/alive
+export STATIOND_PULSE="$pulse"
+stale=${STATIOND_STALE:-120}
+pidfile=$root/tmp/stationd-supervisor.pid
+stpid=$root/tmp/stationd.pid
+
+uptime_s() {
+	read -r up _ </proc/uptime
+	echo "${up%.*}"
+}
+
+running() {
+	pid=$(cat "$pidfile" 2>/dev/null) && [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+}
+
+rotate() {
+	if [ -f "$errlog" ] && [ "$(wc -c <"$errlog")" -gt $maxerr ]; then
+		cp "$errlog" "$errlog.1" && : >"$errlog"
+	fi
+}
+
+guard() {
+	seen=$(uptime_s) last='' known=''
+	while sleep "${GUARD_EVERY:-30}"; do
+		rotate
+		nomaind || continue
+		t=$(uptime_s)
+		p=$(cat "$stpid" 2>/dev/null)
+		if [ "$p" != "$known" ]; then known=$p seen=$t; fi
+		m=$(date -r "$pulse" +%s 2>/dev/null)
+		if [ -n "$m" ] && [ "$m" != "$last" ]; then last=$m seen=$t; fi
+		if [ -n "$p" ] && [ $((t - seen)) -ge "$stale" ] && kill -0 "$p" 2>/dev/null; then
+			kill -TERM "$p"
+			sleep 5
+			kill -KILL "$p" 2>/dev/null
+			echo "supervisor: no pulse for $((t - seen))s, stationd killed" >>"$log"
+			seen=$t
+		fi
+	done
+}
+
+supervise() {
+	cd "$dir" || exit 1
+	mkdir -p "$logdir" "$root/tmp/stationd"
+	guard &
+	delay=1
+	while :; do
+		rotate
+		t0=$(date +%s)
+		c=$conf own=
+		if nomaind; then
+			if [ -f "$nomaind_conf" ]; then c=$nomaind_conf; else own=1; fi
+		fi
+		STATIOND_OWN_PLATFORM=$own "$bin" "$c" >>"$errlog" 2>&1 </dev/null &
+		echo $! >"$stpid"
+		wait $!
+		rc=$?
+		rm -f "$stpid"
+		[ $(($(date +%s) - t0)) -ge 60 ] && delay=1
+		echo "supervisor: stationd exited ($rc), restart in ${delay}s" >>"$log"
+		sleep $delay
+		delay=$((delay * 2))
+		[ $delay -gt 60 ] && delay=60
+	done
+}
+
+stop() {
+	if ! running; then rm -f "$pidfile"; return 0; fi
+	kill -TERM -"$pid" 2>/dev/null
+	i=0
+	while kill -0 "$pid" 2>/dev/null && [ $i -lt 10 ]; do sleep 1; i=$((i + 1)); done
+	kill -KILL -"$pid" 2>/dev/null
+	rm -f "$pidfile"
+	return 0
+}
+
+start() {
+	running && return 0
+	if [ ! -x "$bin" ] || [ ! -f "$conf" ]; then echo "stationd: missing $bin or $conf" >&2; return 1; fi
+	setsid sh "$0" supervise </dev/null >/dev/null 2>&1 &
+	echo $! >"$pidfile"
+	echo "stationd-lite supervisor started"
+}
+
+case "$1" in
+start) start ;;
+stop) stop ;;
+restart) stop; start ;;
+status)
+	if running; then echo "stationd-lite running (supervisor $pid)"
+	else echo "stationd-lite stopped"; exit 3; fi
+	;;
+supervise) supervise ;;
+*) echo "usage: $0 start|stop|restart|status" >&2; exit 1 ;;
+esac

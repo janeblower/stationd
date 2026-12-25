@@ -122,6 +122,16 @@ pub struct Platform {
     /// buttons and the clock file itself: the speaker runs without maind.
     #[serde(default)]
     pub own: bool,
+    /// Speaker hardware profile (`auto`, `cucumber`, `yandexmicro`).
+    #[serde(
+        default,
+        skip_serializing_if = "crate::platform::profile::HardwareModel::is_auto"
+    )]
+    pub model: crate::platform::profile::HardwareModel,
+    /// Station Lite enclosure color for LED 3x3 calibration (`beige`, `green`,
+    /// `pink`, `purple`, `red`, `yellow`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub led_color: Option<String>,
     /// The stock activation models stationd hears the wake word with when
     /// `own`, in place of maind's spotter.
     #[serde(default = "default_wake")]
@@ -162,6 +172,8 @@ impl Default for Platform {
     fn default() -> Self {
         Self {
             own: false,
+            model: crate::platform::profile::HardwareModel::Auto,
+            led_color: None,
             wake: default_wake(),
             wake_confirm: default_wake_confirm(),
             commands: default_commands(),

@@ -136,6 +136,8 @@ async fn main() -> anyhow::Result<()> {
     let ui_settings = config.ui.clone();
     let voice_mode = config.voice.mode;
     let own_platform = config.platform.clone();
+    let hw = platform::profile::init(own_platform.model);
+    log(format_args!("hardware profile: {}", hw.device_type));
     let keys_dir = config.dir.join("keys");
     let wake_shadow = config.voice.wake_shadow.clone();
     let local = config.local_asr.clone().map(|settings| {
@@ -198,7 +200,7 @@ async fn main() -> anyhow::Result<()> {
         }),
         VoiceMode::Own => {
             let (spots, heard) = mpsc::unbounded_channel();
-            let ring = Ring::speaker(own_platform.own);
+            let ring = Ring::speaker_for(hw, own_platform.own, own_platform.led_color.as_deref());
             let speaker = Arc::new(Speaker {
                 brain: brain.clone(),
                 capture: capture.clone(),
@@ -232,7 +234,11 @@ async fn main() -> anyhow::Result<()> {
                     setup,
                     announce_setup(brain.clone()),
                 );
-                tokio::spawn(platform::clock::run(tz, clock, shown, password));
+                if hw.has_clock {
+                    tokio::spawn(platform::clock::run(tz, clock, shown, password));
+                } else {
+                    drop((clock, shown, password));
+                }
                 let player = Arc::new(platform::Player::new(schedule.clone())?);
                 let commands = command_model(&own_platform).map(|model| {
                     let (words, heard) = mpsc::unbounded_channel();
