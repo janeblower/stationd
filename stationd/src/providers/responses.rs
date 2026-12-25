@@ -106,7 +106,7 @@ mod tests {
     ) -> Result<Completion, ProviderError> {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let route: LlmRoute = serde_json::from_value(json!({
-            "provider": "p", "model": "m", "max_tokens": 300, "responses": true,
+            "provider": "p", "model": "m", "max_tokens": 300, "api": "responses",
             "extra": {"reasoning": {"effort": "none"}},
         }))
         .unwrap();

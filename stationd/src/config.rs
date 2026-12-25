@@ -335,6 +335,25 @@ pub struct SttRoute {
     pub timeout_ms: u64,
 }
 
+/// The API a chat model is asked over.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LlmApi {
+    /// OpenAI's `/chat/completions`.
+    #[default]
+    Chat,
+    /// OpenAI's `/responses`.
+    Responses,
+    /// Anthropic's `/messages`.
+    Messages,
+}
+
+impl LlmApi {
+    fn is_chat(&self) -> bool {
+        *self == Self::Chat
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LlmRoute {
@@ -346,9 +365,8 @@ pub struct LlmRoute {
     pub max_tokens: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub temperature: Option<f32>,
-    /// Ask over `/responses` instead of `/chat/completions`.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub responses: bool,
+    #[serde(default, skip_serializing_if = "LlmApi::is_chat")]
+    pub api: LlmApi,
     /// Extra request fields merged into the request body as is.
     #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
     pub extra: serde_json::Map<String, serde_json::Value>,

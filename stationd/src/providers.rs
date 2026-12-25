@@ -10,8 +10,9 @@ use serde_json::{Value, json};
 use tokio::time::Instant;
 
 use crate::audio::pcm_from_le_bytes;
-use crate::config::{LlmRoute, Secret, SttRoute, TtsRoute};
+use crate::config::{LlmApi, LlmRoute, Secret, SttRoute, TtsRoute};
 
+mod messages;
 mod responses;
 
 /// Cloudflare in front of some providers rejects clients without a user agent.
@@ -309,27 +310,37 @@ pub async fn chat_with_tools(
     tools: &[Value],
     mut on_text: impl FnMut(&str),
 ) -> Result<Completion, ProviderError> {
-    let (path, limit_key, parse): (_, _, fn(&str) -> _) = if route.responses {
-        ("responses", "max_output_tokens", responses::stream_event)
-    } else {
-        ("chat/completions", "max_tokens", stream_event)
+    let (path, limit_key, parse): (_, _, fn(&str) -> _) = match route.api {
+        LlmApi::Chat => ("chat/completions", "max_tokens", stream_event),
+        LlmApi::Responses => ("responses", "max_output_tokens", responses::stream_event),
+        LlmApi::Messages => ("messages", "max_tokens", messages::stream_event),
     };
     let mut body = route.extra.clone();
     body.insert("model".into(), json!(route.model));
     body.insert("stream".into(), json!(true));
-    if route.responses {
-        body.insert("input".into(), responses::input(messages));
-    } else {
-        body.insert("messages".into(), json!(messages));
-        // Streams report usage only when asked, in a last chunk without choices.
-        body.entry("stream_options")
-            .or_insert_with(|| json!({"include_usage": true}));
+    match route.api {
+        LlmApi::Chat => {
+            body.insert("messages".into(), json!(messages));
+            // Streams report usage only when asked, in a last chunk without choices.
+            body.entry("stream_options")
+                .or_insert_with(|| json!({"include_usage": true}));
+        }
+        LlmApi::Responses => {
+            body.insert("input".into(), responses::input(messages));
+        }
+        LlmApi::Messages => {
+            let (system, turns) = messages::conversation(messages);
+            body.insert("system".into(), json!(system));
+            body.insert("messages".into(), turns);
+            // The only API that refuses a request without a limit.
+            body.insert(limit_key.into(), json!(TOOL_ROUND_MAX_TOKENS));
+        }
     }
     if !tools.is_empty() {
-        let tools = if route.responses {
-            responses::tools(tools)
-        } else {
-            json!(tools)
+        let tools = match route.api {
+            LlmApi::Chat => json!(tools),
+            LlmApi::Responses => responses::tools(tools),
+            LlmApi::Messages => messages::tools(tools),
         };
         body.insert("tools".into(), tools);
     }
@@ -902,7 +913,7 @@ mod tests {
             timeout_ms: 2_000,
             max_tokens: Some(200),
             temperature: None,
-            responses: false,
+            api: LlmApi::Chat,
             extra: serde_json::from_value(json!({"reasoning": {"enabled": false}})).unwrap(),
         }
     }
