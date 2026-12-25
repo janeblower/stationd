@@ -302,7 +302,7 @@ async fn main() -> anyhow::Result<()> {
                     timezone: timezone_name.clone(),
                 };
                 if let Err(err) =
-                    stationd::yandex::runtime::start(ycfg, http_client()?, deps, heard)
+                    stationd::yandex::runtime::start(ycfg, http_client()?, deps, heard, pushes)
                 {
                     log(format_args!("yandex runtime failed to start: {err:#}"));
                 }

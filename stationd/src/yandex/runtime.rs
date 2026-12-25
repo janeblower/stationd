@@ -176,6 +176,7 @@ pub fn start(
     http: reqwest::Client,
     deps: YandexDeps,
     spots: mpsc::UnboundedReceiver<Spot>,
+    pushes: broadcast::Receiver<Vec<Directive>>,
 ) -> Result<()> {
     let identity = DeviceIdentity::load(&cfg.software_version, Path::new(QUASAR_DATA))
         .context("load Yandex DeviceIdentity")?;
@@ -221,7 +222,7 @@ pub fn start(
 
     tokio::spawn(sync_loop(shared.clone(), glagol_state_rx, glagol_cmd_tx));
     tokio::spawn(uniproxy_supervisor(shared.clone()));
-    tokio::spawn(voice_loop(shared.clone(), spots));
+    tokio::spawn(voice_loop(shared.clone(), spots, pushes));
     tokio::spawn(glagol_command_loop(shared, glagol_cmd_rx));
     Ok(())
 }
@@ -435,9 +436,12 @@ async fn uniproxy_supervisor(shared: Arc<SharedState>) {
     }
 }
 
-async fn voice_loop(shared: Arc<SharedState>, mut spots: mpsc::UnboundedReceiver<Spot>) {
+async fn voice_loop(
+    shared: Arc<SharedState>,
+    mut spots: mpsc::UnboundedReceiver<Spot>,
+    mut pushes: broadcast::Receiver<Vec<Directive>>,
+) {
     let mut active: Option<JoinHandle<()>> = None;
-    let mut pushes = shared.deps.schedule.subscribe_local();
     loop {
         tokio::select! {
             spot = spots.recv() => {
@@ -457,12 +461,28 @@ async fn voice_loop(shared: Arc<SharedState>, mut spots: mpsc::UnboundedReceiver
                 }));
             }
             pushed = pushes.recv() => {
-                if let Ok(directives) = pushed
-                    && directives.iter().any(|d| d.name == crate::device::STOP_ACTION)
+                let Ok(directives) = pushed else { continue };
+                if directives.iter().any(|d| d.name == crate::device::STOP_ACTION)
                     && let Some(prev) = active.take()
                 {
                     log(format_args!("yandex voice: cancelled"));
                     prev.abort();
+                    shared.set_alice_state("IDLE");
+                }
+                if directives
+                    .iter()
+                    .any(|d| matches!(d.name.as_str(), "audio_stop" | "player_pause"))
+                {
+                    let _ = shared
+                        .deps
+                        .player
+                        .carry_out(&crate::device::audio_stop_directive());
+                    shared.deps.sounding.playing.store(false, Ordering::Relaxed);
+                    shared.set_alice_state("IDLE");
+                    log(format_args!("yandex player: stopped"));
+                }
+                if directives.iter().any(|d| d.name == crate::device::PLAYED_ACTION) {
+                    shared.deps.sounding.playing.store(false, Ordering::Relaxed);
                     shared.set_alice_state("IDLE");
                 }
             }

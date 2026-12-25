@@ -391,19 +391,22 @@ async fn ranges(
     let mut at = 0;
     loop {
         let range = format!("bytes={at}-{}", at + RANGE - 1);
-        let mut answer = client
-            .get(url.clone())
-            .header(header::RANGE, range)
-            .timeout(REQUEST_TIMEOUT)
-            .send()
-            .await?
-            .error_for_status()?;
+        let mut answer = tokio::time::timeout(
+            REQUEST_TIMEOUT,
+            client.get(url.clone()).header(header::RANGE, range).send(),
+        )
+        .await
+        .context("request timed out")??
+        .error_for_status()?;
         let live = answer
             .headers()
             .keys()
             .any(|k| k.as_str().starts_with("icy-"));
         if live && answer.status() == StatusCode::PARTIAL_CONTENT {
-            answer = client.get(url.clone()).send().await?.error_for_status()?;
+            answer = tokio::time::timeout(REQUEST_TIMEOUT, client.get(url.clone()).send())
+                .await
+                .context("live request timed out")??
+                .error_for_status()?;
         }
         let total = match answer.status() {
             StatusCode::PARTIAL_CONTENT => total_length(answer.headers()),
@@ -411,7 +414,10 @@ async fn ranges(
             _ => None,
         };
         let from = at;
-        while let Some(bytes) = answer.chunk().await? {
+        while let Some(bytes) = tokio::time::timeout(REQUEST_TIMEOUT, answer.chunk())
+            .await
+            .context("body chunk timed out")??
+        {
             at += bytes.len() as u64;
             if tx.send(bytes.into()).await.is_err() {
                 return Ok(());
