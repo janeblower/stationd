@@ -346,7 +346,10 @@ pub struct LlmRoute {
     pub max_tokens: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub temperature: Option<f32>,
-    /// Extra chat-completions fields merged into the request body as is.
+    /// Ask over `/responses` instead of `/chat/completions`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub responses: bool,
+    /// Extra request fields merged into the request body as is.
     #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
     pub extra: serde_json::Map<String, serde_json::Value>,
 }

@@ -1510,6 +1510,7 @@ mod tests {
                     timeout_ms: 2_000,
                     max_tokens: None,
                     temperature: None,
+                    responses: false,
                     extra: Default::default(),
                 })
                 .into(),

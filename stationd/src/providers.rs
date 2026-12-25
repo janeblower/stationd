@@ -12,6 +12,8 @@ use tokio::time::Instant;
 use crate::audio::pcm_from_le_bytes;
 use crate::config::{LlmRoute, Secret, SttRoute, TtsRoute};
 
+mod responses;
+
 /// Cloudflare in front of some providers rejects clients without a user agent.
 pub(crate) const USER_AGENT: &str = concat!("stationd/", env!("CARGO_PKG_VERSION"));
 const ERROR_BODY_CHARS: usize = 300;
@@ -260,7 +262,7 @@ fn words(text: &str) -> String {
         .join(" ")
 }
 
-/// Token-billed models report `input_tokens`/`output_tokens`; Whisper reports
+/// Token-billed models and `/responses` report `input_tokens`/`output_tokens`; Whisper reports
 /// seconds, which are not tokens and are left out.
 fn transcription_usage(body: &Value) -> Option<Usage> {
     let usage = body.get("usage")?;
@@ -270,7 +272,9 @@ fn transcription_usage(body: &Value) -> Option<Usage> {
         completion: count("output_tokens")
             .or_else(|| count("completion_tokens"))
             .unwrap_or(0),
-        cached: None,
+        cached: usage
+            .pointer("/input_tokens_details/cached_tokens")
+            .and_then(Value::as_u64),
     })
 }
 
@@ -301,15 +305,29 @@ pub async fn chat_with_tools(
     tools: &[Value],
     mut on_text: impl FnMut(&str),
 ) -> Result<Completion, ProviderError> {
+    let (path, limit_key, parse): (_, _, fn(&str) -> _) = if route.responses {
+        ("responses", "max_output_tokens", responses::stream_event)
+    } else {
+        ("chat/completions", "max_tokens", stream_event)
+    };
     let mut body = route.extra.clone();
     body.insert("model".into(), json!(route.model));
-    body.insert("messages".into(), json!(messages));
     body.insert("stream".into(), json!(true));
-    // Streams report usage only when asked, in a last chunk without choices.
-    body.entry("stream_options")
-        .or_insert_with(|| json!({"include_usage": true}));
+    if route.responses {
+        body.insert("input".into(), responses::input(messages));
+    } else {
+        body.insert("messages".into(), json!(messages));
+        // Streams report usage only when asked, in a last chunk without choices.
+        body.entry("stream_options")
+            .or_insert_with(|| json!({"include_usage": true}));
+    }
     if !tools.is_empty() {
-        body.insert("tools".into(), json!(tools));
+        let tools = if route.responses {
+            responses::tools(tools)
+        } else {
+            json!(tools)
+        };
+        body.insert("tools".into(), tools);
     }
     if let Some(n) = route.max_tokens {
         let n = if tools.is_empty() {
@@ -317,14 +335,14 @@ pub async fn chat_with_tools(
         } else {
             n.max(TOOL_ROUND_MAX_TOKENS)
         };
-        body.insert("max_tokens".into(), json!(n));
+        body.insert(limit_key.into(), json!(n));
     }
     if let Some(t) = route.temperature {
         body.insert("temperature".into(), json!(t));
     }
     let pause = Duration::from_millis(route.timeout_ms);
     let first_text_by = Instant::now() + pause;
-    let req = ep.post(http, "chat/completions", ANSWER_LIMIT_MS);
+    let req = ep.post(http, path, ANSWER_LIMIT_MS);
     let mut resp = timeout_at(first_text_by, send(req.json(&body))).await??;
     if !is_event_stream(&resp) {
         let reply = json_body(resp).await?;
@@ -358,7 +376,7 @@ pub async fn chat_with_tools(
         unread.extend_from_slice(&chunk);
         while let Some(newline) = unread.iter().position(|b| *b == b'\n') {
             let line: Vec<u8> = unread.drain(..=newline).collect();
-            match stream_event(&String::from_utf8_lossy(&line))? {
+            match parse(&String::from_utf8_lossy(&line))? {
                 StreamEvent::Usage(u) => usage = Some(u),
                 StreamEvent::Choice(choice, u) => {
                     usage = u.or(usage);
@@ -381,6 +399,7 @@ pub async fn chat_with_tools(
                     }
                 }
                 StreamEvent::Done => return finished(text, calls, cut, usage),
+                StreamEvent::End { cut, usage } => return finished(text, calls, cut, usage),
                 StreamEvent::Other => {}
             }
         }
@@ -446,6 +465,7 @@ enum StreamEvent {
     Choice(Value, Option<Usage>),
     Usage(Usage),
     Done,
+    End { cut: bool, usage: Option<Usage> },
     Other,
 }
 
@@ -876,6 +896,7 @@ mod tests {
             timeout_ms: 2_000,
             max_tokens: Some(200),
             temperature: None,
+            responses: false,
             extra: serde_json::from_value(json!({"reasoning": {"enabled": false}})).unwrap(),
         }
     }

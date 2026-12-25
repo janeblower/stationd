@@ -347,6 +347,7 @@ $SSH 'sh -s -- --archive /data/opt/tmp/stationd-0.1.0-aarch64.tar.gz' <install-s
 | `timeout_ms` | 6000 | Таймаут попытки |
 | `max_tokens` | нет | Предел длины ответа. В раундах с вызовом инструментов используется не меньше 1024 |
 | `temperature` | нет | Температура |
+| `responses` | `false` | Спрашивать через `/responses` вместо `/chat/completions`. Нужно моделям, у которых рассуждения отключаются только там: `google/gemini-helium` в CommandCode с `"extra": {"reasoning": {"effort": "none"}}` |
 | `extra` | `{}` | Поля, которые добавляются в тело запроса как есть, например `{"reasoning_effort": "off"}` |
 
 ### `tts[]`
