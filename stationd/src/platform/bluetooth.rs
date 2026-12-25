@@ -157,6 +157,29 @@ impl BluetoothController {
         Ok(())
     }
 
+    /// Queries BlueZ ObjectManager for currently connected devices.
+    pub fn connected_devices(&self) -> Vec<KnownDevice> {
+        let Ok(out) = self.bus.call(
+            "/",
+            "org.freedesktop.DBus.ObjectManager",
+            "GetManagedObjects",
+            &[],
+        ) else {
+            return Vec::new();
+        };
+        parse_connected_devices(&out)
+    }
+
+    /// Sends an AVRCP MediaPlayer1 command to the first currently connected device.
+    pub fn avrcp_active(&self, action: &str) -> Result<bool> {
+        let devices = self.connected_devices();
+        let Some(dev) = devices.first() else {
+            return Ok(false);
+        };
+        self.avrcp(&dev.mac, action)?;
+        Ok(true)
+    }
+
     pub fn load_known_devices(&self) -> Vec<KnownDevice> {
         read_known(&self.devices_path)
     }
@@ -190,6 +213,92 @@ fn read_known(path: &Path) -> Vec<KnownDevice> {
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default()
+}
+
+/// Parses `dbus-send --print-reply / org.freedesktop.DBus.ObjectManager.GetManagedObjects`
+/// output to extract connected `org.bluez.Device1` entries (`Address`, `Name`/`Alias`, `Connected=true`).
+fn parse_connected_devices(dbus_out: &str) -> Vec<KnownDevice> {
+    let mut devices = Vec::new();
+    let mut in_device = false;
+    let mut cur_mac = String::new();
+    let mut cur_name = String::new();
+    let mut cur_connected = false;
+    let mut last_key = String::new();
+
+    let flush =
+        |out: &mut Vec<KnownDevice>, mac: &mut String, name: &mut String, conn: &mut bool| {
+            if *conn && !mac.is_empty() {
+                out.push(KnownDevice {
+                    mac: mac.to_ascii_uppercase(),
+                    name: if name.is_empty() {
+                        mac.clone()
+                    } else {
+                        name.clone()
+                    },
+                });
+            }
+            mac.clear();
+            name.clear();
+            *conn = false;
+        };
+
+    for raw in dbus_out.lines() {
+        let line = raw.trim();
+        if line.starts_with("object path \"") {
+            flush(
+                &mut devices,
+                &mut cur_mac,
+                &mut cur_name,
+                &mut cur_connected,
+            );
+            in_device = false;
+            last_key.clear();
+        } else if line == "string \"org.bluez.Device1\"" {
+            in_device = true;
+            last_key.clear();
+        } else if in_device && line.starts_with("string \"org.bluez.") {
+            in_device = false;
+            last_key.clear();
+        } else if in_device {
+            if let Some(val) = extract_quoted(line, "string \"")
+                && !line.starts_with("variant ")
+            {
+                last_key = val.to_owned();
+            } else if let Some(rest) = line.strip_prefix("variant ") {
+                match last_key.as_str() {
+                    "Address" => {
+                        if let Some(v) = extract_quoted(rest, "string \"") {
+                            cur_mac = v.to_owned();
+                        }
+                    }
+                    "Name" | "Alias" if cur_name.is_empty() => {
+                        if let Some(v) = extract_quoted(rest, "string \"") {
+                            cur_name = v.to_owned();
+                        }
+                    }
+                    "Connected" => {
+                        cur_connected = rest.contains("boolean true");
+                    }
+                    _ => {}
+                }
+                last_key.clear();
+            }
+        }
+    }
+    flush(
+        &mut devices,
+        &mut cur_mac,
+        &mut cur_name,
+        &mut cur_connected,
+    );
+    devices
+}
+
+fn extract_quoted<'a>(line: &'a str, prefix: &str) -> Option<&'a str> {
+    let idx = line.find(prefix)? + prefix.len();
+    let rest = &line[idx..];
+    let end = rest.find('"')?;
+    Some(&rest[..end])
 }
 
 #[cfg(test)]
@@ -263,6 +372,38 @@ mod tests {
             vec![KnownDevice {
                 mac: "AA:BB:CC:DD:EE:FF".into(),
                 name: "Pixel".into()
+            }]
+        );
+
+        let sample_dbus = r#"
+      dict entry(
+         object path "/org/bluez/hci0/dev_11_22_33_44_55_66"
+         array [
+            dict entry(
+               string "org.bluez.Device1"
+               array [
+                  dict entry(
+                     string "Address"
+                     variant                         string "11:22:33:44:55:66"
+                  )
+                  dict entry(
+                     string "Name"
+                     variant                         string "My Phone"
+                  )
+                  dict entry(
+                     string "Connected"
+                     variant                         boolean true
+                  )
+               ]
+            )
+         ]
+      )
+"#;
+        assert_eq!(
+            parse_connected_devices(sample_dbus),
+            vec![KnownDevice {
+                mac: "11:22:33:44:55:66".into(),
+                name: "My Phone".into(),
             }]
         );
         let _ = std::fs::remove_dir_all(dir);

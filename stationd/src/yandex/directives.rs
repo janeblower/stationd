@@ -9,7 +9,12 @@ use std::pin::Pin;
 use prost::Message;
 use prost_types::value::Kind;
 
+use crate::platform::player::RewindMode;
 use crate::proto::{AlarmAddDirective, Directive, TimerIdDirective, TimerSetDirective};
+use crate::yandex::uniproxy_proto::{
+    NotifyDirective, SetAdjustableEqualizerBandsDirective, SetDoNotDisturbStateDirective,
+    SetFixedEqualizerBandsDirective,
+};
 
 /// Normalized action produced by the sequencer for each Yandex directive.
 #[derive(Debug, Clone, PartialEq)]
@@ -27,7 +32,12 @@ pub enum DirectiveAction {
     PlayerContinue,
     PlayerNext,
     PlayerPrevious,
+    PlayerRewind {
+        mode: RewindMode,
+        amount_ms: u64,
+    },
     ClearQueue,
+    EqualizerFixed(Vec<f64>),
     TimerSet(TimerSetDirective),
     TimerCancel(String),
     TimerPause(String),
@@ -37,7 +47,14 @@ pub enum DirectiveAction {
     AlarmStop,
     AlarmSnooze,
     BluetoothSet(bool),
+    /// BlueZ AVRCP MediaPlayer1 command (`Play`, `Pause`, `Next`, `Previous`).
+    BluetoothMedia(&'static str),
     DoNotDisturb(bool),
+    /// Cloud notifications (`count` unread, `ring`: 0=none, 1=proactive, 2=passive).
+    Notify {
+        count: usize,
+        ring: i32,
+    },
     LedAnimation(String),
     /// Stack engine callback (`@@mm_stack_engine_get_next`) queued for track end.
     StackEngineGetNext(Option<prost_types::Struct>),
@@ -69,10 +86,53 @@ pub fn parse_directive(d: &Directive) -> DirectiveAction {
         },
         "audio_stop" => DirectiveAction::AudioStop,
         "player_pause" => DirectiveAction::PlayerPause,
-        "player_continue" => DirectiveAction::PlayerContinue,
-        "player_next_track" => DirectiveAction::PlayerNext,
-        "player_previous_track" => DirectiveAction::PlayerPrevious,
+        "player_continue" | "audio_player_continue_directive" => DirectiveAction::PlayerContinue,
+        "player_next_track" | "audio_player_next_directive" => DirectiveAction::PlayerNext,
+        "player_previous_track" | "audio_player_previous_directive" => {
+            DirectiveAction::PlayerPrevious
+        }
+        "audio_player_rewind" | "player_rewind" => {
+            let mode = match payload_str(d, "type")
+                .unwrap_or_default()
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "backward" => RewindMode::Backward,
+                "absolute" => RewindMode::Absolute,
+                _ => RewindMode::Forward,
+            };
+            let amount_ms = payload_u64(d, "amount_ms")
+                .or_else(|| payload_u64(d, "amount").map(|s| s * 1000))
+                .unwrap_or(10_000);
+            DirectiveAction::PlayerRewind { mode, amount_ms }
+        }
         "clear_queue" => DirectiveAction::ClearQueue,
+        "set_fixed_equalizer_bands_directive" => {
+            if !d.payload_raw.is_empty()
+                && let Ok(parsed) =
+                    SetFixedEqualizerBandsDirective::decode(d.payload_raw.as_slice())
+            {
+                return DirectiveAction::EqualizerFixed(parsed.gains);
+            }
+            if let Some(gains) = payload_f64_list(d, "gains") {
+                return DirectiveAction::EqualizerFixed(gains);
+            }
+            unknown(d)
+        }
+        "set_adjustable_equalizer_bands_directive" => {
+            if !d.payload_raw.is_empty()
+                && let Ok(parsed) =
+                    SetAdjustableEqualizerBandsDirective::decode(d.payload_raw.as_slice())
+            {
+                return DirectiveAction::EqualizerFixed(
+                    parsed.bands.into_iter().map(|b| b.gain).collect(),
+                );
+            }
+            if let Some(gains) = payload_band_gains(d) {
+                return DirectiveAction::EqualizerFixed(gains);
+            }
+            unknown(d)
+        }
         "timer_set_directive" | "set_timer" => {
             if !d.payload_raw.is_empty()
                 && let Ok(parsed) = TimerSetDirective::decode(d.payload_raw.as_slice())
@@ -119,8 +179,46 @@ pub fn parse_directive(d: &Directive) -> DirectiveAction {
         "alarm_snooze" => DirectiveAction::AlarmSnooze,
         "bluetooth_player_enable" | "start_bluetooth" => DirectiveAction::BluetoothSet(true),
         "bluetooth_player_disable" | "stop_bluetooth" => DirectiveAction::BluetoothSet(false),
+        "bluetooth_player_play" | "bluetooth_player_continue" | "bluetooth_player_resume" => {
+            DirectiveAction::BluetoothMedia("Play")
+        }
+        "bluetooth_player_pause" => DirectiveAction::BluetoothMedia("Pause"),
+        "bluetooth_player_next" => DirectiveAction::BluetoothMedia("Next"),
+        "bluetooth_player_prev" => DirectiveAction::BluetoothMedia("Previous"),
         "do_not_disturb_on" => DirectiveAction::DoNotDisturb(true),
         "do_not_disturb_off" => DirectiveAction::DoNotDisturb(false),
+        "set_do_not_disturb_state_directive" | "set_do_not_disturb_directive" => {
+            if !d.payload_raw.is_empty()
+                && let Ok(parsed) = SetDoNotDisturbStateDirective::decode(d.payload_raw.as_slice())
+            {
+                return DirectiveAction::DoNotDisturb(parsed.state != 0);
+            }
+            if let Some(on) = payload_bool(d, "enabled").or_else(|| payload_bool(d, "state")) {
+                return DirectiveAction::DoNotDisturb(on);
+            }
+            unknown(d)
+        }
+        "notify_directive" | "update_notification_state" => {
+            if !d.payload_raw.is_empty()
+                && let Ok(parsed) = NotifyDirective::decode(d.payload_raw.as_slice())
+            {
+                return DirectiveAction::Notify {
+                    count: parsed.notifications.len(),
+                    ring: parsed.ring,
+                };
+            }
+            let count = d
+                .payload
+                .as_ref()
+                .and_then(|s| s.fields.get("notifications"))
+                .and_then(|v| match v.kind.as_ref() {
+                    Some(Kind::ListValue(l)) => Some(l.values.len()),
+                    _ => None,
+                })
+                .unwrap_or(0);
+            let ring = payload_u32(d, "ring").map_or(1, |r| r as i32);
+            DirectiveAction::Notify { count, ring }
+        }
         "draw_animation_directive" => {
             let name = payload_str(d, "name").unwrap_or_default();
             DirectiveAction::LedAnimation(name)
@@ -198,6 +296,48 @@ fn payload_u64(d: &Directive, key: &str) -> Option<u64> {
         Kind::NumberValue(n) if *n >= 0.0 => Some(n.round() as u64),
         _ => None,
     }
+}
+
+fn payload_bool(d: &Directive, key: &str) -> Option<bool> {
+    match d.payload.as_ref()?.fields.get(key)?.kind.as_ref()? {
+        Kind::BoolValue(b) => Some(*b),
+        Kind::NumberValue(n) => Some(*n != 0.0),
+        _ => None,
+    }
+}
+
+fn payload_f64_list(d: &Directive, key: &str) -> Option<Vec<f64>> {
+    let Kind::ListValue(list) = d.payload.as_ref()?.fields.get(key)?.kind.as_ref()? else {
+        return None;
+    };
+    let vals: Vec<f64> = list
+        .values
+        .iter()
+        .filter_map(|v| match v.kind.as_ref() {
+            Some(Kind::NumberValue(n)) => Some(*n),
+            _ => None,
+        })
+        .collect();
+    (!vals.is_empty()).then_some(vals)
+}
+
+fn payload_band_gains(d: &Directive) -> Option<Vec<f64>> {
+    let Kind::ListValue(list) = d.payload.as_ref()?.fields.get("bands")?.kind.as_ref()? else {
+        return None;
+    };
+    let vals: Vec<f64> = list
+        .values
+        .iter()
+        .filter_map(|v| match v.kind.as_ref() {
+            Some(Kind::StructValue(s)) => match s.fields.get("gain")?.kind.as_ref()? {
+                Kind::NumberValue(n) => Some(*n),
+                _ => None,
+            },
+            Some(Kind::NumberValue(n)) => Some(*n),
+            _ => None,
+        })
+        .collect();
+    (!vals.is_empty()).then_some(vals)
 }
 
 #[cfg(test)]

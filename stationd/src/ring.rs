@@ -67,8 +67,13 @@ pub enum Show {
     Setup,
     /// Joining a Wi-Fi network.
     Connecting,
-    /// Bluetooth A2DP sink active (`bluetooth_playing.led`).
+    /// Bluetooth A2DP sink states.
+    BluetoothPairing,
+    BluetoothConnected,
     BluetoothPlaying,
+    /// Unread cloud notifications.
+    NotificationAvailable,
+    NotificationPassive,
 }
 
 /// Shown once over whatever is shown, then the ring goes back to it.
@@ -80,6 +85,8 @@ pub enum Flash {
     Unmute,
     /// The wake word heard, then no phrase.
     Cancel,
+    /// Stock error flash (`error.led`).
+    Error,
     /// Short stock purple flashes for media player actions on Station Lite.
     PlayerContinue,
     PlayerPause,
@@ -216,7 +223,12 @@ struct Patterns {
     mute: Option<Pattern>,
     unmute: Option<Pattern>,
     cancel: Option<Pattern>,
+    error: Option<Pattern>,
+    bluetooth_pairing: Option<Pattern>,
+    bluetooth_connected: Option<Pattern>,
     bluetooth_playing: Option<Pattern>,
+    notification_available: Option<Pattern>,
+    notification_passive: Option<Pattern>,
     player_continue: Option<Pattern>,
     player_pause: Option<Pattern>,
     player_next: Option<Pattern>,
@@ -241,7 +253,12 @@ impl Patterns {
             mute: own_load("mute"),
             unmute: own_load("unmute"),
             cancel: own_load("alice_listening_out"),
+            error: own_load("error"),
+            bluetooth_pairing: None,
+            bluetooth_connected: None,
             bluetooth_playing: None,
+            notification_available: None,
+            notification_passive: None,
             player_continue: None,
             player_pause: None,
             player_next: None,
@@ -281,7 +298,12 @@ impl Patterns {
             mute: own_load("mute"),
             unmute: own_load("unmute"),
             cancel: own_load("alice_listening_out"),
+            error: own_load("error"),
+            bluetooth_pairing: own_load("bluetooth_pairing"),
+            bluetooth_connected: own_load("bluetooth_connected"),
             bluetooth_playing: own_load("bluetooth_playing"),
+            notification_available: own_load("notification_available"),
+            notification_passive: own_load("notification_passive"),
             player_continue: own_load("player_continue"),
             player_pause: own_load("player_pause"),
             player_next: own_load("player_next_track"),
@@ -303,7 +325,12 @@ impl Patterns {
             &self.mute,
             &self.unmute,
             &self.cancel,
+            &self.error,
+            &self.bluetooth_pairing,
+            &self.bluetooth_connected,
             &self.bluetooth_playing,
+            &self.notification_available,
+            &self.notification_passive,
             &self.player_continue,
             &self.player_pause,
             &self.player_next,
@@ -326,7 +353,11 @@ impl Patterns {
             Show::Ringing => self.ringing.as_ref(),
             Show::Setup => self.setup.as_ref(),
             Show::Connecting => self.connecting.as_ref(),
+            Show::BluetoothPairing => self.bluetooth_pairing.as_ref(),
+            Show::BluetoothConnected => self.bluetooth_connected.as_ref(),
             Show::BluetoothPlaying => self.bluetooth_playing.as_ref(),
+            Show::NotificationAvailable => self.notification_available.as_ref(),
+            Show::NotificationPassive => self.notification_passive.as_ref(),
         }
     }
 
@@ -353,6 +384,7 @@ impl Patterns {
             Flash::Mute => once(&self.mute),
             Flash::Unmute => once(&self.unmute),
             Flash::Cancel => once(&self.cancel),
+            Flash::Error => once(&self.error),
             Flash::PlayerContinue => once(&self.player_continue),
             Flash::PlayerPause => once(&self.player_pause),
             Flash::PlayerNext => once(&self.player_next),

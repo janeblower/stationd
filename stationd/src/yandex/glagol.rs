@@ -107,9 +107,13 @@ pub enum GlagolCommand {
     Next,
     Prev,
     Rewind(f64),
+    Repeat(String),
+    Shuffle(bool),
+    StopAlarm,
     SetVolume(f64),
     SetAlarm(Value),
     VinsRequest(Value),
+    ServerAction { name: String, payload: Value },
     UpdateState(Value),
     Other { command: String, payload: Value },
 }
@@ -281,7 +285,7 @@ pub fn parse_command(payload: &Value) -> GlagolCommand {
                 .to_owned(),
         },
         "play" => GlagolCommand::Play,
-        "stop" => GlagolCommand::Stop,
+        "stop" | "pause" => GlagolCommand::Stop,
         "next" => GlagolCommand::Next,
         "prev" => GlagolCommand::Prev,
         "rewind" => GlagolCommand::Rewind(
@@ -290,6 +294,20 @@ pub fn parse_command(payload: &Value) -> GlagolCommand {
                 .and_then(Value::as_f64)
                 .unwrap_or(0.0),
         ),
+        "repeat" => GlagolCommand::Repeat(
+            payload
+                .get("mode")
+                .and_then(Value::as_str)
+                .unwrap_or("None")
+                .to_owned(),
+        ),
+        "shuffle" => GlagolCommand::Shuffle(
+            payload
+                .get("mode")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        ),
+        "stopAlarm" => GlagolCommand::StopAlarm,
         "setVolume" => GlagolCommand::SetVolume(
             payload
                 .get("volume")
@@ -299,7 +317,21 @@ pub fn parse_command(payload: &Value) -> GlagolCommand {
         ),
         "setAlarm" => GlagolCommand::SetAlarm(payload.clone()),
         "vinsRequest" => GlagolCommand::VinsRequest(payload.clone()),
-        "update_state" => GlagolCommand::UpdateState(payload.clone()),
+        "serverAction" => GlagolCommand::ServerAction {
+            name: payload
+                .get("serverActionEventPayload")
+                .and_then(|v| v.get("name"))
+                .and_then(Value::as_str)
+                .or_else(|| payload.get("name").and_then(Value::as_str))
+                .unwrap_or_default()
+                .to_owned(),
+            payload: payload
+                .get("serverActionEventPayload")
+                .and_then(|v| v.get("payload"))
+                .cloned()
+                .unwrap_or(Value::Null),
+        },
+        "update_state" | "updateState" => GlagolCommand::UpdateState(payload.clone()),
         other => GlagolCommand::Other {
             command: other.to_owned(),
             payload: payload.clone(),

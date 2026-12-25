@@ -36,6 +36,16 @@ pub const VOLUME: &str = "/system/vendor/quasar/sounds/common/volume_sound.mp3";
 /// both MP3.
 pub const RADIO_ERROR: &str = "/system/vendor/quasar/sounds/ru-RU/radio_error.wav";
 pub const PLAYBACK_ERROR: &str = "/system/vendor/quasar/sounds/ru-RU/playback_error.mp3";
+/// Stock Station Lite system & notification sounds (`.opus`).
+pub const NOTIFICATION: &str = "/system/vendor/quasar/sounds/common/notification_sound.opus";
+pub const BT_ON_JINGLE: &str =
+    "/system/vendor/quasar/sounds/common/bluetooth_turning_on_jingle.opus";
+pub const BT_OFF_JINGLE: &str =
+    "/system/vendor/quasar/sounds/common/bluetooth_turning_off_jingle.opus";
+pub const BT_ON: &str = "/system/vendor/quasar/sounds/ru-RU/bluetooth_turning_on.opus";
+pub const BT_OFF: &str = "/system/vendor/quasar/sounds/ru-RU/bluetooth_turning_off.opus";
+pub const NO_INTERNET: &str = "/system/vendor/quasar/sounds/ru-RU/no_internet.opus";
+pub const BACKEND_UNAVAILABLE: &str = "/system/vendor/quasar/sounds/ru-RU/backend_unavailable.opus";
 /// Speech between two looks at the gain: a volume change mid-answer is
 /// heard within about this much.
 const GAIN_EVERY: usize = OPUS_RATE as usize / 4;

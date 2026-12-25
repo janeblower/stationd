@@ -186,7 +186,8 @@ pub struct SynchronizeStateRequestFull {
     pub user_accounts: Vec<SyncUserAccount>,
 }
 
-/// `NAlice.NAliceApi.TDeviceState` with speaker volume, mute, and audio player.
+/// `NAlice.NAliceApi.TDeviceState` with speaker volume, mute, alarms, timers,
+/// audio player, and Bluetooth state (verified against `maind` `0x95eda6`).
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct DeviceStateFull {
     #[prost(string, tag = "1")]
@@ -197,10 +198,123 @@ pub struct DeviceStateFull {
     pub sound_muted: bool,
     #[prost(bool, tag = "4")]
     pub is_tv_plugged_in: bool,
-    #[prost(string, tag = "6")]
+    #[prost(string, tag = "7")]
     pub alarms_state: String,
+    #[prost(message, optional, tag = "8")]
+    pub alarm_state: Option<AlarmStateFull>,
+    #[prost(message, optional, tag = "10")]
+    pub timers: Option<TimersState>,
     #[prost(message, optional, tag = "22")]
     pub audio_player: Option<AudioPlayer>,
+    #[prost(message, optional, tag = "24")]
+    pub bluetooth: Option<BluetoothState>,
+}
+
+/// `NAlice.NAliceApi.TDeviceState.TAlarmState` (`maind` `0x95a576`).
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct AlarmStateFull {
+    #[prost(string, tag = "1")]
+    pub icalendar: String,
+    #[prost(bool, tag = "2")]
+    pub currently_playing: bool,
+}
+
+/// `NAlice.NAliceApi.TDeviceState.TTimers` (`maind` `0x959eba`).
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct TimersState {
+    #[prost(message, repeated, tag = "1")]
+    pub active_timers: Vec<ActiveTimerState>,
+}
+
+/// `NAlice.NAliceApi.TDeviceState.TTimers.TTimer` (`maind` `0x959ac6`).
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct ActiveTimerState {
+    #[prost(string, tag = "1")]
+    pub timer_id: String,
+    #[prost(uint64, tag = "2")]
+    pub start_timestamp: u64,
+    #[prost(uint32, tag = "3")]
+    pub duration: u32,
+    #[prost(uint32, tag = "4")]
+    pub remaining: u32,
+    #[prost(bool, tag = "5")]
+    pub currently_playing: bool,
+    #[prost(bool, tag = "6")]
+    pub paused: bool,
+}
+
+/// `NAlice.NAliceApi.TDeviceState.TBluetooth` (`maind` `0x95bb7e`).
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct BluetoothState {
+    #[prost(message, repeated, tag = "1")]
+    pub current_connections: Vec<BluetoothConnection>,
+}
+
+/// `NAlice.NAliceApi.TDeviceState.TBluetooth.TConnection`.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct BluetoothConnection {
+    #[prost(string, tag = "1")]
+    pub name: String,
+}
+
+/// `NAlice.TEqualizerCapability.TSetFixedEqualizerBandsDirective` (`maind` `0xe31524`).
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct SetFixedEqualizerBandsDirective {
+    #[prost(double, repeated, tag = "1")]
+    pub gains: Vec<f64>,
+    #[prost(string, tag = "1000")]
+    pub name: String,
+}
+
+/// `NAlice.TEqualizerCapability.TBandState` (`maind` `0xe30f8a`).
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct EqualizerBandState {
+    #[prost(double, tag = "1")]
+    pub gain: f64,
+    #[prost(double, tag = "2")]
+    pub freq: f64,
+    #[prost(double, tag = "3")]
+    pub width: f64,
+    #[prost(int32, tag = "4")]
+    pub band_type: i32,
+}
+
+/// `NAlice.TEqualizerCapability.TSetAdjustableEqualizerBandsDirective` (`maind` `0xe31270`).
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct SetAdjustableEqualizerBandsDirective {
+    #[prost(message, repeated, tag = "1")]
+    pub bands: Vec<EqualizerBandState>,
+    #[prost(string, tag = "1000")]
+    pub name: String,
+}
+
+/// `NAlice.TDoNotDisturbCapability.TSetDoNotDisturbStateDirective` (`maind` `0xcbc184`).
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct SetDoNotDisturbStateDirective {
+    #[prost(int32, tag = "1")]
+    pub state: i32,
+    #[prost(string, tag = "1000")]
+    pub name: String,
+}
+
+/// `NAlice.TNotificationCapability.TNotification` (`maind` `0xd5a378`).
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct NotificationItem {
+    #[prost(string, tag = "1")]
+    pub id: String,
+}
+
+/// `NAlice.TNotificationCapability.TNotifyDirective` (`maind` `0xd5a864`).
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct NotifyDirective {
+    #[prost(string, tag = "1")]
+    pub name: String,
+    #[prost(message, repeated, tag = "2")]
+    pub notifications: Vec<NotificationItem>,
+    #[prost(int32, tag = "3")]
+    pub ring: i32,
+    #[prost(string, tag = "4")]
+    pub version_id: String,
 }
 
 /// `NAlice.TEvent` for VoiceInput / TextInput / ServerAction.
@@ -635,10 +749,7 @@ mod tests {
             DeviceStateFull {
                 device_id: id.device_id.clone(),
                 sound_level: 5,
-                sound_muted: false,
-                is_tv_plugged_in: false,
-                alarms_state: String::new(),
-                audio_player: None,
+                ..DeviceStateFull::default()
             },
             "ru-RU",
             "Europe/Moscow",

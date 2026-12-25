@@ -12,6 +12,7 @@ pub mod keymaster;
 pub mod mdns;
 pub mod music;
 pub mod runtime;
+pub mod smart_volume;
 pub mod uniproxy;
 pub mod uniproxy_proto;
 

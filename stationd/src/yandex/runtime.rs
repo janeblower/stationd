@@ -36,6 +36,7 @@ use crate::duck::{self, Ducker};
 use crate::journal::log;
 use crate::maind::{Spot, mic};
 use crate::platform::bluetooth::BluetoothController;
+use crate::platform::player::RewindMode;
 use crate::platform::{MicMute, Player as MediaPlayer, Volume};
 use crate::playback;
 use crate::proto::{
@@ -55,8 +56,12 @@ use crate::yandex::glagol::{
 use crate::yandex::identity::DeviceIdentity;
 use crate::yandex::keymaster::KeymasterClient;
 use crate::yandex::mdns::{self, ServiceAnnouncement};
+use crate::yandex::smart_volume::SmartVolume;
 use crate::yandex::uniproxy::{UniProxyEvent, UniProxyHandle, UniProxySettings};
-use crate::yandex::uniproxy_proto::DeviceStateFull;
+use crate::yandex::uniproxy_proto::{
+    ActiveTimerState, AlarmStateFull, BluetoothConnection, BluetoothState, DeviceStateFull,
+    TimersState,
+};
 
 const SYNC_INTERVAL: Duration = Duration::from_secs(30 * 60);
 const TURN_TIMEOUT: Duration = Duration::from_secs(20);
@@ -118,8 +123,39 @@ impl Drop for RingingGuard {
 #[derive(Clone)]
 struct ActivePlayer {
     stream_id: String,
-    started: Instant,
+    title: String,
+    subtitle: String,
+    duration_ms: u64,
+    started: Option<Instant>,
     offset_ms: i64,
+    on_stopped: Option<StackCallback>,
+}
+
+impl ActivePlayer {
+    fn position_ms(&self) -> i64 {
+        match self.started {
+            Some(s) => self
+                .offset_ms
+                .saturating_add(s.elapsed().as_millis() as i64),
+            None => self.offset_ms,
+        }
+    }
+
+    fn to_glagol_json(&self, has_next: bool) -> serde_json::Value {
+        serde_json::json!({
+            "id": self.stream_id,
+            "title": self.title,
+            "subtitle": self.subtitle,
+            "duration": self.duration_ms as f64 / 1000.0,
+            "progress": self.position_ms().max(0) as f64 / 1000.0,
+            "hasPause": self.started.is_some(),
+            "hasPlay": self.started.is_none(),
+            "hasNext": has_next,
+            "hasPrev": false,
+            "hasProgressBar": self.duration_ms > 0,
+            "showPlayer": true,
+        })
+    }
 }
 
 #[derive(Clone)]
@@ -157,16 +193,29 @@ struct SharedState {
     pending_next: Mutex<Option<StackCallback>>,
     yandex_schedule_ids: Mutex<HashMap<String, u32>>,
     ring_task: tokio::sync::Mutex<Option<AbortOnDrop>>,
+    ringing_is_alarm: AtomicBool,
+    bt_powered: AtomicBool,
     bt_ring_hold: tokio::sync::Mutex<Option<Hold>>,
+    notif_ring_hold: tokio::sync::Mutex<Option<Hold>>,
+    dnd: AtomicBool,
+    smart_volume: SmartVolume,
     follow_up_pending: AtomicBool,
 }
 
 impl SharedState {
     fn set_alice_state(&self, alice_state: &str) {
         let playing = self.deps.sounding.playing.load(Ordering::Relaxed);
+        let has_next = self.pending_next.lock().ok().is_some_and(|g| g.is_some());
+        let player_state = self
+            .current_player
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|p| p.to_glagol_json(has_next)))
+            .unwrap_or(serde_json::Value::Null);
         let mut next = self.glagol_state.borrow().clone();
         next.alice_state = alice_state.to_owned();
         next.playing = playing;
+        next.player_state = player_state;
         if let Ok((level, _)) = volume_now(Path::new(QUASAR_DATA)) {
             next.volume = f64::from(level) / 10.0;
         }
@@ -176,6 +225,7 @@ impl SharedState {
     }
 
     fn update_volume_state(&self, level: u8) {
+        self.smart_volume.note_manual_change();
         let mut next = self.glagol_state.borrow().clone();
         next.volume = f64::from(level) / 10.0;
         let _ = self.glagol_state.send(next.clone());
@@ -184,33 +234,109 @@ impl SharedState {
 
     fn device_state(&self) -> DeviceStateFull {
         let (level, muted) = volume_now(Path::new(QUASAR_DATA)).unwrap_or((5, false));
-        let audio_player = if self.deps.sounding.playing.load(Ordering::Relaxed) {
-            self.current_player.lock().ok().and_then(|g| {
-                g.as_ref().map(|p| {
-                    let elapsed = p
-                        .offset_ms
-                        .saturating_add(p.started.elapsed().as_millis() as i64);
-                    AudioPlayer {
-                        player_state: Some(2), // Playing
-                        offset_ms: Some(elapsed.clamp(0, i64::from(i32::MAX)) as i32),
-                        currently_playing: Some(CurrentlyPlaying {
-                            stream_id: Some(p.stream_id.clone()),
-                        }),
-                    }
-                })
+        let playing = self.deps.sounding.playing.load(Ordering::Relaxed);
+        let audio_player = self.current_player.lock().ok().and_then(|g| {
+            g.as_ref().map(|p| {
+                let state = if playing && p.started.is_some() {
+                    2 // Playing
+                } else {
+                    3 // Paused
+                };
+                AudioPlayer {
+                    player_state: Some(state),
+                    offset_ms: Some(p.position_ms().clamp(0, i64::from(i32::MAX)) as i32),
+                    currently_playing: Some(CurrentlyPlaying {
+                        stream_id: Some(p.stream_id.clone()),
+                    }),
+                }
+            })
+        });
+        let ringing = self.deps.sounding.ringing.load(Ordering::Relaxed);
+        let ringing_alarm = ringing && self.ringing_is_alarm.load(Ordering::Relaxed);
+        let ringing_timer = ringing && !ringing_alarm;
+        let alarms_state = format_alarms_ical(&self.deps.schedule);
+        let alarm_state = if !alarms_state.is_empty() || ringing_alarm {
+            Some(AlarmStateFull {
+                icalendar: alarms_state.clone(),
+                currently_playing: ringing_alarm,
             })
         } else {
             None
         };
-        let alarms_state = format_alarms_ical(&self.deps.schedule);
+        let timers = self.active_timers_state(ringing_timer);
+        let bluetooth = if self.bt_powered.load(Ordering::Relaxed) {
+            let conns: Vec<BluetoothConnection> = self
+                .deps
+                .bluetooth
+                .connected_devices()
+                .into_iter()
+                .map(|d| BluetoothConnection { name: d.name })
+                .collect();
+            Some(BluetoothState {
+                current_connections: conns,
+            })
+        } else {
+            None
+        };
         DeviceStateFull {
             device_id: self.identity.device_id.clone(),
             sound_level: i32::from(level),
             sound_muted: muted,
             is_tv_plugged_in: false,
             alarms_state,
+            alarm_state,
+            timers,
             audio_player,
+            bluetooth,
         }
+    }
+
+    fn active_timers_state(&self, ringing_timer: bool) -> Option<TimersState> {
+        let now_s = Timestamp::now().as_second();
+        let rev_map: HashMap<u32, String> = self
+            .yandex_schedule_ids
+            .lock()
+            .ok()
+            .map(|m| m.iter().map(|(k, &v)| (v, k.clone())).collect())
+            .unwrap_or_default();
+        let mut active: Vec<ActiveTimerState> = self
+            .deps
+            .schedule
+            .list()
+            .into_iter()
+            .filter(|e| e.kind == ScheduleKind::Timer)
+            .map(|e| {
+                let remaining = match e.paused_left {
+                    Some(left) => left.max(0) as u32,
+                    None => (e.at - now_s).max(0) as u32,
+                };
+                let timer_id = rev_map
+                    .get(&e.id)
+                    .cloned()
+                    .unwrap_or_else(|| format!("stationd-{}", e.id));
+                ActiveTimerState {
+                    timer_id,
+                    start_timestamp: e.at.saturating_sub(i64::from(remaining)).max(0) as u64,
+                    duration: remaining,
+                    remaining,
+                    currently_playing: false,
+                    paused: e.paused_left.is_some(),
+                }
+            })
+            .collect();
+        if ringing_timer && active.is_empty() {
+            active.push(ActiveTimerState {
+                timer_id: "ringing".into(),
+                start_timestamp: now_s.max(0) as u64,
+                duration: 0,
+                remaining: 0,
+                currently_playing: true,
+                paused: false,
+            });
+        }
+        (!active.is_empty()).then_some(TimersState {
+            active_timers: active,
+        })
     }
 
     async fn stop_ring(&self) -> bool {
@@ -417,7 +543,12 @@ pub fn start(
         pending_next: Mutex::new(None),
         yandex_schedule_ids: Mutex::new(HashMap::new()),
         ring_task: tokio::sync::Mutex::new(None),
+        ringing_is_alarm: AtomicBool::new(false),
+        bt_powered: AtomicBool::new(false),
         bt_ring_hold: tokio::sync::Mutex::new(None),
+        notif_ring_hold: tokio::sync::Mutex::new(None),
+        dnd: AtomicBool::new(false),
+        smart_volume: SmartVolume::new(false),
         follow_up_pending: AtomicBool::new(false),
     });
 
@@ -449,7 +580,7 @@ async fn sync_loop(
                     "yandex sync: /get_sync_info status={:?}",
                     info.status
                 ));
-                apply_equalizer_from_sync(&shared.deps.player, &info);
+                apply_sync_settings(&shared, &info);
             }
             Err(err) => log(format_args!("yandex sync: /get_sync_info: {err:#}")),
         }
@@ -479,24 +610,55 @@ async fn ensure_credentials(auth: &AuthManager) -> Option<Credentials> {
     auth.credentials()
 }
 
-fn apply_equalizer_from_sync(player: &MediaPlayer, info: &crate::yandex::backend::SyncInfo) {
-    let Some(bands) = info
-        .device_config
-        .as_ref()
-        .and_then(|c| c.pointer("/equalizer/bands"))
-        .and_then(|v| v.as_array())
-    else {
-        return;
-    };
-    if bands.len() != 5 {
-        return;
+fn apply_sync_settings(shared: &SharedState, info: &crate::yandex::backend::SyncInfo) {
+    if let Some(cfg) = info.device_config.as_ref() {
+        // Equalizer bands (5-band fixed or adjustable)
+        if let Some(bands) = cfg.pointer("/equalizer/bands").and_then(|v| v.as_array()) {
+            let active = cfg
+                .pointer("/equalizer/active")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            if active && !bands.is_empty() {
+                let vals: Vec<f64> = bands
+                    .iter()
+                    .map(|b| b.get("gain").and_then(|g| g.as_f64()).unwrap_or(0.0))
+                    .collect();
+                let gains = fit_5_bands(&vals);
+                shared.deps.player.set_equalizer(gains, 0.0);
+                log(format_args!("yandex sync: equalizer applied {gains:?}"));
+            } else if !active {
+                shared.deps.player.set_equalizer([0.0; 5], 0.0);
+            }
+        }
+        // Smart Volume toggle
+        if let Some(sv) = cfg
+            .pointer("/smartVolume/enabled")
+            .or_else(|| cfg.pointer("/smart_volume/enabled"))
+            .or_else(|| cfg.get("smartVolume"))
+            .and_then(|v| v.as_bool())
+        {
+            shared.smart_volume.set_enabled(sv);
+            log(format_args!("yandex sync: smart_volume={sv}"));
+        }
+        // Do Not Disturb toggle
+        if let Some(dnd) = cfg
+            .pointer("/doNotDisturb/enabled")
+            .or_else(|| cfg.pointer("/dnd/enabled"))
+            .or_else(|| cfg.get("doNotDisturb"))
+            .and_then(|v| v.as_bool())
+        {
+            shared.dnd.store(dnd, Ordering::Relaxed);
+            log(format_args!("yandex sync: dnd={dnd}"));
+        }
     }
-    let mut gains = [0.0f64; 5];
-    for (i, b) in bands.iter().enumerate() {
-        gains[i] = b.get("gain").and_then(|g| g.as_f64()).unwrap_or(0.0);
+}
+
+fn fit_5_bands(gains: &[f64]) -> [f64; 5] {
+    let mut out = [0.0f64; 5];
+    for (dst, &src) in out.iter_mut().zip(gains.iter()) {
+        *dst = src.clamp(-12.0, 12.0);
     }
-    player.set_equalizer(gains, 0.0);
-    log(format_args!("yandex sync: equalizer applied {gains:?}"));
+    out
 }
 
 fn find_our_device<'a>(devices: &'a [GlagolDevice], device_id: &str) -> Option<&'a GlagolDevice> {
@@ -688,17 +850,36 @@ async fn voice_loop(
                     .any(|d| matches!(d.name.as_str(), "audio_stop" | "player_pause"))
                 {
                     let is_stop = directives.iter().any(|d| d.name == "audio_stop");
-                    let _ = shared
-                        .deps
-                        .player
-                        .carry_out(&crate::device::audio_stop_directive());
-                    shared.set_current_player(None);
-                    if is_stop {
+                    let stop_cb = if is_stop {
+                        let _ = shared
+                            .deps
+                            .player
+                            .carry_out(&crate::device::audio_stop_directive());
+                        let prev = shared.current_player.lock().ok().and_then(|mut g| g.take());
                         shared.set_pending_next(None);
-                    }
+                        prev.and_then(|p| p.on_stopped)
+                    } else {
+                        let pause_dir = crate::device::player_pause_directives()
+                            .into_iter()
+                            .next()
+                            .unwrap_or_else(crate::device::audio_stop_directive);
+                        let _ = shared.deps.player.carry_out(&pause_dir);
+                        let mut cb = None;
+                        if let Ok(mut g) = shared.current_player.lock()
+                            && let Some(p) = g.as_mut()
+                        {
+                            p.offset_ms = p.position_ms();
+                            p.started = None;
+                            cb = p.on_stopped.clone();
+                        }
+                        cb
+                    };
                     shared.deps.sounding.playing.store(false, Ordering::Relaxed);
                     shared.deps.ring.flash(Flash::PlayerPause);
                     shared.set_alice_state("IDLE");
+                    if let Some(cb) = stop_cb {
+                        fire_callback(&shared, &cb).await;
+                    }
                     log(format_args!("yandex player: stopped"));
                 }
                 for ended_id in directives.iter().filter_map(played_id) {
@@ -726,6 +907,7 @@ async fn voice_loop(
 
 /// Rings a local timer or alarm until stopped by button, command word, or timeout.
 async fn ring_out(shared: Arc<SharedState>, is_alarm: bool) {
+    shared.ringing_is_alarm.store(is_alarm, Ordering::Relaxed);
     let _ringing = RingingGuard::new(shared.deps.sounding.clone());
     let _duck = shared.deps.ducker.hold();
     let _ring = shared.deps.ring.show(Show::Ringing);
@@ -767,7 +949,14 @@ async fn handle_voice_turn(shared: Arc<SharedState>, mut spot: Spot) {
 
     let Some(handle) = shared.session.read().await.clone() else {
         log(format_args!("yandex voice: no active UniProxy session"));
-        shared.deps.ring.flash(Flash::Cancel);
+        shared.deps.ring.flash(Flash::Error);
+        if let Some(sound) = playback::stock_sound(playback::BACKEND_UNAVAILABLE)
+            .or_else(|| playback::stock_sound(playback::NO_INTERNET))
+        {
+            let _ =
+                tokio::time::timeout(Duration::from_secs(6), play_pcm(&shared.deps.ducker, sound))
+                    .await;
+        }
         drop(ring_hold);
         shared.set_alice_state("IDLE");
         return;
@@ -829,6 +1018,7 @@ async fn handle_voice_turn(shared: Arc<SharedState>, mut spot: Spot) {
             block = spot.audio.recv() => {
                 match block {
                     Some(pcm) => {
+                        shared.smart_volume.observe_pcm(&pcm);
                         match opus.push(&pcm, mic::SAMPLE_RATE) {
                             Ok(bytes) if !bytes.is_empty() => {
                                 sent_audio_bytes += bytes.len();
@@ -917,9 +1107,22 @@ async fn handle_voice_turn(shared: Arc<SharedState>, mut spot: Spot) {
     drop(phrase_task);
 
     if rejected {
+        shared.deps.ring.flash(Flash::Cancel);
+        if let Some(sound) = playback::stock_sound(playback::CANCEL) {
+            let _ = tokio::time::timeout(EARCON_MAX, play_pcm(&shared.deps.ducker, sound)).await;
+        }
         drop(ring_hold);
         shared.set_alice_state("IDLE");
         return;
+    }
+
+    // Apply ambient Smart Volume adaptation before TTS playback (unless manually set recently).
+    if let Ok((cur_lvl, false)) = volume_now(Path::new(QUASAR_DATA))
+        && let Some(rec) = shared.smart_volume.recommend_level(cur_lvl)
+        && rec != cur_lvl
+        && shared.deps.volume.set(rec).is_ok()
+    {
+        log(format_args!("yandex smart_volume: {cur_lvl} -> {rec}"));
     }
 
     // 3. Receive AliceResponse + streaming TTS audio until StreamClosed.
@@ -1217,13 +1420,77 @@ async fn glagol_command_loop(
                 shared.set_alice_state("IDLE");
             }
             GlagolCommand::Play => {
-                run_text_turn(&shared, "продолжи").await;
+                if matches!(shared.deps.player.resume(), Ok(true)) {
+                    if let Ok(mut g) = shared.current_player.lock()
+                        && let Some(p) = g.as_mut()
+                    {
+                        p.started = Some(Instant::now());
+                    }
+                    shared.deps.sounding.playing.store(true, Ordering::Relaxed);
+                    shared.deps.ring.flash(Flash::PlayerContinue);
+                    shared.set_alice_state("IDLE");
+                } else {
+                    run_text_turn(&shared, "продолжи").await;
+                }
             }
             GlagolCommand::Next => {
-                run_text_turn(&shared, "следующий трек").await;
+                if let Some(cb) = shared.take_pending_next() {
+                    shared.deps.ring.flash(Flash::PlayerNext);
+                    run_server_action(shared.clone(), cb.name, cb.payload).await;
+                } else {
+                    run_text_turn(&shared, "следующий трек").await;
+                }
             }
             GlagolCommand::Prev => {
                 run_text_turn(&shared, "предыдущий трек").await;
+            }
+            GlagolCommand::Rewind(pos_secs) => {
+                let target_ms = (pos_secs.max(0.0) * 1000.0) as u64;
+                if matches!(
+                    shared.deps.player.rewind(RewindMode::Absolute, target_ms),
+                    Ok(true)
+                ) {
+                    if let Ok(mut g) = shared.current_player.lock()
+                        && let Some(p) = g.as_mut()
+                    {
+                        p.offset_ms = target_ms as i64;
+                        p.started = Some(Instant::now());
+                    }
+                    shared.deps.sounding.playing.store(true, Ordering::Relaxed);
+                    shared.deps.ring.flash(Flash::PlayerContinue);
+                    shared.set_alice_state("IDLE");
+                }
+            }
+            GlagolCommand::Repeat(mode) => {
+                let phrase = match mode.to_ascii_lowercase().as_str() {
+                    "one" => "повтори этот трек",
+                    "all" => "включи повтор",
+                    _ => "выключи повтор",
+                };
+                run_text_turn(&shared, phrase).await;
+            }
+            GlagolCommand::Shuffle(on) => {
+                let phrase = if on {
+                    "перемешай треки"
+                } else {
+                    "выключи перемешивание"
+                };
+                run_text_turn(&shared, phrase).await;
+            }
+            GlagolCommand::StopAlarm => {
+                if shared.stop_ring().await {
+                    log(format_args!("glagol: stopped ringing alarm/timer"));
+                }
+            }
+            GlagolCommand::ServerAction { name, payload } => {
+                if !name.is_empty() {
+                    let s_payload = payload.as_object().cloned().map(crate::device::json_struct);
+                    run_server_action(shared.clone(), name, s_payload).await;
+                }
+            }
+            GlagolCommand::UpdateState(_) => {
+                let state = shared.glagol_state.borrow().alice_state.clone();
+                shared.set_alice_state(&state);
             }
             GlagolCommand::PlayMusic { id, kind } => {
                 let phrase = format!("включи {kind} {id}");
@@ -1295,14 +1562,24 @@ async fn execute_one(shared: &Arc<SharedState>, action: DirectiveAction) {
                     _ => None,
                 })
                 .unwrap_or_default();
+            let (title, subtitle, duration_ms) = extract_audio_metadata(&directive);
+            let started_cb = extract_audio_callback(&directive, "on_started");
+            let stopped_cb = extract_audio_callback(&directive, "on_stopped");
             let next_cb = extract_audio_callback(&directive, "on_finished");
             if let Some(Err(err)) = shared.deps.player.carry_out(&directive) {
                 log(format_args!("yandex directive audio_play: {err:#}"));
+                if let Some(cb) = extract_audio_callback(&directive, "on_failed") {
+                    fire_callback(shared, &cb).await;
+                }
             } else {
                 shared.set_current_player(Some(ActivePlayer {
                     stream_id,
-                    started: Instant::now(),
+                    title,
+                    subtitle,
+                    duration_ms,
+                    started: Some(Instant::now()),
                     offset_ms,
+                    on_stopped: stopped_cb,
                 }));
                 if next_cb.is_some() {
                     shared.set_pending_next(next_cb);
@@ -1310,6 +1587,9 @@ async fn execute_one(shared: &Arc<SharedState>, action: DirectiveAction) {
                 shared.deps.sounding.playing.store(true, Ordering::Relaxed);
                 shared.deps.ring.flash(Flash::PlayerContinue);
                 shared.set_alice_state("IDLE");
+                if let Some(cb) = started_cb {
+                    fire_callback(shared, &cb).await;
+                }
             }
         }
         DirectiveAction::AudioStop => {
@@ -1317,23 +1597,46 @@ async fn execute_one(shared: &Arc<SharedState>, action: DirectiveAction) {
                 .deps
                 .player
                 .carry_out(&crate::device::audio_stop_directive());
-            shared.set_current_player(None);
+            let prev = shared.current_player.lock().ok().and_then(|mut g| g.take());
             shared.set_pending_next(None);
             shared.deps.sounding.playing.store(false, Ordering::Relaxed);
             shared.deps.ring.flash(Flash::PlayerPause);
             shared.set_alice_state("IDLE");
+            if let Some(cb) = prev.and_then(|p| p.on_stopped) {
+                fire_callback(shared, &cb).await;
+            }
         }
         DirectiveAction::PlayerPause => {
-            let _ = shared
-                .deps
-                .player
-                .carry_out(&crate::device::audio_stop_directive());
-            shared.set_current_player(None);
+            let pause_dir = crate::device::player_pause_directives()
+                .into_iter()
+                .next()
+                .unwrap_or_else(crate::device::audio_stop_directive);
+            let _ = shared.deps.player.carry_out(&pause_dir);
+            let mut stop_cb = None;
+            if let Ok(mut g) = shared.current_player.lock()
+                && let Some(p) = g.as_mut()
+            {
+                p.offset_ms = p.position_ms();
+                p.started = None;
+                stop_cb = p.on_stopped.clone();
+            }
             shared.deps.sounding.playing.store(false, Ordering::Relaxed);
             shared.deps.ring.flash(Flash::PlayerPause);
             shared.set_alice_state("IDLE");
+            if let Some(cb) = stop_cb {
+                fire_callback(shared, &cb).await;
+            }
         }
         DirectiveAction::PlayerContinue => {
+            if matches!(shared.deps.player.resume(), Ok(true)) {
+                if let Ok(mut g) = shared.current_player.lock()
+                    && let Some(p) = g.as_mut()
+                {
+                    p.started = Some(Instant::now());
+                }
+                shared.deps.sounding.playing.store(true, Ordering::Relaxed);
+                shared.set_alice_state("IDLE");
+            }
             shared.deps.ring.flash(Flash::PlayerContinue);
         }
         DirectiveAction::PlayerNext => {
@@ -1345,6 +1648,30 @@ async fn execute_one(shared: &Arc<SharedState>, action: DirectiveAction) {
         }
         DirectiveAction::PlayerPrevious => {
             shared.deps.ring.flash(Flash::PlayerPrev);
+        }
+        DirectiveAction::PlayerRewind { mode, amount_ms } => {
+            if matches!(shared.deps.player.rewind(mode, amount_ms), Ok(true)) {
+                if let Ok(mut g) = shared.current_player.lock()
+                    && let Some(p) = g.as_mut()
+                {
+                    let cur = p.position_ms().max(0) as u64;
+                    let target = match mode {
+                        RewindMode::Forward => cur.saturating_add(amount_ms),
+                        RewindMode::Backward => cur.saturating_sub(amount_ms),
+                        RewindMode::Absolute => amount_ms,
+                    };
+                    p.offset_ms = target as i64;
+                    p.started = Some(Instant::now());
+                }
+                shared.deps.sounding.playing.store(true, Ordering::Relaxed);
+                shared.deps.ring.flash(Flash::PlayerContinue);
+                shared.set_alice_state("IDLE");
+            }
+        }
+        DirectiveAction::EqualizerFixed(gains) => {
+            let bands = fit_5_bands(&gains);
+            shared.deps.player.set_equalizer(bands, 0.0);
+            log(format_args!("yandex directive equalizer: {bands:?}"));
         }
         DirectiveAction::ClearQueue => {
             shared.set_pending_next(None);
@@ -1359,11 +1686,39 @@ async fn execute_one(shared: &Arc<SharedState>, action: DirectiveAction) {
             let alias = shared.cfg.device_name.as_str();
             if let Err(err) = shared.deps.bluetooth.set_powered(on, Some(alias)) {
                 log(format_args!("yandex directive bluetooth({on}): {err:#}"));
-            } else if on {
-                *shared.bt_ring_hold.lock().await =
-                    Some(shared.deps.ring.show(Show::BluetoothPlaying));
             } else {
-                *shared.bt_ring_hold.lock().await = None;
+                shared.bt_powered.store(on, Ordering::Relaxed);
+                if on {
+                    let _ = shared.deps.bluetooth.set_pairing(true, 180);
+                    let show = if shared.deps.bluetooth.connected_devices().is_empty() {
+                        Show::BluetoothPairing
+                    } else {
+                        Show::BluetoothPlaying
+                    };
+                    *shared.bt_ring_hold.lock().await = Some(shared.deps.ring.show(show));
+                    play_stock_cue(&shared.deps.ducker, playback::BT_ON_JINGLE).await;
+                    play_stock_cue(&shared.deps.ducker, playback::BT_ON).await;
+                } else {
+                    let _ = shared.deps.bluetooth.set_pairing(false, 0);
+                    *shared.bt_ring_hold.lock().await = None;
+                    play_stock_cue(&shared.deps.ducker, playback::BT_OFF_JINGLE).await;
+                    play_stock_cue(&shared.deps.ducker, playback::BT_OFF).await;
+                }
+            }
+        }
+        DirectiveAction::BluetoothMedia(action) => {
+            match shared.deps.bluetooth.avrcp_active(action) {
+                Ok(true) => {
+                    let flash = match action {
+                        "Pause" => Flash::PlayerPause,
+                        "Next" => Flash::PlayerNext,
+                        "Previous" => Flash::PlayerPrev,
+                        _ => Flash::PlayerContinue,
+                    };
+                    shared.deps.ring.flash(flash);
+                }
+                Ok(false) => log(format_args!("yandex bt {action}: no connected device")),
+                Err(err) => log(format_args!("yandex bt {action}: {err:#}")),
             }
         }
         DirectiveAction::TimerSet(ts) => {
@@ -1506,13 +1861,89 @@ async fn execute_one(shared: &Arc<SharedState>, action: DirectiveAction) {
                 Err(err) => log(format_args!("yandex alarm snooze: {err:#}")),
             }
         }
-        DirectiveAction::DoNotDisturb(_) | DirectiveAction::LedAnimation(_) => {
-            log(format_args!("yandex directive: {action:?}"));
+        DirectiveAction::DoNotDisturb(on) => {
+            shared.dnd.store(on, Ordering::Relaxed);
+            log(format_args!("yandex dnd: {on}"));
+        }
+        DirectiveAction::Notify { count, ring } => {
+            if count == 0 {
+                *shared.notif_ring_hold.lock().await = None;
+                log(format_args!("yandex notify: cleared"));
+            } else if ring == 1 && !shared.dnd.load(Ordering::Relaxed) {
+                *shared.notif_ring_hold.lock().await =
+                    Some(shared.deps.ring.show(Show::NotificationAvailable));
+                play_stock_cue(&shared.deps.ducker, playback::NOTIFICATION).await;
+                log(format_args!("yandex notify: {count} unread (proactive)"));
+            } else {
+                *shared.notif_ring_hold.lock().await =
+                    Some(shared.deps.ring.show(Show::NotificationPassive));
+                log(format_args!("yandex notify: {count} unread (passive/dnd)"));
+            }
+        }
+        DirectiveAction::LedAnimation(name) => {
+            log(format_args!("yandex directive led animation: {name}"));
         }
         DirectiveAction::Unknown { name, .. } => {
             log(format_args!("yandex directive unhandled: {name}"));
         }
     }
+}
+
+/// Fire-and-forget UniProxy `ServerAction` callback (e.g. `on_started`/`on_stopped`).
+async fn fire_callback(shared: &Arc<SharedState>, cb: &StackCallback) {
+    let Some(handle) = shared.session.read().await.clone() else {
+        return;
+    };
+    let Some(creds) = shared.auth.credentials() else {
+        return;
+    };
+    if let Err(err) = handle.send_server_action(
+        &creds.auth_token,
+        &cb.name,
+        cb.payload.clone(),
+        shared.device_state(),
+    ) {
+        log(format_args!("yandex callback {}: {err:#}", cb.name));
+    }
+}
+
+async fn play_stock_cue(ducker: &Arc<Ducker>, path: &str) {
+    if let Some(sound) = playback::stock_sound(path) {
+        let _ = tokio::time::timeout(Duration::from_secs(5), play_pcm(ducker, sound)).await;
+    }
+}
+
+/// Extracts `(title, subtitle, duration_ms)` from an `audio_play` directive.
+fn extract_audio_metadata(directive: &Directive) -> (String, String, u64) {
+    let meta = directive
+        .payload
+        .as_ref()
+        .and_then(|p| p.fields.get("metadata"))
+        .and_then(|v| match v.kind.as_ref() {
+            Some(Kind::StructValue(s)) => Some(s),
+            _ => None,
+        });
+    let title = meta
+        .and_then(|m| m.fields.get("title"))
+        .and_then(|v| match v.kind.as_ref() {
+            Some(Kind::StringValue(s)) => Some(s.clone()),
+            _ => None,
+        })
+        .unwrap_or_default();
+    let subtitle = meta
+        .and_then(|m| m.fields.get("subtitle"))
+        .and_then(|v| match v.kind.as_ref() {
+            Some(Kind::StringValue(s)) => Some(s.clone()),
+            _ => None,
+        })
+        .unwrap_or_default();
+    let duration_ms = stream_field(directive, "duration_ms")
+        .and_then(|k| match k {
+            Kind::NumberValue(n) if *n > 0.0 => Some(*n as u64),
+            _ => None,
+        })
+        .unwrap_or(0);
+    (title, subtitle, duration_ms)
 }
 
 /// Extracts a callback (`on_finished` / `on_started`) from an `audio_play`
@@ -1902,7 +2333,12 @@ mod tests {
             pending_next: Mutex::new(None),
             yandex_schedule_ids: Mutex::new(HashMap::new()),
             ring_task: tokio::sync::Mutex::new(None),
+            ringing_is_alarm: AtomicBool::new(false),
+            bt_powered: AtomicBool::new(false),
             bt_ring_hold: tokio::sync::Mutex::new(None),
+            notif_ring_hold: tokio::sync::Mutex::new(None),
+            dnd: AtomicBool::new(false),
+            smart_volume: SmartVolume::new(false),
             follow_up_pending: AtomicBool::new(false),
         });
 
@@ -1913,10 +2349,15 @@ mod tests {
         );
         assert!((glagol_rx.borrow().volume - 0.8).abs() < 1e-6);
 
-        // Verify timer_set -> schedule -> pause/resume -> cancel and alarm_add -> alarms_state iCal
+        // Verify timer_set -> TDeviceState.timers -> pause/resume -> cancel and alarm_add -> alarms_state iCal
         let timer_dir = crate::device::timer_set_directive("yt-1", 1000, 30, "чай");
         execute_directives(&shared, &[timer_dir], None).await;
         assert_eq!(shared.deps.schedule.list().len(), 1);
+        let st_with_timer = shared.device_state();
+        let timers = st_with_timer.timers.expect("active_timers populated");
+        assert_eq!(timers.active_timers.len(), 1);
+        assert_eq!(timers.active_timers[0].timer_id, "yt-1");
+        assert!(!timers.active_timers[0].paused);
         execute_directives(
             &shared,
             &[crate::device::timer_pause_directive("yt-1")],
@@ -1924,6 +2365,7 @@ mod tests {
         )
         .await;
         assert!(shared.deps.schedule.list()[0].paused_left.is_some());
+        assert!(shared.device_state().timers.unwrap().active_timers[0].paused);
         execute_directives(
             &shared,
             &[crate::device::timer_resume_directive("yt-1")],
@@ -1939,6 +2381,69 @@ mod tests {
         .await;
         assert!(shared.deps.schedule.list().is_empty());
 
+        // Verify live 5-band Equalizer protobuf directive (TSetFixedEqualizerBandsDirective)
+        use prost::Message as _;
+        let eq_proto = crate::yandex::uniproxy_proto::SetFixedEqualizerBandsDirective {
+            gains: vec![3.0, 1.5, 0.0, -1.0, 4.0],
+            name: "set_fixed_equalizer_bands_directive".into(),
+        };
+        let eq_dir = Directive {
+            directive_type: "client_action".into(),
+            name: "set_fixed_equalizer_bands_directive".into(),
+            analytics_type: String::new(),
+            is_led_silent: false,
+            payload: None,
+            payload_raw: eq_proto.encode_to_vec(),
+        };
+        execute_directives(&shared, &[eq_dir], None).await;
+        assert_eq!(shared.deps.player.equalizer().0, [3.0, 1.5, 0.0, -1.0, 4.0]);
+
+        // Verify DND protobuf directive (TSetDoNotDisturbStateDirective)
+        let dnd_proto = crate::yandex::uniproxy_proto::SetDoNotDisturbStateDirective {
+            state: 1,
+            name: "set_do_not_disturb_state_directive".into(),
+        };
+        let dnd_dir = Directive {
+            directive_type: "client_action".into(),
+            name: "set_do_not_disturb_state_directive".into(),
+            analytics_type: String::new(),
+            is_led_silent: false,
+            payload: None,
+            payload_raw: dnd_proto.encode_to_vec(),
+        };
+        execute_directives(&shared, &[dnd_dir], None).await;
+        assert!(shared.dnd.load(Ordering::Relaxed));
+
+        // Verify TNotifyDirective (in DND -> passive hold; cleared when empty)
+        let notif_proto = crate::yandex::uniproxy_proto::NotifyDirective {
+            name: "notify_directive".into(),
+            notifications: vec![crate::yandex::uniproxy_proto::NotificationItem {
+                id: "n-1".into(),
+            }],
+            ring: 1,
+            version_id: "v1".into(),
+        };
+        let notif_dir = Directive {
+            directive_type: "client_action".into(),
+            name: "notify_directive".into(),
+            analytics_type: String::new(),
+            is_led_silent: false,
+            payload: None,
+            payload_raw: notif_proto.encode_to_vec(),
+        };
+        execute_directives(&shared, &[notif_dir], None).await;
+        assert!(shared.notif_ring_hold.lock().await.is_some());
+        let notif_clear = Directive {
+            directive_type: "client_action".into(),
+            name: "notify_directive".into(),
+            analytics_type: String::new(),
+            is_led_silent: false,
+            payload: None,
+            payload_raw: crate::yandex::uniproxy_proto::NotifyDirective::default().encode_to_vec(),
+        };
+        execute_directives(&shared, &[notif_clear], None).await;
+        assert!(shared.notif_ring_hold.lock().await.is_none());
+
         let alarm_tz = jiff::tz::TimeZone::get("UTC").unwrap();
         let alarm_dir = crate::device::alarm_add_directive(
             "ya-1",
@@ -1951,6 +2456,7 @@ mod tests {
         let state = shared.device_state();
         assert!(state.alarms_state.contains("BEGIN:VCALENDAR"));
         assert!(state.alarms_state.contains("BYDAY=MO,WE,FR"));
+        assert!(state.alarm_state.is_some());
         execute_directives(
             &shared,
             &[crate::device::alarm_cancel_directive("ya-1")],

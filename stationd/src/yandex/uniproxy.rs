@@ -756,10 +756,7 @@ mod tests {
                 DeviceStateFull {
                     device_id: "L00TEST0000001".into(),
                     sound_level: 5,
-                    sound_muted: false,
-                    is_tv_plugged_in: false,
-                    alarms_state: String::new(),
-                    audio_player: None,
+                    ..DeviceStateFull::default()
                 },
             )
             .unwrap();

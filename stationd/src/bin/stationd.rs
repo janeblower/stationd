@@ -431,10 +431,7 @@ async fn yandex_probe() -> anyhow::Result<()> {
         stationd::yandex::uniproxy_proto::DeviceStateFull {
             device_id: id.device_id.clone(),
             sound_level: 5,
-            sound_muted: false,
-            is_tv_plugged_in: false,
-            alarms_state: String::new(),
-            audio_player: None,
+            ..Default::default()
         },
     )?;
     let reply = tokio::time::timeout(std::time::Duration::from_secs(8), async {
