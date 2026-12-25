@@ -159,6 +159,7 @@ async fn ask_model(http: &Client, online: &Online, query: &str) -> anyhow::Resul
         timeout_ms: FALLBACK_TIMEOUT_MS,
         max_tokens: Some(FALLBACK_MAX_TOKENS),
         temperature: None,
+        responses: false,
         extra: Default::default(),
     };
     let ep = Endpoint {
