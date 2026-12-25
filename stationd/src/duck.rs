@@ -15,9 +15,6 @@ use std::sync::{Arc, Mutex, PoisonError};
 use crate::journal::log;
 
 const CONTROL: &str = "name=Master Playback Volume";
-/// `pcm.speakers` in the speaker's /etc/asound.conf: softvol from -60 dB
-/// at 1 to 0 dB at 255, 0 is silence.
-const MIN_DB: f32 = -60.0;
 const MAX_VALUE: f32 = 255.0;
 /// How far maind's player goes down; aliced's own depth is not known.
 const DUCK_DB: f32 = 15.0;
@@ -66,12 +63,14 @@ pub fn gain(value: u8) -> f32 {
     if value == 0 {
         return 0.0;
     }
-    let db = MIN_DB - MIN_DB * f32::from(value) / MAX_VALUE;
+    let min_db = crate::platform::profile::active().softvol_min_db;
+    let db = min_db - min_db * f32::from(value) / MAX_VALUE;
     10f32.powf(db / 20.0)
 }
 
 fn lowered(value: u8) -> u8 {
-    let steps = (DUCK_DB / (-MIN_DB / MAX_VALUE)).round() as u8;
+    let min_db = crate::platform::profile::active().softvol_min_db;
+    let steps = (DUCK_DB / (-min_db / MAX_VALUE)).round() as u8;
     value.saturating_sub(steps).max(1)
 }
 
