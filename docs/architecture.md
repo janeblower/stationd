@@ -132,7 +132,8 @@ DirectiveSequencer maind по :9875 (`maind::execute`), без `aliced`: те ж
 ### Без maind: `platform.own`
 
 С `"platform": {"own": true}` (только вместе с `voice.mode = "own"`)
-stationd берёт на себя то, что делал `maind --platformd` (`platform/`):
+stationd берёт на себя то, что делал `maind --platformd` (`platform/`).
+Чем заменены библиотеки прошивки — [yandex-libs.md](yandex-libs.md).
 
 - **Громкость.** При старте `Master Playback Volume` выставляется из
   `/data/quasar/data/last_vendor_volume` (шкала maind 0–20, два шага на
@@ -199,7 +200,7 @@ stationd берёт на себя то, что делал `maind --platformd` (`
   эталона (НЧ + левый ВЧ, правый ВЧ; хвост 160 мс) без детектора двойного
   разговора: спектр ближней речи служит шумом наблюдения, — постфильтр
   Винера по остаточному эху и шуму (не глубже −20 дБ) и усиление ×50, как
-  в штатной цепочке. Задержка ~50 мс, ~13 % ядра. С `platform.mic_clips_mb`
+  в штатной цепочке. Задержка ~50 мс, ~16 % ядра. С `platform.mic_clips_mb`
   помощник хранит последние 10 с сырого звука и на каждое слово активации
   пишет их в `/tmp/stationd/mic-clips/` (stationd просит файлом `wanted`).
 - **Команды без слова активации** — штатная модель `spotter_models/command`
