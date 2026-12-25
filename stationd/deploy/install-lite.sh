@@ -6,10 +6,10 @@
 # automatic + manual rollback to stock maind.
 #
 # Usage:
-#   ./deploy/install-lite.sh [root@192.168.10.8] [--force-config]
+#   ./deploy/install-lite.sh root@<speaker-ip> [--force-config]
 set -eu
 
-HOST="root@192.168.10.8"
+HOST=""
 FORCE_CONFIG=0
 for arg in "$@"; do
 	case "$arg" in
@@ -17,6 +17,11 @@ for arg in "$@"; do
 	*) HOST="$arg" ;;
 	esac
 done
+
+if [ -z "$HOST" ]; then
+	echo "usage: $0 root@<speaker-ip> [--force-config]" >&2
+	exit 1
+fi
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"

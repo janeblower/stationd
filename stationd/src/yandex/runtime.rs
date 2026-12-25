@@ -1837,7 +1837,7 @@ mod tests {
         ));
 
         let identity = DeviceIdentity {
-            device_id: "L00TDT400B0VCB".into(),
+            device_id: "L00TEST0000001".into(),
             device_type: "yandexmicro".into(),
             manufacturer: "Yandex".into(),
             software_version: "0.369.1".into(),

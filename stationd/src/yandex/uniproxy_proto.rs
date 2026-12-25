@@ -591,7 +591,7 @@ mod tests {
 
     fn test_identity() -> DeviceIdentity {
         DeviceIdentity {
-            device_id: "L00TDT400B0VCB".into(),
+            device_id: "L00TEST0000001".into(),
             device_type: "yandexmicro".into(),
             manufacturer: "Yandex".into(),
             software_version: "0.369.1.46.4778262442.20261013.297".into(),

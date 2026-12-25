@@ -521,7 +521,7 @@ mod tests {
 
     fn test_identity() -> DeviceIdentity {
         DeviceIdentity {
-            device_id: "L00TDT400B0VCB".into(),
+            device_id: "L00TEST0000001".into(),
             device_type: "yandexmicro".into(),
             manufacturer: "Yandex".into(),
             software_version: "0.369.1.46.4778262442.20261013.297".into(),
@@ -555,7 +555,7 @@ mod tests {
             let mut ws = tokio_tungstenite::accept_hdr_async(
                 tcp,
                 |req: &tokio_tungstenite::tungstenite::handshake::server::Request, resp| {
-                    assert_eq!(req.headers()["x-uprx-device-id"], "L00TDT400B0VCB");
+                    assert_eq!(req.headers()["x-uprx-device-id"], "L00TEST0000001");
                     assert_eq!(req.headers()["x-uprx-device-model"], "yandexmicro");
                     assert_eq!(req.headers()["x-uprx-oauth-token"], "tok-123");
                     seen_headers = true;
@@ -754,7 +754,7 @@ mod tests {
             .start_voice_input(
                 "tok-123",
                 DeviceStateFull {
-                    device_id: "L00TDT400B0VCB".into(),
+                    device_id: "L00TEST0000001".into(),
                     sound_level: 5,
                     sound_muted: false,
                     is_tv_plugged_in: false,

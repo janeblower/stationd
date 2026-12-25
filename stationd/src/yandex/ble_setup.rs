@@ -391,11 +391,11 @@ aa:bb:cc:dd:ee:04\t2462\t-80\t[WPA2-PSK-CCMP]\t
             connected: Mutex::default(),
             linked: Mutex::default(),
         });
-        let ble = BleSetupSession::new("L00TDT400B0VCB", backend.clone());
+        let ble = BleSetupSession::new("L00TEST0000001", backend.clone());
 
         assert_eq!(
             ble.read_characteristic(CHAR_DEVICE_ID).await.unwrap(),
-            b"L00TDT400B0VCB"
+            b"L00TEST0000001"
         );
         assert_eq!(ble.read_characteristic(CHAR_STATUS).await.unwrap(), b"IDLE");
 

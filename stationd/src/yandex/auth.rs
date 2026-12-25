@@ -522,7 +522,7 @@ mod tests {
         let mgr = AuthManager::new(
             reqwest::Client::new(),
             endpoints,
-            "L00TDT400B0VCB",
+            "L00TEST0000001",
             dir.join("account_storage.dat"),
         );
 

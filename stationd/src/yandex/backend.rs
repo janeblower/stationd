@@ -295,7 +295,7 @@ mod tests {
 
     fn test_identity() -> DeviceIdentity {
         DeviceIdentity {
-            device_id: "L00TDT400B0VCB".into(),
+            device_id: "L00TEST0000001".into(),
             device_type: "yandexmicro".into(),
             manufacturer: "Yandex".into(),
             software_version: "0.369.1.46.4778262442.20261013.297".into(),
@@ -316,7 +316,7 @@ mod tests {
 
         Mock::given(method("GET"))
             .and(path("/get_sync_info"))
-            .and(query_param("device_id", "L00TDT400B0VCB"))
+            .and(query_param("device_id", "L00TEST0000001"))
             .and(query_param("platform", "yandexmicro"))
             .and(header("authorization", "OAuth test-tok"))
             .and(header("x-quasar-signature-version", "2"))
@@ -335,7 +335,7 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "status": "ok",
                 "devices": [{
-                    "id": "L00TDT400B0VCB",
+                    "id": "L00TEST0000001",
                     "name": "Лайт",
                     "platform": "yandexmicro",
                     "glagol": {

@@ -580,7 +580,7 @@ mod tests {
                         req.headers()["x-yandex-music-device"]
                             .to_str()
                             .unwrap()
-                            .contains("L00TDT400B0VCB")
+                            .contains("L00TEST0000001")
                     );
                     Ok(resp)
                 },
@@ -607,7 +607,7 @@ mod tests {
         let client = MusicWsClient::connect(
             &format!("ws://{addr}/quasar/websocket"),
             "music-tok",
-            "L00TDT400B0VCB",
+            "L00TEST0000001",
         )
         .await
         .unwrap();

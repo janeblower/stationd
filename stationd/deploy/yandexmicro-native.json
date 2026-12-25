@@ -1,6 +1,6 @@
 {
   "listen": "127.0.0.1:8443",
-  "timezone": "Asia/Barnaul",
+  "timezone": "Europe/Moscow",
   "voice": {
     "mode": "own"
   },

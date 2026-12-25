@@ -280,7 +280,7 @@ mod tests {
     #[test]
     fn builds_valid_mdns_response_and_matches_yandexio_queries() {
         let ann = ServiceAnnouncement {
-            device_id: "L00TDT400B0VCB".into(),
+            device_id: "L00TEST0000001".into(),
             platform: "yandexmicro".into(),
             port: 1961,
             ipv4: Ipv4Addr::new(192, 168, 10, 8),
@@ -289,13 +289,13 @@ mod tests {
         // Header: QR=1 AA=1, ANCOUNT=4
         assert_eq!(u16::from_be_bytes([resp[2], resp[3]]), 0x8400);
         assert_eq!(u16::from_be_bytes([resp[6], resp[7]]), 4);
-        assert!(resp.windows(14).any(|w| w == b"L00TDT400B0VCB"));
+        assert!(resp.windows(14).any(|w| w == b"L00TEST0000001"));
         assert!(resp.windows(20).any(|w| w == b"platform=yandexmicro"));
         assert!(resp.windows(4).any(|w| w == [192, 168, 10, 8]));
 
         assert!(ann.matches_query(&query_for("_yandexio._tcp.local")));
         assert!(ann.matches_query(&query_for(
-            "YandexIOReceiver-L00TDT400B0VCB._yandexio._tcp.local"
+            "YandexIOReceiver-L00TEST0000001._yandexio._tcp.local"
         )));
         assert!(!ann.matches_query(&query_for("_http._tcp.local")));
         assert!(!ann.matches_query(&resp), "ignores response packets");

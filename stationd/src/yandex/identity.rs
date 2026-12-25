@@ -185,10 +185,10 @@ mod tests {
     #[test]
     fn parses_device_id_from_kernel_cmdline() {
         let cmdline =
-            "root=/dev/ubiblock0_0 console=ttyS0,115200 androidboot.serialno=L00TDT400B0VCB quiet";
+            "root=/dev/ubiblock0_0 console=ttyS0,115200 androidboot.serialno=L00TEST0000001 quiet";
         assert_eq!(
             parse_cmdline_device_id(cmdline).as_deref(),
-            Some("L00TDT400B0VCB")
+            Some("L00TEST0000001")
         );
         let cmdline2 = "deviceid=DEV12345 foo=bar";
         assert_eq!(
@@ -204,10 +204,10 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("lock"), "0").unwrap();
         std::fs::write(dir.join("exist"), "exist\n").unwrap();
-        std::fs::write(dir.join("read"), b"L00TDT400B0VCB\0").unwrap();
+        std::fs::write(dir.join("read"), b"L00TEST0000001\0").unwrap();
 
         let bytes = read_unifykey(&dir, "deviceid").unwrap();
-        assert_eq!(bytes, b"L00TDT400B0VCB\0");
+        assert_eq!(bytes, b"L00TEST0000001\0");
         assert_eq!(
             std::fs::read_to_string(dir.join("name")).unwrap(),
             "deviceid"
@@ -230,7 +230,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let cmdline = dir.join("cmdline");
         let chipid = dir.join("chipid");
-        std::fs::write(&cmdline, "androidboot.serialno=L00TDT400B0VCB").unwrap();
+        std::fs::write(&cmdline, "androidboot.serialno=L00TEST0000001").unwrap();
         std::fs::write(&chipid, "250b0200deadbeef\n").unwrap();
 
         let id = DeviceIdentity::load_from(
@@ -242,11 +242,11 @@ mod tests {
             DEFAULT_SOFTWARE_VERSION,
         )
         .unwrap();
-        assert_eq!(id.device_id, "L00TDT400B0VCB");
+        assert_eq!(id.device_id, "L00TEST0000001");
         assert_eq!(id.device_type, "yandexmicro");
         assert_eq!(id.chip_id.as_deref(), Some("250b0200deadbeef"));
         assert_eq!(id.uuid.len(), 32);
-        assert_eq!(id.uuid, derive_uuid("L00TDT400B0VCB"));
+        assert_eq!(id.uuid, derive_uuid("L00TEST0000001"));
         let _ = std::fs::remove_dir_all(dir);
     }
 }
