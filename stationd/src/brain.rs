@@ -548,13 +548,14 @@ impl Brain {
 
 ",
             );
-        let mut messages = {
+        let (mut messages, session) = {
             let mut dialog = self.dialog();
             if dialog.is_fresh(Instant::now()) {
                 self.conversation_seed
                     .store(random_u64(), Ordering::Relaxed);
             }
-            dialog.messages(system, user, Instant::now())
+            let messages = dialog.messages(system, user, Instant::now());
+            (messages, dialog.session().to_owned())
         };
         if let Some(last) = messages.last_mut() {
             last.content.push_str(&time_note(&self.local_now()));
@@ -579,7 +580,7 @@ impl Brain {
             .cloned()
             .collect();
         let answer = fallback::run(&chain, label, &self.cooldowns, |route| {
-            let (tools, transcript) = (&tools, &transcript);
+            let (tools, transcript, session) = (&tools, &transcript, &session);
             async move {
                 if let Some(p) = self.alice_of(route) {
                     let (thought, steps) = self
@@ -624,6 +625,7 @@ impl Brain {
                         &self.http,
                         ep,
                         route,
+                        session,
                         &messages,
                         offered,
                         |p| {
@@ -1717,6 +1719,12 @@ mod tests {
         assert_eq!(bodies.len(), 2);
         assert!(bodies[0].contains("\"tools\""));
         assert!(bodies[1].contains("Снег в Москве"), "{}", bodies[1]);
+        let requests = server.received_requests().await.unwrap();
+        let sessions: Vec<_> = requests
+            .iter()
+            .filter_map(|r| r.headers.get("CommandCode-Session-Id"))
+            .collect();
+        assert_eq!(sessions, [b.dialog().session(); 2]);
         let history = b.dialog().messages("s".into(), "x", Instant::now());
         let roles: Vec<_> = history.iter().map(|m| m.role).collect();
         assert_eq!(
