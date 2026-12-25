@@ -39,6 +39,8 @@ pub enum DirectiveAction {
     BluetoothSet(bool),
     DoNotDisturb(bool),
     LedAnimation(String),
+    /// Stack engine callback (`@@mm_stack_engine_get_next`) queued for track end.
+    StackEngineGetNext(Option<prost_types::Struct>),
     /// Unhandled or custom directive passed through for logging / extension.
     Unknown {
         name: String,
@@ -113,7 +115,7 @@ pub fn parse_directive(d: &Directive) -> DirectiveAction {
         "alarm_cancel_directive" => {
             extract_id(d, "alarm_id").map_or_else(|| unknown(d), DirectiveAction::AlarmCancel)
         }
-        "alarm_stop" => DirectiveAction::AlarmStop,
+        "alarm_stop" | "timer_stop_playing" => DirectiveAction::AlarmStop,
         "alarm_snooze" => DirectiveAction::AlarmSnooze,
         "bluetooth_player_enable" | "start_bluetooth" => DirectiveAction::BluetoothSet(true),
         "bluetooth_player_disable" | "stop_bluetooth" => DirectiveAction::BluetoothSet(false),
@@ -123,6 +125,7 @@ pub fn parse_directive(d: &Directive) -> DirectiveAction {
             let name = payload_str(d, "name").unwrap_or_default();
             DirectiveAction::LedAnimation(name)
         }
+        "@@mm_stack_engine_get_next" => DirectiveAction::StackEngineGetNext(d.payload.clone()),
         _ => unknown(d),
     }
 }

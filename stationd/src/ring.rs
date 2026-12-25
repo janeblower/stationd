@@ -67,6 +67,8 @@ pub enum Show {
     Setup,
     /// Joining a Wi-Fi network.
     Connecting,
+    /// Bluetooth A2DP sink active (`bluetooth_playing.led`).
+    BluetoothPlaying,
 }
 
 /// Shown once over whatever is shown, then the ring goes back to it.
@@ -78,6 +80,11 @@ pub enum Flash {
     Unmute,
     /// The wake word heard, then no phrase.
     Cancel,
+    /// Short stock purple flashes for media player actions on Station Lite.
+    PlayerContinue,
+    PlayerPause,
+    PlayerNext,
+    PlayerPrev,
 }
 
 /// A `.led` file: a line per frame of 24 `RRGGBB` colours and its length in
@@ -209,6 +216,11 @@ struct Patterns {
     mute: Option<Pattern>,
     unmute: Option<Pattern>,
     cancel: Option<Pattern>,
+    bluetooth_playing: Option<Pattern>,
+    player_continue: Option<Pattern>,
+    player_pause: Option<Pattern>,
+    player_next: Option<Pattern>,
+    player_prev: Option<Pattern>,
     /// Shown while the microphones are off and nothing else is.
     muted: Option<Frame>,
 }
@@ -229,6 +241,11 @@ impl Patterns {
             mute: own_load("mute"),
             unmute: own_load("unmute"),
             cancel: own_load("alice_listening_out"),
+            bluetooth_playing: None,
+            player_continue: None,
+            player_pause: None,
+            player_next: None,
+            player_prev: None,
             muted: None,
         }
     }
@@ -264,6 +281,11 @@ impl Patterns {
             mute: own_load("mute"),
             unmute: own_load("unmute"),
             cancel: own_load("alice_listening_out"),
+            bluetooth_playing: own_load("bluetooth_playing"),
+            player_continue: own_load("player_continue"),
+            player_pause: own_load("player_pause"),
+            player_next: own_load("player_next_track"),
+            player_prev: own_load("player_previous_track"),
             muted: own.then(|| LOGO_MUTED.repeat(MICRO_LEDS)),
         }
     }
@@ -281,6 +303,11 @@ impl Patterns {
             &self.mute,
             &self.unmute,
             &self.cancel,
+            &self.bluetooth_playing,
+            &self.player_continue,
+            &self.player_pause,
+            &self.player_next,
+            &self.player_prev,
         ];
         all.into_iter()
             .flatten()
@@ -299,6 +326,7 @@ impl Patterns {
             Show::Ringing => self.ringing.as_ref(),
             Show::Setup => self.setup.as_ref(),
             Show::Connecting => self.connecting.as_ref(),
+            Show::BluetoothPlaying => self.bluetooth_playing.as_ref(),
         }
     }
 
@@ -325,6 +353,10 @@ impl Patterns {
             Flash::Mute => once(&self.mute),
             Flash::Unmute => once(&self.unmute),
             Flash::Cancel => once(&self.cancel),
+            Flash::PlayerContinue => once(&self.player_continue),
+            Flash::PlayerPause => once(&self.player_pause),
+            Flash::PlayerNext => once(&self.player_next),
+            Flash::PlayerPrev => once(&self.player_prev),
         }
     }
 }
@@ -1262,6 +1294,31 @@ mod tests {
         );
         screen.release();
         assert_eq!((read("red", 1), read("blue", 3)), ("0".into(), "0".into()));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn micro_patterns_load_player_flashes_and_bluetooth_playing() {
+        let dir = temp();
+        for name in [
+            "player_continue",
+            "player_pause",
+            "player_next_track",
+            "player_previous_track",
+            "bluetooth_playing",
+        ] {
+            std::fs::write(
+                dir.join(format!("{name}.led")),
+                "loop\ngradient 0 5500ff 1 5500ff 200\n",
+            )
+            .unwrap();
+        }
+        let micro = Patterns::micro(&dir, true);
+        assert!(micro.show(Show::BluetoothPlaying).is_some());
+        assert!(!micro.flash(Flash::PlayerContinue).is_empty());
+        assert!(!micro.flash(Flash::PlayerPause).is_empty());
+        assert!(!micro.flash(Flash::PlayerNext).is_empty());
+        assert!(!micro.flash(Flash::PlayerPrev).is_empty());
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

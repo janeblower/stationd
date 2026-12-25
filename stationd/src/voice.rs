@@ -216,7 +216,7 @@ async fn cue(ducker: Arc<Ducker>, sound: Vec<i16>) {
 /// a speaker turned down. An alarm rises as maind's own does, whatever
 /// the volume: level 1 to 7 in 2 min, and stays at 7 (`alarmd` in
 /// quasar.cfg: steps of 20 s, `finishAlarmUserVolume`).
-fn ring_gain(ducker: Arc<Ducker>, alarm: bool) -> playback::Gain {
+pub(crate) fn ring_gain(ducker: Arc<Ducker>, alarm: bool) -> playback::Gain {
     let start = Instant::now();
     let mut level = None;
     let mut logged = None;
@@ -267,7 +267,7 @@ pub struct Sounding {
     /// Held while an answer, a reminder or a ring is heard; a reminder
     /// waits for the answer before it, and the other way round.
     speaking: Mutex<()>,
-    ringing: AtomicBool,
+    pub(crate) ringing: AtomicBool,
     /// From the wake word to the end of its answer.
     pub(crate) answering: AtomicBool,
 }

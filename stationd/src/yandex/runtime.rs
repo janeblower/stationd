@@ -14,31 +14,36 @@
 //! - Exposes local Glagol TLS WSS (`:1961`) + mDNS (`_yandexio._tcp.local`) once
 //!   device certificates arrive from `/glagol/device_list`.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::path::Path;
 use std::pin::Pin;
-use std::sync::Arc;
-use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+use jiff::Timestamp;
+use prost_types::value::Kind;
 use tokio::net::TcpListener;
 use tokio::sync::{RwLock, broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
 
 use crate::audio::OggOpusStream;
-use crate::device::{QUASAR_DATA, volume_now};
+use crate::device::{QUASAR_DATA, played_id, rings_alarm, stream_field, volume_now};
 use crate::duck::{self, Ducker};
 use crate::journal::log;
 use crate::maind::{Spot, mic};
 use crate::platform::bluetooth::BluetoothController;
-use crate::platform::{Player as MediaPlayer, Volume};
+use crate::platform::{MicMute, Player as MediaPlayer, Volume};
 use crate::playback;
-use crate::proto::{CloseReason, Directive, SpotterResult};
-use crate::ring::{Flash, Ring, Show};
-use crate::schedule::Schedule;
-use crate::voice::Sounding;
+use crate::proto::{
+    AudioPlayer, CloseReason, CurrentlyPlaying, Directive, SpotterResult, activation_day::Day,
+};
+use crate::ring::{Flash, Hold, Ring, Show};
+use crate::schedule::{Kind as ScheduleKind, Schedule};
+use crate::voice::{Sounding, ring_gain};
 use crate::yandex::YandexConfig;
 use crate::yandex::auth::{AuthEndpoints, AuthManager, Credentials};
 use crate::yandex::backend::{BackendClient, GlagolDevice};
@@ -56,6 +61,8 @@ use crate::yandex::uniproxy_proto::DeviceStateFull;
 const SYNC_INTERVAL: Duration = Duration::from_secs(30 * 60);
 const TURN_TIMEOUT: Duration = Duration::from_secs(20);
 const EARCON_MAX: Duration = Duration::from_secs(2);
+const RING_FOR: Duration = Duration::from_secs(10 * 60);
+const SNOOZE_SECS: i64 = 5 * 60;
 const INITIAL_BACKOFF: Duration = Duration::from_secs(2);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 
@@ -91,6 +98,36 @@ impl Drop for AnsweringGuard {
     }
 }
 
+/// Keeps `sounding.ringing` set for the lifetime of an active timer/alarm ring
+/// so hands-free command words («стоп»/«хватит») and the action button work.
+struct RingingGuard(Arc<Sounding>);
+
+impl RingingGuard {
+    fn new(sounding: Arc<Sounding>) -> Self {
+        sounding.ringing.store(true, Ordering::Relaxed);
+        Self(sounding)
+    }
+}
+
+impl Drop for RingingGuard {
+    fn drop(&mut self) {
+        self.0.ringing.store(false, Ordering::Relaxed);
+    }
+}
+
+#[derive(Clone)]
+struct ActivePlayer {
+    stream_id: String,
+    started: Instant,
+    offset_ms: i64,
+}
+
+#[derive(Clone)]
+struct StackCallback {
+    name: String,
+    payload: Option<prost_types::Struct>,
+}
+
 /// Hardware & platform dependencies wired into the native Yandex runtime.
 pub struct YandexDeps {
     pub volume: Arc<Volume>,
@@ -100,6 +137,8 @@ pub struct YandexDeps {
     pub ducker: Arc<Ducker>,
     pub sounding: Arc<Sounding>,
     pub bluetooth: Arc<BluetoothController>,
+    pub mute: Arc<MicMute>,
+    pub follow_up: Option<mpsc::UnboundedSender<()>>,
     pub lang: String,
     pub timezone: String,
 }
@@ -114,6 +153,12 @@ struct SharedState {
     glagol_state: watch::Sender<GlagolState>,
     glagol_updates: broadcast::Sender<GlagolState>,
     glagol_started: tokio::sync::Mutex<bool>,
+    current_player: Mutex<Option<ActivePlayer>>,
+    pending_next: Mutex<Option<StackCallback>>,
+    yandex_schedule_ids: Mutex<HashMap<String, u32>>,
+    ring_task: tokio::sync::Mutex<Option<AbortOnDrop>>,
+    bt_ring_hold: tokio::sync::Mutex<Option<Hold>>,
+    follow_up_pending: AtomicBool,
 }
 
 impl SharedState {
@@ -139,15 +184,165 @@ impl SharedState {
 
     fn device_state(&self) -> DeviceStateFull {
         let (level, muted) = volume_now(Path::new(QUASAR_DATA)).unwrap_or((5, false));
+        let audio_player = if self.deps.sounding.playing.load(Ordering::Relaxed) {
+            self.current_player.lock().ok().and_then(|g| {
+                g.as_ref().map(|p| {
+                    let elapsed = p
+                        .offset_ms
+                        .saturating_add(p.started.elapsed().as_millis() as i64);
+                    AudioPlayer {
+                        player_state: Some(2), // Playing
+                        offset_ms: Some(elapsed.clamp(0, i64::from(i32::MAX)) as i32),
+                        currently_playing: Some(CurrentlyPlaying {
+                            stream_id: Some(p.stream_id.clone()),
+                        }),
+                    }
+                })
+            })
+        } else {
+            None
+        };
+        let alarms_state = format_alarms_ical(&self.deps.schedule);
         DeviceStateFull {
             device_id: self.identity.device_id.clone(),
             sound_level: i32::from(level),
             sound_muted: muted,
             is_tv_plugged_in: false,
-            alarms_state: String::new(),
-            audio_player: None,
+            alarms_state,
+            audio_player,
         }
     }
+
+    async fn stop_ring(&self) -> bool {
+        let mut slot = self.ring_task.lock().await;
+        match slot.take() {
+            Some(task) => {
+                let was_active = !task.0.is_finished();
+                drop(task);
+                was_active
+            }
+            None => false,
+        }
+    }
+
+    fn set_pending_next(&self, cb: Option<StackCallback>) {
+        if let Ok(mut guard) = self.pending_next.lock() {
+            *guard = cb;
+        }
+    }
+
+    fn take_pending_next(&self) -> Option<StackCallback> {
+        self.pending_next.lock().ok().and_then(|mut g| g.take())
+    }
+
+    fn set_current_player(&self, player: Option<ActivePlayer>) {
+        if let Ok(mut guard) = self.current_player.lock() {
+            *guard = player;
+        }
+    }
+
+    fn clear_player_if_matches(&self, stream_id: Option<&str>) -> bool {
+        let Ok(mut guard) = self.current_player.lock() else {
+            return false;
+        };
+        let matches = match (&*guard, stream_id) {
+            (Some(cur), Some(id)) => cur.stream_id == id || cur.stream_id.is_empty(),
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
+        if matches {
+            *guard = None;
+        }
+        matches
+    }
+
+    fn map_schedule_id(&self, yandex_id: String, local_id: u32) {
+        if !yandex_id.is_empty()
+            && let Ok(mut map) = self.yandex_schedule_ids.lock()
+        {
+            map.insert(yandex_id, local_id);
+        }
+    }
+
+    fn resolve_schedule_id(&self, yandex_id: &str, kind: ScheduleKind) -> Option<u32> {
+        if let Ok(map) = self.yandex_schedule_ids.lock()
+            && let Some(&id) = map.get(yandex_id)
+        {
+            return Some(id);
+        }
+        if let Some(rest) = yandex_id.strip_prefix("stationd-")
+            && let Ok(id) = rest.parse::<u32>()
+        {
+            return Some(id);
+        }
+        let entries: Vec<_> = self
+            .deps
+            .schedule
+            .list()
+            .into_iter()
+            .filter(|e| e.kind == kind)
+            .collect();
+        if entries.len() == 1 || yandex_id.is_empty() {
+            entries.first().map(|e| e.id)
+        } else {
+            None
+        }
+    }
+
+    fn unmap_schedule_id(&self, yandex_id: &str, local_id: u32) {
+        if let Ok(mut map) = self.yandex_schedule_ids.lock() {
+            map.remove(yandex_id);
+            map.retain(|_, v| *v != local_id);
+        }
+    }
+}
+
+/// Formats active local alarms into minimal RFC 5545 iCalendar `alarms_state`
+/// expected by Alice's `TDeviceState.alarms_state`.
+fn format_alarms_ical(schedule: &Schedule) -> String {
+    let alarms: Vec<_> = schedule
+        .list()
+        .into_iter()
+        .filter(|e| e.kind == ScheduleKind::Alarm)
+        .collect();
+    if alarms.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from(
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Yandex LTD//NONSGML Quasar//EN\r\n",
+    );
+    for a in alarms {
+        let Ok(ts) = Timestamp::from_second(a.at) else {
+            continue;
+        };
+        let dt = ts.strftime("%Y%m%dT%H%M%SZ");
+        out.push_str("BEGIN:VEVENT\r\n");
+        out.push_str(&format!("DTSTART:{dt}\r\n"));
+        out.push_str(&format!("DTEND:{dt}\r\n"));
+        if !a.days.is_empty() {
+            let days: Vec<&str> = a
+                .days
+                .iter()
+                .filter_map(|d| match d {
+                    1 => Some("MO"),
+                    2 => Some("TU"),
+                    3 => Some("WE"),
+                    4 => Some("TH"),
+                    5 => Some("FR"),
+                    6 => Some("SA"),
+                    7 => Some("SU"),
+                    _ => None,
+                })
+                .collect();
+            if !days.is_empty() {
+                out.push_str(&format!("RRULE:FREQ=WEEKLY;BYDAY={}\r\n", days.join(",")));
+            }
+        }
+        out.push_str("BEGIN:VALARM\r\nTRIGGER:PT0S\r\nACTION:AUDIO\r\nEND:VALARM\r\n");
+        out.push_str("END:VEVENT\r\n");
+    }
+    out.push_str("END:VCALENDAR\r\n");
+    out
 }
 
 struct BackendTokenVerifier {
@@ -218,6 +413,12 @@ pub fn start(
         glagol_state,
         glagol_updates,
         glagol_started: tokio::sync::Mutex::new(false),
+        current_player: Mutex::new(None),
+        pending_next: Mutex::new(None),
+        yandex_schedule_ids: Mutex::new(HashMap::new()),
+        ring_task: tokio::sync::Mutex::new(None),
+        bt_ring_hold: tokio::sync::Mutex::new(None),
+        follow_up_pending: AtomicBool::new(false),
     });
 
     tokio::spawn(sync_loop(shared.clone(), glagol_state_rx, glagol_cmd_tx));
@@ -446,11 +647,13 @@ async fn voice_loop(
         tokio::select! {
             spot = spots.recv() => {
                 let Some(spot) = spot else { break };
+                let is_follow_up = shared.follow_up_pending.swap(false, Ordering::SeqCst);
                 let was_busy = active.as_ref().is_some_and(|j| !j.is_finished());
+                let was_ringing = shared.stop_ring().await;
                 if let Some(prev) = active.take() {
                     prev.abort();
                 }
-                if spot.button && was_busy {
+                if spot.button && !is_follow_up && (was_busy || was_ringing) {
                     log(format_args!("yandex voice: stopped by button"));
                     shared.set_alice_state("IDLE");
                     continue;
@@ -462,34 +665,90 @@ async fn voice_loop(
             }
             pushed = pushes.recv() => {
                 let Ok(directives) = pushed else { continue };
-                if directives.iter().any(|d| d.name == crate::device::STOP_ACTION)
-                    && let Some(prev) = active.take()
-                {
-                    log(format_args!("yandex voice: cancelled"));
-                    prev.abort();
+                if directives.iter().any(|d| d.name == crate::device::STOP_ACTION) {
+                    shared.follow_up_pending.store(false, Ordering::SeqCst);
+                    let stopped_ring = shared.stop_ring().await;
+                    if let Some(prev) = active.take() {
+                        log(format_args!("yandex voice: cancelled"));
+                        prev.abort();
+                    }
+                    if stopped_ring {
+                        log(format_args!("yandex ring: stopped"));
+                    }
                     shared.set_alice_state("IDLE");
+                }
+                for is_alarm in directives.iter().filter_map(rings_alarm) {
+                    let _ = shared.stop_ring().await;
+                    let s = shared.clone();
+                    *shared.ring_task.lock().await =
+                        Some(AbortOnDrop(tokio::spawn(ring_out(s, is_alarm))));
                 }
                 if directives
                     .iter()
                     .any(|d| matches!(d.name.as_str(), "audio_stop" | "player_pause"))
                 {
+                    let is_stop = directives.iter().any(|d| d.name == "audio_stop");
                     let _ = shared
                         .deps
                         .player
                         .carry_out(&crate::device::audio_stop_directive());
+                    shared.set_current_player(None);
+                    if is_stop {
+                        shared.set_pending_next(None);
+                    }
                     shared.deps.sounding.playing.store(false, Ordering::Relaxed);
+                    shared.deps.ring.flash(Flash::PlayerPause);
                     shared.set_alice_state("IDLE");
                     log(format_args!("yandex player: stopped"));
                 }
-                if directives.iter().any(|d| d.name == crate::device::PLAYED_ACTION) {
-                    shared.deps.sounding.playing.store(false, Ordering::Relaxed);
-                    shared.set_alice_state("IDLE");
+                for ended_id in directives.iter().filter_map(played_id) {
+                    if shared.clear_player_if_matches(Some(ended_id)) {
+                        shared.deps.sounding.playing.store(false, Ordering::Relaxed);
+                        shared.set_alice_state("IDLE");
+                        if let Some(cb) = shared.take_pending_next() {
+                            log(format_args!(
+                                "yandex stack: track {ended_id} finished, requesting {}",
+                                cb.name
+                            ));
+                            let s = shared.clone();
+                            tokio::spawn(run_server_action(s, cb.name, cb.payload));
+                        }
+                    }
                 }
             }
         }
     }
+    let _ = shared.stop_ring().await;
     if let Some(prev) = active {
         prev.abort();
+    }
+}
+
+/// Rings a local timer or alarm until stopped by button, command word, or timeout.
+async fn ring_out(shared: Arc<SharedState>, is_alarm: bool) {
+    let _ringing = RingingGuard::new(shared.deps.sounding.clone());
+    let _duck = shared.deps.ducker.hold();
+    let _ring = shared.deps.ring.show(Show::Ringing);
+    let what = if is_alarm { "an alarm" } else { "a timer" };
+    log(format_args!("yandex ring: ringing {what}"));
+    let Some(sound) = playback::ring_sound() else {
+        log(format_args!("yandex ring: no ring sound"));
+        return;
+    };
+    let gain = ring_gain(shared.deps.ducker.clone(), is_alarm);
+    let play = async move {
+        let mut player = match playback::Player::spawn(Some(gain)) {
+            Ok(p) => p,
+            Err(err) => return log(format_args!("yandex ring: player: {err}")),
+        };
+        loop {
+            if let Err(err) = player.pcm(sound).await {
+                return log(format_args!("yandex ring: pcm: {err}"));
+            }
+        }
+    };
+    if tokio::time::timeout(RING_FOR, play).await.is_err() {
+        log(format_args!("yandex ring: {what} rang unanswered"));
     }
 }
 
@@ -555,6 +814,7 @@ async fn handle_voice_turn(shared: Arc<SharedState>, mut spot: Spot) {
     let mut tts_tx: Option<mpsc::UnboundedSender<Vec<u8>>> = None;
     let mut tts_task: Option<AbortOnDrop> = None;
     let mut got_response = false;
+    let mut should_listen = false;
     let mut rejected = false;
     let mut sent_audio_bytes = 0usize;
     let deadline = tokio::time::Instant::now() + TURN_TIMEOUT;
@@ -635,6 +895,9 @@ async fn handle_voice_turn(shared: Arc<SharedState>, mut spot: Spot) {
                     Ok(UniProxyEvent::AliceResponse { ref_message_id, response })
                         if ref_message_id == voice_msg_id =>
                     {
+                        if let Some(vr) = response.voice_response.as_ref() {
+                            should_listen = vr.should_listen;
+                        }
                         if let Some(resp) = response.response {
                             directives = resp.directives;
                         }
@@ -670,13 +933,11 @@ async fn handle_voice_turn(shared: Arc<SharedState>, mut spot: Spot) {
                 ref_message_id,
                 response,
             } if ref_message_id == voice_msg_id => {
-                if let Some(text) = response
-                    .voice_response
-                    .as_ref()
-                    .and_then(|v| v.output_speech.as_ref())
-                    .and_then(|o| o.text.as_deref())
-                {
-                    log(format_args!("yandex alice: {text}"));
+                if let Some(vr) = response.voice_response.as_ref() {
+                    should_listen = vr.should_listen;
+                    if let Some(text) = vr.output_speech.as_ref().and_then(|o| o.text.as_deref()) {
+                        log(format_args!("yandex alice: {text}"));
+                    }
                 }
                 let has_voice = response
                     .voice_response
@@ -725,13 +986,115 @@ async fn handle_voice_turn(shared: Arc<SharedState>, mut spot: Spot) {
     }
     drop(tts_tx.take());
 
+    let started_audio = directives.iter().any(|d| d.name == "audio_play");
     if got_response || !directives.is_empty() {
         execute_directives(&shared, &directives, tts_task).await;
     } else if let Some(task) = tts_task {
         task.wait().await;
     }
     drop(ring_hold);
+    drop(_duck);
+    drop(_answering);
     shared.set_alice_state("IDLE");
+    if should_listen
+        && !started_audio
+        && !shared.deps.mute.muted()
+        && let Some(ref trigger) = shared.deps.follow_up
+    {
+        log(format_args!("yandex voice: should_listen follow-up"));
+        shared.follow_up_pending.store(true, Ordering::SeqCst);
+        let _ = trigger.send(());
+    }
+}
+
+fn run_server_action(
+    shared: Arc<SharedState>,
+    name: String,
+    payload: Option<prost_types::Struct>,
+) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+    Box::pin(async move {
+        let Some(handle) = shared.session.read().await.clone() else {
+            log(format_args!(
+                "yandex action {name}: no active UniProxy session"
+            ));
+            return;
+        };
+        let Some(creds) = shared.auth.credentials() else {
+            return;
+        };
+        let mut events = handle.subscribe();
+        let msg_id = match handle.send_server_action(
+            &creds.auth_token,
+            &name,
+            payload,
+            shared.device_state(),
+        ) {
+            Ok(id) => id,
+            Err(err) => {
+                log(format_args!("yandex action {name}: send failed: {err:#}"));
+                return;
+            }
+        };
+        let mut directives = Vec::new();
+        let mut tts_stream_id: Option<u32> = None;
+        let mut tts_tx: Option<mpsc::UnboundedSender<Vec<u8>>> = None;
+        let mut tts_task: Option<AbortOnDrop> = None;
+        let deadline = tokio::time::Instant::now() + TURN_TIMEOUT;
+
+        while tokio::time::Instant::now() < deadline {
+            let ev = match tokio::time::timeout_at(deadline, events.recv()).await {
+                Ok(Ok(ev)) => ev,
+                _ => break,
+            };
+            match ev {
+                UniProxyEvent::AliceResponse {
+                    ref_message_id,
+                    response,
+                } if ref_message_id == msg_id => {
+                    let has_voice = response
+                        .voice_response
+                        .as_ref()
+                        .is_some_and(|v| v.has_voice_response);
+                    if let Some(resp) = response.response {
+                        directives = resp.directives;
+                    }
+                    if !has_voice && tts_stream_id.is_none() {
+                        break;
+                    }
+                }
+                UniProxyEvent::TtsStart {
+                    ref_message_id,
+                    stream_id,
+                    ..
+                } if ref_message_id == msg_id => {
+                    tts_stream_id = Some(stream_id as u32);
+                    let (tx, rx) = mpsc::unbounded_channel();
+                    tts_tx = Some(tx);
+                    let ducker = shared.deps.ducker.clone();
+                    tts_task = Some(AbortOnDrop(tokio::spawn(play_stream(ducker, rx))));
+                }
+                UniProxyEvent::TtsAudio { stream_id, data } if tts_stream_id == Some(stream_id) => {
+                    if let Some(tx) = tts_tx.as_ref() {
+                        let _ = tx.send(data);
+                    }
+                }
+                UniProxyEvent::StreamClosed { stream_id }
+                    if tts_stream_id == Some(stream_id as u32) =>
+                {
+                    drop(tts_tx.take());
+                    break;
+                }
+                UniProxyEvent::Disconnected { .. } => break,
+                _ => {}
+            }
+        }
+        drop(tts_tx.take());
+        if !directives.is_empty() {
+            execute_directives(&shared, &directives, tts_task).await;
+        } else if let Some(task) = tts_task {
+            task.wait().await;
+        }
+    })
 }
 
 async fn run_text_turn(shared: &Arc<SharedState>, text: &str) {
@@ -842,11 +1205,15 @@ async fn glagol_command_loop(
                 }
             }
             GlagolCommand::Stop => {
+                let _ = shared.stop_ring().await;
                 let _ = shared
                     .deps
                     .player
                     .carry_out(&crate::device::audio_stop_directive());
+                shared.set_current_player(None);
+                shared.set_pending_next(None);
                 shared.deps.sounding.playing.store(false, Ordering::Relaxed);
+                shared.deps.ring.flash(Flash::PlayerPause);
                 shared.set_alice_state("IDLE");
             }
             GlagolCommand::Play => {
@@ -916,49 +1283,268 @@ async fn execute_one(shared: &Arc<SharedState>, action: DirectiveAction) {
             }
         }
         DirectiveAction::AudioPlay { directive } => {
+            let stream_id = stream_field(&directive, "id")
+                .and_then(|k| match k {
+                    Kind::StringValue(s) => Some(s.clone()),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            let offset_ms = stream_field(&directive, "offset_ms")
+                .and_then(|k| match k {
+                    Kind::NumberValue(n) => Some(*n as i64),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            let next_cb = extract_audio_callback(&directive, "on_finished");
             if let Some(Err(err)) = shared.deps.player.carry_out(&directive) {
                 log(format_args!("yandex directive audio_play: {err:#}"));
             } else {
+                shared.set_current_player(Some(ActivePlayer {
+                    stream_id,
+                    started: Instant::now(),
+                    offset_ms,
+                }));
+                if next_cb.is_some() {
+                    shared.set_pending_next(next_cb);
+                }
                 shared.deps.sounding.playing.store(true, Ordering::Relaxed);
+                shared.deps.ring.flash(Flash::PlayerContinue);
                 shared.set_alice_state("IDLE");
             }
         }
-        DirectiveAction::AudioStop | DirectiveAction::PlayerPause => {
+        DirectiveAction::AudioStop => {
             let _ = shared
                 .deps
                 .player
                 .carry_out(&crate::device::audio_stop_directive());
+            shared.set_current_player(None);
+            shared.set_pending_next(None);
             shared.deps.sounding.playing.store(false, Ordering::Relaxed);
+            shared.deps.ring.flash(Flash::PlayerPause);
             shared.set_alice_state("IDLE");
+        }
+        DirectiveAction::PlayerPause => {
+            let _ = shared
+                .deps
+                .player
+                .carry_out(&crate::device::audio_stop_directive());
+            shared.set_current_player(None);
+            shared.deps.sounding.playing.store(false, Ordering::Relaxed);
+            shared.deps.ring.flash(Flash::PlayerPause);
+            shared.set_alice_state("IDLE");
+        }
+        DirectiveAction::PlayerContinue => {
+            shared.deps.ring.flash(Flash::PlayerContinue);
+        }
+        DirectiveAction::PlayerNext => {
+            shared.deps.ring.flash(Flash::PlayerNext);
+            if let Some(cb) = shared.take_pending_next() {
+                let s = shared.clone();
+                tokio::spawn(run_server_action(s, cb.name, cb.payload));
+            }
+        }
+        DirectiveAction::PlayerPrevious => {
+            shared.deps.ring.flash(Flash::PlayerPrev);
+        }
+        DirectiveAction::ClearQueue => {
+            shared.set_pending_next(None);
+        }
+        DirectiveAction::StackEngineGetNext(payload) => {
+            shared.set_pending_next(Some(StackCallback {
+                name: "@@mm_stack_engine_get_next".into(),
+                payload,
+            }));
         }
         DirectiveAction::BluetoothSet(on) => {
             let alias = shared.cfg.device_name.as_str();
             if let Err(err) = shared.deps.bluetooth.set_powered(on, Some(alias)) {
                 log(format_args!("yandex directive bluetooth({on}): {err:#}"));
+            } else if on {
+                *shared.bt_ring_hold.lock().await =
+                    Some(shared.deps.ring.show(Show::BluetoothPlaying));
+            } else {
+                *shared.bt_ring_hold.lock().await = None;
             }
         }
-        DirectiveAction::TimerSet(_)
-        | DirectiveAction::TimerCancel(_)
-        | DirectiveAction::TimerPause(_)
-        | DirectiveAction::TimerResume(_)
-        | DirectiveAction::AlarmAdd(_)
-        | DirectiveAction::AlarmCancel(_)
-        | DirectiveAction::AlarmStop
-        | DirectiveAction::AlarmSnooze => {
-            log(format_args!("yandex directive schedule: {action:?}"));
+        DirectiveAction::TimerSet(ts) => {
+            let Some(t) = ts.timer else {
+                log(format_args!("yandex timer_set: empty timer"));
+                return;
+            };
+            let secs = i64::from(if t.remaining > 0 {
+                t.remaining
+            } else {
+                t.duration
+            })
+            .max(1);
+            match shared
+                .deps
+                .schedule
+                .add_timer(Timestamp::now(), secs, &t.title)
+            {
+                Ok(entry) => {
+                    shared.map_schedule_id(t.timer_id.clone(), entry.id);
+                    log(format_args!(
+                        "yandex timer set: id={} local={} secs={secs} title={:?}",
+                        t.timer_id, entry.id, t.title
+                    ));
+                }
+                Err(err) => log(format_args!("yandex timer set: {err:#}")),
+            }
         }
-        DirectiveAction::ClearQueue
-        | DirectiveAction::PlayerContinue
-        | DirectiveAction::PlayerNext
-        | DirectiveAction::PlayerPrevious
-        | DirectiveAction::DoNotDisturb(_)
-        | DirectiveAction::LedAnimation(_) => {
+        DirectiveAction::TimerCancel(id) => {
+            let _ = shared.stop_ring().await;
+            if let Some(local_id) = shared.resolve_schedule_id(&id, ScheduleKind::Timer) {
+                match shared.deps.schedule.cancel(local_id) {
+                    Ok(_) => {
+                        shared.unmap_schedule_id(&id, local_id);
+                        log(format_args!(
+                            "yandex timer cancelled: id={id} local={local_id}"
+                        ));
+                    }
+                    Err(err) => log(format_args!("yandex timer cancel: {err:#}")),
+                }
+            }
+        }
+        DirectiveAction::TimerPause(id) => {
+            if let Some(local_id) = shared.resolve_schedule_id(&id, ScheduleKind::Timer) {
+                if let Err(err) = shared.deps.schedule.pause(Timestamp::now(), local_id, true) {
+                    log(format_args!("yandex timer pause: {err:#}"));
+                } else {
+                    log(format_args!(
+                        "yandex timer paused: id={id} local={local_id}"
+                    ));
+                }
+            }
+        }
+        DirectiveAction::TimerResume(id) => {
+            if let Some(local_id) = shared.resolve_schedule_id(&id, ScheduleKind::Timer) {
+                if let Err(err) = shared
+                    .deps
+                    .schedule
+                    .pause(Timestamp::now(), local_id, false)
+                {
+                    log(format_args!("yandex timer resume: {err:#}"));
+                } else {
+                    log(format_args!(
+                        "yandex timer resumed: id={id} local={local_id}"
+                    ));
+                }
+            }
+        }
+        DirectiveAction::AlarmAdd(add) => {
+            let Some(alarm) = add.alarm else {
+                log(format_args!("yandex alarm_add: empty alarm"));
+                return;
+            };
+            let Some(lt) = alarm.local_time else {
+                log(format_args!("yandex alarm_add: missing local_time"));
+                return;
+            };
+            let hhmm = format!("{:02}:{:02}", lt.hours % 24, lt.minutes % 60);
+            let mut days: Vec<u8> = Vec::new();
+            let mut date: Option<String> = None;
+            for ad in &alarm.activation_days {
+                match &ad.day {
+                    Some(Day::Weekday(w)) if (1..=7).contains(w) => days.push(*w as u8),
+                    Some(Day::Date(d)) => {
+                        date = Some(format!("{:04}-{:02}-{:02}", d.year, d.month, d.day));
+                    }
+                    _ => {}
+                }
+            }
+            if !days.is_empty() {
+                date = None;
+            }
+            match shared.deps.schedule.add_alarm(
+                Timestamp::now(),
+                &hhmm,
+                date.as_deref(),
+                &days,
+                &alarm.title,
+            ) {
+                Ok(entry) => {
+                    shared.map_schedule_id(alarm.alarm_id.clone(), entry.id);
+                    log(format_args!(
+                        "yandex alarm set: id={} local={} at={hhmm} days={days:?} date={date:?}",
+                        alarm.alarm_id, entry.id
+                    ));
+                }
+                Err(err) => log(format_args!("yandex alarm set: {err:#}")),
+            }
+        }
+        DirectiveAction::AlarmCancel(id) => {
+            let _ = shared.stop_ring().await;
+            if let Some(local_id) = shared.resolve_schedule_id(&id, ScheduleKind::Alarm) {
+                match shared.deps.schedule.cancel(local_id) {
+                    Ok(_) => {
+                        shared.unmap_schedule_id(&id, local_id);
+                        log(format_args!(
+                            "yandex alarm cancelled: id={id} local={local_id}"
+                        ));
+                    }
+                    Err(err) => log(format_args!("yandex alarm cancel: {err:#}")),
+                }
+            }
+        }
+        DirectiveAction::AlarmStop => {
+            if shared.stop_ring().await {
+                log(format_args!("yandex alarm/timer stopped by directive"));
+            }
+        }
+        DirectiveAction::AlarmSnooze => {
+            let _ = shared.stop_ring().await;
+            match shared
+                .deps
+                .schedule
+                .add_timer(Timestamp::now(), SNOOZE_SECS, "Будильник")
+            {
+                Ok(entry) => log(format_args!(
+                    "yandex alarm snoozed for {SNOOZE_SECS}s (local={})",
+                    entry.id
+                )),
+                Err(err) => log(format_args!("yandex alarm snooze: {err:#}")),
+            }
+        }
+        DirectiveAction::DoNotDisturb(_) | DirectiveAction::LedAnimation(_) => {
             log(format_args!("yandex directive: {action:?}"));
         }
         DirectiveAction::Unknown { name, .. } => {
             log(format_args!("yandex directive unhandled: {name}"));
         }
     }
+}
+
+/// Extracts a callback (`on_finished` / `on_started`) from an `audio_play`
+/// directive's `payload.callbacks.<key>`.
+fn extract_audio_callback(directive: &Directive, key: &str) -> Option<StackCallback> {
+    let callbacks = match directive
+        .payload
+        .as_ref()?
+        .fields
+        .get("callbacks")?
+        .kind
+        .as_ref()?
+    {
+        Kind::StructValue(s) => s,
+        _ => return None,
+    };
+    let cb = match callbacks.fields.get(key)?.kind.as_ref()? {
+        Kind::StructValue(s) => s,
+        _ => return None,
+    };
+    let name = match cb.fields.get("name")?.kind.as_ref()? {
+        Kind::StringValue(s) if !s.is_empty() => s.clone(),
+        _ => return None,
+    };
+    let payload = cb
+        .fields
+        .get("payload")
+        .and_then(|v| match v.kind.as_ref() {
+            Some(Kind::StructValue(s)) => Some(s.clone()),
+            _ => None,
+        });
+    Some(StackCallback { name, payload })
 }
 
 fn spawn_tts_player(ducker: &Arc<Ducker>) -> Option<playback::Player> {
@@ -1236,7 +1822,7 @@ mod tests {
         let mixer_val = Arc::new(AtomicU8::new(100));
         let volume = Arc::new(Volume::new(Box::new(FakeMixer(mixer_val.clone())), &dir));
         let tz = jiff::tz::TimeZone::get("UTC").unwrap();
-        let schedule = Arc::new(Schedule::load(None, tz).unwrap());
+        let schedule = Arc::new(Schedule::load(None, tz).unwrap().ringing_here(true));
         let player = Arc::new(MediaPlayer::new(schedule.clone()).unwrap());
         let ring = Ring::spawn(&dir.join("fb"), &dir, &dir.join("left"), true);
         let ducker = Arc::new(Ducker::new(
@@ -1288,6 +1874,8 @@ mod tests {
                 .await
                 .unwrap();
 
+        let (follow_tx, mut follow_rx) = mpsc::unbounded_channel();
+        let mute = Arc::new(MicMute::default());
         let shared = Arc::new(SharedState {
             cfg: YandexConfig::default(),
             identity,
@@ -1301,6 +1889,8 @@ mod tests {
                 ducker,
                 sounding,
                 bluetooth,
+                mute,
+                follow_up: Some(follow_tx),
                 lang: "ru-RU".into(),
                 timezone: "UTC".into(),
             }),
@@ -1308,6 +1898,12 @@ mod tests {
             glagol_state,
             glagol_updates,
             glagol_started: tokio::sync::Mutex::new(true),
+            current_player: Mutex::new(None),
+            pending_next: Mutex::new(None),
+            yandex_schedule_ids: Mutex::new(HashMap::new()),
+            ring_task: tokio::sync::Mutex::new(None),
+            bt_ring_hold: tokio::sync::Mutex::new(None),
+            follow_up_pending: AtomicBool::new(false),
         });
 
         run_text_turn(&shared, "громкость 8").await;
@@ -1316,6 +1912,70 @@ mod tests {
             "16"
         );
         assert!((glagol_rx.borrow().volume - 0.8).abs() < 1e-6);
+
+        // Verify timer_set -> schedule -> pause/resume -> cancel and alarm_add -> alarms_state iCal
+        let timer_dir = crate::device::timer_set_directive("yt-1", 1000, 30, "чай");
+        execute_directives(&shared, &[timer_dir], None).await;
+        assert_eq!(shared.deps.schedule.list().len(), 1);
+        execute_directives(
+            &shared,
+            &[crate::device::timer_pause_directive("yt-1")],
+            None,
+        )
+        .await;
+        assert!(shared.deps.schedule.list()[0].paused_left.is_some());
+        execute_directives(
+            &shared,
+            &[crate::device::timer_resume_directive("yt-1")],
+            None,
+        )
+        .await;
+        assert!(shared.deps.schedule.list()[0].paused_left.is_none());
+        execute_directives(
+            &shared,
+            &[crate::device::timer_cancel_directive("yt-1")],
+            None,
+        )
+        .await;
+        assert!(shared.deps.schedule.list().is_empty());
+
+        let alarm_tz = jiff::tz::TimeZone::get("UTC").unwrap();
+        let alarm_dir = crate::device::alarm_add_directive(
+            "ya-1",
+            jiff::civil::time(7, 30, 0, 0),
+            &crate::device::AlarmDays::Weekdays(vec![1, 3, 5]),
+            &alarm_tz,
+            "Подъём",
+        );
+        execute_directives(&shared, &[alarm_dir], None).await;
+        let state = shared.device_state();
+        assert!(state.alarms_state.contains("BEGIN:VCALENDAR"));
+        assert!(state.alarms_state.contains("BYDAY=MO,WE,FR"));
+        execute_directives(
+            &shared,
+            &[crate::device::alarm_cancel_directive("ya-1")],
+            None,
+        )
+        .await;
+        assert!(shared.device_state().alarms_state.is_empty());
+
+        // Verify @@mm_stack_engine_get_next callback capture
+        let stack_dir = Directive {
+            directive_type: "server_action".into(),
+            name: "@@mm_stack_engine_get_next".into(),
+            analytics_type: String::new(),
+            is_led_silent: false,
+            payload: Some(crate::device::json_struct(
+                serde_json::json!({"stack_session_id": "s-42"})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            )),
+            payload_raw: Vec::new(),
+        };
+        execute_directives(&shared, &[stack_dir], None).await;
+        let cb = shared.take_pending_next().expect("stack callback captured");
+        assert_eq!(cb.name, "@@mm_stack_engine_get_next");
 
         // Now test a live VoiceInput turn with PCM -> Ogg/Opus streaming
         let (pcm_tx, pcm_rx) = mpsc::unbounded_channel();
@@ -1334,6 +1994,7 @@ mod tests {
             "8"
         );
         assert_eq!(glagol_rx.borrow().alice_state, "IDLE");
+        assert!(follow_rx.try_recv().is_err());
 
         server.await.unwrap();
         let _ = std::fs::remove_dir_all(dir);

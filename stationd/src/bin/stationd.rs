@@ -217,12 +217,16 @@ async fn main() -> anyhow::Result<()> {
             });
             let pushes = schedule.subscribe_local();
             let sounding: Arc<Sounding> = Arc::default();
+            let mut yandex_follow_up: Option<mpsc::UnboundedSender<()>> = None;
+            let mut yandex_mute: Option<Arc<MicMute>> = None;
             let (heard, own) = if own_platform.own {
                 let (numbers, clock) = mpsc::unbounded_channel();
                 let cue = platform::volume_cue(ring.clone(), numbers);
                 let volume = Arc::new(Volume::speaker().with_cue(cue));
                 let mute = Arc::new(MicMute::default());
                 let (button, listen) = mpsc::unbounded_channel();
+                yandex_follow_up = Some(button.clone());
+                yandex_mute = Some(mute.clone());
                 let shown = ring.shown();
                 let lost = Duration::from_secs(own_platform.wifi_setup_after_min * 60);
                 tokio::spawn(platform::wifi::set_country(
@@ -298,6 +302,8 @@ async fn main() -> anyhow::Result<()> {
                     ducker: ducker.clone(),
                     sounding: Arc::clone(&sounding),
                     bluetooth: Arc::new(platform::bluetooth::BluetoothController::speaker()),
+                    mute: yandex_mute.unwrap_or_default(),
+                    follow_up: yandex_follow_up,
                     lang: "ru-RU".into(),
                     timezone: timezone_name.clone(),
                 };

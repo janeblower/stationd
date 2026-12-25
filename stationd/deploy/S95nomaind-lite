@@ -50,7 +50,7 @@ maind_up() { ps w | grep -q '[m]aind --platformd'; }
 # Produces an empty task list for quasar_launcher2 so maind does not start,
 # while preserving keymaster_svc, bluetoothd, bluealsa, and dropbear.
 make_launch() {
-	printf '{"tasks":[]}\n' >"$launch"
+	printf '{"nodes":[{"name":"main","root":".","tasks":[]}]}\n' >"$launch"
 }
 
 stop_quasar() {
