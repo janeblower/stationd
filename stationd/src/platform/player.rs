@@ -75,6 +75,7 @@ pub struct Player {
     last: Mutex<Option<TrackState>>,
     eq_gains: Arc<Mutex<([f64; 5], f64)>>,
     eq_gen: Arc<AtomicU64>,
+    speed_x100: Arc<AtomicU64>,
 }
 
 /// A stream being played; dropping it stops it at once.
@@ -107,7 +108,19 @@ impl Player {
             last: Mutex::default(),
             eq_gains: Arc::new(Mutex::new(([0.0; 5], 0.0))),
             eq_gen: Arc::new(AtomicU64::new(0)),
+            speed_x100: Arc::new(AtomicU64::new(100)),
         })
+    }
+
+    /// Sets playback speed (`0.5..=2.0`, default `1.0`), taking effect live.
+    pub fn set_speed(&self, speed: f64) {
+        let clamped = (speed.clamp(0.5, 2.0) * 100.0).round() as u64;
+        self.speed_x100.store(clamped, Ordering::Relaxed);
+    }
+
+    /// Returns the current playback speed (`0.5..=2.0`).
+    pub fn speed(&self) -> f64 {
+        self.speed_x100.load(Ordering::Relaxed) as f64 / 100.0
     }
 
     /// Sets the 5-band equalizer gains (dB, ±12) and preamp (dB), taking
@@ -187,10 +200,16 @@ impl Player {
             Some(Kind::NumberValue(n)) => n.max(0.0) as u64,
             _ => 0,
         });
+        if let Some(Kind::NumberValue(sp)) = stream_field(d, "playback_speed")
+            && *sp > 0.0
+        {
+            self.set_speed(*sp);
+        }
         let encryption_key = encryption_key_from_directive(d);
         let norm_db = normalization_from_directive(d);
         let eq_gains = self.eq_gains.clone();
         let eq_gen = self.eq_gen.clone();
+        let speed_x100 = self.speed_x100.clone();
         let mut applied_gen = eq_gen.load(Ordering::Acquire);
         let (eq_bands, preamp_db) = *lock(&eq_gains);
         let mut dsp = DspChain::new(RATE, eq_bands, norm_db + preamp_db, 0);
@@ -234,12 +253,12 @@ impl Player {
             let played = match encryption_key.as_deref().map(Aes128Ctr::from_hex_key) {
                 Some(Ok(ctr)) => {
                     let source = ReadOnlySource::new(AesCtrReader::new(Pipe::new(rx), ctr));
-                    decode(source, offset_ms, &stopped, &mut write_fn)
+                    decode(source, offset_ms, &stopped, &speed_x100, &mut write_fn)
                 }
                 Some(Err(err)) => Err(err),
                 None => {
                     let source = ReadOnlySource::new(Pipe::new(rx));
-                    decode(source, offset_ms, &stopped, &mut write_fn)
+                    decode(source, offset_ms, &stopped, &speed_x100, &mut write_fn)
                 }
             };
             let started = output.stdin.is_some();
@@ -325,6 +344,7 @@ fn decode(
     source: ReadOnlySource<impl Read + Send + Sync + 'static>,
     offset_ms: u64,
     stop: &AtomicBool,
+    speed_x100: &AtomicU64,
     play: &mut dyn FnMut(&[i16]) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     let mss = MediaSourceStream::new(Box::new(source), Default::default());
@@ -375,7 +395,9 @@ fn decode(
         bad = 0;
         let (rate, channels) = (buf.spec().rate(), buf.spec().channels().count());
         buf.copy_to_vec_interleaved::<i16>(&mut pcm);
-        play(&stereo.convert(&pcm, rate, channels))?;
+        let eff_rate =
+            (u64::from(rate) * speed_x100.load(Ordering::Relaxed).clamp(50, 200) / 100) as u32;
+        play(&stereo.convert(&pcm, eff_rate.max(4_000), channels))?;
     }
     Ok(())
 }
@@ -721,6 +743,7 @@ mod tests {
             ReadOnlySource::new(io::Cursor::new(bytes)),
             offset_ms,
             &AtomicBool::new(false),
+            &AtomicU64::new(100),
             &mut |stereo| {
                 frames += stereo.len() / CHANNELS;
                 peak = stereo.iter().fold(peak, |p, s| p.max(s.unsigned_abs()));
@@ -759,6 +782,7 @@ mod tests {
                 ReadOnlySource::new(Pipe::new(rx)),
                 0,
                 &stop,
+                &AtomicU64::new(100),
                 &mut |stereo| {
                     frames += stereo.len() / CHANNELS;
                     stop.store(frames > enough, Ordering::Relaxed);

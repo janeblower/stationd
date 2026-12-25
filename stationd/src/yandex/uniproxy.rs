@@ -699,6 +699,7 @@ mod tests {
                 },
                 S::TtsSpeak(TtsSpeak {
                     format: "audio/opus".into(),
+                    ..Default::default()
                 }),
             )))
             .await

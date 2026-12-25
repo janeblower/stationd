@@ -214,16 +214,22 @@ async fn cue(ducker: Arc<Ducker>, sound: Vec<i16>) {
 
 /// A ring at maind's volume, but never quieter than level 1: it must wake
 /// a speaker turned down. An alarm rises as maind's own does, whatever
-/// the volume: level 1 to 7 in 2 min, and stays at 7 (`alarmd` in
+/// the volume: level 1 to `max_level` (default 7) in 2 min (`alarmd` in
 /// quasar.cfg: steps of 20 s, `finishAlarmUserVolume`).
 pub(crate) fn ring_gain(ducker: Arc<Ducker>, alarm: bool) -> playback::Gain {
+    ring_gain_max(ducker, alarm, 7)
+}
+
+pub(crate) fn ring_gain_max(ducker: Arc<Ducker>, alarm: bool, max_level: u8) -> playback::Gain {
+    let max_level = max_level.clamp(1, 10);
+    let steps = u64::from(max_level.saturating_sub(1));
     let start = Instant::now();
     let mut level = None;
     let mut logged = None;
     Box::new(move || {
         level = ducker.level().or(level);
         let rise = alarm.then(|| alarm_rise(start.elapsed()));
-        let reached = rise.map(|r| ALARM_START + (r * ALARM_STEPS as f32) as u64);
+        let reached = rise.map(|r| ALARM_START + (r * steps as f32) as u64);
         if reached.is_some() && reached != logged {
             logged = reached;
             log(format_args!(
@@ -231,12 +237,11 @@ pub(crate) fn ring_gain(ducker: Arc<Ducker>, alarm: bool) -> playback::Gain {
                 reached.unwrap_or(ALARM_START)
             ));
         }
-        ring_level(rise, level.map(duck::gain))
+        ring_level_max(rise, level.map(duck::gain), max_level)
     })
 }
 
 const ALARM_START: u64 = 1;
-const ALARM_STEPS: u64 = 6;
 /// maind's six steps of 20 s, made smooth.
 const ALARM_RISE: Duration = Duration::from_secs(120);
 
@@ -247,11 +252,29 @@ fn alarm_rise(rung: Duration) -> f32 {
 
 /// The gain of a ring `rise` into an alarm's, or of a timer's. Even in
 /// dB, so that it is heard to grow evenly.
+#[cfg(test)]
 fn ring_level(rise: Option<f32>, maind: Option<f32>) -> f32 {
-    // In dB of the levels' `volumeDbLevels` below level 10: 1 and 7.
+    ring_level_max(rise, maind, 7)
+}
+
+fn ring_level_max(rise: Option<f32>, maind: Option<f32>, max_level: u8) -> f32 {
+    // In dB of the levels' `volumeDbLevels` below level 10: level 1..10.
     const START_DB: f32 = 33.9 - 73.6;
-    const END_DB: f32 = 59.2 - 73.6;
-    let db = START_DB + (END_DB - START_DB) * rise.unwrap_or_default();
+    const LEVEL_DB: [f32; 11] = [
+        21.8 - 73.6,
+        33.9 - 73.6,
+        38.1 - 73.6,
+        42.3 - 73.6,
+        46.5 - 73.6,
+        50.8 - 73.6,
+        55.0 - 73.6,
+        59.2 - 73.6,
+        64.0 - 73.6,
+        68.8 - 73.6,
+        0.0,
+    ];
+    let end_db = LEVEL_DB[usize::from(max_level.clamp(1, 10))];
+    let db = START_DB + (end_db - START_DB) * rise.unwrap_or_default();
     let ramp = 10f32.powf(db / 20.0);
     match rise {
         Some(_) => ramp,

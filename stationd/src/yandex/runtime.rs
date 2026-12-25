@@ -19,7 +19,7 @@ use std::future::Future;
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::path::Path;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -31,7 +31,7 @@ use tokio::sync::{RwLock, broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
 
 use crate::audio::OggOpusStream;
-use crate::device::{QUASAR_DATA, played_id, rings_alarm, stream_field, volume_now};
+use crate::device::{QUASAR_DATA, played_id, rings_alarm, said_text, stream_field, volume_now};
 use crate::duck::{self, Ducker};
 use crate::journal::log;
 use crate::maind::{Spot, mic};
@@ -40,11 +40,12 @@ use crate::platform::player::RewindMode;
 use crate::platform::{MicMute, Player as MediaPlayer, Volume};
 use crate::playback;
 use crate::proto::{
-    AudioPlayer, CloseReason, CurrentlyPlaying, Directive, SpotterResult, activation_day::Day,
+    AudioPlayer, CloseReason, CurrentlyPlaying, Directive, SpotterResult, TtsSpeak,
+    activation_day::Day,
 };
 use crate::ring::{Flash, Hold, Ring, Show};
 use crate::schedule::{Kind as ScheduleKind, Schedule};
-use crate::voice::{Sounding, ring_gain};
+use crate::voice::{Sounding, ring_gain_max};
 use crate::yandex::YandexConfig;
 use crate::yandex::auth::{AuthEndpoints, AuthManager, Credentials};
 use crate::yandex::backend::{BackendClient, GlagolDevice};
@@ -59,8 +60,8 @@ use crate::yandex::mdns::{self, ServiceAnnouncement};
 use crate::yandex::smart_volume::SmartVolume;
 use crate::yandex::uniproxy::{UniProxyEvent, UniProxyHandle, UniProxySettings};
 use crate::yandex::uniproxy_proto::{
-    ActiveTimerState, AlarmStateFull, BluetoothConnection, BluetoothState, DeviceStateFull,
-    TimersState,
+    ActiveTimerState, AlarmStateFull, BluetoothConnection, BluetoothState, DeviceRemindersState,
+    DeviceStateFull, ReminderItem, TimersState,
 };
 
 const SYNC_INTERVAL: Duration = Duration::from_secs(30 * 60);
@@ -194,6 +195,11 @@ struct SharedState {
     yandex_schedule_ids: Mutex<HashMap<String, u32>>,
     ring_task: tokio::sync::Mutex<Option<AbortOnDrop>>,
     ringing_is_alarm: AtomicBool,
+    alarm_max_level: AtomicU8,
+    alarm_max_level_set: AtomicBool,
+    alarm_sound_action: Mutex<Option<StackCallback>>,
+    repeat_mode: Mutex<String>,
+    shuffle: AtomicBool,
     bt_powered: AtomicBool,
     bt_ring_hold: tokio::sync::Mutex<Option<Hold>>,
     notif_ring_hold: tokio::sync::Mutex<Option<Hold>>,
@@ -255,15 +261,26 @@ impl SharedState {
         let ringing_alarm = ringing && self.ringing_is_alarm.load(Ordering::Relaxed);
         let ringing_timer = ringing && !ringing_alarm;
         let alarms_state = format_alarms_ical(&self.deps.schedule);
-        let alarm_state = if !alarms_state.is_empty() || ringing_alarm {
+        let max_level_set = self.alarm_max_level_set.load(Ordering::Relaxed);
+        let sound_set = self
+            .alarm_sound_action
+            .lock()
+            .ok()
+            .is_some_and(|g| g.is_some());
+        let alarm_state = if !alarms_state.is_empty() || ringing_alarm || max_level_set || sound_set
+        {
             Some(AlarmStateFull {
                 icalendar: alarms_state.clone(),
                 currently_playing: ringing_alarm,
+                max_sound_level: i32::from(self.alarm_max_level.load(Ordering::Relaxed)),
+                max_sound_level_is_set: max_level_set,
+                sound_alarm_setting_is_set: sound_set,
             })
         } else {
             None
         };
         let timers = self.active_timers_state(ringing_timer);
+        let device_reminders = self.device_reminders_state();
         let bluetooth = if self.bt_powered.load(Ordering::Relaxed) {
             let conns: Vec<BluetoothConnection> = self
                 .deps
@@ -288,7 +305,29 @@ impl SharedState {
             timers,
             audio_player,
             bluetooth,
+            device_reminders,
         }
+    }
+
+    fn device_reminders_state(&self) -> Option<DeviceRemindersState> {
+        let items: Vec<ReminderItem> = self
+            .deps
+            .schedule
+            .list()
+            .into_iter()
+            .filter(|e| e.kind == ScheduleKind::Reminder)
+            .map(|e| ReminderItem {
+                id: format!("stationd-{}", e.id),
+                text: e.text,
+                epoch: e.at.to_string(),
+                time_zone: self.deps.timezone.clone(),
+                origin: self.identity.device_id.clone(),
+            })
+            .collect();
+        (!items.is_empty()).then_some(DeviceRemindersState {
+            list: items,
+            sync_status: 1,
+        })
     }
 
     fn active_timers_state(&self, ringing_timer: bool) -> Option<TimersState> {
@@ -544,6 +583,11 @@ pub fn start(
         yandex_schedule_ids: Mutex::new(HashMap::new()),
         ring_task: tokio::sync::Mutex::new(None),
         ringing_is_alarm: AtomicBool::new(false),
+        alarm_max_level: AtomicU8::new(7),
+        alarm_max_level_set: AtomicBool::new(false),
+        alarm_sound_action: Mutex::new(None),
+        repeat_mode: Mutex::new("none".into()),
+        shuffle: AtomicBool::new(false),
         bt_powered: AtomicBool::new(false),
         bt_ring_hold: tokio::sync::Mutex::new(None),
         notif_ring_hold: tokio::sync::Mutex::new(None),
@@ -649,6 +693,16 @@ fn apply_sync_settings(shared: &SharedState, info: &crate::yandex::backend::Sync
         {
             shared.dnd.store(dnd, Ordering::Relaxed);
             log(format_args!("yandex sync: dnd={dnd}"));
+        }
+        // Child-lock touch buttons toggle
+        if let Some(blocked) = cfg
+            .get("buttonClickProhibited")
+            .or_else(|| cfg.get("buttonsBlocked"))
+            .or_else(|| cfg.get("button_click_prohibited"))
+            .and_then(|v| v.as_bool())
+        {
+            crate::platform::set_buttons_blocked(blocked);
+            log(format_args!("yandex sync: buttons_blocked={blocked}"));
         }
     }
 }
@@ -882,7 +936,34 @@ async fn voice_loop(
                     }
                     log(format_args!("yandex player: stopped"));
                 }
+                for text in directives.iter().filter_map(|d| said_text(d.payload.as_ref())) {
+                    let s = shared.clone();
+                    let phrase = format!("повтори: {text}");
+                    tokio::spawn(async move {
+                        if !s.dnd.load(Ordering::Relaxed) {
+                            play_stock_cue(&s.deps.ducker, playback::NOTIFICATION).await;
+                        }
+                        run_text_turn(&s, &phrase).await;
+                    });
+                }
                 for ended_id in directives.iter().filter_map(played_id) {
+                    let repeat_one = shared
+                        .repeat_mode
+                        .lock()
+                        .ok()
+                        .is_some_and(|m| m.as_str() == "one");
+                    if repeat_one
+                        && matches!(shared.deps.player.rewind(RewindMode::Absolute, 0), Ok(true))
+                    {
+                        if let Ok(mut g) = shared.current_player.lock()
+                            && let Some(p) = g.as_mut()
+                        {
+                            p.offset_ms = 0;
+                            p.started = Some(Instant::now());
+                        }
+                        log(format_args!("yandex player: repeating track {ended_id}"));
+                        continue;
+                    }
                     if shared.clear_player_if_matches(Some(ended_id)) {
                         shared.deps.sounding.playing.store(false, Ordering::Relaxed);
                         shared.set_alice_state("IDLE");
@@ -906,18 +987,55 @@ async fn voice_loop(
 }
 
 /// Rings a local timer or alarm until stopped by button, command word, or timeout.
+/// For alarms with a configured custom media `ServerAction`, triggers the cloud
+/// melody first and falls back to stock `timer.opus` if playback is not confirmed
+/// within 8 s (`alarmSoundFallbackMediaNotConfirmed`).
 async fn ring_out(shared: Arc<SharedState>, is_alarm: bool) {
     shared.ringing_is_alarm.store(is_alarm, Ordering::Relaxed);
     let _ringing = RingingGuard::new(shared.deps.sounding.clone());
-    let _duck = shared.deps.ducker.hold();
     let _ring = shared.deps.ring.show(Show::Ringing);
     let what = if is_alarm { "an alarm" } else { "a timer" };
     log(format_args!("yandex ring: ringing {what}"));
+
+    if is_alarm
+        && let Some(cb) = shared
+            .alarm_sound_action
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+    {
+        log(format_args!(
+            "yandex ring: starting custom alarm melody {}",
+            cb.name
+        ));
+        let s = shared.clone();
+        tokio::spawn(run_server_action(s, cb.name, cb.payload));
+        let confirm_deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+        while tokio::time::Instant::now() < confirm_deadline {
+            if shared.deps.sounding.playing.load(Ordering::Relaxed) {
+                log(format_args!("yandex ring: custom alarm melody confirmed"));
+                let _ = tokio::time::timeout(RING_FOR, async {
+                    while shared.deps.sounding.playing.load(Ordering::Relaxed) {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
+                })
+                .await;
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        log(format_args!(
+            "yandex ring: custom alarm melody not confirmed, falling back to stock sound"
+        ));
+    }
+
+    let _duck = shared.deps.ducker.hold();
     let Some(sound) = playback::ring_sound() else {
         log(format_args!("yandex ring: no ring sound"));
         return;
     };
-    let gain = ring_gain(shared.deps.ducker.clone(), is_alarm);
+    let max_level = shared.alarm_max_level.load(Ordering::Relaxed);
+    let gain = ring_gain_max(shared.deps.ducker.clone(), is_alarm, max_level);
     let play = async move {
         let mut player = match playback::Player::spawn(Some(gain)) {
             Ok(p) => p,
@@ -1162,7 +1280,7 @@ async fn handle_voice_turn(shared: Arc<SharedState>, mut spot: Spot) {
             UniProxyEvent::TtsStart {
                 ref_message_id,
                 stream_id,
-                ..
+                speak,
             } if ref_message_id == voice_msg_id => {
                 tts_stream_id = Some(stream_id as u32);
                 ring_hold = Some(shared.deps.ring.show(Show::Speaking));
@@ -1170,7 +1288,12 @@ async fn handle_voice_turn(shared: Arc<SharedState>, mut spot: Spot) {
                 let (tx, rx) = mpsc::unbounded_channel();
                 tts_tx = Some(tx);
                 let ducker = shared.deps.ducker.clone();
-                tts_task = Some(AbortOnDrop(tokio::spawn(play_stream(ducker, rx))));
+                let level_override = tts_level_override(&speak);
+                tts_task = Some(AbortOnDrop(tokio::spawn(play_stream(
+                    ducker,
+                    rx,
+                    level_override,
+                ))));
             }
             UniProxyEvent::TtsAudio { stream_id, data } if tts_stream_id == Some(stream_id) => {
                 if let Some(tx) = tts_tx.as_ref() {
@@ -1268,13 +1391,18 @@ fn run_server_action(
                 UniProxyEvent::TtsStart {
                     ref_message_id,
                     stream_id,
-                    ..
+                    speak,
                 } if ref_message_id == msg_id => {
                     tts_stream_id = Some(stream_id as u32);
                     let (tx, rx) = mpsc::unbounded_channel();
                     tts_tx = Some(tx);
                     let ducker = shared.deps.ducker.clone();
-                    tts_task = Some(AbortOnDrop(tokio::spawn(play_stream(ducker, rx))));
+                    let level_override = tts_level_override(&speak);
+                    tts_task = Some(AbortOnDrop(tokio::spawn(play_stream(
+                        ducker,
+                        rx,
+                        level_override,
+                    ))));
                 }
                 UniProxyEvent::TtsAudio { stream_id, data } if tts_stream_id == Some(stream_id) => {
                     if let Some(tx) = tts_tx.as_ref() {
@@ -1357,7 +1485,7 @@ async fn run_text_turn(shared: &Arc<SharedState>, text: &str) {
             UniProxyEvent::TtsStart {
                 ref_message_id,
                 stream_id,
-                ..
+                speak,
             } if ref_message_id == msg_id => {
                 tts_stream_id = Some(stream_id as u32);
                 ring_hold = Some(shared.deps.ring.show(Show::Speaking));
@@ -1365,7 +1493,12 @@ async fn run_text_turn(shared: &Arc<SharedState>, text: &str) {
                 let (tx, rx) = mpsc::unbounded_channel();
                 tts_tx = Some(tx);
                 let ducker = shared.deps.ducker.clone();
-                tts_task = Some(AbortOnDrop(tokio::spawn(play_stream(ducker, rx))));
+                let level_override = tts_level_override(&speak);
+                tts_task = Some(AbortOnDrop(tokio::spawn(play_stream(
+                    ducker,
+                    rx,
+                    level_override,
+                ))));
             }
             UniProxyEvent::TtsAudio { stream_id, data } if tts_stream_id == Some(stream_id) => {
                 if let Some(tx) = tts_tx.as_ref() {
@@ -1668,6 +1801,28 @@ async fn execute_one(shared: &Arc<SharedState>, action: DirectiveAction) {
                 shared.set_alice_state("IDLE");
             }
         }
+        DirectiveAction::PlaybackSpeed(speed) => {
+            shared.deps.player.set_speed(speed);
+            log(format_args!("yandex player speed: {speed:.2}x"));
+        }
+        DirectiveAction::PlayerRepeat(mode) => {
+            if let Ok(mut g) = shared.repeat_mode.lock() {
+                *g = mode.clone();
+            }
+            log(format_args!("yandex player repeat: {mode}"));
+        }
+        DirectiveAction::PlayerShuffle(on) => {
+            shared.shuffle.store(on, Ordering::Relaxed);
+            log(format_args!("yandex player shuffle: {on}"));
+        }
+        DirectiveAction::PlayerLike(liked) => {
+            shared.deps.ring.flash(Flash::PlayerContinue);
+            log(format_args!("yandex player like: {liked}"));
+        }
+        DirectiveAction::PlayerDislike(disliked) => {
+            shared.deps.ring.flash(Flash::PlayerNext);
+            log(format_args!("yandex player dislike: {disliked}"));
+        }
         DirectiveAction::EqualizerFixed(gains) => {
             let bands = fit_5_bands(&gains);
             shared.deps.player.set_equalizer(bands, 0.0);
@@ -1681,6 +1836,14 @@ async fn execute_one(shared: &Arc<SharedState>, action: DirectiveAction) {
                 name: "@@mm_stack_engine_get_next".into(),
                 payload,
             }));
+        }
+        DirectiveAction::ServerAction { name, payload } => {
+            if name == "reminders_on_shoot_semantic_frame" && !shared.dnd.load(Ordering::Relaxed) {
+                play_stock_cue(&shared.deps.ducker, playback::NOTIFICATION).await;
+            }
+            log(format_args!("yandex server_action: {name}"));
+            let s = shared.clone();
+            tokio::spawn(run_server_action(s, name, payload));
         }
         DirectiveAction::BluetoothSet(on) => {
             let alias = shared.cfg.device_name.as_str();
@@ -1861,6 +2024,38 @@ async fn execute_one(shared: &Arc<SharedState>, action: DirectiveAction) {
                 Err(err) => log(format_args!("yandex alarm snooze: {err:#}")),
             }
         }
+        DirectiveAction::AlarmSetMaxLevel(level) => {
+            let clamped = level.clamp(1, 10);
+            shared.alarm_max_level.store(clamped, Ordering::Relaxed);
+            shared.alarm_max_level_set.store(true, Ordering::Relaxed);
+            log(format_args!("yandex alarm max_level: {clamped}"));
+        }
+        DirectiveAction::AlarmSetSound {
+            server_action,
+            max_level,
+        } => {
+            if let Some(level) = max_level {
+                let clamped = level.clamp(1, 10);
+                shared.alarm_max_level.store(clamped, Ordering::Relaxed);
+                shared.alarm_max_level_set.store(true, Ordering::Relaxed);
+            }
+            if let Some((name, payload)) = server_action {
+                log(format_args!("yandex alarm custom melody set: {name}"));
+                if let Ok(mut g) = shared.alarm_sound_action.lock() {
+                    *g = Some(StackCallback { name, payload });
+                }
+            }
+        }
+        DirectiveAction::AlarmResetSound => {
+            if let Ok(mut g) = shared.alarm_sound_action.lock() {
+                *g = None;
+            }
+            log(format_args!("yandex alarm melody reset to default"));
+        }
+        DirectiveAction::ButtonsBlocked(blocked) => {
+            crate::platform::set_buttons_blocked(blocked);
+            log(format_args!("yandex buttons blocked: {blocked}"));
+        }
         DirectiveAction::DoNotDisturb(on) => {
             shared.dnd.store(on, Ordering::Relaxed);
             log(format_args!("yandex dnd: {on}"));
@@ -1978,24 +2173,45 @@ fn extract_audio_callback(directive: &Directive, key: &str) -> Option<StackCallb
     Some(StackCallback { name, payload })
 }
 
-fn spawn_tts_player(ducker: &Arc<Ducker>) -> Option<playback::Player> {
-    let gain = ducker.level().map(|level| {
-        let (ducker, mut last) = (ducker.clone(), duck::gain(level));
-        Box::new(move || {
-            last = ducker.level().map_or(last, duck::gain);
-            last
-        }) as playback::Gain
-    });
+fn tts_level_override(speak: &TtsSpeak) -> Option<u8> {
+    if let Some(lvl) = speak.sound_level
+        && (1..=10).contains(&lvl)
+    {
+        return Some(lvl as u8);
+    }
+    if speak.is_whisper {
+        return Some(1);
+    }
+    None
+}
+
+fn spawn_tts_player(ducker: &Arc<Ducker>, level_override: Option<u8>) -> Option<playback::Player> {
+    let gain = if let Some(lvl) = level_override {
+        let fixed = duck::gain(lvl);
+        Some(Box::new(move || fixed) as playback::Gain)
+    } else {
+        ducker.level().map(|level| {
+            let (ducker, mut last) = (ducker.clone(), duck::gain(level));
+            Box::new(move || {
+                last = ducker.level().map_or(last, duck::gain);
+                last
+            }) as playback::Gain
+        })
+    };
     playback::Player::spawn(gain)
         .map_err(|err| log(format_args!("yandex tts player: {err}")))
         .ok()
 }
 
-async fn play_stream(ducker: Arc<Ducker>, mut audio: mpsc::UnboundedReceiver<Vec<u8>>) {
+async fn play_stream(
+    ducker: Arc<Ducker>,
+    mut audio: mpsc::UnboundedReceiver<Vec<u8>>,
+    level_override: Option<u8>,
+) {
     let Some(first) = audio.recv().await else {
         return;
     };
-    let Some(mut player) = spawn_tts_player(&ducker) else {
+    let Some(mut player) = spawn_tts_player(&ducker, level_override) else {
         return;
     };
     let mut next = Some(first);
@@ -2012,7 +2228,7 @@ async fn play_stream(ducker: Arc<Ducker>, mut audio: mpsc::UnboundedReceiver<Vec
 }
 
 async fn play_pcm(ducker: &Arc<Ducker>, sound: Vec<i16>) {
-    let Some(mut player) = spawn_tts_player(ducker) else {
+    let Some(mut player) = spawn_tts_player(ducker, None) else {
         return;
     };
     if player.pcm(&playback::lead_in(&sound)).await.is_ok() {
@@ -2228,6 +2444,7 @@ mod tests {
             .unwrap();
             let _ = TtsSpeak {
                 format: "audio/opus".into(),
+                ..Default::default()
             };
         });
 
@@ -2334,6 +2551,11 @@ mod tests {
             yandex_schedule_ids: Mutex::new(HashMap::new()),
             ring_task: tokio::sync::Mutex::new(None),
             ringing_is_alarm: AtomicBool::new(false),
+            alarm_max_level: AtomicU8::new(7),
+            alarm_max_level_set: AtomicBool::new(false),
+            alarm_sound_action: Mutex::new(None),
+            repeat_mode: Mutex::new("none".into()),
+            shuffle: AtomicBool::new(false),
             bt_powered: AtomicBool::new(false),
             bt_ring_hold: tokio::sync::Mutex::new(None),
             notif_ring_hold: tokio::sync::Mutex::new(None),
@@ -2457,6 +2679,61 @@ mod tests {
         assert!(state.alarms_state.contains("BEGIN:VCALENDAR"));
         assert!(state.alarms_state.contains("BYDAY=MO,WE,FR"));
         assert!(state.alarm_state.is_some());
+
+        // Verify alarm max level & custom melody protobuf directives + DeviceState reporting
+        let max_lvl_proto = crate::yandex::uniproxy_proto::AlarmUpdateSoundLevelDirective {
+            name: "alarm_update_sound_level_directive".into(),
+            sound_level_info: Some(crate::yandex::uniproxy_proto::AlarmSoundLevelInfo {
+                min_level: 1,
+                max_level: 9,
+                step_ms: 20_000,
+                start_gain: 0.0,
+                end_gain: 0.0,
+            }),
+        };
+        let max_lvl_dir = Directive {
+            directive_type: "client_action".into(),
+            name: "alarm_update_sound_level_directive".into(),
+            analytics_type: String::new(),
+            is_led_silent: false,
+            payload: None,
+            payload_raw: max_lvl_proto.encode_to_vec(),
+        };
+        execute_directives(&shared, &[max_lvl_dir], None).await;
+        let al_st = shared.device_state().alarm_state.unwrap();
+        assert_eq!(al_st.max_sound_level, 9);
+        assert!(al_st.max_sound_level_is_set);
+
+        // Verify playback speed protobuf directive (TAudioSetSpeedLevelDirective)
+        let speed_proto = crate::yandex::uniproxy_proto::AudioSetSpeedLevelDirective {
+            speed: 1.5,
+            name: "audio_set_speed_level_directive".into(),
+        };
+        let speed_dir = Directive {
+            directive_type: "client_action".into(),
+            name: "audio_set_speed_level_directive".into(),
+            analytics_type: String::new(),
+            is_led_silent: false,
+            payload: None,
+            payload_raw: speed_proto.encode_to_vec(),
+        };
+        execute_directives(&shared, &[speed_dir], None).await;
+        assert!((shared.deps.player.speed() - 1.5).abs() < 1e-6);
+
+        // Verify child-lock SetBlockedDirective
+        let blk_proto = crate::yandex::uniproxy_proto::SetBlockedDirective { is_blocked: true };
+        let blk_dir = Directive {
+            directive_type: "client_action".into(),
+            name: "set_blocked_directive".into(),
+            analytics_type: String::new(),
+            is_led_silent: false,
+            payload: None,
+            payload_raw: blk_proto.encode_to_vec(),
+        };
+        execute_directives(&shared, &[blk_dir], None).await;
+        assert!(crate::platform::buttons_blocked());
+        crate::platform::set_buttons_blocked(false);
+
         execute_directives(
             &shared,
             &[crate::device::alarm_cancel_directive("ya-1")],

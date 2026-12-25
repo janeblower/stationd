@@ -208,6 +208,8 @@ pub struct DeviceStateFull {
     pub audio_player: Option<AudioPlayer>,
     #[prost(message, optional, tag = "24")]
     pub bluetooth: Option<BluetoothState>,
+    #[prost(message, optional, tag = "37")]
+    pub device_reminders: Option<DeviceRemindersState>,
 }
 
 /// `NAlice.NAliceApi.TDeviceState.TAlarmState` (`maind` `0x95a576`).
@@ -217,6 +219,114 @@ pub struct AlarmStateFull {
     pub icalendar: String,
     #[prost(bool, tag = "2")]
     pub currently_playing: bool,
+    #[prost(int32, tag = "4")]
+    pub max_sound_level: i32,
+    #[prost(bool, tag = "5")]
+    pub max_sound_level_is_set: bool,
+    #[prost(bool, tag = "6")]
+    pub sound_alarm_setting_is_set: bool,
+}
+
+/// `NAlice.NData.NReminders.TDeviceRemindersState` (`maind` `0x97b680`).
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct DeviceRemindersState {
+    #[prost(message, repeated, tag = "1")]
+    pub list: Vec<ReminderItem>,
+    #[prost(int32, tag = "3")]
+    pub sync_status: i32,
+}
+
+/// `NAlice.NData.NReminders.TDeviceRemindersState.TItem` (`maind` `0x97b164`).
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct ReminderItem {
+    #[prost(string, tag = "1")]
+    pub id: String,
+    #[prost(string, tag = "2")]
+    pub text: String,
+    #[prost(string, tag = "3")]
+    pub epoch: String,
+    #[prost(string, tag = "4")]
+    pub time_zone: String,
+    #[prost(string, tag = "5")]
+    pub origin: String,
+}
+
+/// `NAlice.NData.TAlarmSoundSettings.TMediaSettings.TServerAction` (`maind` `0xa5a040`).
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct AlarmServerAction {
+    #[prost(string, tag = "1")]
+    pub name: String,
+    #[prost(message, optional, tag = "2")]
+    pub payload: Option<Struct>,
+    #[prost(bool, tag = "3")]
+    pub ignore_answer: bool,
+}
+
+/// `NAlice.NData.TAlarmSoundSettings.TMediaSettings` (`maind` `0xa5a490`).
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct AlarmMediaSettings {
+    #[prost(message, optional, tag = "1")]
+    pub server_action: Option<AlarmServerAction>,
+    #[prost(message, optional, tag = "2")]
+    pub default_sound: Option<Unit>,
+}
+
+/// `NAlice.NData.TAlarmSoundSettings.TSoundLevelInfo` (`maind` `0xa5a782`).
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct AlarmSoundLevelInfo {
+    #[prost(int32, tag = "1")]
+    pub min_level: i32,
+    #[prost(int32, tag = "2")]
+    pub max_level: i32,
+    #[prost(int32, tag = "3")]
+    pub step_ms: i32,
+    #[prost(float, tag = "4")]
+    pub start_gain: f32,
+    #[prost(float, tag = "5")]
+    pub end_gain: f32,
+}
+
+/// `NAlice.NData.TAlarmSoundSettings` (`maind` `0xa5ab24`).
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct AlarmSoundSettings {
+    #[prost(message, optional, tag = "1")]
+    pub media_settings: Option<AlarmMediaSettings>,
+    #[prost(message, optional, tag = "2")]
+    pub sound_level_info: Option<AlarmSoundLevelInfo>,
+}
+
+/// `NAlice.TAlarmCapability.TAlarmSoundSettingsUpdateDirective` (`maind` `0xa57768`).
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct AlarmSoundSettingsUpdateDirective {
+    #[prost(string, tag = "1")]
+    pub name: String,
+    #[prost(message, optional, tag = "2")]
+    pub settings: Option<AlarmSoundSettings>,
+}
+
+/// `NAlice.TAlarmCapability.TAlarmUpdateSoundLevelDirective` (`maind` `0xa57a50`).
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct AlarmUpdateSoundLevelDirective {
+    #[prost(string, tag = "1")]
+    pub name: String,
+    #[prost(message, optional, tag = "2")]
+    pub sound_level_info: Option<AlarmSoundLevelInfo>,
+}
+
+/// `NAlice.TBuiltInButtonsCapability.TSetBlockedDirective` (`maind` `0x91c982`).
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct SetBlockedDirective {
+    #[prost(bool, tag = "1")]
+    pub is_blocked: bool,
+}
+
+/// `NAlice.TAudioPlayerCapability.TAudioSetSpeedLevelDirective` (`maind` `0x984bfc`).
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct AudioSetSpeedLevelDirective {
+    #[prost(double, tag = "1")]
+    pub speed: f64,
+    #[prost(string, tag = "1000")]
+    pub name: String,
 }
 
 /// `NAlice.NAliceApi.TDeviceState.TTimers` (`maind` `0x959eba`).
