@@ -269,7 +269,7 @@ pub struct Sounding {
     speaking: Mutex<()>,
     ringing: AtomicBool,
     /// From the wake word to the end of its answer.
-    answering: AtomicBool,
+    pub(crate) answering: AtomicBool,
 }
 
 /// What the words of `platform.commands` act on.

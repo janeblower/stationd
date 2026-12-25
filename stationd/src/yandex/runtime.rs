@@ -59,6 +59,38 @@ const EARCON_MAX: Duration = Duration::from_secs(2);
 const INITIAL_BACKOFF: Duration = Duration::from_secs(2);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 
+/// Aborts a spawned child task when dropped (e.g. when the parent voice turn
+/// is interrupted by the play/pause button, mute button, or a new wake word).
+struct AbortOnDrop(JoinHandle<()>);
+
+impl AbortOnDrop {
+    async fn wait(mut self) {
+        let _ = (&mut self.0).await;
+    }
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Keeps `sounding.answering` set for the lifetime of an active voice/text turn.
+struct AnsweringGuard(Arc<Sounding>);
+
+impl AnsweringGuard {
+    fn new(sounding: Arc<Sounding>) -> Self {
+        sounding.answering.store(true, Ordering::Relaxed);
+        Self(sounding)
+    }
+}
+
+impl Drop for AnsweringGuard {
+    fn drop(&mut self) {
+        self.0.answering.store(false, Ordering::Relaxed);
+    }
+}
+
 /// Hardware & platform dependencies wired into the native Yandex runtime.
 pub struct YandexDeps {
     pub volume: Arc<Volume>,
@@ -442,6 +474,7 @@ async fn voice_loop(shared: Arc<SharedState>, mut spots: mpsc::UnboundedReceiver
 }
 
 async fn handle_voice_turn(shared: Arc<SharedState>, mut spot: Spot) {
+    let _answering = AnsweringGuard::new(shared.deps.sounding.clone());
     // 1. Visual + audio feedback + ducking
     let mut ring_hold = Some(shared.deps.ring.show(Show::Listening));
     let _duck = shared.deps.ducker.hold();
@@ -481,14 +514,15 @@ async fn handle_voice_turn(shared: Arc<SharedState>, mut spot: Spot) {
     let voice_req_id = voice.request_id.clone();
 
     // 2. Drive `spot.phrase` so `utterance()` actually feeds PCM into `spot.audio`!
-    let phrase_task = tokio::spawn(spot.phrase);
+    let phrase_task = AbortOnDrop(tokio::spawn(async move {
+        let _ = spot.phrase.await;
+    }));
 
     // Stream PCM -> Ogg/Opus frames while watching server SpotterValidation & EOU.
     let mut opus = match OggOpusStream::new(voice.stream_id) {
         Ok(s) => s,
         Err(err) => {
             log(format_args!("yandex voice: opus init: {err}"));
-            phrase_task.abort();
             let _ = voice.cancel();
             drop(ring_hold);
             shared.set_alice_state("IDLE");
@@ -499,7 +533,7 @@ async fn handle_voice_turn(shared: Arc<SharedState>, mut spot: Spot) {
     let mut directives: Vec<Directive> = Vec::new();
     let mut tts_stream_id: Option<u32> = None;
     let mut tts_tx: Option<mpsc::UnboundedSender<Vec<u8>>> = None;
-    let mut tts_task: Option<JoinHandle<()>> = None;
+    let mut tts_task: Option<AbortOnDrop> = None;
     let mut got_response = false;
     let mut rejected = false;
     let mut sent_audio_bytes = 0usize;
@@ -597,7 +631,7 @@ async fn handle_voice_turn(shared: Arc<SharedState>, mut spot: Spot) {
             }
         }
     }
-    phrase_task.abort();
+    drop(phrase_task);
 
     if rejected {
         drop(ring_hold);
@@ -652,7 +686,7 @@ async fn handle_voice_turn(shared: Arc<SharedState>, mut spot: Spot) {
                 let (tx, rx) = mpsc::unbounded_channel();
                 tts_tx = Some(tx);
                 let ducker = shared.deps.ducker.clone();
-                tts_task = Some(tokio::spawn(play_stream(ducker, rx)));
+                tts_task = Some(AbortOnDrop(tokio::spawn(play_stream(ducker, rx))));
             }
             UniProxyEvent::TtsAudio { stream_id, data } if tts_stream_id == Some(stream_id) => {
                 if let Some(tx) = tts_tx.as_ref() {
@@ -674,13 +708,14 @@ async fn handle_voice_turn(shared: Arc<SharedState>, mut spot: Spot) {
     if got_response || !directives.is_empty() {
         execute_directives(&shared, &directives, tts_task).await;
     } else if let Some(task) = tts_task {
-        let _ = task.await;
+        task.wait().await;
     }
     drop(ring_hold);
     shared.set_alice_state("IDLE");
 }
 
 async fn run_text_turn(shared: &Arc<SharedState>, text: &str) {
+    let _answering = AnsweringGuard::new(shared.deps.sounding.clone());
     let Some(handle) = shared.session.read().await.clone() else {
         log(format_args!("yandex text: no active UniProxy session"));
         return;
@@ -704,7 +739,7 @@ async fn run_text_turn(shared: &Arc<SharedState>, text: &str) {
     let mut directives = Vec::new();
     let mut tts_stream_id: Option<u32> = None;
     let mut tts_tx: Option<mpsc::UnboundedSender<Vec<u8>>> = None;
-    let mut tts_task: Option<JoinHandle<()>> = None;
+    let mut tts_task: Option<AbortOnDrop> = None;
     let deadline = tokio::time::Instant::now() + TURN_TIMEOUT;
 
     while tokio::time::Instant::now() < deadline {
@@ -744,7 +779,7 @@ async fn run_text_turn(shared: &Arc<SharedState>, text: &str) {
                 let (tx, rx) = mpsc::unbounded_channel();
                 tts_tx = Some(tx);
                 let ducker = shared.deps.ducker.clone();
-                tts_task = Some(tokio::spawn(play_stream(ducker, rx)));
+                tts_task = Some(AbortOnDrop(tokio::spawn(play_stream(ducker, rx))));
             }
             UniProxyEvent::TtsAudio { stream_id, data } if tts_stream_id == Some(stream_id) => {
                 if let Some(tx) = tts_tx.as_ref() {
@@ -817,7 +852,7 @@ async fn glagol_command_loop(
 async fn execute_directives(
     shared: &Arc<SharedState>,
     directives: &[Directive],
-    tts_task: Option<JoinHandle<()>>,
+    tts_task: Option<AbortOnDrop>,
 ) {
     let tts_slot = Arc::new(tokio::sync::Mutex::new(tts_task));
     let shared_for_exec = shared.clone();
@@ -827,7 +862,7 @@ async fn execute_directives(
             let tts_slot = tts_slot.clone();
             Box::pin(async move {
                 if let Some(task) = tts_slot.lock().await.take() {
-                    let _ = task.await;
+                    task.wait().await;
                 }
             })
         },
