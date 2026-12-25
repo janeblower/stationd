@@ -75,6 +75,7 @@ impl Model {
             &String::from_utf8_lossy(&read("words.txt")?),
             flag("commands").unwrap_or("1"),
             flag("thresholds").context("no thresholds in flags.txt")?,
+            flag("string-representations"),
         )?;
         Ok(Self {
             words,
@@ -104,19 +105,58 @@ impl Model {
     }
 }
 
-/// `dir`, or the model of that name under [`ACTIVATION`].
+/// `dir`, or the model of that name under `/data/quasar/data/spotter.json`
+/// (latest OTA model downloaded by stock Yandex firmware, e.g. `activation/alisa`)
+/// with fallback to [`ACTIVATION`].
 fn dir_of(dir: &Path) -> PathBuf {
     if dir.components().count() == 1 {
+        let name = dir.to_string_lossy();
+        if let Some(custom) = lookup_custom_spotter(
+            Path::new("/data/quasar/data/spotter.json"),
+            &format!("activation/{name}"),
+        ) {
+            return custom;
+        }
         Path::new(ACTIVATION).join(dir)
     } else {
         dir.to_owned()
     }
 }
 
+/// Resolves a model `type` (e.g. `"activation/alisa"` or `"command"`) from
+/// `spotter.json` when the referenced directory exists on disk.
+fn lookup_custom_spotter(config_path: &Path, model_type: &str) -> Option<PathBuf> {
+    #[derive(serde::Deserialize)]
+    struct SpotterConfig {
+        #[serde(default)]
+        models: Vec<SpotterEntry>,
+    }
+    #[derive(serde::Deserialize)]
+    struct SpotterEntry {
+        #[serde(default, rename = "type")]
+        kind: String,
+        #[serde(default)]
+        path: String,
+    }
+    let text = std::fs::read_to_string(config_path).ok()?;
+    let parsed: SpotterConfig = serde_json::from_str(&text).ok()?;
+    parsed
+        .models
+        .into_iter()
+        .find(|m| m.kind == model_type && !m.path.is_empty())
+        .map(|m| PathBuf::from(m.path))
+        .filter(|p| p.join("acoustic_model.nnet").is_file())
+}
+
 /// The one-word commands of `flags.txt`'s `commands` (word numbers of
 /// `words.txt`, phrases joined by commas), each with its threshold.
 /// Phrases of several words are left out.
-fn words(names: &str, commands: &str, thresholds: &str) -> Result<Vec<Word>> {
+fn words(
+    names: &str,
+    commands: &str,
+    thresholds: &str,
+    representations: Option<&str>,
+) -> Result<Vec<Word>> {
     let names: HashMap<usize, &str> = names
         .lines()
         .filter_map(|l| {
@@ -124,17 +164,23 @@ fn words(names: &str, commands: &str, thresholds: &str) -> Result<Vec<Word>> {
             Some((n.parse().ok()?, name))
         })
         .collect();
+    let reps: Vec<&str> = representations
+        .map(|s| s.split(':').map(str::trim).collect())
+        .unwrap_or_default();
     let thresholds = thresholds.split(':');
     let mut words = Vec::new();
-    for (command, threshold) in commands.split(':').zip(thresholds) {
+    for (idx, (command, threshold)) in commands.split(':').zip(thresholds).enumerate() {
         let Ok(output) = command.parse::<usize>() else {
             continue;
         };
-        let name = names
-            .get(&output)
+        let name = reps
+            .get(idx)
+            .copied()
+            .filter(|r| !r.is_empty())
+            .or_else(|| names.get(&output).copied())
             .with_context(|| format!("no word {output} in words.txt"))?;
         words.push(Word {
-            name: (*name).to_owned(),
+            name: name.to_owned(),
             output,
             threshold: threshold.parse().context("bad threshold")?,
         });
@@ -610,7 +656,7 @@ mod tests {
     #[test]
     fn reads_the_one_word_commands() {
         let names = "SIL 0\nдальше 1\nназад 2\nвключи 3\nсвет 4\n";
-        let got = words(names, "1:2:3,4", "0.4:0.5:0.9").unwrap();
+        let got = words(names, "1:2:3,4", "0.4:0.5:0.9", None).unwrap();
         let want = |name: &str, output, threshold| Word {
             name: name.into(),
             output,
@@ -618,10 +664,15 @@ mod tests {
         };
         assert_eq!(got, [want("дальше", 1, 0.4), want("назад", 2, 0.5)]);
         assert_eq!(
-            words("алиса 1\n", "1", "0.74").unwrap(),
+            words("алиса 1\n", "1", "0.74", None).unwrap(),
             [want("алиса", 1, 0.74)]
         );
-        assert!(words(names, "7", "0.5").is_err());
+        // Station Lite alisa model uses phonemes in words.txt and string-representations in flags.txt
+        assert_eq!(
+            words("filler 0\nа 1\nл 2\n", "1", "0.44", Some("алиса")).unwrap(),
+            [want("алиса", 1, 0.44)]
+        );
+        assert!(words(names, "7", "0.5", None).is_err());
     }
 
     #[test]
@@ -637,5 +688,30 @@ mod tests {
             hits.extend(s.frame(p).map(|score| (s.frames, score)));
         }
         assert_eq!(hits, [(2, 0.5), (REFRACTORY + 9, 0.5)]);
+    }
+
+    #[test]
+    fn resolves_custom_spotter_from_spotter_json() {
+        let dir = std::env::temp_dir().join(format!("stationd-spotter-{}", uuid::Uuid::new_v4()));
+        let model_dir = dir.join("m1");
+        std::fs::create_dir_all(&model_dir).unwrap();
+        std::fs::write(model_dir.join("acoustic_model.nnet"), b"").unwrap();
+        let cfg = dir.join("spotter.json");
+        std::fs::write(
+            &cfg,
+            serde_json::json!({
+                "models": [
+                    { "type": "activation/alisa", "path": model_dir.to_string_lossy() }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            lookup_custom_spotter(&cfg, "activation/alisa"),
+            Some(model_dir)
+        );
+        assert_eq!(lookup_custom_spotter(&cfg, "activation/yandex"), None);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

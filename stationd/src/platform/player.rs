@@ -5,9 +5,9 @@
 
 use std::io::{self, Read, Write};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
 use prost_types::value::Kind;
@@ -22,6 +22,7 @@ use symphonia::core::units::Time;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
+use super::dsp::DspChain;
 use crate::audio::Resampler;
 use crate::device::{played_directive, stream_field};
 use crate::journal::log;
@@ -40,11 +41,41 @@ const AHEAD: usize = 4;
 /// Undecodable packets in a row that end a stream.
 const BAD_PACKETS: u32 = 50;
 
+/// How [`Player::rewind`] adjusts the stream position.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RewindMode {
+    Forward,
+    Backward,
+    Absolute,
+}
+
+#[derive(Clone)]
+struct TrackState {
+    directive: Directive,
+    started: Option<Instant>,
+    offset_ms: u64,
+}
+
+impl TrackState {
+    fn position_ms(&self) -> u64 {
+        match self.started {
+            Some(since) => self
+                .offset_ms
+                .saturating_add(since.elapsed().as_millis() as u64),
+            None => self.offset_ms,
+        }
+    }
+}
+
 /// Plays one stream at a time.
 pub struct Player {
     client: reqwest::Client,
     schedule: Arc<Schedule>,
     now: Mutex<Option<Playing>>,
+    last: Mutex<Option<TrackState>>,
+    eq_gains: Arc<Mutex<([f64; 5], f64)>>,
+    eq_gen: Arc<AtomicU64>,
+    speed_x100: Arc<AtomicU64>,
 }
 
 /// A stream being played; dropping it stops it at once.
@@ -74,36 +105,120 @@ impl Player {
             client: http_client()?,
             schedule,
             now: Mutex::default(),
+            last: Mutex::default(),
+            eq_gains: Arc::new(Mutex::new(([0.0; 5], 0.0))),
+            eq_gen: Arc::new(AtomicU64::new(0)),
+            speed_x100: Arc::new(AtomicU64::new(100)),
         })
     }
 
-    /// Carries out a player directive; `None` for any other. A pause
-    /// stops: «продолжи» plays the stream again from where it was.
+    /// Sets playback speed (`0.5..=2.0`, default `1.0`), taking effect live.
+    pub fn set_speed(&self, speed: f64) {
+        let clamped = (speed.clamp(0.5, 2.0) * 100.0).round() as u64;
+        self.speed_x100.store(clamped, Ordering::Relaxed);
+    }
+
+    /// Returns the current playback speed (`0.5..=2.0`).
+    pub fn speed(&self) -> f64 {
+        self.speed_x100.load(Ordering::Relaxed) as f64 / 100.0
+    }
+
+    /// Sets the 5-band equalizer gains (dB, ±12) and preamp (dB), taking
+    /// effect immediately even on an active stream.
+    pub fn set_equalizer(&self, bands: [f64; 5], preamp_db: f64) {
+        *lock(&self.eq_gains) = (bands, preamp_db);
+        self.eq_gen.fetch_add(1, Ordering::Release);
+    }
+
+    /// Returns the current 5-band equalizer gains and preamp.
+    pub fn equalizer(&self) -> ([f64; 5], f64) {
+        *lock(&self.eq_gains)
+    }
+
+    /// Resumes the last paused stream from its saved offset, if any.
+    pub fn resume(&self) -> anyhow::Result<bool> {
+        let Some((directive, offset_ms)) = lock(&self.last)
+            .as_ref()
+            .map(|t| (t.directive.clone(), t.position_ms()))
+        else {
+            return Ok(false);
+        };
+        self.play_at(&directive, Some(offset_ms))?;
+        Ok(true)
+    }
+
+    /// Seeks the active or paused stream (`Forward`, `Backward`, or `Absolute` in ms).
+    pub fn rewind(&self, mode: RewindMode, amount_ms: u64) -> anyhow::Result<bool> {
+        let Some((directive, cur_ms)) = lock(&self.last)
+            .as_ref()
+            .map(|t| (t.directive.clone(), t.position_ms()))
+        else {
+            return Ok(false);
+        };
+        let target_ms = match mode {
+            RewindMode::Forward => cur_ms.saturating_add(amount_ms),
+            RewindMode::Backward => cur_ms.saturating_sub(amount_ms),
+            RewindMode::Absolute => amount_ms,
+        };
+        self.play_at(&directive, Some(target_ms))?;
+        Ok(true)
+    }
+
+    /// Carries out a player directive; `None` for any other.
     pub fn carry_out(&self, d: &Directive) -> Option<anyhow::Result<()>> {
         match d.name.as_str() {
-            "audio_play" => Some(self.play(d)),
-            "audio_stop" | "player_pause" => {
+            "audio_play" => Some(self.play_at(d, None)),
+            "player_pause" => {
+                if let Some(track) = lock(&self.last).as_mut() {
+                    track.offset_ms = track.position_ms();
+                    track.started = None;
+                }
                 lock(&self.now).take();
                 Some(Ok(()))
+            }
+            "audio_stop" => {
+                lock(&self.now).take();
+                lock(&self.last).take();
+                Some(Ok(()))
+            }
+            "player_continue" | "audio_player_continue_directive" => {
+                Some(self.resume().map(|_| ()))
             }
             "clear_queue" => Some(Ok(())),
             _ => None,
         }
     }
 
-    fn play(&self, d: &Directive) -> anyhow::Result<()> {
+    fn play_at(&self, d: &Directive, override_offset_ms: Option<u64>) -> anyhow::Result<()> {
         let text = |key| match stream_field(d, key) {
             Some(Kind::StringValue(s)) => Some(s.clone()),
             _ => None,
         };
         let url: Url = text("url").context("no stream url")?.parse()?;
         let id = text("id").unwrap_or_default();
-        let offset_ms = match stream_field(d, "offset_ms") {
+        let offset_ms = override_offset_ms.unwrap_or_else(|| match stream_field(d, "offset_ms") {
             Some(Kind::NumberValue(n)) => n.max(0.0) as u64,
             _ => 0,
-        };
+        });
+        if let Some(Kind::NumberValue(sp)) = stream_field(d, "playback_speed")
+            && *sp > 0.0
+        {
+            self.set_speed(*sp);
+        }
+        let norm_db = normalization_from_directive(d);
+        let eq_gains = self.eq_gains.clone();
+        let eq_gen = self.eq_gen.clone();
+        let speed_x100 = self.speed_x100.clone();
+        let mut applied_gen = eq_gen.load(Ordering::Acquire);
+        let (eq_bands, preamp_db) = *lock(&eq_gains);
+        let mut dsp = DspChain::new(RATE, eq_bands, norm_db + preamp_db, 0);
         let mut now = lock(&self.now);
         now.take();
+        *lock(&self.last) = Some(TrackState {
+            directive: d.clone(),
+            started: Some(Instant::now()),
+            offset_ms,
+        });
         let (tx, rx) = mpsc::channel(AHEAD);
         let client = self.client.clone();
         let hls = text("format").as_deref() == Some("HLS");
@@ -122,11 +237,20 @@ impl Player {
         let (stopped, out, schedule) = (stop.clone(), aplay.clone(), self.schedule.clone());
         let rt = tokio::runtime::Handle::try_current().ok();
         std::thread::spawn(move || {
-            let source = ReadOnlySource::new(Pipe::new(rx));
             let mut output = Output::default();
-            let played = decode(source, offset_ms, &stopped, &mut |stereo| {
-                output.write(stereo, &out)
-            });
+            let mut write_fn = |stereo: &[i16]| {
+                let cur_gen = eq_gen.load(Ordering::Acquire);
+                if cur_gen != applied_gen {
+                    applied_gen = cur_gen;
+                    let (bands, preamp) = *lock(&eq_gains);
+                    dsp.set_eq(RATE, bands, norm_db + preamp);
+                }
+                let mut processed = stereo.to_vec();
+                dsp.process_stereo(&mut processed);
+                output.write(&processed, &out)
+            };
+            let source = ReadOnlySource::new(Pipe::new(rx));
+            let played = decode(source, offset_ms, &stopped, &speed_x100, &mut write_fn);
             let started = output.stdin.is_some();
             let played = played.and_then(|()| output.finish(&out));
             let failed = failure_sound(hls, started, stopped.load(Ordering::Relaxed));
@@ -149,6 +273,21 @@ impl Player {
         });
         *now = Some(Playing { stop, aplay, fetch });
         Ok(())
+    }
+}
+
+/// Extracts ReplayGain normalization dB from `stream.normalization` if present.
+fn normalization_from_directive(d: &Directive) -> f64 {
+    let Some(Kind::StructValue(norm)) = stream_field(d, "normalization") else {
+        return 0.0;
+    };
+    let num = |k: &str| match norm.fields.get(k)?.kind.as_ref()? {
+        Kind::NumberValue(n) => Some(*n),
+        _ => None,
+    };
+    match (num("integrated_loudness"), num("true_peak")) {
+        (Some(lufs), peak) => DspChain::normalization_db(lufs, peak.unwrap_or(0.0)),
+        _ => 0.0,
     }
 }
 
@@ -176,6 +315,7 @@ fn decode(
     source: ReadOnlySource<impl Read + Send + Sync + 'static>,
     offset_ms: u64,
     stop: &AtomicBool,
+    speed_x100: &AtomicU64,
     play: &mut dyn FnMut(&[i16]) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     let mss = MediaSourceStream::new(Box::new(source), Default::default());
@@ -226,7 +366,9 @@ fn decode(
         bad = 0;
         let (rate, channels) = (buf.spec().rate(), buf.spec().channels().count());
         buf.copy_to_vec_interleaved::<i16>(&mut pcm);
-        play(&stereo.convert(&pcm, rate, channels))?;
+        let eff_rate =
+            (u64::from(rate) * speed_x100.load(Ordering::Relaxed).clamp(50, 200) / 100) as u32;
+        play(&stereo.convert(&pcm, eff_rate.max(4_000), channels))?;
     }
     Ok(())
 }
@@ -352,19 +494,22 @@ async fn ranges(
     let mut at = 0;
     loop {
         let range = format!("bytes={at}-{}", at + RANGE - 1);
-        let mut answer = client
-            .get(url.clone())
-            .header(header::RANGE, range)
-            .timeout(REQUEST_TIMEOUT)
-            .send()
-            .await?
-            .error_for_status()?;
+        let mut answer = tokio::time::timeout(
+            REQUEST_TIMEOUT,
+            client.get(url.clone()).header(header::RANGE, range).send(),
+        )
+        .await
+        .context("request timed out")??
+        .error_for_status()?;
         let live = answer
             .headers()
             .keys()
             .any(|k| k.as_str().starts_with("icy-"));
         if live && answer.status() == StatusCode::PARTIAL_CONTENT {
-            answer = client.get(url.clone()).send().await?.error_for_status()?;
+            answer = tokio::time::timeout(REQUEST_TIMEOUT, client.get(url.clone()).send())
+                .await
+                .context("live request timed out")??
+                .error_for_status()?;
         }
         let total = match answer.status() {
             StatusCode::PARTIAL_CONTENT => total_length(answer.headers()),
@@ -372,7 +517,10 @@ async fn ranges(
             _ => None,
         };
         let from = at;
-        while let Some(bytes) = answer.chunk().await? {
+        while let Some(bytes) = tokio::time::timeout(REQUEST_TIMEOUT, answer.chunk())
+            .await
+            .context("body chunk timed out")??
+        {
             at += bytes.len() as u64;
             if tx.send(bytes.into()).await.is_err() {
                 return Ok(());
@@ -566,6 +714,7 @@ mod tests {
             ReadOnlySource::new(io::Cursor::new(bytes)),
             offset_ms,
             &AtomicBool::new(false),
+            &AtomicU64::new(100),
             &mut |stereo| {
                 frames += stereo.len() / CHANNELS;
                 peak = stereo.iter().fold(peak, |p, s| p.max(s.unsigned_abs()));
@@ -604,6 +753,7 @@ mod tests {
                 ReadOnlySource::new(Pipe::new(rx)),
                 0,
                 &stop,
+                &AtomicU64::new(100),
                 &mut |stereo| {
                     frames += stereo.len() / CHANNELS;
                     stop.store(frames > enough, Ordering::Relaxed);
