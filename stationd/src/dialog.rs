@@ -6,6 +6,7 @@ use std::time::Duration;
 use jiff::ZonedDateTime;
 use jiff::civil::Weekday;
 use tokio::time::Instant;
+use uuid::Uuid;
 
 use crate::providers::{ChatMessage, Role};
 
@@ -37,6 +38,7 @@ pub struct Dialog {
     turns: VecDeque<Turn>,
     max_turns: usize,
     ttl: Duration,
+    session: String,
 }
 
 impl Dialog {
@@ -45,12 +47,15 @@ impl Dialog {
             turns: VecDeque::new(),
             max_turns,
             ttl,
+            session: String::new(),
         }
     }
 
     /// Builds the chat request for `user`, dropping expired turns first.
     pub fn messages(&mut self, system: String, user: &str, now: Instant) -> Vec<ChatMessage> {
-        self.forget_expired(now);
+        if self.is_fresh(now) {
+            self.session = Uuid::new_v4().to_string();
+        }
         let history = self.turns.iter().flat_map(|t| {
             std::iter::once(ChatMessage::new(Role::User, t.user.clone()))
                 .chain(t.steps.iter().cloned())
@@ -63,6 +68,11 @@ impl Dialog {
             .chain(history)
             .chain(std::iter::once(ChatMessage::new(Role::User, user)))
             .collect()
+    }
+
+    /// Identifies the conversation of the last [`Self::messages`] to providers.
+    pub fn session(&self) -> &str {
+        &self.session
     }
 
     /// True when no earlier turn is still remembered: a new conversation.
@@ -195,6 +205,22 @@ mod tests {
                 (Role::User, "как дела"),
             ]
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_session_lasts_as_long_as_the_history() {
+        let mut d = Dialog::new(2, Duration::from_secs(60));
+        let mut ask = |remember: bool| {
+            d.messages("s".into(), "x", Instant::now());
+            if remember {
+                d.remember("x", &[], "y", Instant::now());
+            }
+            d.session().to_owned()
+        };
+        let first = ask(true);
+        assert_eq!(ask(false), first);
+        tokio::time::advance(Duration::from_secs(61)).await;
+        assert_ne!(ask(false), first);
     }
 
     #[tokio::test(start_paused = true)]

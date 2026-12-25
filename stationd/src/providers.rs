@@ -17,6 +17,8 @@ mod responses;
 /// Cloudflare in front of some providers rejects clients without a user agent.
 pub(crate) const USER_AGENT: &str = concat!("stationd/", env!("CARGO_PKG_VERSION"));
 const ERROR_BODY_CHARS: usize = 300;
+/// CommandCode refuses chat requests without it: one value per conversation.
+const SESSION_HEADER: &str = "CommandCode-Session-Id";
 const BALANCE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Hard cap on a whole streamed answer; pauses are bounded by the route timeout.
 const ANSWER_LIMIT_MS: u64 = 60_000;
@@ -290,17 +292,19 @@ pub async fn chat(
     messages: &[ChatMessage],
     on_text: impl FnMut(&str),
 ) -> Result<String, ProviderError> {
-    chat_with_tools(http, ep, route, messages, &[], on_text)
+    let session = uuid::Uuid::new_v4().to_string();
+    chat_with_tools(http, ep, route, &session, messages, &[], on_text)
         .await
         .map(|c| c.text)
 }
 
-/// Like [`chat`], offering the model `tools` (OpenAI function definitions);
+/// Like [`chat`] in the conversation `session`, offering the model `tools` (OpenAI function definitions);
 /// the calls it asks for come back in the [`Completion`].
 pub async fn chat_with_tools(
     http: &Client,
     ep: Endpoint<'_>,
     route: &LlmRoute,
+    session: &str,
     messages: &[ChatMessage],
     tools: &[Value],
     mut on_text: impl FnMut(&str),
@@ -342,7 +346,9 @@ pub async fn chat_with_tools(
     }
     let pause = Duration::from_millis(route.timeout_ms);
     let first_text_by = Instant::now() + pause;
-    let req = ep.post(http, path, ANSWER_LIMIT_MS);
+    let req = ep
+        .post(http, path, ANSWER_LIMIT_MS)
+        .header(SESSION_HEADER, session);
     let mut resp = timeout_at(first_text_by, send(req.json(&body))).await??;
     if !is_event_stream(&resp) {
         let reply = json_body(resp).await?;
@@ -1096,7 +1102,7 @@ mod tests {
             base_url: &base,
             key: &k,
         };
-        let done = chat_with_tools(&client(), ep, &llm(), &[], &[], |_| {})
+        let done = chat_with_tools(&client(), ep, &llm(), "s", &[], &[], |_| {})
             .await
             .unwrap();
         assert_eq!(
@@ -1166,7 +1172,7 @@ mod tests {
             key: &k,
         };
         let tools = [json!({"type": "function", "function": {"name": "get_weather"}})];
-        let done = chat_with_tools(&client(), ep, &llm(), &[], &tools, |_| {})
+        let done = chat_with_tools(&client(), ep, &llm(), "s", &[], &tools, |_| {})
             .await
             .unwrap();
         assert_eq!(done.text, "");
@@ -1219,7 +1225,7 @@ mod tests {
             key: &k,
         };
         let tools = [json!({"type": "function", "function": {"name": "ha_call"}})];
-        let done = chat_with_tools(&client(), ep, &llm(), &[], &tools, |_| {})
+        let done = chat_with_tools(&client(), ep, &llm(), "s", &[], &tools, |_| {})
             .await
             .unwrap();
         assert!(done.cut);
@@ -1262,7 +1268,7 @@ mod tests {
             base_url: &base,
             key: &k,
         };
-        let done = chat_with_tools(&client(), ep, &llm(), &[], &[], |_| {})
+        let done = chat_with_tools(&client(), ep, &llm(), "s", &[], &[], |_| {})
             .await
             .unwrap();
         assert_eq!(done.tool_calls[0].function.name, "get_weather");

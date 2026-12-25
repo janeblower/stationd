@@ -119,6 +119,7 @@ mod tests {
             &http_client().unwrap(),
             ep,
             &route,
+            "s",
             messages,
             &[tool],
             |_| {},
