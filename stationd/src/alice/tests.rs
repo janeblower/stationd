@@ -187,6 +187,7 @@ async fn synthesis_collects_its_own_stream_until_closed() {
                     Some(2),
                     S::TtsSpeak(TtsSpeak {
                         format: "audio/opus".into(),
+                        ..Default::default()
                     }),
                 ),
                 wire::audio_frame(7, b"noise"),
