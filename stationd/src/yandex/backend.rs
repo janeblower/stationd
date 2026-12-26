@@ -16,8 +16,6 @@ use serde_json::Value;
 use crate::yandex::identity::DeviceIdentity;
 use crate::yandex::keymaster::{self, Signer};
 
-pub const DEFAULT_BACKEND_URL: &str = "https://quasar.yandex.net";
-
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct SyncInfo {
     #[serde(default)]
@@ -76,11 +74,6 @@ impl std::fmt::Debug for GlagolSecurity {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
-pub struct GlagolTokenResponse {
-    pub token: String,
-}
-
 /// Client for `quasar.yandex.net` signed REST API.
 pub struct BackendClient {
     http: reqwest::Client,
@@ -105,7 +98,7 @@ impl BackendClient {
     }
 
     pub async fn get_sync_info(&self, auth_token: &str) -> Result<SyncInfo> {
-        let params = self.base_params(&[]);
+        let params = self.base_params();
         self.request_json(
             Method::GET,
             "/get_sync_info",
@@ -116,65 +109,11 @@ impl BackendClient {
         .await
     }
 
-    pub async fn register(&self, auth_token: &str, extra_params: &[(&str, &str)]) -> Result<Value> {
-        let params = self.base_params(extra_params);
-        self.request_json(Method::POST, "/register", &params, Some(auth_token), None)
-            .await
-    }
-
-    pub async fn set_device_state(&self, auth_token: &str, body: &Value) -> Result<Value> {
-        let params = self.base_params(&[]);
-        self.request_json(
-            Method::POST,
-            "/set_device_state",
-            &params,
-            Some(auth_token),
-            Some(body),
-        )
-        .await
-    }
-
-    pub async fn update_device_state(&self, auth_token: &str, body: &Value) -> Result<Value> {
-        let params = self.base_params(&[]);
-        self.request_json(
-            Method::POST,
-            "/update_device_state",
-            &params,
-            Some(auth_token),
-            Some(body),
-        )
-        .await
-    }
-
-    pub async fn set_device_capability(&self, auth_token: &str, body: &Value) -> Result<Value> {
-        let params = self.base_params(&[]);
-        self.request_json(
-            Method::POST,
-            "/set_device_capability",
-            &params,
-            Some(auth_token),
-            Some(body),
-        )
-        .await
-    }
-
     pub async fn glagol_device_list(&self, auth_token: &str) -> Result<GlagolDeviceList> {
-        let params = self.base_params(&[]);
+        let params = self.base_params();
         self.request_json(
             Method::GET,
             "/glagol/device_list",
-            &params,
-            Some(auth_token),
-            None,
-        )
-        .await
-    }
-
-    pub async fn glagol_token(&self, auth_token: &str) -> Result<GlagolTokenResponse> {
-        let params = self.base_params(&[]);
-        self.request_json(
-            Method::GET,
-            "/glagol/token",
             &params,
             Some(auth_token),
             None,
@@ -187,7 +126,7 @@ impl BackendClient {
         auth_token: &str,
         conversation_token: &str,
     ) -> Result<Value> {
-        let params = self.base_params(&[]);
+        let params = self.base_params();
         let body = serde_json::json!({ "token": conversation_token });
         self.request_json(
             Method::POST,
@@ -199,30 +138,17 @@ impl BackendClient {
         .await
     }
 
-    pub async fn push_events_batch(&self, auth_token: &str, body: &Value) -> Result<Value> {
-        let params = self.base_params(&[]);
-        self.request_json(
-            Method::POST,
-            "/gproxy/push_events_batch",
-            &params,
-            Some(auth_token),
-            Some(body),
-        )
-        .await
-    }
-
-    fn base_params(&self, extra: &[(&str, &str)]) -> String {
+    fn base_params(&self) -> String {
         let ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs())
             .to_string();
-        let mut pairs: Vec<(&str, &str)> = vec![
+        let pairs: [(&str, &str); 4] = [
             ("device_id", &self.identity.device_id),
             ("platform", &self.identity.device_type),
             ("software_version", &self.identity.software_version),
             ("ts", &ts),
         ];
-        pairs.extend_from_slice(extra);
         pairs
             .into_iter()
             .map(|(k, v)| {
@@ -303,9 +229,7 @@ mod tests {
             os_version: "1.0".into(),
             app_id: "aliced".into(),
             app_version: "1.0".into(),
-            localization: "ru".into(),
             uuid: "0123456789abcdef0123456789abcdef".into(),
-            chip_id: None,
         }
     }
 

@@ -1,6 +1,6 @@
-//! Hardware identity for Yandex Station devices: `device_id`, `chip_id`,
-//! `device_type`, `software_version`, `localization`, `uuid`, and read-only
-//! access to Amlogic `unifykeys` (`deviceid`, `key_blob`).
+//! Hardware identity for Yandex Station devices: `device_id`,
+//! `device_type`, `software_version`, `uuid`, and read-only access to Amlogic
+//! `unifykeys` (`deviceid`).
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -12,7 +12,6 @@ use crate::platform::profile;
 
 pub const CMDLINE_PATH: &str = "/proc/cmdline";
 pub const UNIFYKEYS_DIR: &str = "/sys/class/unifykeys";
-pub const CHIPID_PATH: &str = "/sys/class/aml_info/chipid";
 pub const DEFAULT_SOFTWARE_VERSION: &str = "0.369.1.46.4778262442.20261013.297";
 
 /// Resolved device identity used across `auth`, `backend`, `uniproxy`, and `glagol`.
@@ -26,9 +25,7 @@ pub struct DeviceIdentity {
     pub os_version: String,
     pub app_id: String,
     pub app_version: String,
-    pub localization: String,
     pub uuid: String,
-    pub chip_id: Option<String>,
 }
 
 impl DeviceIdentity {
@@ -38,7 +35,6 @@ impl DeviceIdentity {
         Self::load_from(
             Path::new(CMDLINE_PATH),
             Path::new(UNIFYKEYS_DIR),
-            Path::new(CHIPID_PATH),
             data_dir,
             profile::active().device_type,
             software_version,
@@ -48,22 +44,12 @@ impl DeviceIdentity {
     pub fn load_from(
         cmdline_path: &Path,
         unifykeys_dir: &Path,
-        chipid_path: &Path,
         data_dir: &Path,
         device_type: &str,
         software_version: &str,
     ) -> Result<Self> {
         let device_id = read_device_id(cmdline_path, unifykeys_dir)
             .context("cannot determine Yandex device_id")?;
-        let chip_id = std::fs::read_to_string(chipid_path)
-            .ok()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty());
-        let localization = std::fs::read_to_string(data_dir.join("localization"))
-            .ok()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "ru".into());
         let uuid = load_or_derive_uuid(data_dir, &device_id);
         Ok(Self {
             device_id,
@@ -74,9 +60,7 @@ impl DeviceIdentity {
             os_version: "1.0".into(),
             app_id: "aliced".into(),
             app_version: "1.0".into(),
-            localization,
             uuid,
-            chip_id,
         })
     }
 }
@@ -229,14 +213,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("stationd-id-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let cmdline = dir.join("cmdline");
-        let chipid = dir.join("chipid");
         std::fs::write(&cmdline, "androidboot.serialno=L00TEST0000001").unwrap();
-        std::fs::write(&chipid, "250b0200deadbeef\n").unwrap();
 
         let id = DeviceIdentity::load_from(
             &cmdline,
             &dir.join("no-uk"),
-            &chipid,
             &dir,
             "yandexmicro",
             DEFAULT_SOFTWARE_VERSION,
@@ -244,7 +225,6 @@ mod tests {
         .unwrap();
         assert_eq!(id.device_id, "L00TEST0000001");
         assert_eq!(id.device_type, "yandexmicro");
-        assert_eq!(id.chip_id.as_deref(), Some("250b0200deadbeef"));
         assert_eq!(id.uuid.len(), 32);
         assert_eq!(id.uuid, derive_uuid("L00TEST0000001"));
         let _ = std::fs::remove_dir_all(dir);

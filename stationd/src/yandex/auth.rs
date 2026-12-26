@@ -21,8 +21,6 @@ use serde::Deserialize;
 #[derive(Clone)]
 pub struct AuthEndpoints {
     pub passport_url: String,
-    pub code_url: String,
-    pub login_url: String,
     pub x_token_client_id: String,
     pub x_token_client_secret: String,
     pub auth_token_client_id: String,
@@ -34,8 +32,6 @@ impl Default for AuthEndpoints {
     fn default() -> Self {
         Self {
             passport_url: "https://oauth.yandex.ru".into(),
-            code_url: "https://mobileproxy.passport.yandex.net".into(),
-            login_url: "https://login.yandex.ru".into(),
             x_token_client_id: "ee06d0aa5b0b4fbe8ae476bb33d13721".into(),
             x_token_client_secret: "8308d2ea7299475a84be851fe32a57d3".into(),
             auth_token_client_id: "0f7488e7bfdf49be85c64158f2b67c6c".into(),
@@ -49,8 +45,6 @@ impl fmt::Debug for AuthEndpoints {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AuthEndpoints")
             .field("passport_url", &self.passport_url)
-            .field("code_url", &self.code_url)
-            .field("login_url", &self.login_url)
             .field("device_name", &self.device_name)
             .finish()
     }
@@ -124,18 +118,6 @@ impl AccountStorage {
         }
         self.accounts.first_mut()
     }
-
-    pub fn upsert(&mut self, info: AccountInfo, make_active: bool) {
-        let uid = info.id;
-        if let Some(existing) = self.accounts.iter_mut().find(|a| a.id == uid) {
-            *existing = info;
-        } else {
-            self.accounts.push(info);
-        }
-        if make_active || self.active_uid == 0 {
-            self.active_uid = uid;
-        }
-    }
 }
 
 /// Redacted view of active credentials.
@@ -161,11 +143,6 @@ pub struct TokenResponse {
     pub refresh_token: Option<String>,
     #[serde(default)]
     pub expires_in: Option<u64>,
-}
-
-#[derive(Debug, Deserialize)]
-struct LoginInfo {
-    id: String,
 }
 
 /// Manages OAuth2 exchanges, token refreshes, and `account_storage.dat`.
@@ -209,38 +186,6 @@ impl AuthManager {
         Some(Credentials {
             uid: acc.id,
             auth_token: token,
-        })
-    }
-
-    /// Exchanges an authorization code (from BLE setup / app pairing) for `x_token`
-    /// + `refresh_token`, derives `auth_token`, fetches UID, and persists account.
-    pub async fn link_with_code(&self, code: &str, is_owner: bool) -> Result<Credentials> {
-        let x_resp = self.exchange_code_for_x_token(code).await?;
-        let auth_resp = self
-            .exchange_x_token_for_auth_token(&x_resp.access_token)
-            .await?;
-        let uid = self.fetch_uid(&auth_resp.access_token).await?;
-        let expires_at = unix_now().saturating_add(x_resp.expires_in.unwrap_or(86_400 * 30));
-        let info = AccountInfo {
-            id: uid,
-            auth_token: auth_resp.access_token.clone(),
-            x_token: x_resp.access_token,
-            refresh_token: x_resp.refresh_token.unwrap_or_default(),
-            x_token_expires_at: expires_at,
-            account_type: if is_owner {
-                AccountType::Owner as i32
-            } else {
-                AccountType::Guest as i32
-            },
-        };
-        {
-            let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
-            guard.upsert(info, true);
-            guard.save_atomic(&self.storage_path)?;
-        }
-        Ok(Credentials {
-            uid,
-            auth_token: auth_resp.access_token,
         })
     }
 
@@ -288,22 +233,6 @@ impl AuthManager {
         })
     }
 
-    pub async fn exchange_code_for_x_token(&self, code: &str) -> Result<TokenResponse> {
-        let url = format!(
-            "{}/token",
-            self.endpoints.passport_url.trim_end_matches('/')
-        );
-        let form = [
-            ("grant_type", "authorization_code"),
-            ("code", code),
-            ("client_id", &self.endpoints.x_token_client_id),
-            ("client_secret", &self.endpoints.x_token_client_secret),
-            ("device_id", &self.device_id),
-            ("device_name", &self.endpoints.device_name),
-        ];
-        self.post_token(&url, &form).await
-    }
-
     pub async fn refresh_x_token(&self, refresh_token: &str) -> Result<TokenResponse> {
         let url = format!(
             "{}/token",
@@ -332,50 +261,6 @@ impl AuthManager {
             ("device_name", &self.endpoints.device_name),
         ];
         self.post_token(&url, &form).await
-    }
-
-    pub async fn revoke_token(&self, access_token: &str) -> Result<()> {
-        let url = format!(
-            "{}/revoke_token",
-            self.endpoints.passport_url.trim_end_matches('/')
-        );
-        let body = encode_form(&[
-            ("access_token", access_token),
-            ("client_id", &self.endpoints.auth_token_client_id),
-            ("client_secret", &self.endpoints.auth_token_client_secret),
-        ]);
-        let resp = self
-            .http
-            .post(&url)
-            .header("Content-Type", "application/x-www-form-urlencoded")
-            .body(body)
-            .send()
-            .await
-            .context("revoke_token request")?;
-        if !resp.status().is_success() {
-            bail!("revoke_token HTTP {}", resp.status());
-        }
-        Ok(())
-    }
-
-    pub async fn fetch_uid(&self, auth_token: &str) -> Result<u64> {
-        let url = format!(
-            "{}/info?format=json",
-            self.endpoints.login_url.trim_end_matches('/')
-        );
-        let info: LoginInfo = self
-            .http
-            .get(&url)
-            .header("Authorization", format!("OAuth {auth_token}"))
-            .send()
-            .await
-            .context("login info request")?
-            .error_for_status()
-            .context("login info status")?
-            .json()
-            .await
-            .context("parse login info")?;
-        info.id.parse::<u64>().context("parse Yandex uid")
     }
 
     async fn post_token(&self, url: &str, form: &[(&str, &str)]) -> Result<TokenResponse> {
@@ -420,25 +305,24 @@ fn unix_now() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wiremock::matchers::{body_string_contains, header, method, path};
+    use wiremock::matchers::{body_string_contains, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     #[test]
     fn account_storage_roundtrips_and_redacts_credentials() {
         let dir = std::env::temp_dir().join(format!("stationd-auth-{}", uuid::Uuid::new_v4()));
         let file = dir.join("account_storage.dat");
-        let mut storage = AccountStorage::default();
-        storage.upsert(
-            AccountInfo {
+        let storage = AccountStorage {
+            accounts: vec![AccountInfo {
                 id: 123456789,
                 auth_token: "secret-auth-tok".into(),
                 x_token: "secret-x-tok".into(),
                 refresh_token: "secret-ref-tok".into(),
                 x_token_expires_at: 1_900_000_000,
                 account_type: AccountType::Owner as i32,
-            },
-            true,
-        );
+            }],
+            active_uid: 123456789,
+        };
         storage.save_atomic(&file).unwrap();
         let loaded = AccountStorage::load(&file).unwrap();
         assert_eq!(loaded, storage);
@@ -455,20 +339,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn links_account_and_refreshes_tokens_against_oauth_endpoints() {
+    async fn refreshes_an_expiring_x_token_and_the_auth_token() {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let server = MockServer::start().await;
-
-        Mock::given(method("POST"))
-            .and(path("/token"))
-            .and(body_string_contains("grant_type=authorization_code"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "access_token": "x-tok-1",
-                "refresh_token": "ref-tok-1",
-                "expires_in": 60
-            })))
-            .mount(&server)
-            .await;
 
         Mock::given(method("POST"))
             .and(path("/token"))
@@ -484,17 +357,6 @@ mod tests {
         Mock::given(method("POST"))
             .and(path("/token"))
             .and(body_string_contains("grant_type=x-token"))
-            .and(body_string_contains("access_token=x-tok-1"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "access_token": "auth-tok-1",
-                "expires_in": 3600
-            })))
-            .mount(&server)
-            .await;
-
-        Mock::given(method("POST"))
-            .and(path("/token"))
-            .and(body_string_contains("grant_type=x-token"))
             .and(body_string_contains("access_token=x-tok-2"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "access_token": "auth-tok-2",
@@ -503,22 +365,24 @@ mod tests {
             .mount(&server)
             .await;
 
-        Mock::given(method("GET"))
-            .and(path("/info"))
-            .and(header("authorization", "OAuth auth-tok-1"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "id": "424242"
-            })))
-            .mount(&server)
-            .await;
-
         let dir = std::env::temp_dir().join(format!("stationd-auth2-{}", uuid::Uuid::new_v4()));
         let endpoints = AuthEndpoints {
             passport_url: server.uri(),
-            code_url: server.uri(),
-            login_url: server.uri(),
             ..AuthEndpoints::default()
         };
+        AccountStorage {
+            accounts: vec![AccountInfo {
+                id: 424242,
+                auth_token: "auth-tok-1".into(),
+                x_token: "x-tok-1".into(),
+                refresh_token: "ref-tok-1".into(),
+                x_token_expires_at: unix_now() + 60,
+                account_type: AccountType::Owner as i32,
+            }],
+            active_uid: 424242,
+        }
+        .save_atomic(&dir.join("account_storage.dat"))
+        .unwrap();
         let mgr = AuthManager::new(
             reqwest::Client::new(),
             endpoints,
@@ -526,11 +390,6 @@ mod tests {
             dir.join("account_storage.dat"),
         );
 
-        let linked = mgr.link_with_code("pair-code-123", true).await.unwrap();
-        assert_eq!(linked.uid, 424242);
-        assert_eq!(linked.auth_token, "auth-tok-1");
-
-        // expires_in=60 is within the 3600s refresh window, so refresh_active triggers refresh_token + x-token
         let refreshed = mgr.refresh_active().await.unwrap();
         assert_eq!(refreshed.uid, 424242);
         assert_eq!(refreshed.auth_token, "auth-tok-2");

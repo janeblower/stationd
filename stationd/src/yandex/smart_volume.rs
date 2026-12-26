@@ -48,12 +48,6 @@ pub struct SmartVolume {
     inner: Mutex<Inner>,
 }
 
-impl Default for SmartVolume {
-    fn default() -> Self {
-        Self::new(false)
-    }
-}
-
 impl SmartVolume {
     pub fn new(enabled: bool) -> Self {
         Self {
@@ -69,10 +63,6 @@ impl SmartVolume {
         if let Ok(mut g) = self.inner.lock() {
             g.enabled = enabled;
         }
-    }
-
-    pub fn is_enabled(&self) -> bool {
-        self.inner.lock().map(|g| g.enabled).unwrap_or(false)
     }
 
     /// Marks a manual volume change (suppresses adaptation for `300s`).
@@ -94,20 +84,6 @@ impl SmartVolume {
             }
             g.spls.push_back(spl);
         }
-    }
-
-    /// Returns the `0.15` ambient noise quantile SPL in dB, if samples exist.
-    pub fn ambient_spl(&self) -> Option<f64> {
-        let g = self.inner.lock().ok()?;
-        if g.spls.is_empty() {
-            return None;
-        }
-        let mut sorted: Vec<f64> = g.spls.iter().copied().collect();
-        sorted.sort_by(f64::total_cmp);
-        let idx = ((sorted.len() as f64 - 1.0) * SPL_QUANTILE)
-            .round()
-            .clamp(0.0, (sorted.len() - 1) as f64) as usize;
-        Some(sorted[idx])
     }
 
     /// Recommends an adapted speaker volume level (`0..=10`) for `current_level`
@@ -188,8 +164,6 @@ mod tests {
         let sv = SmartVolume::new(true);
         // Very quiet room (~0) -> level 10 softens to 8
         sv.observe_pcm(&vec![2i16; SOUND_WINDOW_SIZE * 4]);
-        let spl = sv.ambient_spl().unwrap();
-        assert!(spl < 45.0, "expected quiet SPL, got {spl}");
         assert_eq!(sv.recommend_level(10), Some(8));
 
         // Manual change disables adaptation for 300s

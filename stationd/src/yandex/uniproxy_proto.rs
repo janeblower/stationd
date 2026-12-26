@@ -9,9 +9,8 @@ use prost::Message;
 use prost_types::Struct;
 
 use crate::proto::{
-    AliceEvent, AliceRequestHeader, AudioPlayer, ClientEvent, ClientMessage, Close, CloseReason,
-    EventHeader, RequestRef, StreamControl, Unit, client_event::Event as C, client_message,
-    stream_control,
+    AliceRequestHeader, AudioPlayer, Close, CloseReason, EventHeader, RequestRef, StreamControl,
+    Unit, stream_control,
 };
 use crate::wire::PREFIX;
 use crate::yandex::identity::DeviceIdentity;
@@ -694,16 +693,6 @@ pub fn encode_text_or_action(
     })
 }
 
-pub fn encode_spotter_end(stream_id: i64, message_id: &str) -> Vec<u8> {
-    encode_aapi(&OutClientMessage {
-        message: Some(out_client_message::Message::StreamControl(StreamControl {
-            stream_id,
-            message_id: message_id.to_owned(),
-            action: Some(stream_control::Action::SpotterEnd(Unit {})),
-        })),
-    })
-}
-
 pub fn encode_stream_close(stream_id: i64, message_id: &str, reason: CloseReason) -> Vec<u8> {
     encode_aapi(&OutClientMessage {
         message: Some(out_client_message::Message::StreamControl(StreamControl {
@@ -761,13 +750,6 @@ pub fn encode_ack(message_id: &str, ref_message_id: &str) -> Vec<u8> {
     })
 }
 
-/// Helper to check whether an `Event` in `ClientMessage` decodes cleanly with
-/// `stationd`'s minimal `crate::proto::ClientMessage` schema (used by tests).
-#[cfg(test)]
-fn decode_minimal(frame: &[u8]) -> ClientMessage {
-    ClientMessage::decode(frame.strip_prefix(PREFIX.as_slice()).unwrap()).unwrap()
-}
-
 /// Builds a `ServerAction` `FullAliceEvent` (e.g. directive callbacks).
 pub fn server_action_event(name: &str, payload: Option<Struct>) -> FullAliceEvent {
     FullAliceEvent {
@@ -788,23 +770,15 @@ pub fn text_input_event(text: &str) -> FullAliceEvent {
     }
 }
 
-/// Keep unused import clean when compiled outside tests.
-#[allow(dead_code)]
-fn _touch_proto(
-    _: Option<(
-        &AliceEvent,
-        &ClientEvent,
-        &ClientMessage,
-        &C,
-        &client_message::Message,
-    )>,
-) {
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::proto::{ClientEvent, ClientMessage, client_event::Event as C, client_message};
     use crate::wire::{ClientFrame, decode_client};
+
+    fn decode_minimal(frame: &[u8]) -> ClientMessage {
+        ClientMessage::decode(frame.strip_prefix(PREFIX.as_slice()).unwrap()).unwrap()
+    }
 
     fn test_identity() -> DeviceIdentity {
         DeviceIdentity {
@@ -816,9 +790,7 @@ mod tests {
             os_version: "1.0".into(),
             app_id: "aliced".into(),
             app_version: "1.0".into(),
-            localization: "ru".into(),
             uuid: "0123456789abcdef0123456789abcdef".into(),
-            chip_id: None,
         }
     }
 
@@ -870,20 +842,7 @@ mod tests {
     }
 
     #[test]
-    fn spotter_end_close_and_ack_decode_cleanly() {
-        let se = encode_spotter_end(1, "m-se");
-        let ClientFrame::Proto(m) = decode_client(&se).unwrap() else {
-            panic!();
-        };
-        assert!(matches!(
-            m.message,
-            Some(client_message::Message::StreamControl(StreamControl {
-                stream_id: 1,
-                action: Some(stream_control::Action::SpotterEnd(_)),
-                ..
-            }))
-        ));
-
+    fn ack_decodes_cleanly() {
         let ack = encode_ack("m-ack", "s-push");
         let ClientFrame::Proto(m) = decode_client(&ack).unwrap() else {
             panic!();
