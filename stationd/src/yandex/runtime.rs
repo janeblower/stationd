@@ -807,10 +807,9 @@ async fn uniproxy_supervisor(shared: Arc<SharedState>) {
         };
         let auth_token = creds.auth_token.clone();
         match UniProxyHandle::connect(settings, shared.identity.clone(), creds).await {
-            Ok((handle, session_id)) => {
+            Ok((handle, session_id, mut rx)) => {
                 log(format_args!("yandex uniproxy: connected ({session_id})"));
                 backoff = INITIAL_BACKOFF;
-                let mut rx = handle.subscribe();
                 *shared.session.write().await = Some(handle);
                 loop {
                     match rx.recv().await {
@@ -2509,7 +2508,7 @@ mod tests {
             url: format!("ws://{addr}/uni.ws"),
             ..UniProxySettings::default()
         };
-        let (handle, _) =
+        let (handle, _, _) =
             UniProxyHandle::connect(settings, identity.clone(), auth.credentials().unwrap())
                 .await
                 .unwrap();

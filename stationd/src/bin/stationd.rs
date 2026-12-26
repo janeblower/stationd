@@ -421,10 +421,10 @@ async fn yandex_probe() -> anyhow::Result<()> {
         api_key: cfg.api_key,
         ..UniProxySettings::default()
     };
-    let (handle, session_id) = UniProxyHandle::connect(settings, id.clone(), creds.clone()).await?;
+    let (handle, session_id, mut rx) =
+        UniProxyHandle::connect(settings, id.clone(), creds.clone()).await?;
     println!("uniproxy: connected, session_id={session_id}");
 
-    let mut rx = handle.subscribe();
     let (msg_id, req_id) = handle.send_text_input(
         &creds.auth_token,
         "привет",
