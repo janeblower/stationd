@@ -31,6 +31,7 @@ use tokio::sync::{RwLock, broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
 
 use crate::audio::OggOpusStream;
+use crate::brain::Brain;
 use crate::device::{QUASAR_DATA, played_id, rings_alarm, said_text, stream_field, volume_now};
 use crate::duck::{self, Ducker};
 use crate::journal::log;
@@ -170,6 +171,8 @@ struct StackCallback {
 
 /// Hardware & platform dependencies wired into the native Yandex runtime.
 pub struct YandexDeps {
+    /// Speaks the reminders the cloud could not.
+    pub brain: Arc<Brain>,
     pub volume: Arc<Volume>,
     pub player: Arc<MediaPlayer>,
     pub schedule: Arc<Schedule>,
@@ -964,10 +967,7 @@ async fn voice_loop(
                 }
                 for is_alarm in directives.iter().filter_map(rings_alarm) {
                     shared.forget_gone_schedule_ids();
-                    let _ = shared.stop_ring().await;
-                    let s = shared.clone();
-                    *shared.ring_task.lock().await =
-                        Some(AbortOnDrop(tokio::spawn(ring_out(s, is_alarm))));
+                    start_ring(&shared, is_alarm).await;
                 }
                 if directives
                     .iter()
@@ -1007,14 +1007,7 @@ async fn voice_loop(
                     log(format_args!("yandex player: stopped"));
                 }
                 for text in directives.iter().filter_map(|d| said_text(d.payload.as_ref())) {
-                    let s = shared.clone();
-                    let phrase = format!("повтори: {text}");
-                    tokio::spawn(async move {
-                        if !s.dnd.load(Ordering::Relaxed) {
-                            play_stock_cue(&s.deps.ducker, playback::NOTIFICATION).await;
-                        }
-                        run_text_turn(&s, &phrase).await;
-                    });
+                    tokio::spawn(remind(shared.clone(), text.to_owned()));
                 }
                 for ended_id in directives.iter().filter_map(played_id) {
                     let repeat_one = shared
@@ -1054,6 +1047,39 @@ async fn voice_loop(
     if let Some(prev) = active {
         prev.abort();
     }
+}
+
+/// Says a reminder through the cloud, else in stationd's own voice, else
+/// rings: it must not pass unnoticed.
+async fn remind(shared: Arc<SharedState>, text: String) {
+    if !shared.dnd.load(Ordering::Relaxed) {
+        play_stock_cue(&shared.deps.ducker, playback::NOTIFICATION).await;
+    }
+    if run_text_turn(&shared, &format!("повтори: {text}")).await {
+        return;
+    }
+    log(format_args!("yandex reminder: not said by the cloud"));
+    match shared.deps.brain.voice(&text).await {
+        Ok(speech) => {
+            let _answering = AnsweringGuard::new(shared.deps.sounding.clone());
+            let _duck = shared.deps.ducker.hold();
+            let _ring = shared.deps.ring.show(Show::Speaking);
+            let (audio, played) = mpsc::unbounded_channel();
+            let _ = audio.send(speech.value);
+            drop(audio);
+            play_stream(shared.deps.ducker.clone(), played, None).await;
+        }
+        Err(err) => {
+            log(format_args!("yandex reminder: ringing, tts failed: {err}"));
+            start_ring(&shared, false).await;
+        }
+    }
+}
+
+async fn start_ring(shared: &Arc<SharedState>, is_alarm: bool) {
+    let _ = shared.stop_ring().await;
+    let ring = tokio::spawn(ring_out(shared.clone(), is_alarm));
+    *shared.ring_task.lock().await = Some(AbortOnDrop(ring));
 }
 
 /// Rings a local timer or alarm until stopped by button, command word, or timeout.
@@ -1498,14 +1524,15 @@ fn run_server_action(
     })
 }
 
-async fn run_text_turn(shared: &Arc<SharedState>, text: &str) {
+/// Whether the cloud answered aloud.
+async fn run_text_turn(shared: &Arc<SharedState>, text: &str) -> bool {
     let _answering = AnsweringGuard::new(shared.deps.sounding.clone());
     let Some(handle) = shared.session.read().await.clone() else {
         log(format_args!("yandex text: no active UniProxy session"));
-        return;
+        return false;
     };
     let Some(creds) = shared.auth.credentials() else {
-        return;
+        return false;
     };
     let mut events = handle.subscribe();
     let (msg_id, req_id) =
@@ -1513,7 +1540,7 @@ async fn run_text_turn(shared: &Arc<SharedState>, text: &str) {
             Ok(ids) => ids,
             Err(err) => {
                 log(format_args!("yandex text: send failed: {err:#}"));
-                return;
+                return false;
             }
         };
     let _duck = shared.deps.ducker.hold();
@@ -1521,6 +1548,7 @@ async fn run_text_turn(shared: &Arc<SharedState>, text: &str) {
     shared.set_alice_state("THINKING");
 
     let mut directives = Vec::new();
+    let mut spoken = false;
     let mut tts_stream_id: Option<u32> = None;
     let mut tts_tx: Option<mpsc::UnboundedSender<Vec<u8>>> = None;
     let mut tts_task: Option<AbortOnDrop> = None;
@@ -1571,6 +1599,7 @@ async fn run_text_turn(shared: &Arc<SharedState>, text: &str) {
                 ))));
             }
             UniProxyEvent::TtsAudio { stream_id, data } if tts_stream_id == Some(stream_id) => {
+                spoken = true;
                 if let Some(tx) = tts_tx.as_ref() {
                     let _ = tx.send(data);
                 }
@@ -1589,6 +1618,7 @@ async fn run_text_turn(shared: &Arc<SharedState>, text: &str) {
     execute_directives(shared, &directives, tts_task).await;
     drop(ring_hold);
     shared.set_alice_state("IDLE");
+    spoken
 }
 
 /// What a Glagol command asks the cloud for.
@@ -1613,7 +1643,9 @@ impl Asker {
         let task = tokio::spawn(async move {
             while let Some(asked) = asked.recv().await {
                 match asked {
-                    Asked::Text(text) => run_text_turn(&shared, &text).await,
+                    Asked::Text(text) => {
+                        run_text_turn(&shared, &text).await;
+                    }
                     Asked::Action { name, payload } => {
                         run_server_action(shared.clone(), name, payload).await;
                     }
@@ -2481,7 +2513,14 @@ mod tests {
             ));
             let (follow_tx, follow_up) = mpsc::unbounded_channel();
             let mute = Arc::new(MicMute::default());
+            let config = r#"{"listen": "127.0.0.1:0", "timezone": "UTC"}"#;
+            let brain = Brain::new(
+                crate::config::Config::from_json(config).unwrap(),
+                Default::default(),
+                reqwest::Client::new(),
+            );
             let deps = YandexDeps {
+                brain: Arc::new(brain),
                 volume,
                 player,
                 schedule,
@@ -2594,6 +2633,13 @@ mod tests {
             shared.resolve_schedule_id("ya-old", ScheduleKind::Timer),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn a_reminder_nobody_can_say_rings() {
+        let station = Station::new();
+        remind(station.shared.clone(), "Купить хлеб".into()).await;
+        assert!(station.shared.ring_task.lock().await.is_some());
     }
 
     #[tokio::test]
