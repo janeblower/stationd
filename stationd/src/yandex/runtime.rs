@@ -44,6 +44,7 @@ use crate::proto::{
     AudioPlayer, CloseReason, CurrentlyPlaying, Directive, SpotterResult, TtsSpeak,
     activation_day::Day,
 };
+use crate::providers::http_client;
 use crate::ring::{Flash, Hold, Ring, Show};
 use crate::schedule::{Kind as ScheduleKind, Schedule};
 use crate::ui::write_atomic;
@@ -608,35 +609,58 @@ impl TokenVerifier for BackendTokenVerifier {
     }
 }
 
-/// Starts the full native Yandex runtime (sync, UniProxy, voice turns, Glagol + mDNS).
-pub fn start(
+/// A runtime that has all it needs from the speaker and the config.
+pub struct Prepared {
     cfg: YandexConfig,
-    http: reqwest::Client,
-    deps: YandexDeps,
-    spots: mpsc::UnboundedReceiver<Spot>,
-    pushes: broadcast::Receiver<Vec<Directive>>,
-) -> Result<()> {
+    identity: DeviceIdentity,
+    auth: Arc<AuthManager>,
+    backend: Arc<BackendClient>,
+}
+
+/// Does everything that can fail before the runtime takes the voice over, so
+/// that on an error the caller still has it.
+pub fn prepare(cfg: YandexConfig) -> Result<Prepared> {
+    let http = http_client()?;
     let identity =
         DeviceIdentity::load(&cfg, Path::new(QUASAR_DATA)).context("load Yandex DeviceIdentity")?;
     log(format_args!(
         "yandex: identity device_id={} type={} uuid={}",
         identity.device_id, identity.device_type, identity.uuid
     ));
-
     let signer = Arc::new(KeymasterClient::new(&cfg.keymaster_socket));
     let auth = Arc::new(AuthManager::new(
         http.clone(),
         AuthEndpoints::new(&identity.device_name),
         &identity.device_id,
         &cfg.account_storage,
-    ));
+    )?);
     let backend = Arc::new(BackendClient::new(
         http,
         &cfg.backend_url,
         identity.clone(),
         signer,
     ));
+    Ok(Prepared {
+        cfg,
+        identity,
+        auth,
+        backend,
+    })
+}
 
+/// Starts the full native Yandex runtime (sync, UniProxy, voice turns, Glagol + mDNS).
+pub fn start(
+    prepared: Prepared,
+    deps: YandexDeps,
+    spots: mpsc::UnboundedReceiver<Spot>,
+    pushes: broadcast::Receiver<Vec<Directive>>,
+) {
+    let Prepared {
+        cfg,
+        identity,
+        auth,
+        backend,
+    } = prepared;
     let (level, _) = volume_now(Path::new(QUASAR_DATA)).unwrap_or((5, false));
     let initial_glagol = GlagolState {
         volume: f64::from(level) / 10.0,
@@ -658,7 +682,6 @@ pub fn start(
     tokio::spawn(uniproxy_supervisor(shared.clone()));
     tokio::spawn(voice_loop(shared.clone(), spots, pushes));
     tokio::spawn(glagol_command_loop(shared, glagol_cmd_rx));
-    Ok(())
 }
 
 async fn sync_loop(
@@ -2500,12 +2523,15 @@ mod tests {
                 ..DeviceIdentity::default()
             };
             let http = reqwest::Client::new();
-            let auth = Arc::new(AuthManager::new(
-                http.clone(),
-                AuthEndpoints::new("Лайт"),
-                &identity.device_id,
-                &acct_path,
-            ));
+            let auth = Arc::new(
+                AuthManager::new(
+                    http.clone(),
+                    AuthEndpoints::new("Лайт"),
+                    &identity.device_id,
+                    &acct_path,
+                )
+                .unwrap(),
+            );
             let backend = Arc::new(BackendClient::new(
                 http,
                 "http://127.0.0.1:1",
@@ -2641,6 +2667,11 @@ mod tests {
         let station = Station::new();
         remind(station.shared.clone(), "Купить хлеб".into()).await;
         assert!(station.shared.ring_task.lock().await.is_some());
+    }
+
+    #[test]
+    fn a_runtime_without_an_identity_is_refused_before_it_takes_the_voice() {
+        assert!(prepare(YandexConfig::default()).is_err());
     }
 
     #[tokio::test]
