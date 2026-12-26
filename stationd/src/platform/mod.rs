@@ -118,6 +118,7 @@ pub fn start(
     ));
     let muted = mute.clone();
     let mute_schedule = schedule.clone();
+    let stop_on_mute = spec.model == profile::ResolvedModel::YandexMicro;
     let held = Arc::new(AtomicU64::new(0));
     let action_held = Arc::new(AtomicU64::new(0));
     buttons::follow(
@@ -186,7 +187,7 @@ pub fn start(
                     "microphones {}",
                     if muted { "off" } else { "on" }
                 ));
-                if muted {
+                if muted && stop_on_mute {
                     let _ = mute_schedule.send(vec![stop_directive()]);
                 }
                 ring.flash(if muted { Flash::Mute } else { Flash::Unmute });

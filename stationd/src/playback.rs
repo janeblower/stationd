@@ -157,7 +157,7 @@ impl Player {
         )
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn direct(self, gain: Gain) -> Self {
         self.direct_for(gain, MIXER_RATE, MIXER_CHANNELS)
     }

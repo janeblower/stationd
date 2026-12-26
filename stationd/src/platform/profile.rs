@@ -52,11 +52,6 @@ pub struct HardwareSpec {
     pub led_kind: LedKind,
     pub default_keys_dev: &'static str,
     pub default_mute_dev: &'static str,
-    pub vqe_preset: &'static str,
-    pub capture_rate: u32,
-    pub capture_channels: usize,
-    pub capture_mics: usize,
-    pub capture_spks: usize,
     pub led_patterns_dir: &'static str,
     pub led_configs_dir: &'static str,
     /// ALSA softvol minimum dB (from `amixer cget`: `-60.0` on Midi, `-51.0` on Lite).
@@ -79,11 +74,6 @@ pub const CUCUMBER: HardwareSpec = HardwareSpec {
     led_kind: LedKind::Framebuffer,
     default_keys_dev: "/dev/input/event3",
     default_mute_dev: "/dev/input/event2",
-    vqe_preset: "cucumber",
-    capture_rate: 96_000,
-    capture_channels: 8,
-    capture_mics: 4,
-    capture_spks: 4,
     led_patterns_dir: "/system/vendor/quasar/ledpatterns/ring",
     led_configs_dir: "/system/vendor/quasar/ledconfigs",
     softvol_min_db: -60.0,
@@ -102,11 +92,6 @@ pub const YANDEXMICRO: HardwareSpec = HardwareSpec {
     led_kind: LedKind::SysfsAw9110,
     default_keys_dev: "/dev/input/event1",
     default_mute_dev: "/dev/input/event0",
-    vqe_preset: "yandexmicro",
-    capture_rate: 48_000,
-    capture_channels: 6,
-    capture_mics: 4,
-    capture_spks: 2,
     led_patterns_dir: "/system/vendor/quasar/ledpatterns",
     led_configs_dir: "/system/vendor/quasar/ledconfigs",
     softvol_min_db: -51.0,
@@ -156,7 +141,7 @@ fn detect_from(
     }
     if let Ok(bytes) = std::fs::read(compatible_path) {
         let text = String::from_utf8_lossy(&bytes).to_ascii_lowercase();
-        if text.contains("yandexmicro") || text.contains("station-micro") || text.contains("axg") {
+        if text.contains("yandexmicro") || text.contains("station-micro") {
             return YANDEXMICRO;
         }
         if text.contains("cucumber") {
