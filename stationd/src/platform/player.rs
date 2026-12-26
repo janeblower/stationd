@@ -7,7 +7,7 @@ use std::io::{self, Read, Write};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context, bail};
 use prost_types::value::Kind;
@@ -49,22 +49,19 @@ pub enum RewindMode {
     Absolute,
 }
 
+/// The stream last begun, until it ends or is stopped.
 #[derive(Clone)]
-struct TrackState {
+struct Track {
     directive: Directive,
-    started: Option<Instant>,
-    offset_ms: u64,
+    at: Arc<Position>,
 }
 
-impl TrackState {
-    fn position_ms(&self) -> u64 {
-        match self.started {
-            Some(since) => self
-                .offset_ms
-                .saturating_add(since.elapsed().as_millis() as u64),
-            None => self.offset_ms,
-        }
-    }
+/// Where a stream is, as its own threads see it.
+#[derive(Default)]
+struct Position {
+    ms: AtomicU64,
+    /// It has no start to count from: it can only be joined anew.
+    live: AtomicBool,
 }
 
 /// Plays one stream at a time.
@@ -72,7 +69,7 @@ pub struct Player {
     client: reqwest::Client,
     schedule: Arc<Schedule>,
     now: Mutex<Option<Playing>>,
-    last: Mutex<Option<TrackState>>,
+    last: Arc<Mutex<Option<Track>>>,
     eq_gains: Arc<Mutex<([f64; 5], f64)>>,
     eq_gen: Arc<AtomicU64>,
     speed_x100: Arc<AtomicU64>,
@@ -105,14 +102,15 @@ impl Player {
             client: http_client()?,
             schedule,
             now: Mutex::default(),
-            last: Mutex::default(),
+            last: Arc::default(),
             eq_gains: Arc::new(Mutex::new(([0.0; 5], 0.0))),
             eq_gen: Arc::new(AtomicU64::new(0)),
             speed_x100: Arc::new(AtomicU64::new(100)),
         })
     }
 
-    /// Sets playback speed (`0.5..=2.0`, default `1.0`), taking effect live.
+    /// Sets playback speed (`0.5..=2.0`) of the current stream, taking effect
+    /// live. It resamples, so the pitch moves with it.
     pub fn set_speed(&self, speed: f64) {
         let clamped = (speed.clamp(0.5, 2.0) * 100.0).round() as u64;
         self.speed_x100.store(clamped, Ordering::Relaxed);
@@ -135,32 +133,39 @@ impl Player {
         *lock(&self.eq_gains)
     }
 
-    /// Resumes the last paused stream from its saved offset, if any.
+    /// Resumes the paused stream where it was, a live one at its live edge;
+    /// `false` if there is none.
     pub fn resume(&self) -> anyhow::Result<bool> {
-        let Some((directive, offset_ms)) = lock(&self.last)
-            .as_ref()
-            .map(|t| (t.directive.clone(), t.position_ms()))
-        else {
+        let Some(track) = lock(&self.last).clone() else {
             return Ok(false);
         };
-        self.play_at(&directive, Some(offset_ms))?;
+        if lock(&self.now).is_some() {
+            return Ok(true);
+        }
+        let live = track.at.live.load(Ordering::Relaxed);
+        let ms = if live {
+            0
+        } else {
+            track.at.ms.load(Ordering::Relaxed)
+        };
+        self.play_at(&track.directive, Some(ms))?;
         Ok(true)
     }
 
-    /// Seeks the active or paused stream (`Forward`, `Backward`, or `Absolute` in ms).
+    /// Seeks the active or paused stream (`Forward`, `Backward`, or `Absolute`
+    /// in ms); `false` if there is none or it is live.
     pub fn rewind(&self, mode: RewindMode, amount_ms: u64) -> anyhow::Result<bool> {
-        let Some((directive, cur_ms)) = lock(&self.last)
-            .as_ref()
-            .map(|t| (t.directive.clone(), t.position_ms()))
-        else {
+        let track = lock(&self.last).clone();
+        let Some(track) = track.filter(|t| !t.at.live.load(Ordering::Relaxed)) else {
             return Ok(false);
         };
+        let cur_ms = track.at.ms.load(Ordering::Relaxed);
         let target_ms = match mode {
             RewindMode::Forward => cur_ms.saturating_add(amount_ms),
             RewindMode::Backward => cur_ms.saturating_sub(amount_ms),
             RewindMode::Absolute => amount_ms,
         };
-        self.play_at(&directive, Some(target_ms))?;
+        self.play_at(&track.directive, Some(target_ms))?;
         Ok(true)
     }
 
@@ -169,10 +174,6 @@ impl Player {
         match d.name.as_str() {
             "audio_play" => Some(self.play_at(d, None)),
             "player_pause" => {
-                if let Some(track) = lock(&self.last).as_mut() {
-                    track.offset_ms = track.position_ms();
-                    track.started = None;
-                }
                 lock(&self.now).take();
                 Some(Ok(()))
             }
@@ -200,10 +201,11 @@ impl Player {
             Some(Kind::NumberValue(n)) => n.max(0.0) as u64,
             _ => 0,
         });
-        if let Some(Kind::NumberValue(sp)) = stream_field(d, "playback_speed")
-            && *sp > 0.0
-        {
-            self.set_speed(*sp);
+        if override_offset_ms.is_none() {
+            self.set_speed(match stream_field(d, "playback_speed") {
+                Some(Kind::NumberValue(speed)) if *speed > 0.0 => *speed,
+                _ => 1.0,
+            });
         }
         let norm_db = normalization_from_directive(d);
         let eq_gains = self.eq_gains.clone();
@@ -214,19 +216,24 @@ impl Player {
         let mut dsp = DspChain::new(RATE, eq_bands, norm_db + preamp_db, 0);
         let mut now = lock(&self.now);
         now.take();
-        *lock(&self.last) = Some(TrackState {
-            directive: d.clone(),
-            started: Some(Instant::now()),
-            offset_ms,
+        let at = Arc::new(Position {
+            ms: AtomicU64::new(offset_ms),
+            ..Default::default()
         });
+        *lock(&self.last) = Some(Track {
+            directive: d.clone(),
+            at: at.clone(),
+        });
+        let fetched_at = at.clone();
+        let last = self.last.clone();
         let (tx, rx) = mpsc::channel(AHEAD);
         let client = self.client.clone();
         let hls = text("format").as_deref() == Some("HLS");
         let fetch = tokio::spawn(async move {
             let fetched = if hls {
-                crate::platform::hls::audio(client, url, tx).await
+                crate::platform::hls::audio(client, url, tx, &fetched_at.live).await
             } else {
-                ranges(client, url, tx).await
+                ranges(client, url, tx, &fetched_at.live).await
             };
             if let Err(err) = fetched {
                 log(format_args!("player: {err:#}"));
@@ -250,7 +257,7 @@ impl Player {
                 output.write(&processed, &out)
             };
             let source = ReadOnlySource::new(Pipe::new(rx));
-            let played = decode(source, offset_ms, &stopped, &speed_x100, &mut write_fn);
+            let played = decode(source, &at.ms, &stopped, &speed_x100, &mut write_fn);
             let started = output.stdin.is_some();
             let played = played.and_then(|()| output.finish(&out));
             let failed = failure_sound(hls, started, stopped.load(Ordering::Relaxed));
@@ -266,6 +273,7 @@ impl Player {
             }
             if !stopped.load(Ordering::Relaxed) {
                 log(format_args!("player: {id} ended"));
+                lock(&last).take_if(|t| Arc::ptr_eq(&t.at, &at));
                 if let Err(err) = schedule.send(vec![played_directive(&id)]) {
                     log(format_args!("player: {err:#}"));
                 }
@@ -309,11 +317,11 @@ fn http_client() -> reqwest::Result<reqwest::Client> {
         .build()
 }
 
-/// Decodes `source` from `offset_ms` into `play` as 48 kHz stereo, until
-/// the source ends or `stop` is set.
+/// Decodes `source` from `at_ms` into `play` as 48 kHz stereo, until the
+/// source ends or `stop` is set; `at_ms` moves on with what is played.
 fn decode(
     source: ReadOnlySource<impl Read + Send + Sync + 'static>,
-    offset_ms: u64,
+    at_ms: &AtomicU64,
     stop: &AtomicBool,
     speed_x100: &AtomicU64,
     play: &mut dyn FnMut(&[i16]) -> anyhow::Result<()>,
@@ -337,7 +345,8 @@ fn decode(
     let mut decoder = symphonia::default::get_codecs()
         .make_audio_decoder(params, &AudioDecoderOptions::default())?;
     // Skipping packets needs no seekable source; the file still downloads.
-    let start = Time::try_from_secs_f64(offset_ms as f64 / 1000.0).unwrap_or_default();
+    let start =
+        Time::try_from_secs_f64(at_ms.load(Ordering::Relaxed) as f64 / 1000.0).unwrap_or_default();
     let mut stereo = Stereo::default();
     let (mut pcm, mut bad) = (Vec::new(), 0);
     while !stop.load(Ordering::Relaxed) {
@@ -348,9 +357,8 @@ fn decode(
             Err(DecodeError::IoError(err)) if err.kind() == io::ErrorKind::UnexpectedEof => break,
             Err(err) => return Err(err.into()),
         };
-        let early = time_base
-            .and_then(|tb| tb.calc_time(packet.pts))
-            .is_some_and(|t| t < start);
+        let time = time_base.and_then(|tb| tb.calc_time(packet.pts));
+        let early = time.is_some_and(|t| t < start);
         if packet.track_id != track_id || early {
             continue;
         }
@@ -369,6 +377,9 @@ fn decode(
         let eff_rate =
             (u64::from(rate) * speed_x100.load(Ordering::Relaxed).clamp(50, 200) / 100) as u32;
         play(&stereo.convert(&pcm, eff_rate.max(4_000), channels))?;
+        if let Some(time) = time {
+            at_ms.store((time.as_secs_f64() * 1000.0) as u64, Ordering::Relaxed);
+        }
     }
     Ok(())
 }
@@ -490,6 +501,7 @@ async fn ranges(
     client: reqwest::Client,
     url: Url,
     tx: mpsc::Sender<Vec<u8>>,
+    endless: &AtomicBool,
 ) -> anyhow::Result<()> {
     let mut at = 0;
     loop {
@@ -505,6 +517,8 @@ async fn ranges(
             .headers()
             .keys()
             .any(|k| k.as_str().starts_with("icy-"));
+        let shoutcast = answer.version() == reqwest::Version::HTTP_09;
+        endless.store(live || shoutcast, Ordering::Relaxed);
         if live && answer.status() == StatusCode::PARTIAL_CONTENT {
             answer = tokio::time::timeout(REQUEST_TIMEOUT, client.get(url.clone()).send())
                 .await
@@ -553,15 +567,83 @@ mod tests {
     #[test]
     fn stops_and_pauses_but_leaves_other_directives() {
         use crate::device::{audio_stop_directive, player_pause_directives, sound_mute_directive};
-        let _ = rustls::crypto::ring::default_provider().install_default();
-        let schedule = Schedule::load(None, jiff::tz::TimeZone::UTC).unwrap();
-        let player = Player::new(Arc::new(schedule)).unwrap();
+        let player = player();
         let mut ds = player_pause_directives();
         ds.push(audio_stop_directive());
         for d in &ds {
             assert!(player.carry_out(d).unwrap().is_ok(), "{}", d.name);
         }
         assert!(player.carry_out(&sound_mute_directive(true)).is_none());
+    }
+
+    fn player() -> Player {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let schedule = Schedule::load(None, jiff::tz::TimeZone::UTC).unwrap();
+        Player::new(Arc::new(schedule)).unwrap()
+    }
+
+    /// About `seconds` of 48 kHz mono MP3 silence, in frames of 24 ms.
+    fn mp3(seconds: usize) -> Vec<u8> {
+        let mut frame = vec![0xFF, 0xFB, 0x94, 0xC0];
+        frame.resize(384, 0);
+        frame.repeat(seconds * 1000 / 24)
+    }
+
+    #[test]
+    fn the_position_is_the_streams_own_at_any_speed() {
+        for (speed, seconds) in [(100, 3.0), (200, 1.5)] {
+            let (at, mut frames) = (AtomicU64::new(1_000), 0);
+            decode(
+                ReadOnlySource::new(io::Cursor::new(mp3(4))),
+                &at,
+                &AtomicBool::new(false),
+                &AtomicU64::new(speed),
+                &mut |stereo| {
+                    frames += stereo.len() / CHANNELS;
+                    Ok(())
+                },
+            )
+            .unwrap();
+            let played = frames as f64 / f64::from(RATE);
+            assert!((played - seconds).abs() < 0.1, "x{speed}: {played} s");
+            let at = at.into_inner();
+            assert!((3_800..=4_000).contains(&at), "x{speed}: {at} ms");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_new_stream_starts_at_its_own_speed_and_is_forgotten_at_its_end() {
+        let player = player();
+        let d = crate::device::audio_play_directive("s", "http://127.0.0.1:9/a.mp3", "", 0);
+        player.set_speed(2.0);
+        player.play_at(&d, Some(5_000)).unwrap();
+        assert_eq!(player.speed(), 2.0, "a seek keeps the speed");
+        player.play_at(&d, None).unwrap();
+        assert_eq!(player.speed(), 1.0);
+        for _ in 0..500 {
+            if lock(&player.last).is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!player.resume().unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_live_stream_resumes_at_its_edge_and_does_not_seek() {
+        let player = player();
+        let at = Position {
+            ms: AtomicU64::new(600_000),
+            live: AtomicBool::new(true),
+        };
+        *lock(&player.last) = Some(Track {
+            directive: crate::device::audio_play_directive("s", "http://127.0.0.1:9/a", "", 0),
+            at: Arc::new(at),
+        });
+        assert!(!player.rewind(RewindMode::Forward, 1_000).unwrap());
+        assert!(player.resume().unwrap());
+        let last = lock(&player.last).clone();
+        assert!(last.is_none_or(|t| t.at.ms.load(Ordering::Relaxed) == 0));
     }
 
     #[test]
@@ -646,9 +728,11 @@ mod tests {
             .await;
         let url = format!("{}/track.m4a", server.uri()).parse().unwrap();
         let (tx, rx) = mpsc::channel(AHEAD);
-        let (fetched, got) = tokio::join!(ranges(client(), url, tx), drain(rx));
+        let live = AtomicBool::new(false);
+        let (fetched, got) = tokio::join!(ranges(client(), url, tx, &live), drain(rx));
         fetched.unwrap();
         assert_eq!(got, file);
+        assert!(!live.load(Ordering::Relaxed));
     }
 
     #[tokio::test]
@@ -674,9 +758,11 @@ mod tests {
             .await;
         let url = format!("{}/live", server.uri()).parse().unwrap();
         let (tx, rx) = mpsc::channel(AHEAD);
-        let (fetched, got) = tokio::join!(ranges(client(), url, tx), drain(rx));
+        let live = AtomicBool::new(false);
+        let (fetched, got) = tokio::join!(ranges(client(), url, tx, &live), drain(rx));
         fetched.unwrap();
         assert_eq!(got, b"the whole stream");
+        assert!(live.load(Ordering::Relaxed));
     }
 
     #[tokio::test]
@@ -694,9 +780,11 @@ mod tests {
             socket.write_all(answer).await.unwrap();
         });
         let (tx, rx) = mpsc::channel(AHEAD);
-        let (fetched, got) = tokio::join!(ranges(client(), url, tx), drain(rx));
+        let live = AtomicBool::new(false);
+        let (fetched, got) = tokio::join!(ranges(client(), url, tx, &live), drain(rx));
         fetched.unwrap();
         assert!(got.ends_with(b"\r\n\r\nmp3"), "{got:?}");
+        assert!(live.load(Ordering::Relaxed));
     }
 
     /// `STATIOND_PLAYER_SAMPLE=<file> cargo test -- --ignored decodes_a_sample`:
@@ -712,7 +800,7 @@ mod tests {
         let (mut frames, mut peak) = (0, 0);
         decode(
             ReadOnlySource::new(io::Cursor::new(bytes)),
-            offset_ms,
+            &AtomicU64::new(offset_ms),
             &AtomicBool::new(false),
             &AtomicU64::new(100),
             &mut |stereo| {
@@ -742,16 +830,17 @@ mod tests {
         let seconds = std::env::var("STATIOND_PLAYER_SECONDS").map_or(20, |s| s.parse().unwrap());
         let enough = seconds * RATE as usize;
         let (tx, rx) = mpsc::channel(AHEAD);
+        let live = Arc::new(AtomicBool::new(false));
         let fetch = if url.path().ends_with(".m3u8") {
-            tokio::spawn(crate::platform::hls::audio(client(), url, tx))
+            tokio::spawn(async move { crate::platform::hls::audio(client(), url, tx, &live).await })
         } else {
-            tokio::spawn(ranges(client(), url, tx))
+            tokio::spawn(async move { ranges(client(), url, tx, &live).await })
         };
         let decoded = tokio::task::spawn_blocking(move || {
             let (stop, mut frames) = (AtomicBool::new(false), 0);
             decode(
                 ReadOnlySource::new(Pipe::new(rx)),
-                0,
+                &AtomicU64::new(0),
                 &stop,
                 &AtomicU64::new(100),
                 &mut |stereo| {
