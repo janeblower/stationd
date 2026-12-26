@@ -17,7 +17,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
@@ -45,6 +45,7 @@ use crate::proto::{
 };
 use crate::ring::{Flash, Hold, Ring, Show};
 use crate::schedule::{Kind as ScheduleKind, Schedule};
+use crate::ui::write_atomic;
 use crate::voice::{Sounding, ring_gain_max};
 use crate::yandex::YandexConfig;
 use crate::yandex::auth::{AuthEndpoints, AuthManager, TokenRefused};
@@ -180,6 +181,8 @@ pub struct YandexDeps {
     pub follow_up: Option<mpsc::UnboundedSender<()>>,
     pub lang: String,
     pub timezone: String,
+    /// Keeps which local timer or alarm each cloud ID stands for.
+    pub schedule_ids: PathBuf,
 }
 
 struct SharedState {
@@ -219,7 +222,11 @@ impl SharedState {
         deps: YandexDeps,
         glagol_state: watch::Sender<GlagolState>,
     ) -> Self {
-        Self {
+        let ids = load_schedule_ids(&deps.schedule_ids).unwrap_or_else(|err| {
+            log(format_args!("yandex: timer and alarm IDs: {err:#}"));
+            HashMap::new()
+        });
+        let shared = Self {
             cfg,
             identity,
             auth,
@@ -231,7 +238,7 @@ impl SharedState {
             glagol_task: tokio::sync::Mutex::new(None),
             current_player: Mutex::new(None),
             pending_next: Mutex::new(None),
-            yandex_schedule_ids: Mutex::new(HashMap::new()),
+            yandex_schedule_ids: Mutex::new(ids),
             ring_task: tokio::sync::Mutex::new(None),
             ringing_is_alarm: AtomicBool::new(false),
             alarm_max_level: AtomicU8::new(7),
@@ -245,7 +252,9 @@ impl SharedState {
             dnd: AtomicBool::new(false),
             smart_volume: SmartVolume::new(false),
             follow_up_pending: AtomicBool::new(false),
-        }
+        };
+        shared.forget_gone_schedule_ids();
+        shared
     }
 
     fn set_alice_state(&self, alice_state: &str) {
@@ -460,44 +469,71 @@ impl SharedState {
         matches
     }
 
-    fn map_schedule_id(&self, yandex_id: String, local_id: u32) {
-        if !yandex_id.is_empty()
-            && let Ok(mut map) = self.yandex_schedule_ids.lock()
-        {
-            map.insert(yandex_id, local_id);
+    fn change_schedule_ids(&self, change: impl FnOnce(&mut HashMap<String, u32>)) {
+        let mut ids = self
+            .yandex_schedule_ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let old = ids.clone();
+        change(&mut ids);
+        if *ids == old {
+            return;
         }
+        let saved = serde_json::to_vec_pretty(&*ids)
+            .map_err(Into::into)
+            .and_then(|text| write_atomic(&self.deps.schedule_ids, &text, false));
+        if let Err(err) = saved {
+            log(format_args!("yandex: save timer and alarm IDs: {err}"));
+        }
+    }
+
+    fn map_schedule_id(&self, yandex_id: String, local_id: u32) {
+        self.change_schedule_ids(|ids| {
+            ids.retain(|_, v| *v != local_id);
+            if !yandex_id.is_empty() {
+                ids.insert(yandex_id, local_id);
+            }
+        });
+    }
+
+    /// Drops the IDs of entries that rang or were cancelled: the schedule
+    /// gives their numbers to new ones.
+    fn forget_gone_schedule_ids(&self) {
+        let entries = self.deps.schedule.list();
+        self.change_schedule_ids(|ids| ids.retain(|_, v| entries.iter().any(|e| e.id == *v)));
     }
 
     fn resolve_schedule_id(&self, yandex_id: &str, kind: ScheduleKind) -> Option<u32> {
-        if let Ok(map) = self.yandex_schedule_ids.lock()
-            && let Some(&id) = map.get(yandex_id)
-        {
-            return Some(id);
+        let entries = self.deps.schedule.list();
+        let mut entries = entries.iter().filter(|e| e.kind == kind).map(|e| e.id);
+        if yandex_id.is_empty() {
+            return entries.next();
         }
-        if let Some(rest) = yandex_id.strip_prefix("stationd-")
-            && let Ok(id) = rest.parse::<u32>()
-        {
-            return Some(id);
+        let mapped = self
+            .yandex_schedule_ids
+            .lock()
+            .ok()
+            .and_then(|ids| ids.get(yandex_id).copied());
+        let id = mapped.or_else(|| yandex_id.strip_prefix("stationd-")?.parse().ok());
+        let found = id.filter(|id| entries.any(|e| e == *id));
+        if found.is_none() {
+            log(format_args!("yandex: unknown {kind:?} id={yandex_id}"));
         }
-        let entries: Vec<_> = self
-            .deps
-            .schedule
-            .list()
-            .into_iter()
-            .filter(|e| e.kind == kind)
-            .collect();
-        if entries.len() == 1 || yandex_id.is_empty() {
-            entries.first().map(|e| e.id)
-        } else {
-            None
-        }
+        found
     }
 
-    fn unmap_schedule_id(&self, yandex_id: &str, local_id: u32) {
-        if let Ok(mut map) = self.yandex_schedule_ids.lock() {
-            map.remove(yandex_id);
-            map.retain(|_, v| *v != local_id);
+    fn unmap_schedule_id(&self, local_id: u32) {
+        self.change_schedule_ids(|ids| ids.retain(|_, v| *v != local_id));
+    }
+}
+
+fn load_schedule_ids(path: &Path) -> Result<HashMap<String, u32>> {
+    match std::fs::read(path) {
+        Ok(text) => {
+            serde_json::from_slice(&text).with_context(|| format!("parse {}", path.display()))
         }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(HashMap::new()),
+        Err(err) => Err(err).with_context(|| format!("read {}", path.display())),
     }
 }
 
@@ -927,6 +963,7 @@ async fn voice_loop(
                     shared.set_alice_state("IDLE");
                 }
                 for is_alarm in directives.iter().filter_map(rings_alarm) {
+                    shared.forget_gone_schedule_ids();
                     let _ = shared.stop_ring().await;
                     let s = shared.clone();
                     *shared.ring_task.lock().await =
@@ -1985,7 +2022,7 @@ async fn execute_one(shared: &Arc<SharedState>, action: DirectiveAction) {
             if let Some(local_id) = shared.resolve_schedule_id(&id, ScheduleKind::Timer) {
                 match shared.deps.schedule.cancel(local_id) {
                     Ok(_) => {
-                        shared.unmap_schedule_id(&id, local_id);
+                        shared.unmap_schedule_id(local_id);
                         log(format_args!(
                             "yandex timer cancelled: id={id} local={local_id}"
                         ));
@@ -2066,7 +2103,7 @@ async fn execute_one(shared: &Arc<SharedState>, action: DirectiveAction) {
             if let Some(local_id) = shared.resolve_schedule_id(&id, ScheduleKind::Alarm) {
                 match shared.deps.schedule.cancel(local_id) {
                     Ok(_) => {
-                        shared.unmap_schedule_id(&id, local_id);
+                        shared.unmap_schedule_id(local_id);
                         log(format_args!(
                             "yandex alarm cancelled: id={id} local={local_id}"
                         ));
@@ -2371,15 +2408,18 @@ mod tests {
 
     /// A runtime with fake hardware and no session yet.
     struct Station {
-        dir: std::path::PathBuf,
+        dir: PathBuf,
         shared: Arc<SharedState>,
         follow_up: mpsc::UnboundedReceiver<()>,
     }
 
     impl Station {
         fn new() -> Self {
+            Self::at(std::env::temp_dir().join(format!("stationd-rt-{}", uuid::Uuid::new_v4())))
+        }
+
+        fn at(dir: PathBuf) -> Self {
             let _ = rustls::crypto::ring::default_provider().install_default();
-            let dir = std::env::temp_dir().join(format!("stationd-rt-{}", uuid::Uuid::new_v4()));
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(dir.join("last_vendor_volume"), "6").unwrap();
             std::fs::write(dir.join("is_speaker_muted"), "0").unwrap();
@@ -2400,7 +2440,8 @@ mod tests {
             let mixer_val = Arc::new(AtomicU8::new(100));
             let volume = Arc::new(Volume::new(Box::new(FakeMixer(mixer_val.clone())), &dir));
             let tz = jiff::tz::TimeZone::get("UTC").unwrap();
-            let schedule = Arc::new(Schedule::load(None, tz).unwrap().ringing_here(true));
+            let path = Some(dir.join("schedule.json"));
+            let schedule = Arc::new(Schedule::load(path, tz).unwrap().ringing_here(true));
             let player = Arc::new(MediaPlayer::new(schedule.clone()).unwrap());
             let ring = Ring::spawn(&dir.join("fb"), &dir, &dir.join("left"), true);
             let ducker = Arc::new(Ducker::new(
@@ -2452,6 +2493,7 @@ mod tests {
                 follow_up: Some(follow_tx),
                 lang: "ru-RU".into(),
                 timezone: "UTC".into(),
+                schedule_ids: dir.join("yandex-schedule.json"),
             };
             let shared = SharedState::new(
                 YandexConfig::default(),
@@ -2507,6 +2549,51 @@ mod tests {
             while ws.next().await.is_some() {}
         });
         addr
+    }
+
+    #[tokio::test]
+    async fn cloud_alarm_ids_outlive_a_restart() {
+        let station = Station::new();
+        let alarm = |id: &str| {
+            crate::device::alarm_add_directive(
+                id,
+                jiff::civil::time(7, 30, 0, 0),
+                &crate::device::AlarmDays::Weekdays(vec![1]),
+                &jiff::tz::TimeZone::UTC,
+                "",
+            )
+        };
+        execute_directives(&station.shared, &[alarm("ya-1"), alarm("ya-2")], None).await;
+
+        let restarted = Station::at(station.dir.clone());
+        let shared = &restarted.shared;
+        let cancel = |id: &str| [crate::device::alarm_cancel_directive(id)];
+        execute_directives(shared, &cancel("ya-1"), None).await;
+        let left = shared.deps.schedule.list();
+        assert_eq!(left.len(), 1);
+        assert_eq!(
+            shared.resolve_schedule_id("ya-2", ScheduleKind::Alarm),
+            Some(left[0].id)
+        );
+        execute_directives(shared, &cancel("ya-unknown"), None).await;
+        assert_eq!(shared.deps.schedule.list().len(), 1, "the only one stays");
+    }
+
+    #[tokio::test]
+    async fn the_id_of_a_gone_entry_is_forgotten() {
+        let station = Station::new();
+        let shared = &station.shared;
+        let schedule = &shared.deps.schedule;
+        let old = schedule.add_timer(Timestamp::now(), 60, "").unwrap();
+        shared.map_schedule_id("ya-old".into(), old.id);
+        schedule.cancel(old.id).unwrap();
+        shared.forget_gone_schedule_ids();
+        let new = schedule.add_timer(Timestamp::now(), 60, "").unwrap();
+        assert_eq!(new.id, old.id);
+        assert_eq!(
+            shared.resolve_schedule_id("ya-old", ScheduleKind::Timer),
+            None
+        );
     }
 
     #[tokio::test]

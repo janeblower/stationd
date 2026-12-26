@@ -57,6 +57,7 @@ const CONNECTION_CHECK_INTERVAL: Duration = Duration::from_secs(60);
 const WARM_UP_INTERVAL: Duration = Duration::from_secs(45);
 const SCHEDULE_TICK: Duration = Duration::from_secs(1);
 const SCHEDULE_FILE: &str = "schedule.json";
+const YANDEX_SCHEDULE_FILE: &str = "yandex-schedule.json";
 const OWN_PLATFORM: &str = "STATIOND_OWN_PLATFORM";
 /// How soon a «громче» past the night cap is taken back.
 const NIGHT_CHECK_INTERVAL: Duration = Duration::from_secs(3);
@@ -306,6 +307,7 @@ async fn main() -> anyhow::Result<()> {
                     follow_up: yandex_follow_up,
                     lang: "ru-RU".into(),
                     timezone: timezone_name.clone(),
+                    schedule_ids: Path::new(config_path).with_file_name(YANDEX_SCHEDULE_FILE),
                 };
                 if let Err(err) =
                     stationd::yandex::runtime::start(ycfg, http_client()?, deps, heard, pushes)
