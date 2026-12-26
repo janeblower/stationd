@@ -1,9 +1,8 @@
 //! All 63 device VQE presets extracted from stock `libyandex_evil.so`.
 //!
 //! Each entry carries the exact hardware capture geometry, speaker feedback
-//! grouping (`speakerDescr`), 4th-order RC high-pass cutoff, static hardware
-//! delay shift, Kalman AEC + postfilter tuning, omni output gain, and call-mode
-//! AGC/limiter parameters.
+//! grouping (`speakerDescr`), 4th-order high-pass cutoff, echo canceller
+//! adaptation switches, omni output gain, and call-mode AGC/limiter parameters.
 
 use super::OUT_RATE;
 
@@ -16,12 +15,6 @@ use super::OUT_RATE;
 pub struct SpeakerChannel {
     pub feedback_id: i8,
     pub weight: f32,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BeamformingMode {
-    None,
-    DelaySum,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,21 +45,12 @@ impl OutputChannel {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AecPreset {
-    pub history_frames: usize,
-    pub half_cross_band: i8,
-    pub delay: i8,
-    pub kalman_alpha: f32,
-    pub kalman_lambda: f32,
-    pub kalman_lambda_p: f32,
-    pub kalman_init_p: f32,
-    pub postfilter_beta: f32,
     pub use_new_kalman: bool,
     pub feedback_threshold: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AgcPreset {
-    pub enabled: bool,
     pub pre_amplify_gain: f32,
     pub target_rms_db: f32,
     pub min_gain_db: f32,
@@ -89,21 +73,14 @@ pub struct AgcPreset {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Preset {
     pub name: &'static str,
-    pub mic_setup: &'static str,
     pub mics: usize,
     pub speakers: &'static [SpeakerChannel],
     pub in_rate: u32,
-    pub out_rate: u32,
-    pub processing_frame: usize,
-    pub frames_per_window: usize,
     pub hpf_hz: f32,
     pub hpf_order: u8,
-    pub hw_static_shift: i32,
     pub default_omni_mic: usize,
-    pub mic_switch_threshold: f32,
     pub omni_gain: f32,
     pub default_output: OutputChannel,
-    pub beamforming: BeamformingMode,
     pub aec: AecPreset,
     pub call_agc: AgcPreset,
 }
@@ -145,11 +122,6 @@ impl Preset {
             OutputChannel::Vqe0 => 1.0,
             OutputChannel::VqeGain => self.omni_gain,
         }
-    }
-
-    /// Default output gain multiplier (`vqe_gain` on Station Midi, `vqe_0` on Station Lite).
-    pub const fn default_gain(&self) -> f32 {
-        self.gain_for(self.default_output)
     }
 
     /// All 63 built-in presets.
@@ -216,7 +188,6 @@ pub const PRESETS: &[Preset] = &[
     // [0] yandexstation
     Preset {
         name: "yandexstation",
-        mic_setup: "CIRC_6_PLUS_1_R425",
         mics: 7,
         speakers: &[
             SpeakerChannel {
@@ -241,31 +212,16 @@ pub const PRESETS: &[Preset] = &[
             },
         ],
         in_rate: 16000,
-        out_rate: 16000,
-        processing_frame: 1024,
-        frames_per_window: 2,
         hpf_hz: 198.0,
         hpf_order: 4,
-        hw_static_shift: 109,
         default_omni_mic: 6,
-        mic_switch_threshold: 0.2,
         omni_gain: 50.0,
         default_output: OutputChannel::VqeGain,
-        beamforming: BeamformingMode::DelaySum,
         aec: AecPreset {
-            history_frames: 2,
-            half_cross_band: -1,
-            delay: 3,
-            kalman_alpha: 0.654213,
-            kalman_lambda: 0.999804,
-            kalman_lambda_p: 0.754244,
-            kalman_init_p: 13.9365,
-            postfilter_beta: 39.8073,
             use_new_kalman: true,
             feedback_threshold: 0.0001,
         },
         call_agc: AgcPreset {
-            enabled: false,
             pre_amplify_gain: 50.0,
             target_rms_db: -18.0,
             min_gain_db: -12.0,
@@ -288,7 +244,6 @@ pub const PRESETS: &[Preset] = &[
     // [1] yandexstation_2_rev1
     Preset {
         name: "yandexstation_2_rev1",
-        mic_setup: "CIRC_6_PLUS_1_R425",
         mics: 7,
         speakers: &[
             SpeakerChannel {
@@ -317,31 +272,16 @@ pub const PRESETS: &[Preset] = &[
             },
         ],
         in_rate: 48000,
-        out_rate: 16000,
-        processing_frame: 1024,
-        frames_per_window: 2,
         hpf_hz: 192.0,
         hpf_order: 4,
-        hw_static_shift: 0,
         default_omni_mic: 6,
-        mic_switch_threshold: 0.2,
         omni_gain: 30.0,
         default_output: OutputChannel::VqeGain,
-        beamforming: BeamformingMode::DelaySum,
         aec: AecPreset {
-            history_frames: 4,
-            half_cross_band: 0,
-            delay: 0,
-            kalman_alpha: 0.0938393,
-            kalman_lambda: 0.999965,
-            kalman_lambda_p: 0.974595,
-            kalman_init_p: 0.22533,
-            postfilter_beta: 2.5,
             use_new_kalman: true,
             feedback_threshold: 0.0001,
         },
         call_agc: AgcPreset {
-            enabled: true,
             pre_amplify_gain: 72.0,
             target_rms_db: -18.0,
             min_gain_db: -12.0,
@@ -364,7 +304,6 @@ pub const PRESETS: &[Preset] = &[
     // [2] yandexstation_2_rev2
     Preset {
         name: "yandexstation_2_rev2",
-        mic_setup: "CIRC_6_PLUS_1_R425",
         mics: 7,
         speakers: &[
             SpeakerChannel {
@@ -393,31 +332,16 @@ pub const PRESETS: &[Preset] = &[
             },
         ],
         in_rate: 48000,
-        out_rate: 16000,
-        processing_frame: 1024,
-        frames_per_window: 2,
         hpf_hz: 192.0,
         hpf_order: 4,
-        hw_static_shift: 0,
         default_omni_mic: 6,
-        mic_switch_threshold: 0.2,
         omni_gain: 30.0,
         default_output: OutputChannel::VqeGain,
-        beamforming: BeamformingMode::DelaySum,
         aec: AecPreset {
-            history_frames: 4,
-            half_cross_band: 0,
-            delay: 0,
-            kalman_alpha: 0.0938393,
-            kalman_lambda: 0.999965,
-            kalman_lambda_p: 0.974595,
-            kalman_init_p: 0.22533,
-            postfilter_beta: 2.5,
             use_new_kalman: true,
             feedback_threshold: 0.0001,
         },
         call_agc: AgcPreset {
-            enabled: true,
             pre_amplify_gain: 72.0,
             target_rms_db: -18.0,
             min_gain_db: -12.0,
@@ -440,7 +364,6 @@ pub const PRESETS: &[Preset] = &[
     // [3] yandexstation_2_rev3
     Preset {
         name: "yandexstation_2_rev3",
-        mic_setup: "CIRC_6_PLUS_1_R425",
         mics: 7,
         speakers: &[
             SpeakerChannel {
@@ -469,31 +392,16 @@ pub const PRESETS: &[Preset] = &[
             },
         ],
         in_rate: 48000,
-        out_rate: 16000,
-        processing_frame: 1024,
-        frames_per_window: 2,
         hpf_hz: 192.0,
         hpf_order: 4,
-        hw_static_shift: 0,
         default_omni_mic: 6,
-        mic_switch_threshold: 0.2,
         omni_gain: 30.0,
         default_output: OutputChannel::VqeGain,
-        beamforming: BeamformingMode::DelaySum,
         aec: AecPreset {
-            history_frames: 4,
-            half_cross_band: 0,
-            delay: 0,
-            kalman_alpha: 0.0938393,
-            kalman_lambda: 0.999965,
-            kalman_lambda_p: 0.974595,
-            kalman_init_p: 0.22533,
-            postfilter_beta: 2.5,
             use_new_kalman: true,
             feedback_threshold: 0.0001,
         },
         call_agc: AgcPreset {
-            enabled: true,
             pre_amplify_gain: 72.0,
             target_rms_db: -18.0,
             min_gain_db: -12.0,
@@ -516,7 +424,6 @@ pub const PRESETS: &[Preset] = &[
     // [4] yandexstation_2_rev4
     Preset {
         name: "yandexstation_2_rev4",
-        mic_setup: "CIRC_6_PLUS_1_R425",
         mics: 7,
         speakers: &[
             SpeakerChannel {
@@ -545,31 +452,16 @@ pub const PRESETS: &[Preset] = &[
             },
         ],
         in_rate: 48000,
-        out_rate: 16000,
-        processing_frame: 1024,
-        frames_per_window: 2,
         hpf_hz: 192.0,
         hpf_order: 4,
-        hw_static_shift: 0,
         default_omni_mic: 6,
-        mic_switch_threshold: 0.2,
         omni_gain: 30.0,
         default_output: OutputChannel::VqeGain,
-        beamforming: BeamformingMode::DelaySum,
         aec: AecPreset {
-            history_frames: 4,
-            half_cross_band: 0,
-            delay: 0,
-            kalman_alpha: 0.0938393,
-            kalman_lambda: 0.999965,
-            kalman_lambda_p: 0.974595,
-            kalman_init_p: 0.22533,
-            postfilter_beta: 2.5,
             use_new_kalman: true,
             feedback_threshold: 0.0001,
         },
         call_agc: AgcPreset {
-            enabled: true,
             pre_amplify_gain: 72.0,
             target_rms_db: -18.0,
             min_gain_db: -12.0,
@@ -592,7 +484,6 @@ pub const PRESETS: &[Preset] = &[
     // [5] yandexstation_2_rev5
     Preset {
         name: "yandexstation_2_rev5",
-        mic_setup: "CIRC_6_PLUS_1_R425",
         mics: 7,
         speakers: &[
             SpeakerChannel {
@@ -621,31 +512,16 @@ pub const PRESETS: &[Preset] = &[
             },
         ],
         in_rate: 48000,
-        out_rate: 16000,
-        processing_frame: 1024,
-        frames_per_window: 2,
         hpf_hz: 192.0,
         hpf_order: 4,
-        hw_static_shift: 0,
         default_omni_mic: 6,
-        mic_switch_threshold: 0.2,
         omni_gain: 30.0,
         default_output: OutputChannel::VqeGain,
-        beamforming: BeamformingMode::DelaySum,
         aec: AecPreset {
-            history_frames: 4,
-            half_cross_band: 0,
-            delay: 0,
-            kalman_alpha: 0.0938393,
-            kalman_lambda: 0.999965,
-            kalman_lambda_p: 0.974595,
-            kalman_init_p: 0.22533,
-            postfilter_beta: 2.5,
             use_new_kalman: true,
             feedback_threshold: 0.0001,
         },
         call_agc: AgcPreset {
-            enabled: true,
             pre_amplify_gain: 72.0,
             target_rms_db: -18.0,
             min_gain_db: -12.0,
@@ -668,7 +544,6 @@ pub const PRESETS: &[Preset] = &[
     // [6] yandexstation_2_16kHz
     Preset {
         name: "yandexstation_2_16kHz",
-        mic_setup: "CIRC_6_PLUS_1_R425",
         mics: 7,
         speakers: &[
             SpeakerChannel {
@@ -697,31 +572,16 @@ pub const PRESETS: &[Preset] = &[
             },
         ],
         in_rate: 16000,
-        out_rate: 16000,
-        processing_frame: 1024,
-        frames_per_window: 2,
         hpf_hz: 192.0,
         hpf_order: 4,
-        hw_static_shift: 0,
         default_omni_mic: 6,
-        mic_switch_threshold: 0.2,
         omni_gain: 30.0,
         default_output: OutputChannel::VqeGain,
-        beamforming: BeamformingMode::DelaySum,
         aec: AecPreset {
-            history_frames: 4,
-            half_cross_band: 0,
-            delay: 0,
-            kalman_alpha: 0.0938393,
-            kalman_lambda: 0.999965,
-            kalman_lambda_p: 0.974595,
-            kalman_init_p: 0.22533,
-            postfilter_beta: 2.5,
             use_new_kalman: true,
             feedback_threshold: 0.0001,
         },
         call_agc: AgcPreset {
-            enabled: true,
             pre_amplify_gain: 72.0,
             target_rms_db: -18.0,
             min_gain_db: -12.0,
@@ -744,7 +604,6 @@ pub const PRESETS: &[Preset] = &[
     // [7] nebula
     Preset {
         name: "nebula",
-        mic_setup: "TOP_3_FRONT_2",
         mics: 5,
         speakers: &[
             SpeakerChannel {
@@ -789,31 +648,16 @@ pub const PRESETS: &[Preset] = &[
             },
         ],
         in_rate: 48000,
-        out_rate: 16000,
-        processing_frame: 512,
-        frames_per_window: 4,
         hpf_hz: 202.0,
         hpf_order: 4,
-        hw_static_shift: 15,
         default_omni_mic: 1,
-        mic_switch_threshold: 0.2,
         omni_gain: 30.0,
         default_output: OutputChannel::VqeGain,
-        beamforming: BeamformingMode::None,
         aec: AecPreset {
-            history_frames: 2,
-            half_cross_band: -1,
-            delay: 4,
-            kalman_alpha: 0.00237846,
-            kalman_lambda: 0.999861,
-            kalman_lambda_p: 0.192319,
-            kalman_init_p: 0.198783,
-            postfilter_beta: 9.03637e-07,
             use_new_kalman: true,
             feedback_threshold: 0.000175989,
         },
         call_agc: AgcPreset {
-            enabled: false,
             pre_amplify_gain: 50.0,
             target_rms_db: -18.0,
             min_gain_db: -12.0,
@@ -836,7 +680,6 @@ pub const PRESETS: &[Preset] = &[
     // [8] yandexmini
     Preset {
         name: "yandexmini",
-        mic_setup: "SQUARE_S425",
         mics: 4,
         speakers: &[
             SpeakerChannel {
@@ -849,31 +692,16 @@ pub const PRESETS: &[Preset] = &[
             },
         ],
         in_rate: 48000,
-        out_rate: 16000,
-        processing_frame: 256,
-        frames_per_window: 8,
         hpf_hz: 200.0,
         hpf_order: 4,
-        hw_static_shift: 48,
         default_omni_mic: 3,
-        mic_switch_threshold: 0.2,
         omni_gain: 50.0,
         default_output: OutputChannel::VqeGain,
-        beamforming: BeamformingMode::None,
         aec: AecPreset {
-            history_frames: 4,
-            half_cross_band: -1,
-            delay: 0,
-            kalman_alpha: 0.507082,
-            kalman_lambda: 1.0,
-            kalman_lambda_p: 0.0,
-            kalman_init_p: 1.0,
-            postfilter_beta: 8.16635,
             use_new_kalman: false,
             feedback_threshold: 0.0001,
         },
         call_agc: AgcPreset {
-            enabled: false,
             pre_amplify_gain: 50.0,
             target_rms_db: -18.0,
             min_gain_db: -12.0,
@@ -896,7 +724,6 @@ pub const PRESETS: &[Preset] = &[
     // [9] yandexmini_2
     Preset {
         name: "yandexmini_2",
-        mic_setup: "SQUARE_S425",
         mics: 4,
         speakers: &[
             SpeakerChannel {
@@ -909,31 +736,16 @@ pub const PRESETS: &[Preset] = &[
             },
         ],
         in_rate: 48000,
-        out_rate: 16000,
-        processing_frame: 512,
-        frames_per_window: 4,
         hpf_hz: 196.0,
         hpf_order: 4,
-        hw_static_shift: 94,
         default_omni_mic: 3,
-        mic_switch_threshold: 0.2,
         omni_gain: 50.0,
         default_output: OutputChannel::Vqe0,
-        beamforming: BeamformingMode::None,
         aec: AecPreset {
-            history_frames: 4,
-            half_cross_band: 2,
-            delay: 1,
-            kalman_alpha: 0.638804,
-            kalman_lambda: 0.997822,
-            kalman_lambda_p: 0.213011,
-            kalman_init_p: 0.295171,
-            postfilter_beta: 6.48134,
             use_new_kalman: true,
             feedback_threshold: 0.0001,
         },
         call_agc: AgcPreset {
-            enabled: true,
             pre_amplify_gain: 72.0,
             target_rms_db: -18.0,
             min_gain_db: -12.0,
@@ -956,7 +768,6 @@ pub const PRESETS: &[Preset] = &[
     // [10] yandexmicro
     Preset {
         name: "yandexmicro",
-        mic_setup: "SQUARE_S425",
         mics: 4,
         speakers: &[
             SpeakerChannel {
@@ -969,31 +780,16 @@ pub const PRESETS: &[Preset] = &[
             },
         ],
         in_rate: 48000,
-        out_rate: 16000,
-        processing_frame: 512,
-        frames_per_window: 4,
         hpf_hz: 196.0,
         hpf_order: 4,
-        hw_static_shift: 94,
         default_omni_mic: 3,
-        mic_switch_threshold: 0.2,
         omni_gain: 50.0,
         default_output: OutputChannel::Vqe0,
-        beamforming: BeamformingMode::None,
         aec: AecPreset {
-            history_frames: 4,
-            half_cross_band: 2,
-            delay: 1,
-            kalman_alpha: 0.638804,
-            kalman_lambda: 0.997822,
-            kalman_lambda_p: 0.213011,
-            kalman_init_p: 0.295171,
-            postfilter_beta: 6.48134,
             use_new_kalman: true,
             feedback_threshold: 0.0001,
         },
         call_agc: AgcPreset {
-            enabled: true,
             pre_amplify_gain: 72.0,
             target_rms_db: -18.0,
             min_gain_db: -12.0,
@@ -1016,7 +812,6 @@ pub const PRESETS: &[Preset] = &[
     // [11] blackthorn
     Preset {
         name: "blackthorn",
-        mic_setup: "SQUARE_S425",
         mics: 4,
         speakers: &[
             SpeakerChannel {
@@ -1029,31 +824,16 @@ pub const PRESETS: &[Preset] = &[
             },
         ],
         in_rate: 48000,
-        out_rate: 16000,
-        processing_frame: 512,
-        frames_per_window: 4,
         hpf_hz: 196.0,
         hpf_order: 4,
-        hw_static_shift: 94,
         default_omni_mic: 3,
-        mic_switch_threshold: 0.2,
         omni_gain: 50.0,
         default_output: OutputChannel::Vqe0,
-        beamforming: BeamformingMode::None,
         aec: AecPreset {
-            history_frames: 4,
-            half_cross_band: 2,
-            delay: 1,
-            kalman_alpha: 0.638804,
-            kalman_lambda: 0.997822,
-            kalman_lambda_p: 0.213011,
-            kalman_init_p: 0.295171,
-            postfilter_beta: 6.48134,
             use_new_kalman: true,
             feedback_threshold: 0.0001,
         },
         call_agc: AgcPreset {
-            enabled: false,
             pre_amplify_gain: 50.0,
             target_rms_db: -18.0,
             min_gain_db: -12.0,
@@ -1076,7 +856,6 @@ pub const PRESETS: &[Preset] = &[
     // [12] yandexmidi
     Preset {
         name: "yandexmidi",
-        mic_setup: "RECT_28MM_18MM",
         mics: 4,
         speakers: &[
             SpeakerChannel {
@@ -1089,31 +868,16 @@ pub const PRESETS: &[Preset] = &[
             },
         ],
         in_rate: 48000,
-        out_rate: 16000,
-        processing_frame: 512,
-        frames_per_window: 4,
         hpf_hz: 204.0,
         hpf_order: 4,
-        hw_static_shift: 34,
         default_omni_mic: 3,
-        mic_switch_threshold: 0.2,
         omni_gain: 50.0,
         default_output: OutputChannel::VqeGain,
-        beamforming: BeamformingMode::None,
         aec: AecPreset {
-            history_frames: 3,
-            half_cross_band: 3,
-            delay: 2,
-            kalman_alpha: 0.621573,
-            kalman_lambda: 0.99977,
-            kalman_lambda_p: 0.171511,
-            kalman_init_p: 0.425501,
-            postfilter_beta: 15.8669,
             use_new_kalman: true,
             feedback_threshold: 0.000196373,
         },
         call_agc: AgcPreset {
-            enabled: true,
             pre_amplify_gain: 72.0,
             target_rms_db: -18.0,
             min_gain_db: -12.0,
@@ -1136,7 +900,6 @@ pub const PRESETS: &[Preset] = &[
     // [13] chiron
     Preset {
         name: "chiron",
-        mic_setup: "SIDE_4_FRONT_2_REAR_2",
         mics: 8,
         speakers: &[
             SpeakerChannel {
@@ -1153,31 +916,16 @@ pub const PRESETS: &[Preset] = &[
             },
         ],
         in_rate: 48000,
-        out_rate: 16000,
-        processing_frame: 256,
-        frames_per_window: 4,
         hpf_hz: 193.0,
         hpf_order: 4,
-        hw_static_shift: 42,
         default_omni_mic: 1,
-        mic_switch_threshold: 0.2,
         omni_gain: 31.6228,
         default_output: OutputChannel::VqeGain,
-        beamforming: BeamformingMode::None,
         aec: AecPreset {
-            history_frames: 7,
-            half_cross_band: 0,
-            delay: 1,
-            kalman_alpha: 0.649674,
-            kalman_lambda: 0.999542,
-            kalman_lambda_p: 0.524996,
-            kalman_init_p: 0.0926868,
-            postfilter_beta: 11.9248,
             use_new_kalman: true,
             feedback_threshold: 0.000198455,
         },
         call_agc: AgcPreset {
-            enabled: false,
             pre_amplify_gain: 50.0,
             target_rms_db: -18.0,
             min_gain_db: -12.0,
@@ -1200,7 +948,6 @@ pub const PRESETS: &[Preset] = &[
     // [14] cucumber
     Preset {
         name: "cucumber",
-        mic_setup: "RECT_28MM_18MM",
         mics: 4,
         speakers: &[
             SpeakerChannel {
@@ -1221,31 +968,16 @@ pub const PRESETS: &[Preset] = &[
             },
         ],
         in_rate: 96000,
-        out_rate: 16000,
-        processing_frame: 512,
-        frames_per_window: 4,
         hpf_hz: 202.0,
         hpf_order: 4,
-        hw_static_shift: 15,
         default_omni_mic: 3,
-        mic_switch_threshold: 0.2,
         omni_gain: 50.0,
         default_output: OutputChannel::VqeGain,
-        beamforming: BeamformingMode::DelaySum,
         aec: AecPreset {
-            history_frames: 5,
-            half_cross_band: 0,
-            delay: 0,
-            kalman_alpha: 0.450976,
-            kalman_lambda: 0.999889,
-            kalman_lambda_p: 0.706175,
-            kalman_init_p: 0.947465,
-            postfilter_beta: 10.992,
             use_new_kalman: true,
             feedback_threshold: 0.000102047,
         },
         call_agc: AgcPreset {
-            enabled: true,
             pre_amplify_gain: 72.0,
             target_rms_db: -18.0,
             min_gain_db: -12.0,
@@ -1268,7 +1000,6 @@ pub const PRESETS: &[Preset] = &[
     // [15] orion
     Preset {
         name: "orion",
-        mic_setup: "TOP_2_FRONT_1",
         mics: 3,
         speakers: &[
             SpeakerChannel {
@@ -1293,31 +1024,16 @@ pub const PRESETS: &[Preset] = &[
             },
         ],
         in_rate: 96000,
-        out_rate: 16000,
-        processing_frame: 512,
-        frames_per_window: 4,
         hpf_hz: 202.0,
         hpf_order: 4,
-        hw_static_shift: 0,
         default_omni_mic: 0,
-        mic_switch_threshold: 0.2,
         omni_gain: 50.0,
         default_output: OutputChannel::VqeGain,
-        beamforming: BeamformingMode::None,
         aec: AecPreset {
-            history_frames: 4,
-            half_cross_band: -1,
-            delay: 2,
-            kalman_alpha: 0.134699,
-            kalman_lambda: 0.999901,
-            kalman_lambda_p: 0.0300473,
-            kalman_init_p: 0.723203,
-            postfilter_beta: 0.000853491,
             use_new_kalman: true,
             feedback_threshold: 0.0001,
         },
         call_agc: AgcPreset {
-            enabled: true,
             pre_amplify_gain: 72.0,
             target_rms_db: -18.0,
             min_gain_db: -12.0,
@@ -1340,7 +1056,6 @@ pub const PRESETS: &[Preset] = &[
     // [16] magritte_rev1_43in
     Preset {
         name: "magritte_rev1_43in",
-        mic_setup: "SQUARE_S425",
         mics: 4,
         speakers: &[
             SpeakerChannel {
@@ -1361,31 +1076,16 @@ pub const PRESETS: &[Preset] = &[
             },
         ],
         in_rate: 48000,
-        out_rate: 16000,
-        processing_frame: 512,
-        frames_per_window: 4,
         hpf_hz: 193.0,
         hpf_order: 4,
-        hw_static_shift: 137,
         default_omni_mic: 3,
-        mic_switch_threshold: 0.2,
         omni_gain: 30.0,
         default_output: OutputChannel::VqeGain,
-        beamforming: BeamformingMode::None,
         aec: AecPreset {
-            history_frames: 5,
-            half_cross_band: 2,
-            delay: 1,
-            kalman_alpha: 0.654296,
-            kalman_lambda: 0.999829,
-            kalman_lambda_p: 0.649327,
-            kalman_init_p: 0.0804068,
-            postfilter_beta: 5.93882,
             use_new_kalman: true,
             feedback_threshold: 6.67711e-05,
         },
         call_agc: AgcPreset {
-            enabled: false,
             pre_amplify_gain: 50.0,
             target_rms_db: -18.0,
             min_gain_db: -12.0,
@@ -1408,7 +1108,6 @@ pub const PRESETS: &[Preset] = &[
     // [17] magritte_rev1_50in
     Preset {
         name: "magritte_rev1_50in",
-        mic_setup: "SQUARE_S425",
         mics: 4,
         speakers: &[
             SpeakerChannel {
@@ -1429,31 +1128,16 @@ pub const PRESETS: &[Preset] = &[
             },
         ],
         in_rate: 48000,
-        out_rate: 16000,
-        processing_frame: 512,
-        frames_per_window: 4,
         hpf_hz: 193.0,
         hpf_order: 4,
-        hw_static_shift: 137,
         default_omni_mic: 3,
-        mic_switch_threshold: 0.2,
         omni_gain: 30.0,
         default_output: OutputChannel::VqeGain,
-        beamforming: BeamformingMode::None,
         aec: AecPreset {
-            history_frames: 5,
-            half_cross_band: 2,
-            delay: 1,
-            kalman_alpha: 0.654296,
-            kalman_lambda: 0.999829,
-            kalman_lambda_p: 0.649327,
-            kalman_init_p: 0.0804068,
-            postfilter_beta: 5.93882,
             use_new_kalman: true,
             feedback_threshold: 6.67711e-05,
         },
         call_agc: AgcPreset {
-            enabled: false,
             pre_amplify_gain: 50.0,
             target_rms_db: -18.0,
             min_gain_db: -12.0,
@@ -1476,7 +1160,6 @@ pub const PRESETS: &[Preset] = &[
     // [18] magritte_rev1_55in
     Preset {
         name: "magritte_rev1_55in",
-        mic_setup: "SQUARE_S425",
         mics: 4,
         speakers: &[
             SpeakerChannel {
@@ -1497,31 +1180,16 @@ pub const PRESETS: &[Preset] = &[
             },
         ],
         in_rate: 48000,
-        out_rate: 16000,
-        processing_frame: 512,
-        frames_per_window: 4,
         hpf_hz: 146.0,
         hpf_order: 4,
-        hw_static_shift: 9,
         default_omni_mic: 3,
-        mic_switch_threshold: 0.2,
         omni_gain: 30.0,
         default_output: OutputChannel::VqeGain,
-        beamforming: BeamformingMode::None,
         aec: AecPreset {
-            history_frames: 6,
-            half_cross_band: 0,
-            delay: 1,
-            kalman_alpha: 0.259332,
-            kalman_lambda: 0.999307,
-            kalman_lambda_p: 0.543967,
-            kalman_init_p: 0.0201352,
-            postfilter_beta: 5.52302,
             use_new_kalman: true,
             feedback_threshold: 8.93943e-05,
         },
         call_agc: AgcPreset {
-            enabled: false,
             pre_amplify_gain: 50.0,
             target_rms_db: -18.0,
             min_gain_db: -12.0,
@@ -1544,7 +1212,6 @@ pub const PRESETS: &[Preset] = &[
     // [19] magritte_rev1_65in
     Preset {
         name: "magritte_rev1_65in",
-        mic_setup: "SQUARE_S425",
         mics: 4,
         speakers: &[
             SpeakerChannel {
@@ -1565,31 +1232,16 @@ pub const PRESETS: &[Preset] = &[
             },
         ],
         in_rate: 48000,
-        out_rate: 16000,
-        processing_frame: 512,
-        frames_per_window: 4,
         hpf_hz: 146.0,
         hpf_order: 4,
-        hw_static_shift: 9,
         default_omni_mic: 3,
-        mic_switch_threshold: 0.2,
         omni_gain: 30.0,
         default_output: OutputChannel::VqeGain,
-        beamforming: BeamformingMode::None,
         aec: AecPreset {
-            history_frames: 6,
-            half_cross_band: 0,
-            delay: 1,
-            kalman_alpha: 0.259332,
-            kalman_lambda: 0.999307,
-            kalman_lambda_p: 0.543967,
-            kalman_init_p: 0.0201352,
-            postfilter_beta: 5.52302,
             use_new_kalman: true,
             feedback_threshold: 8.93943e-05,
         },
         call_agc: AgcPreset {
-            enabled: false,
             pre_amplify_gain: 50.0,
             target_rms_db: -18.0,
             min_gain_db: -12.0,
@@ -1612,7 +1264,6 @@ pub const PRESETS: &[Preset] = &[
     // [20] magritte_rev2_43in
     Preset {
         name: "magritte_rev2_43in",
-        mic_setup: "SQUARE_S425",
         mics: 4,
         speakers: &[
             SpeakerChannel {
@@ -1633,31 +1284,16 @@ pub const PRESETS: &[Preset] = &[
             },
         ],
         in_rate: 48000,
-        out_rate: 16000,
-        processing_frame: 512,
-        frames_per_window: 4,
         hpf_hz: 193.0,
         hpf_order: 4,
-        hw_static_shift: 137,
         default_omni_mic: 3,
-        mic_switch_threshold: 0.2,
         omni_gain: 30.0,
         default_output: OutputChannel::VqeGain,
-        beamforming: BeamformingMode::None,
         aec: AecPreset {
-            history_frames: 5,
-            half_cross_band: 2,
-            delay: 1,
-            kalman_alpha: 0.654296,
-            kalman_lambda: 0.999829,
-            kalman_lambda_p: 0.649327,
-            kalman_init_p: 0.0804068,
-            postfilter_beta: 5.93882,
             use_new_kalman: true,
             feedback_threshold: 6.67711e-05,
         },
         call_agc: AgcPreset {
-            enabled: false,
             pre_amplify_gain: 50.0,
             target_rms_db: -18.0,
             min_gain_db: -12.0,
@@ -1680,7 +1316,6 @@ pub const PRESETS: &[Preset] = &[
     // [21] magritte_rev2_50in
     Preset {
         name: "magritte_rev2_50in",
-        mic_setup: "SQUARE_S425",
         mics: 4,
         speakers: &[
             SpeakerChannel {
@@ -1701,31 +1336,16 @@ pub const PRESETS: &[Preset] = &[
             },
         ],
         in_rate: 48000,
-        out_rate: 16000,
-        processing_frame: 512,
-        frames_per_window: 4,
         hpf_hz: 193.0,
         hpf_order: 4,
-        hw_static_shift: 137,
         default_omni_mic: 3,
-        mic_switch_threshold: 0.2,
         omni_gain: 30.0,
         default_output: OutputChannel::VqeGain,
-        beamforming: BeamformingMode::None,
         aec: AecPreset {
-            history_frames: 5,
-            half_cross_band: 2,
-            delay: 1,
-            kalman_alpha: 0.654296,
-            kalman_lambda: 0.999829,
-            kalman_lambda_p: 0.649327,
-            kalman_init_p: 0.0804068,
-            postfilter_beta: 5.93882,
             use_new_kalman: true,
             feedback_threshold: 6.67711e-05,
         },
         call_agc: AgcPreset {
-            enabled: false,
             pre_amplify_gain: 50.0,
             target_rms_db: -18.0,
             min_gain_db: -12.0,
@@ -1748,7 +1368,6 @@ pub const PRESETS: &[Preset] = &[
     // [22] magritte_rev2_55in
     Preset {
         name: "magritte_rev2_55in",
-        mic_setup: "SQUARE_S425",
         mics: 4,
         speakers: &[
             SpeakerChannel {
@@ -1769,31 +1388,16 @@ pub const PRESETS: &[Preset] = &[
             },
         ],
         in_rate: 48000,
-        out_rate: 16000,
-        processing_frame: 512,
-        frames_per_window: 4,
         hpf_hz: 146.0,
         hpf_order: 4,
-        hw_static_shift: 9,
         default_omni_mic: 3,
-        mic_switch_threshold: 0.2,
         omni_gain: 30.0,
         default_output: OutputChannel::VqeGain,
-        beamforming: BeamformingMode::None,
         aec: AecPreset {
-            history_frames: 6,
-            half_cross_band: 0,
-            delay: 1,
-            kalman_alpha: 0.259332,
-            kalman_lambda: 0.999307,
-            kalman_lambda_p: 0.543967,
-            kalman_init_p: 0.0201352,
-            postfilter_beta: 5.52302,
             use_new_kalman: true,
             feedback_threshold: 8.93943e-05,
         },
         call_agc: AgcPreset {
-            enabled: false,
             pre_amplify_gain: 50.0,
             target_rms_db: -18.0,
             min_gain_db: -12.0,
@@ -1816,7 +1420,6 @@ pub const PRESETS: &[Preset] = &[
     // [23] magritte_rev2_65in
     Preset {
         name: "magritte_rev2_65in",
-        mic_setup: "SQUARE_S425",
         mics: 4,
         speakers: &[
             SpeakerChannel {
@@ -1837,31 +1440,16 @@ pub const PRESETS: &[Preset] = &[
             },
         ],
         in_rate: 48000,
-        out_rate: 16000,
-        processing_frame: 512,
-        frames_per_window: 4,
         hpf_hz: 146.0,
         hpf_order: 4,
-        hw_static_shift: 9,
         default_omni_mic: 3,
-        mic_switch_threshold: 0.2,
         omni_gain: 30.0,
         default_output: OutputChannel::VqeGain,
-        beamforming: BeamformingMode::None,
         aec: AecPreset {
-            history_frames: 6,
-            half_cross_band: 0,
-            delay: 1,
-            kalman_alpha: 0.259332,
-            kalman_lambda: 0.999307,
-            kalman_lambda_p: 0.543967,
-            kalman_init_p: 0.0201352,
-            postfilter_beta: 5.52302,
             use_new_kalman: true,
             feedback_threshold: 8.93943e-05,
         },
         call_agc: AgcPreset {
-            enabled: false,
             pre_amplify_gain: 50.0,
             target_rms_db: -18.0,
             min_gain_db: -12.0,
@@ -1884,7 +1472,6 @@ pub const PRESETS: &[Preset] = &[
     // [24] malevich_55in
     Preset {
         name: "malevich_55in",
-        mic_setup: "SQUARE_S425",
         mics: 4,
         speakers: &[
             SpeakerChannel {
@@ -1901,31 +1488,16 @@ pub const PRESETS: &[Preset] = &[
             },
         ],
         in_rate: 48000,
-        out_rate: 16000,
-        processing_frame: 512,
-        frames_per_window: 4,
         hpf_hz: 188.0,
         hpf_order: 4,
-        hw_static_shift: 91,
         default_omni_mic: 3,
-        mic_switch_threshold: 0.2,
         omni_gain: 30.0,
         default_output: OutputChannel::VqeGain,
-        beamforming: BeamformingMode::None,
         aec: AecPreset {
-            history_frames: 3,
-            half_cross_band: 0,
-            delay: 1,
-            kalman_alpha: 0.959611,
-            kalman_lambda: 0.99998,
-            kalman_lambda_p: 0.541213,
-            kalman_init_p: 0.984075,
-            postfilter_beta: 38.4351,
             use_new_kalman: true,
             feedback_threshold: 0.000114822,
         },
         call_agc: AgcPreset {
-            enabled: false,
             pre_amplify_gain: 50.0,
             target_rms_db: -18.0,
             min_gain_db: -12.0,
@@ -1948,7 +1520,6 @@ pub const PRESETS: &[Preset] = &[
     // [25] malevich_65in
     Preset {
         name: "malevich_65in",
-        mic_setup: "SQUARE_S425",
         mics: 4,
         speakers: &[
             SpeakerChannel {
@@ -1965,31 +1536,16 @@ pub const PRESETS: &[Preset] = &[
             },
         ],
         in_rate: 48000,
-        out_rate: 16000,
-        processing_frame: 512,
-        frames_per_window: 4,
         hpf_hz: 188.0,
         hpf_order: 4,
-        hw_static_shift: 91,
         default_omni_mic: 3,
-        mic_switch_threshold: 0.2,
         omni_gain: 30.0,
         default_output: OutputChannel::VqeGain,
-        beamforming: BeamformingMode::None,
         aec: AecPreset {
-            history_frames: 3,
-            half_cross_band: 0,
-            delay: 1,
-            kalman_alpha: 0.959611,
-            kalman_lambda: 0.99998,
-            kalman_lambda_p: 0.541213,
-            kalman_init_p: 0.984075,
-            postfilter_beta: 38.4351,
             use_new_kalman: true,
             feedback_threshold: 0.000114822,
         },
         call_agc: AgcPreset {
-            enabled: false,
             pre_amplify_gain: 50.0,
             target_rms_db: -18.0,
             min_gain_db: -12.0,
@@ -2012,7 +1568,6 @@ pub const PRESETS: &[Preset] = &[
     // [26] malevich_75in
     Preset {
         name: "malevich_75in",
-        mic_setup: "SQUARE_S425",
         mics: 4,
         speakers: &[
             SpeakerChannel {
@@ -2029,31 +1584,16 @@ pub const PRESETS: &[Preset] = &[
             },
         ],
         in_rate: 48000,
-        out_rate: 16000,
-        processing_frame: 512,
-        frames_per_window: 4,
         hpf_hz: 188.0,
         hpf_order: 4,
-        hw_static_shift: 91,
         default_omni_mic: 3,
-        mic_switch_threshold: 0.2,
         omni_gain: 30.0,
         default_output: OutputChannel::VqeGain,
-        beamforming: BeamformingMode::None,
         aec: AecPreset {
-            history_frames: 3,
-            half_cross_band: 0,
-            delay: 1,
-            kalman_alpha: 0.959611,
-            kalman_lambda: 0.99998,
-            kalman_lambda_p: 0.541213,
-            kalman_init_p: 0.984075,
-            postfilter_beta: 38.4351,
             use_new_kalman: true,
             feedback_threshold: 0.000114822,
         },
         call_agc: AgcPreset {
-            enabled: false,
             pre_amplify_gain: 50.0,
             target_rms_db: -18.0,
             min_gain_db: -12.0,
@@ -2076,7 +1616,6 @@ pub const PRESETS: &[Preset] = &[
     // [27] levitan_55in
     Preset {
         name: "levitan_55in",
-        mic_setup: "SQUARE_S425",
         mics: 4,
         speakers: &[
             SpeakerChannel {
@@ -2097,31 +1636,16 @@ pub const PRESETS: &[Preset] = &[
             },
         ],
         in_rate: 48000,
-        out_rate: 16000,
-        processing_frame: 512,
-        frames_per_window: 4,
         hpf_hz: 188.0,
         hpf_order: 4,
-        hw_static_shift: 41,
         default_omni_mic: 2,
-        mic_switch_threshold: 0.2,
         omni_gain: 30.0,
         default_output: OutputChannel::VqeGain,
-        beamforming: BeamformingMode::None,
         aec: AecPreset {
-            history_frames: 4,
-            half_cross_band: 0,
-            delay: 1,
-            kalman_alpha: 0.0502804,
-            kalman_lambda: 1.0,
-            kalman_lambda_p: 0.00970507,
-            kalman_init_p: 0.096601,
-            postfilter_beta: 2.20043,
             use_new_kalman: true,
             feedback_threshold: 0.000114822,
         },
         call_agc: AgcPreset {
-            enabled: false,
             pre_amplify_gain: 50.0,
             target_rms_db: -18.0,
             min_gain_db: -12.0,
@@ -2144,7 +1668,6 @@ pub const PRESETS: &[Preset] = &[
     // [28] levitan_65in
     Preset {
         name: "levitan_65in",
-        mic_setup: "SQUARE_S425",
         mics: 4,
         speakers: &[
             SpeakerChannel {
@@ -2165,31 +1688,16 @@ pub const PRESETS: &[Preset] = &[
             },
         ],
         in_rate: 48000,
-        out_rate: 16000,
-        processing_frame: 512,
-        frames_per_window: 4,
         hpf_hz: 188.0,
         hpf_order: 4,
-        hw_static_shift: 41,
         default_omni_mic: 2,
-        mic_switch_threshold: 0.2,
         omni_gain: 30.0,
         default_output: OutputChannel::VqeGain,
-        beamforming: BeamformingMode::None,
         aec: AecPreset {
-            history_frames: 4,
-            half_cross_band: 0,
-            delay: 1,
-            kalman_alpha: 0.0502804,
-            kalman_lambda: 1.0,
-            kalman_lambda_p: 0.00970507,
-            kalman_init_p: 0.096601,
-            postfilter_beta: 2.20043,
             use_new_kalman: true,
             feedback_threshold: 0.000114822,
         },
         call_agc: AgcPreset {
-            enabled: false,
             pre_amplify_gain: 50.0,
             target_rms_db: -18.0,
             min_gain_db: -12.0,
@@ -2212,7 +1720,6 @@ pub const PRESETS: &[Preset] = &[
     // [29] monet_43in
     Preset {
         name: "monet_43in",
-        mic_setup: "SQUARE_S425",
         mics: 4,
         speakers: &[
             SpeakerChannel {
@@ -2225,31 +1732,16 @@ pub const PRESETS: &[Preset] = &[
             },
         ],
         in_rate: 48000,
-        out_rate: 16000,
-        processing_frame: 256,
-        frames_per_window: 8,
         hpf_hz: 193.0,
         hpf_order: 4,
-        hw_static_shift: 60,
         default_omni_mic: 3,
-        mic_switch_threshold: 0.2,
         omni_gain: 30.0,
         default_output: OutputChannel::VqeGain,
-        beamforming: BeamformingMode::None,
         aec: AecPreset {
-            history_frames: 2,
-            half_cross_band: -1,
-            delay: 1,
-            kalman_alpha: 0.575452,
-            kalman_lambda: 1.0,
-            kalman_lambda_p: 0.971743,
-            kalman_init_p: 5.01114,
-            postfilter_beta: 0.091293,
             use_new_kalman: true,
             feedback_threshold: 0.0001,
         },
         call_agc: AgcPreset {
-            enabled: false,
             pre_amplify_gain: 50.0,
             target_rms_db: -18.0,
             min_gain_db: -12.0,
@@ -2272,7 +1764,6 @@ pub const PRESETS: &[Preset] = &[
     // [30] monet_50in
     Preset {
         name: "monet_50in",
-        mic_setup: "SQUARE_S425",
         mics: 4,
         speakers: &[
             SpeakerChannel {
@@ -2285,31 +1776,16 @@ pub const PRESETS: &[Preset] = &[
             },
         ],
         in_rate: 48000,
-        out_rate: 16000,
-        processing_frame: 256,
-        frames_per_window: 8,
         hpf_hz: 193.0,
         hpf_order: 4,
-        hw_static_shift: 60,
         default_omni_mic: 3,
-        mic_switch_threshold: 0.2,
         omni_gain: 30.0,
         default_output: OutputChannel::VqeGain,
-        beamforming: BeamformingMode::None,
         aec: AecPreset {
-            history_frames: 2,
-            half_cross_band: -1,
-            delay: 1,
-            kalman_alpha: 0.575452,
-            kalman_lambda: 1.0,
-            kalman_lambda_p: 0.971743,
-            kalman_init_p: 5.01114,
-            postfilter_beta: 0.091293,
             use_new_kalman: true,
             feedback_threshold: 0.0001,
         },
         call_agc: AgcPreset {
-            enabled: false,
             pre_amplify_gain: 50.0,
             target_rms_db: -18.0,
             min_gain_db: -12.0,
@@ -2332,7 +1808,6 @@ pub const PRESETS: &[Preset] = &[
     // [31] monet_55in
     Preset {
         name: "monet_55in",
-        mic_setup: "SQUARE_S425",
         mics: 4,
         speakers: &[
             SpeakerChannel {
@@ -2345,31 +1820,16 @@ pub const PRESETS: &[Preset] = &[
             },
         ],
         in_rate: 48000,
-        out_rate: 16000,
-        processing_frame: 512,
-        frames_per_window: 2,
         hpf_hz: 146.0,
         hpf_order: 4,
-        hw_static_shift: 50,
         default_omni_mic: 3,
-        mic_switch_threshold: 0.2,
         omni_gain: 30.0,
         default_output: OutputChannel::VqeGain,
-        beamforming: BeamformingMode::None,
         aec: AecPreset {
-            history_frames: 4,
-            half_cross_band: 0,
-            delay: 3,
-            kalman_alpha: 0.404052,
-            kalman_lambda: 0.999751,
-            kalman_lambda_p: 0.0641629,
-            kalman_init_p: 0.0975044,
-            postfilter_beta: 14.6781,
             use_new_kalman: true,
             feedback_threshold: 0.0001,
         },
         call_agc: AgcPreset {
-            enabled: false,
             pre_amplify_gain: 50.0,
             target_rms_db: -18.0,
             min_gain_db: -12.0,
@@ -2392,7 +1852,6 @@ pub const PRESETS: &[Preset] = &[
     // [32] monet_65in
     Preset {
         name: "monet_65in",
-        mic_setup: "SQUARE_S425",
         mics: 4,
         speakers: &[
             SpeakerChannel {
@@ -2405,31 +1864,16 @@ pub const PRESETS: &[Preset] = &[
             },
         ],
         in_rate: 48000,
-        out_rate: 16000,
-        processing_frame: 512,
-        frames_per_window: 2,
         hpf_hz: 146.0,
         hpf_order: 4,
-        hw_static_shift: 50,
         default_omni_mic: 3,
-        mic_switch_threshold: 0.2,
         omni_gain: 30.0,
         default_output: OutputChannel::VqeGain,
-        beamforming: BeamformingMode::None,
         aec: AecPreset {
-            history_frames: 4,
-            half_cross_band: 0,
-            delay: 3,
-            kalman_alpha: 0.404052,
-            kalman_lambda: 0.999751,
-            kalman_lambda_p: 0.0641629,
-            kalman_init_p: 0.0975044,
-            postfilter_beta: 14.6781,
             use_new_kalman: true,
             feedback_threshold: 0.0001,
         },
         call_agc: AgcPreset {
-            enabled: false,
             pre_amplify_gain: 50.0,
             target_rms_db: -18.0,
             min_gain_db: -12.0,
@@ -2452,7 +1896,6 @@ pub const PRESETS: &[Preset] = &[
     // [33] monet_garibaldi_43in
     Preset {
         name: "monet_garibaldi_43in",
-        mic_setup: "SQUARE_S425",
         mics: 4,
         speakers: &[
             SpeakerChannel {
@@ -2465,31 +1908,16 @@ pub const PRESETS: &[Preset] = &[
             },
         ],
         in_rate: 48000,
-        out_rate: 16000,
-        processing_frame: 512,
-        frames_per_window: 4,
         hpf_hz: 123.0,
         hpf_order: 4,
-        hw_static_shift: 25,
         default_omni_mic: 3,
-        mic_switch_threshold: 0.2,
         omni_gain: 30.0,
         default_output: OutputChannel::VqeGain,
-        beamforming: BeamformingMode::None,
         aec: AecPreset {
-            history_frames: 2,
-            half_cross_band: 1,
-            delay: 0,
-            kalman_alpha: 0.0259892,
-            kalman_lambda: 0.999839,
-            kalman_lambda_p: 0.0105812,
-            kalman_init_p: 0.171221,
-            postfilter_beta: 0.894995,
             use_new_kalman: true,
             feedback_threshold: 0.000198102,
         },
         call_agc: AgcPreset {
-            enabled: false,
             pre_amplify_gain: 50.0,
             target_rms_db: -18.0,
             min_gain_db: -12.0,
@@ -2512,7 +1940,6 @@ pub const PRESETS: &[Preset] = &[
     // [34] monet_garibaldi_50in
     Preset {
         name: "monet_garibaldi_50in",
-        mic_setup: "SQUARE_S425",
         mics: 4,
         speakers: &[
             SpeakerChannel {
@@ -2525,31 +1952,16 @@ pub const PRESETS: &[Preset] = &[
             },
         ],
         in_rate: 48000,
-        out_rate: 16000,
-        processing_frame: 512,
-        frames_per_window: 4,
         hpf_hz: 123.0,
         hpf_order: 4,
-        hw_static_shift: 25,
         default_omni_mic: 3,
-        mic_switch_threshold: 0.2,
         omni_gain: 30.0,
         default_output: OutputChannel::VqeGain,
-        beamforming: BeamformingMode::None,
         aec: AecPreset {
-            history_frames: 2,
-            half_cross_band: 1,
-            delay: 0,
-            kalman_alpha: 0.0259892,
-            kalman_lambda: 0.999839,
-            kalman_lambda_p: 0.0105812,
-            kalman_init_p: 0.171221,
-            postfilter_beta: 0.894995,
             use_new_kalman: true,
             feedback_threshold: 0.000198102,
         },
         call_agc: AgcPreset {
-            enabled: false,
             pre_amplify_gain: 50.0,
             target_rms_db: -18.0,
             min_gain_db: -12.0,
@@ -2572,7 +1984,6 @@ pub const PRESETS: &[Preset] = &[
     // [35] monet_garibaldi_55in
     Preset {
         name: "monet_garibaldi_55in",
-        mic_setup: "SQUARE_S425",
         mics: 4,
         speakers: &[
             SpeakerChannel {
@@ -2585,31 +1996,16 @@ pub const PRESETS: &[Preset] = &[
             },
         ],
         in_rate: 48000,
-        out_rate: 16000,
-        processing_frame: 512,
-        frames_per_window: 2,
         hpf_hz: 146.0,
         hpf_order: 4,
-        hw_static_shift: 50,
         default_omni_mic: 3,
-        mic_switch_threshold: 0.2,
         omni_gain: 30.0,
         default_output: OutputChannel::VqeGain,
-        beamforming: BeamformingMode::None,
         aec: AecPreset {
-            history_frames: 4,
-            half_cross_band: 0,
-            delay: 3,
-            kalman_alpha: 0.404052,
-            kalman_lambda: 0.999751,
-            kalman_lambda_p: 0.0641629,
-            kalman_init_p: 0.0975044,
-            postfilter_beta: 14.6781,
             use_new_kalman: true,
             feedback_threshold: 0.0001,
         },
         call_agc: AgcPreset {
-            enabled: false,
             pre_amplify_gain: 50.0,
             target_rms_db: -18.0,
             min_gain_db: -12.0,
@@ -2632,7 +2028,6 @@ pub const PRESETS: &[Preset] = &[
     // [36] monet_garibaldi_65in
     Preset {
         name: "monet_garibaldi_65in",
-        mic_setup: "SQUARE_S425",
         mics: 4,
         speakers: &[
             SpeakerChannel {
@@ -2645,31 +2040,16 @@ pub const PRESETS: &[Preset] = &[
             },
         ],
         in_rate: 48000,
-        out_rate: 16000,
-        processing_frame: 512,
-        frames_per_window: 2,
         hpf_hz: 146.0,
         hpf_order: 4,
-        hw_static_shift: 50,
         default_omni_mic: 3,
-        mic_switch_threshold: 0.2,
         omni_gain: 30.0,
         default_output: OutputChannel::VqeGain,
-        beamforming: BeamformingMode::None,
         aec: AecPreset {
-            history_frames: 4,
-            half_cross_band: 0,
-            delay: 3,
-            kalman_alpha: 0.404052,
-            kalman_lambda: 0.999751,
-            kalman_lambda_p: 0.0641629,
-            kalman_init_p: 0.0975044,
-            postfilter_beta: 14.6781,
             use_new_kalman: true,
             feedback_threshold: 0.0001,
         },
         call_agc: AgcPreset {
-            enabled: false,
             pre_amplify_gain: 50.0,
             target_rms_db: -18.0,
             min_gain_db: -12.0,
@@ -2692,7 +2072,6 @@ pub const PRESETS: &[Preset] = &[
     // [37] shishkin_43in
     Preset {
         name: "shishkin_43in",
-        mic_setup: "SQUARE_S425",
         mics: 4,
         speakers: &[
             SpeakerChannel {
@@ -2705,31 +2084,16 @@ pub const PRESETS: &[Preset] = &[
             },
         ],
         in_rate: 48000,
-        out_rate: 16000,
-        processing_frame: 512,
-        frames_per_window: 4,
         hpf_hz: 123.0,
         hpf_order: 4,
-        hw_static_shift: 25,
         default_omni_mic: 3,
-        mic_switch_threshold: 0.2,
         omni_gain: 30.0,
         default_output: OutputChannel::VqeGain,
-        beamforming: BeamformingMode::None,
         aec: AecPreset {
-            history_frames: 2,
-            half_cross_band: 1,
-            delay: 0,
-            kalman_alpha: 0.0259892,
-            kalman_lambda: 0.999839,
-            kalman_lambda_p: 0.0105812,
-            kalman_init_p: 0.171221,
-            postfilter_beta: 0.894995,
             use_new_kalman: true,
             feedback_threshold: 0.000198102,
         },
         call_agc: AgcPreset {
-            enabled: false,
             pre_amplify_gain: 50.0,
             target_rms_db: -18.0,
             min_gain_db: -12.0,
@@ -2752,7 +2116,6 @@ pub const PRESETS: &[Preset] = &[
     // [38] shishkin_50in
     Preset {
         name: "shishkin_50in",
-        mic_setup: "SQUARE_S425",
         mics: 4,
         speakers: &[
             SpeakerChannel {
@@ -2765,31 +2128,16 @@ pub const PRESETS: &[Preset] = &[
             },
         ],
         in_rate: 48000,
-        out_rate: 16000,
-        processing_frame: 512,
-        frames_per_window: 4,
         hpf_hz: 123.0,
         hpf_order: 4,
-        hw_static_shift: 25,
         default_omni_mic: 3,
-        mic_switch_threshold: 0.2,
         omni_gain: 30.0,
         default_output: OutputChannel::VqeGain,
-        beamforming: BeamformingMode::None,
         aec: AecPreset {
-            history_frames: 2,
-            half_cross_band: 1,
-            delay: 0,
-            kalman_alpha: 0.0259892,
-            kalman_lambda: 0.999839,
-            kalman_lambda_p: 0.0105812,
-            kalman_init_p: 0.171221,
-            postfilter_beta: 0.894995,
             use_new_kalman: true,
             feedback_threshold: 0.000198102,
         },
         call_agc: AgcPreset {
-            enabled: false,
             pre_amplify_gain: 50.0,
             target_rms_db: -18.0,
             min_gain_db: -12.0,
@@ -2812,7 +2160,6 @@ pub const PRESETS: &[Preset] = &[
     // [39] shishkin_55in
     Preset {
         name: "shishkin_55in",
-        mic_setup: "SQUARE_S425",
         mics: 4,
         speakers: &[
             SpeakerChannel {
@@ -2825,31 +2172,16 @@ pub const PRESETS: &[Preset] = &[
             },
         ],
         in_rate: 48000,
-        out_rate: 16000,
-        processing_frame: 512,
-        frames_per_window: 2,
         hpf_hz: 146.0,
         hpf_order: 4,
-        hw_static_shift: 50,
         default_omni_mic: 3,
-        mic_switch_threshold: 0.2,
         omni_gain: 30.0,
         default_output: OutputChannel::VqeGain,
-        beamforming: BeamformingMode::None,
         aec: AecPreset {
-            history_frames: 4,
-            half_cross_band: 0,
-            delay: 3,
-            kalman_alpha: 0.404052,
-            kalman_lambda: 0.999751,
-            kalman_lambda_p: 0.0641629,
-            kalman_init_p: 0.0975044,
-            postfilter_beta: 14.6781,
             use_new_kalman: true,
             feedback_threshold: 0.0001,
         },
         call_agc: AgcPreset {
-            enabled: false,
             pre_amplify_gain: 50.0,
             target_rms_db: -18.0,
             min_gain_db: -12.0,
@@ -2872,7 +2204,6 @@ pub const PRESETS: &[Preset] = &[
     // [40] shishkin_65in
     Preset {
         name: "shishkin_65in",
-        mic_setup: "SQUARE_S425",
         mics: 4,
         speakers: &[
             SpeakerChannel {
@@ -2885,31 +2216,16 @@ pub const PRESETS: &[Preset] = &[
             },
         ],
         in_rate: 48000,
-        out_rate: 16000,
-        processing_frame: 512,
-        frames_per_window: 2,
         hpf_hz: 146.0,
         hpf_order: 4,
-        hw_static_shift: 50,
         default_omni_mic: 3,
-        mic_switch_threshold: 0.2,
         omni_gain: 30.0,
         default_output: OutputChannel::VqeGain,
-        beamforming: BeamformingMode::None,
         aec: AecPreset {
-            history_frames: 4,
-            half_cross_band: 0,
-            delay: 3,
-            kalman_alpha: 0.404052,
-            kalman_lambda: 0.999751,
-            kalman_lambda_p: 0.0641629,
-            kalman_init_p: 0.0975044,
-            postfilter_beta: 14.6781,
             use_new_kalman: true,
             feedback_threshold: 0.0001,
         },
         call_agc: AgcPreset {
-            enabled: false,
             pre_amplify_gain: 50.0,
             target_rms_db: -18.0,
             min_gain_db: -12.0,
@@ -2932,38 +2248,22 @@ pub const PRESETS: &[Preset] = &[
     // [41] bergamot
     Preset {
         name: "bergamot",
-        mic_setup: "RIGHT_TRIANGLE_43MM_LEG",
         mics: 3,
         speakers: &[SpeakerChannel {
             feedback_id: 0,
             weight: 1.0,
         }],
         in_rate: 48000,
-        out_rate: 16000,
-        processing_frame: 256,
-        frames_per_window: 8,
         hpf_hz: 178.0,
         hpf_order: 4,
-        hw_static_shift: 94,
         default_omni_mic: 0,
-        mic_switch_threshold: 0.2,
         omni_gain: 50.0,
         default_output: OutputChannel::VqeGain,
-        beamforming: BeamformingMode::None,
         aec: AecPreset {
-            history_frames: 2,
-            half_cross_band: -1,
-            delay: 4,
-            kalman_alpha: 0.685803,
-            kalman_lambda: 0.999709,
-            kalman_lambda_p: 0.0418358,
-            kalman_init_p: 11.6509,
-            postfilter_beta: 1.48911e-08,
             use_new_kalman: true,
             feedback_threshold: 0.0001,
         },
         call_agc: AgcPreset {
-            enabled: true,
             pre_amplify_gain: 72.0,
             target_rms_db: -18.0,
             min_gain_db: -12.0,
@@ -2986,38 +2286,22 @@ pub const PRESETS: &[Preset] = &[
     // [42] pickle
     Preset {
         name: "pickle",
-        mic_setup: "RIGHT_TRIANGLE_43MM_LEG",
         mics: 3,
         speakers: &[SpeakerChannel {
             feedback_id: 0,
             weight: 1.0,
         }],
         in_rate: 48000,
-        out_rate: 16000,
-        processing_frame: 256,
-        frames_per_window: 8,
         hpf_hz: 178.0,
         hpf_order: 4,
-        hw_static_shift: 94,
         default_omni_mic: 0,
-        mic_switch_threshold: 0.2,
         omni_gain: 50.0,
         default_output: OutputChannel::VqeGain,
-        beamforming: BeamformingMode::None,
         aec: AecPreset {
-            history_frames: 2,
-            half_cross_band: -1,
-            delay: 4,
-            kalman_alpha: 0.685803,
-            kalman_lambda: 0.999709,
-            kalman_lambda_p: 0.0418358,
-            kalman_init_p: 11.6509,
-            postfilter_beta: 1.48911e-08,
             use_new_kalman: true,
             feedback_threshold: 0.0001,
         },
         call_agc: AgcPreset {
-            enabled: true,
             pre_amplify_gain: 72.0,
             target_rms_db: -18.0,
             min_gain_db: -12.0,
@@ -3040,38 +2324,22 @@ pub const PRESETS: &[Preset] = &[
     // [43] plum
     Preset {
         name: "plum",
-        mic_setup: "DUAL_D425",
         mics: 2,
         speakers: &[SpeakerChannel {
             feedback_id: 0,
             weight: 1.0,
         }],
         in_rate: 48000,
-        out_rate: 16000,
-        processing_frame: 512,
-        frames_per_window: 4,
         hpf_hz: 167.0,
         hpf_order: 4,
-        hw_static_shift: 9,
         default_omni_mic: 0,
-        mic_switch_threshold: 0.2,
         omni_gain: 50.0,
         default_output: OutputChannel::VqeGain,
-        beamforming: BeamformingMode::None,
         aec: AecPreset {
-            history_frames: 2,
-            half_cross_band: -1,
-            delay: 0,
-            kalman_alpha: 0.232951,
-            kalman_lambda: 0.99564,
-            kalman_lambda_p: 0.282949,
-            kalman_init_p: 0.196286,
-            postfilter_beta: 6.95469e-07,
             use_new_kalman: true,
             feedback_threshold: 0.0001063,
         },
         call_agc: AgcPreset {
-            enabled: true,
             pre_amplify_gain: 72.0,
             target_rms_db: -18.0,
             min_gain_db: -12.0,
@@ -3094,38 +2362,22 @@ pub const PRESETS: &[Preset] = &[
     // [44] plum_L05050F-007-6
     Preset {
         name: "plum_L05050F-007-6",
-        mic_setup: "DUAL_D425",
         mics: 2,
         speakers: &[SpeakerChannel {
             feedback_id: 0,
             weight: 1.0,
         }],
         in_rate: 48000,
-        out_rate: 16000,
-        processing_frame: 512,
-        frames_per_window: 4,
         hpf_hz: 167.0,
         hpf_order: 4,
-        hw_static_shift: 9,
         default_omni_mic: 0,
-        mic_switch_threshold: 0.2,
         omni_gain: 50.0,
         default_output: OutputChannel::VqeGain,
-        beamforming: BeamformingMode::None,
         aec: AecPreset {
-            history_frames: 2,
-            half_cross_band: -1,
-            delay: 0,
-            kalman_alpha: 0.232951,
-            kalman_lambda: 0.99564,
-            kalman_lambda_p: 0.282949,
-            kalman_init_p: 0.196286,
-            postfilter_beta: 6.95469e-07,
             use_new_kalman: true,
             feedback_threshold: 0.0001063,
         },
         call_agc: AgcPreset {
-            enabled: true,
             pre_amplify_gain: 72.0,
             target_rms_db: -18.0,
             min_gain_db: -12.0,
@@ -3148,38 +2400,22 @@ pub const PRESETS: &[Preset] = &[
     // [45] plum_LY24092502-2
     Preset {
         name: "plum_LY24092502-2",
-        mic_setup: "DUAL_D425",
         mics: 2,
         speakers: &[SpeakerChannel {
             feedback_id: 0,
             weight: 1.0,
         }],
         in_rate: 48000,
-        out_rate: 16000,
-        processing_frame: 512,
-        frames_per_window: 4,
         hpf_hz: 167.0,
         hpf_order: 4,
-        hw_static_shift: 9,
         default_omni_mic: 0,
-        mic_switch_threshold: 0.2,
         omni_gain: 50.0,
         default_output: OutputChannel::VqeGain,
-        beamforming: BeamformingMode::None,
         aec: AecPreset {
-            history_frames: 2,
-            half_cross_band: -1,
-            delay: 0,
-            kalman_alpha: 0.232951,
-            kalman_lambda: 0.99564,
-            kalman_lambda_p: 0.282949,
-            kalman_init_p: 0.196286,
-            postfilter_beta: 6.95469e-07,
             use_new_kalman: true,
             feedback_threshold: 0.0001063,
         },
         call_agc: AgcPreset {
-            enabled: true,
             pre_amplify_gain: 72.0,
             target_rms_db: -18.0,
             min_gain_db: -12.0,
@@ -3202,38 +2438,22 @@ pub const PRESETS: &[Preset] = &[
     // [46] plum_FD50-22F0305
     Preset {
         name: "plum_FD50-22F0305",
-        mic_setup: "DUAL_D425",
         mics: 2,
         speakers: &[SpeakerChannel {
             feedback_id: 0,
             weight: 1.0,
         }],
         in_rate: 48000,
-        out_rate: 16000,
-        processing_frame: 512,
-        frames_per_window: 4,
         hpf_hz: 167.0,
         hpf_order: 4,
-        hw_static_shift: 9,
         default_omni_mic: 0,
-        mic_switch_threshold: 0.2,
         omni_gain: 50.0,
         default_output: OutputChannel::VqeGain,
-        beamforming: BeamformingMode::None,
         aec: AecPreset {
-            history_frames: 2,
-            half_cross_band: -1,
-            delay: 0,
-            kalman_alpha: 0.232951,
-            kalman_lambda: 0.99564,
-            kalman_lambda_p: 0.282949,
-            kalman_init_p: 0.196286,
-            postfilter_beta: 6.95469e-07,
             use_new_kalman: true,
             feedback_threshold: 0.0001063,
         },
         call_agc: AgcPreset {
-            enabled: true,
             pre_amplify_gain: 72.0,
             target_rms_db: -18.0,
             min_gain_db: -12.0,
@@ -3256,7 +2476,6 @@ pub const PRESETS: &[Preset] = &[
     // [47] potato
     Preset {
         name: "potato",
-        mic_setup: "RIGHT_TRIANGLE_43MM_LEG",
         mics: 3,
         speakers: &[
             SpeakerChannel {
@@ -3273,31 +2492,16 @@ pub const PRESETS: &[Preset] = &[
             },
         ],
         in_rate: 48000,
-        out_rate: 16000,
-        processing_frame: 256,
-        frames_per_window: 4,
         hpf_hz: 193.0,
         hpf_order: 4,
-        hw_static_shift: 42,
         default_omni_mic: 0,
-        mic_switch_threshold: 0.2,
         omni_gain: 31.6228,
         default_output: OutputChannel::VqeGain,
-        beamforming: BeamformingMode::None,
         aec: AecPreset {
-            history_frames: 3,
-            half_cross_band: -1,
-            delay: 2,
-            kalman_alpha: 0.499457,
-            kalman_lambda: 0.994407,
-            kalman_lambda_p: 0.883674,
-            kalman_init_p: 2.88246,
-            postfilter_beta: 11.9248,
             use_new_kalman: true,
             feedback_threshold: 0.0001,
         },
         call_agc: AgcPreset {
-            enabled: false,
             pre_amplify_gain: 50.0,
             target_rms_db: -18.0,
             min_gain_db: -12.0,
@@ -3320,7 +2524,6 @@ pub const PRESETS: &[Preset] = &[
     // [48] mango
     Preset {
         name: "mango",
-        mic_setup: "RIGHT_TRIANGLE_43MM_LEG",
         mics: 3,
         speakers: &[
             SpeakerChannel {
@@ -3333,31 +2536,16 @@ pub const PRESETS: &[Preset] = &[
             },
         ],
         in_rate: 16000,
-        out_rate: 16000,
-        processing_frame: 512,
-        frames_per_window: 4,
         hpf_hz: 196.0,
         hpf_order: 4,
-        hw_static_shift: 59,
         default_omni_mic: 1,
-        mic_switch_threshold: 0.2,
         omni_gain: 30.0,
         default_output: OutputChannel::VqeGain,
-        beamforming: BeamformingMode::None,
         aec: AecPreset {
-            history_frames: 4,
-            half_cross_band: 0,
-            delay: 1,
-            kalman_alpha: 0.333194,
-            kalman_lambda: 0.997776,
-            kalman_lambda_p: 0.269007,
-            kalman_init_p: 0.398242,
-            postfilter_beta: 0.000434252,
             use_new_kalman: true,
             feedback_threshold: 1e-07,
         },
         call_agc: AgcPreset {
-            enabled: false,
             pre_amplify_gain: 50.0,
             target_rms_db: -18.0,
             min_gain_db: -12.0,
@@ -3380,38 +2568,22 @@ pub const PRESETS: &[Preset] = &[
     // [49] repa
     Preset {
         name: "repa",
-        mic_setup: "DUAL_D425",
         mics: 2,
         speakers: &[SpeakerChannel {
             feedback_id: 0,
             weight: 1.0,
         }],
         in_rate: 16000,
-        out_rate: 16000,
-        processing_frame: 512,
-        frames_per_window: 4,
         hpf_hz: 196.0,
         hpf_order: 4,
-        hw_static_shift: 59,
         default_omni_mic: 0,
-        mic_switch_threshold: 0.2,
         omni_gain: 30.0,
         default_output: OutputChannel::VqeGain,
-        beamforming: BeamformingMode::None,
         aec: AecPreset {
-            history_frames: 2,
-            half_cross_band: 0,
-            delay: 1,
-            kalman_alpha: 0.333194,
-            kalman_lambda: 0.997776,
-            kalman_lambda_p: 0.269007,
-            kalman_init_p: 0.398242,
-            postfilter_beta: 0.000434252,
             use_new_kalman: true,
             feedback_threshold: 1e-07,
         },
         call_agc: AgcPreset {
-            enabled: false,
             pre_amplify_gain: 50.0,
             target_rms_db: -18.0,
             min_gain_db: -12.0,
@@ -3434,7 +2606,6 @@ pub const PRESETS: &[Preset] = &[
     // [50] brukva
     Preset {
         name: "brukva",
-        mic_setup: "DUAL_D425",
         mics: 2,
         speakers: &[
             SpeakerChannel {
@@ -3447,31 +2618,16 @@ pub const PRESETS: &[Preset] = &[
             },
         ],
         in_rate: 16000,
-        out_rate: 16000,
-        processing_frame: 512,
-        frames_per_window: 4,
         hpf_hz: 196.0,
         hpf_order: 4,
-        hw_static_shift: 59,
         default_omni_mic: 0,
-        mic_switch_threshold: 0.2,
         omni_gain: 30.0,
         default_output: OutputChannel::VqeGain,
-        beamforming: BeamformingMode::None,
         aec: AecPreset {
-            history_frames: 2,
-            half_cross_band: 0,
-            delay: 1,
-            kalman_alpha: 0.333194,
-            kalman_lambda: 0.997776,
-            kalman_lambda_p: 0.269007,
-            kalman_init_p: 0.398242,
-            postfilter_beta: 0.000434252,
             use_new_kalman: true,
             feedback_threshold: 1e-07,
         },
         call_agc: AgcPreset {
-            enabled: false,
             pre_amplify_gain: 50.0,
             target_rms_db: -18.0,
             min_gain_db: -12.0,
@@ -3494,38 +2650,22 @@ pub const PRESETS: &[Preset] = &[
     // [51] starling
     Preset {
         name: "starling",
-        mic_setup: "RIGHT_TRIANGLE_43MM_LEG",
         mics: 3,
         speakers: &[SpeakerChannel {
             feedback_id: 0,
             weight: 1.0,
         }],
         in_rate: 48000,
-        out_rate: 16000,
-        processing_frame: 512,
-        frames_per_window: 4,
         hpf_hz: 193.0,
         hpf_order: 4,
-        hw_static_shift: 8,
         default_omni_mic: 0,
-        mic_switch_threshold: 0.2,
         omni_gain: 30.0,
         default_output: OutputChannel::VqeGain,
-        beamforming: BeamformingMode::None,
         aec: AecPreset {
-            history_frames: 2,
-            half_cross_band: 0,
-            delay: 4,
-            kalman_alpha: 0.837143,
-            kalman_lambda: 0.998851,
-            kalman_lambda_p: 0.182185,
-            kalman_init_p: 0.281162,
-            postfilter_beta: 15.9981,
             use_new_kalman: true,
             feedback_threshold: 6.12683e-05,
         },
         call_agc: AgcPreset {
-            enabled: false,
             pre_amplify_gain: 50.0,
             target_rms_db: -18.0,
             min_gain_db: -12.0,
@@ -3548,7 +2688,6 @@ pub const PRESETS: &[Preset] = &[
     // [52] yas_aurus
     Preset {
         name: "yas_aurus",
-        mic_setup: "TRAPEZIUM_430MM_103MM_970MM",
         mics: 4,
         speakers: &[
             SpeakerChannel {
@@ -3577,31 +2716,16 @@ pub const PRESETS: &[Preset] = &[
             },
         ],
         in_rate: 16000,
-        out_rate: 16000,
-        processing_frame: 512,
-        frames_per_window: 4,
         hpf_hz: 100.0,
         hpf_order: 4,
-        hw_static_shift: 0,
         default_omni_mic: 0,
-        mic_switch_threshold: 0.2,
         omni_gain: 50.0,
         default_output: OutputChannel::VqeGain,
-        beamforming: BeamformingMode::None,
         aec: AecPreset {
-            history_frames: 1,
-            half_cross_band: 0,
-            delay: 1,
-            kalman_alpha: 0.3,
-            kalman_lambda: 0.998,
-            kalman_lambda_p: 0.706175,
-            kalman_init_p: 0.947465,
-            postfilter_beta: 10.992,
             use_new_kalman: true,
             feedback_threshold: 0.0001,
         },
         call_agc: AgcPreset {
-            enabled: false,
             pre_amplify_gain: 50.0,
             target_rms_db: -18.0,
             min_gain_db: -12.0,
@@ -3624,7 +2748,6 @@ pub const PRESETS: &[Preset] = &[
     // [53] yas_electro_umo8
     Preset {
         name: "yas_electro_umo8",
-        mic_setup: "TRAPEZIUM_430MM_103MM_970MM",
         mics: 4,
         speakers: &[
             SpeakerChannel {
@@ -3661,31 +2784,16 @@ pub const PRESETS: &[Preset] = &[
             },
         ],
         in_rate: 16000,
-        out_rate: 16000,
-        processing_frame: 512,
-        frames_per_window: 4,
         hpf_hz: 100.0,
         hpf_order: 4,
-        hw_static_shift: 45,
         default_omni_mic: 0,
-        mic_switch_threshold: 0.2,
         omni_gain: 50.0,
         default_output: OutputChannel::VqeGain,
-        beamforming: BeamformingMode::None,
         aec: AecPreset {
-            history_frames: 1,
-            half_cross_band: 0,
-            delay: 1,
-            kalman_alpha: 0.3,
-            kalman_lambda: 0.998,
-            kalman_lambda_p: 0.706175,
-            kalman_init_p: 0.947465,
-            postfilter_beta: 10.992,
             use_new_kalman: true,
             feedback_threshold: 0.0001,
         },
         call_agc: AgcPreset {
-            enabled: false,
             pre_amplify_gain: 50.0,
             target_rms_db: -18.0,
             min_gain_db: -12.0,
@@ -3708,7 +2816,6 @@ pub const PRESETS: &[Preset] = &[
     // [54] yas_gac_electro
     Preset {
         name: "yas_gac_electro",
-        mic_setup: "DUAL_D1850",
         mics: 2,
         speakers: &[
             SpeakerChannel {
@@ -3737,31 +2844,16 @@ pub const PRESETS: &[Preset] = &[
             },
         ],
         in_rate: 16000,
-        out_rate: 16000,
-        processing_frame: 512,
-        frames_per_window: 4,
         hpf_hz: 167.0,
         hpf_order: 4,
-        hw_static_shift: 45,
         default_omni_mic: 0,
-        mic_switch_threshold: 0.2,
         omni_gain: 50.0,
         default_output: OutputChannel::VqeGain,
-        beamforming: BeamformingMode::DelaySum,
         aec: AecPreset {
-            history_frames: 5,
-            half_cross_band: 0,
-            delay: 0,
-            kalman_alpha: 0.450976,
-            kalman_lambda: 0.999889,
-            kalman_lambda_p: 0.706175,
-            kalman_init_p: 0.947465,
-            postfilter_beta: 10.992,
             use_new_kalman: true,
             feedback_threshold: 0.0001,
         },
         call_agc: AgcPreset {
-            enabled: false,
             pre_amplify_gain: 50.0,
             target_rms_db: -18.0,
             min_gain_db: -12.0,
@@ -3784,7 +2876,6 @@ pub const PRESETS: &[Preset] = &[
     // [55] yas_gwm_cux4_de09
     Preset {
         name: "yas_gwm_cux4_de09",
-        mic_setup: "FRONT_2_MID_2_BACK_2",
         mics: 6,
         speakers: &[
             SpeakerChannel {
@@ -3813,31 +2904,16 @@ pub const PRESETS: &[Preset] = &[
             },
         ],
         in_rate: 16000,
-        out_rate: 16000,
-        processing_frame: 512,
-        frames_per_window: 4,
         hpf_hz: 100.0,
         hpf_order: 4,
-        hw_static_shift: 45,
         default_omni_mic: 0,
-        mic_switch_threshold: 0.2,
         omni_gain: 50.0,
         default_output: OutputChannel::VqeGain,
-        beamforming: BeamformingMode::None,
         aec: AecPreset {
-            history_frames: 1,
-            half_cross_band: 0,
-            delay: 1,
-            kalman_alpha: 0.3,
-            kalman_lambda: 0.998,
-            kalman_lambda_p: 0.706175,
-            kalman_init_p: 0.947465,
-            postfilter_beta: 10.992,
             use_new_kalman: true,
             feedback_threshold: 0.0001,
         },
         call_agc: AgcPreset {
-            enabled: false,
             pre_amplify_gain: 50.0,
             target_rms_db: -18.0,
             min_gain_db: -12.0,
@@ -3860,7 +2936,6 @@ pub const PRESETS: &[Preset] = &[
     // [56] muffin
     Preset {
         name: "muffin",
-        mic_setup: "DUAL_D425",
         mics: 2,
         speakers: &[
             SpeakerChannel {
@@ -3873,31 +2948,16 @@ pub const PRESETS: &[Preset] = &[
             },
         ],
         in_rate: 48000,
-        out_rate: 16000,
-        processing_frame: 512,
-        frames_per_window: 4,
         hpf_hz: 196.0,
         hpf_order: 4,
-        hw_static_shift: 0,
         default_omni_mic: 0,
-        mic_switch_threshold: 0.2,
         omni_gain: 1.0,
         default_output: OutputChannel::VqeGain,
-        beamforming: BeamformingMode::None,
         aec: AecPreset {
-            history_frames: 2,
-            half_cross_band: 0,
-            delay: 1,
-            kalman_alpha: 0.333194,
-            kalman_lambda: 0.997776,
-            kalman_lambda_p: 0.269007,
-            kalman_init_p: 0.398242,
-            postfilter_beta: 0.000434252,
             use_new_kalman: true,
             feedback_threshold: 1e-07,
         },
         call_agc: AgcPreset {
-            enabled: false,
             pre_amplify_gain: 50.0,
             target_rms_db: -18.0,
             min_gain_db: -12.0,
@@ -3920,7 +2980,6 @@ pub const PRESETS: &[Preset] = &[
     // [57] yandexstation_hdmi_yandexTv
     Preset {
         name: "yandexstation_hdmi_yandexTv",
-        mic_setup: "CIRC_6_PLUS_1_R425",
         mics: 7,
         speakers: &[
             SpeakerChannel {
@@ -3945,31 +3004,16 @@ pub const PRESETS: &[Preset] = &[
             },
         ],
         in_rate: 16000,
-        out_rate: 16000,
-        processing_frame: 1024,
-        frames_per_window: 2,
         hpf_hz: 198.0,
         hpf_order: 4,
-        hw_static_shift: 109,
         default_omni_mic: 6,
-        mic_switch_threshold: 0.2,
         omni_gain: 50.0,
         default_output: OutputChannel::VqeGain,
-        beamforming: BeamformingMode::DelaySum,
         aec: AecPreset {
-            history_frames: 2,
-            half_cross_band: -1,
-            delay: 3,
-            kalman_alpha: 0.654213,
-            kalman_lambda: 0.999804,
-            kalman_lambda_p: 0.754244,
-            kalman_init_p: 13.9365,
-            postfilter_beta: 39.8073,
             use_new_kalman: true,
             feedback_threshold: 0.0001,
         },
         call_agc: AgcPreset {
-            enabled: false,
             pre_amplify_gain: 50.0,
             target_rms_db: -18.0,
             min_gain_db: -12.0,
@@ -3992,7 +3036,6 @@ pub const PRESETS: &[Preset] = &[
     // [58] yandexstation_2_rev1_hdmi_yandexTv
     Preset {
         name: "yandexstation_2_rev1_hdmi_yandexTv",
-        mic_setup: "CIRC_6_PLUS_1_R425",
         mics: 7,
         speakers: &[
             SpeakerChannel {
@@ -4021,31 +3064,16 @@ pub const PRESETS: &[Preset] = &[
             },
         ],
         in_rate: 48000,
-        out_rate: 16000,
-        processing_frame: 1024,
-        frames_per_window: 2,
         hpf_hz: 192.0,
         hpf_order: 4,
-        hw_static_shift: 0,
         default_omni_mic: 6,
-        mic_switch_threshold: 0.2,
         omni_gain: 30.0,
         default_output: OutputChannel::VqeGain,
-        beamforming: BeamformingMode::DelaySum,
         aec: AecPreset {
-            history_frames: 4,
-            half_cross_band: 0,
-            delay: 0,
-            kalman_alpha: 0.0938393,
-            kalman_lambda: 0.999965,
-            kalman_lambda_p: 0.974595,
-            kalman_init_p: 0.22533,
-            postfilter_beta: 2.5,
             use_new_kalman: true,
             feedback_threshold: 0.0001,
         },
         call_agc: AgcPreset {
-            enabled: true,
             pre_amplify_gain: 72.0,
             target_rms_db: -18.0,
             min_gain_db: -12.0,
@@ -4068,7 +3096,6 @@ pub const PRESETS: &[Preset] = &[
     // [59] yandexstation_2_rev2_hdmi_yandexTv
     Preset {
         name: "yandexstation_2_rev2_hdmi_yandexTv",
-        mic_setup: "CIRC_6_PLUS_1_R425",
         mics: 7,
         speakers: &[
             SpeakerChannel {
@@ -4097,31 +3124,16 @@ pub const PRESETS: &[Preset] = &[
             },
         ],
         in_rate: 48000,
-        out_rate: 16000,
-        processing_frame: 1024,
-        frames_per_window: 2,
         hpf_hz: 192.0,
         hpf_order: 4,
-        hw_static_shift: 0,
         default_omni_mic: 6,
-        mic_switch_threshold: 0.2,
         omni_gain: 30.0,
         default_output: OutputChannel::VqeGain,
-        beamforming: BeamformingMode::DelaySum,
         aec: AecPreset {
-            history_frames: 4,
-            half_cross_band: 0,
-            delay: 0,
-            kalman_alpha: 0.0938393,
-            kalman_lambda: 0.999965,
-            kalman_lambda_p: 0.974595,
-            kalman_init_p: 0.22533,
-            postfilter_beta: 2.5,
             use_new_kalman: true,
             feedback_threshold: 0.0001,
         },
         call_agc: AgcPreset {
-            enabled: true,
             pre_amplify_gain: 72.0,
             target_rms_db: -18.0,
             min_gain_db: -12.0,
@@ -4144,7 +3156,6 @@ pub const PRESETS: &[Preset] = &[
     // [60] yandexstation_2_rev3_hdmi_yandexTv
     Preset {
         name: "yandexstation_2_rev3_hdmi_yandexTv",
-        mic_setup: "CIRC_6_PLUS_1_R425",
         mics: 7,
         speakers: &[
             SpeakerChannel {
@@ -4173,31 +3184,16 @@ pub const PRESETS: &[Preset] = &[
             },
         ],
         in_rate: 48000,
-        out_rate: 16000,
-        processing_frame: 1024,
-        frames_per_window: 2,
         hpf_hz: 192.0,
         hpf_order: 4,
-        hw_static_shift: 0,
         default_omni_mic: 6,
-        mic_switch_threshold: 0.2,
         omni_gain: 30.0,
         default_output: OutputChannel::VqeGain,
-        beamforming: BeamformingMode::DelaySum,
         aec: AecPreset {
-            history_frames: 4,
-            half_cross_band: 0,
-            delay: 0,
-            kalman_alpha: 0.0938393,
-            kalman_lambda: 0.999965,
-            kalman_lambda_p: 0.974595,
-            kalman_init_p: 0.22533,
-            postfilter_beta: 2.5,
             use_new_kalman: true,
             feedback_threshold: 0.0001,
         },
         call_agc: AgcPreset {
-            enabled: true,
             pre_amplify_gain: 72.0,
             target_rms_db: -18.0,
             min_gain_db: -12.0,
@@ -4220,7 +3216,6 @@ pub const PRESETS: &[Preset] = &[
     // [61] yandexstation_2_rev4_hdmi_yandexTv
     Preset {
         name: "yandexstation_2_rev4_hdmi_yandexTv",
-        mic_setup: "CIRC_6_PLUS_1_R425",
         mics: 7,
         speakers: &[
             SpeakerChannel {
@@ -4249,31 +3244,16 @@ pub const PRESETS: &[Preset] = &[
             },
         ],
         in_rate: 48000,
-        out_rate: 16000,
-        processing_frame: 1024,
-        frames_per_window: 2,
         hpf_hz: 192.0,
         hpf_order: 4,
-        hw_static_shift: 0,
         default_omni_mic: 6,
-        mic_switch_threshold: 0.2,
         omni_gain: 30.0,
         default_output: OutputChannel::VqeGain,
-        beamforming: BeamformingMode::DelaySum,
         aec: AecPreset {
-            history_frames: 4,
-            half_cross_band: 0,
-            delay: 0,
-            kalman_alpha: 0.0938393,
-            kalman_lambda: 0.999965,
-            kalman_lambda_p: 0.974595,
-            kalman_init_p: 0.22533,
-            postfilter_beta: 2.5,
             use_new_kalman: true,
             feedback_threshold: 0.0001,
         },
         call_agc: AgcPreset {
-            enabled: true,
             pre_amplify_gain: 72.0,
             target_rms_db: -18.0,
             min_gain_db: -12.0,
@@ -4296,7 +3276,6 @@ pub const PRESETS: &[Preset] = &[
     // [62] yandexstation_2_rev5_hdmi_yandexTv
     Preset {
         name: "yandexstation_2_rev5_hdmi_yandexTv",
-        mic_setup: "CIRC_6_PLUS_1_R425",
         mics: 7,
         speakers: &[
             SpeakerChannel {
@@ -4325,31 +3304,16 @@ pub const PRESETS: &[Preset] = &[
             },
         ],
         in_rate: 48000,
-        out_rate: 16000,
-        processing_frame: 1024,
-        frames_per_window: 2,
         hpf_hz: 192.0,
         hpf_order: 4,
-        hw_static_shift: 0,
         default_omni_mic: 6,
-        mic_switch_threshold: 0.2,
         omni_gain: 30.0,
         default_output: OutputChannel::VqeGain,
-        beamforming: BeamformingMode::DelaySum,
         aec: AecPreset {
-            history_frames: 4,
-            half_cross_band: 0,
-            delay: 0,
-            kalman_alpha: 0.0938393,
-            kalman_lambda: 0.999965,
-            kalman_lambda_p: 0.974595,
-            kalman_init_p: 0.22533,
-            postfilter_beta: 2.5,
             use_new_kalman: true,
             feedback_threshold: 0.0001,
         },
         call_agc: AgcPreset {
-            enabled: true,
             pre_amplify_gain: 72.0,
             target_rms_db: -18.0,
             min_gain_db: -12.0,
@@ -4385,7 +3349,6 @@ mod tests {
             assert!(!p.speakers.is_empty(), "{}: no speakers", p.name);
             assert!(p.ref_count() >= 1, "{}: no active refs", p.name);
             assert!(matches!(p.in_rate, 16_000 | 48_000 | 96_000), "{}", p.name);
-            assert_eq!(p.out_rate, 16_000, "{}", p.name);
             assert!(p.default_omni_mic < p.mics, "{}: bad default mic", p.name);
             assert_eq!(Preset::by_name(p.name), Some(p));
         }
