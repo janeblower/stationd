@@ -71,6 +71,7 @@ const SYNC_INTERVAL: Duration = Duration::from_secs(30 * 60);
 const SYNC_RETRY_MAX: Duration = Duration::from_secs(5 * 60);
 const MDNS_RETRY: Duration = Duration::from_secs(30);
 const TURN_TIMEOUT: Duration = Duration::from_secs(20);
+const BLUETOOTH_STATE_WAIT: Duration = Duration::from_millis(500);
 const EARCON_MAX: Duration = Duration::from_secs(2);
 const RING_FOR: Duration = Duration::from_secs(10 * 60);
 const SNOOZE_SECS: i64 = 5 * 60;
@@ -290,7 +291,16 @@ impl SharedState {
         let _ = self.glagol_updates.send(next);
     }
 
-    fn device_state(&self) -> DeviceStateFull {
+    /// Runs a call to BlueZ, which blocks, off the runtime's threads.
+    async fn bluetooth<T: Send + 'static>(
+        &self,
+        call: impl FnOnce(&BluetoothController) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let bluetooth = self.deps.bluetooth.clone();
+        tokio::task::spawn_blocking(move || call(&bluetooth)).await?
+    }
+
+    async fn device_state(&self) -> DeviceStateFull {
         let (level, muted) = volume_now(Path::new(QUASAR_DATA)).unwrap_or((5, false));
         let playing = self.deps.sounding.playing.load(Ordering::Relaxed);
         let audio_player = self.current_player.lock().ok().and_then(|g| {
@@ -334,15 +344,17 @@ impl SharedState {
         let timers = self.active_timers_state(ringing_timer);
         let device_reminders = self.device_reminders_state();
         let bluetooth = if self.bt_powered.load(Ordering::Relaxed) {
-            let conns: Vec<BluetoothConnection> = self
-                .deps
-                .bluetooth
-                .connected_devices()
-                .into_iter()
-                .map(|d| BluetoothConnection { name: d.name })
-                .collect();
+            // A phrase waits for this.
+            let devices = tokio::time::timeout(
+                BLUETOOTH_STATE_WAIT,
+                self.bluetooth(|bt| bt.connected_devices()),
+            );
+            let devices = devices.await.ok().and_then(Result::ok).unwrap_or_default();
             Some(BluetoothState {
-                current_connections: conns,
+                current_connections: devices
+                    .into_iter()
+                    .map(|d| BluetoothConnection { name: d.name })
+                    .collect(),
             })
         } else {
             None
@@ -1217,7 +1229,7 @@ async fn handle_voice_turn(shared: Arc<SharedState>, mut spot: Spot) {
     };
 
     let mut events = handle.subscribe();
-    let voice = match handle.start_voice_input(&creds.auth_token, shared.device_state()) {
+    let voice = match handle.start_voice_input(&creds.auth_token, shared.device_state().await) {
         Ok(v) => v,
         Err(err) => {
             log(format_args!("yandex voice: start_voice_input: {err:#}"));
@@ -1478,7 +1490,7 @@ fn run_server_action(
             &creds.auth_token,
             &name,
             payload,
-            shared.device_state(),
+            shared.device_state().await,
         ) {
             Ok(id) => id,
             Err(err) => {
@@ -1565,7 +1577,7 @@ async fn run_text_turn(shared: &Arc<SharedState>, text: &str) -> bool {
     };
     let mut events = handle.subscribe();
     let (msg_id, req_id) =
-        match handle.send_text_input(&creds.auth_token, text, shared.device_state()) {
+        match handle.send_text_input(&creds.auth_token, text, shared.device_state().await) {
             Ok(ids) => ids,
             Err(err) => {
                 log(format_args!("yandex text: send failed: {err:#}"));
@@ -2014,14 +2026,18 @@ async fn execute_one(shared: &Arc<SharedState>, action: DirectiveAction) {
             tokio::spawn(run_server_action(s, name, payload));
         }
         DirectiveAction::BluetoothSet(on) => {
-            let alias = shared.identity.device_name.as_str();
-            if let Err(err) = shared.deps.bluetooth.set_powered(on, Some(alias)) {
+            let alias = shared.identity.device_name.clone();
+            if let Err(err) = shared
+                .bluetooth(move |bt| bt.set_powered(on, Some(&alias)))
+                .await
+            {
                 log(format_args!("yandex directive bluetooth({on}): {err:#}"));
             } else {
                 shared.bt_powered.store(on, Ordering::Relaxed);
                 if on {
-                    let _ = shared.deps.bluetooth.set_pairing(true, 180);
-                    let show = if shared.deps.bluetooth.connected_devices().is_empty() {
+                    let _ = shared.bluetooth(|bt| bt.set_pairing(true, 180)).await;
+                    let devices = shared.bluetooth(|bt| bt.connected_devices()).await;
+                    let show = if devices.unwrap_or_default().is_empty() {
                         Show::BluetoothPairing
                     } else {
                         Show::BluetoothPlaying
@@ -2030,7 +2046,7 @@ async fn execute_one(shared: &Arc<SharedState>, action: DirectiveAction) {
                     play_stock_cue(&shared.deps.ducker, playback::BT_ON_JINGLE).await;
                     play_stock_cue(&shared.deps.ducker, playback::BT_ON).await;
                 } else {
-                    let _ = shared.deps.bluetooth.set_pairing(false, 0);
+                    let _ = shared.bluetooth(|bt| bt.set_pairing(false, 0)).await;
                     *shared.bt_ring_hold.lock().await = None;
                     play_stock_cue(&shared.deps.ducker, playback::BT_OFF_JINGLE).await;
                     play_stock_cue(&shared.deps.ducker, playback::BT_OFF).await;
@@ -2038,7 +2054,7 @@ async fn execute_one(shared: &Arc<SharedState>, action: DirectiveAction) {
             }
         }
         DirectiveAction::BluetoothMedia(action) => {
-            match shared.deps.bluetooth.avrcp_active(action) {
+            match shared.bluetooth(move |bt| bt.avrcp_active(action)).await {
                 Ok(true) => {
                     let flash = match action {
                         "Pause" => Flash::PlayerPause,
@@ -2264,7 +2280,7 @@ async fn fire_callback(shared: &Arc<SharedState>, cb: &StackCallback) {
         &creds.auth_token,
         &cb.name,
         cb.payload.clone(),
-        shared.device_state(),
+        shared.device_state().await,
     ) {
         log(format_args!("yandex callback {}: {err:#}", cb.name));
     }
@@ -2513,7 +2529,6 @@ mod tests {
             let bluetooth = Arc::new(BluetoothController::new(
                 Box::new(FakeBus),
                 "/org/bluez/hci0",
-                dir.join("bt.dat"),
             ));
 
             let identity = DeviceIdentity {
@@ -2887,7 +2902,7 @@ mod tests {
         let timer_dir = crate::device::timer_set_directive("yt-1", 1000, 30, "чай");
         execute_directives(&shared, &[timer_dir], None).await;
         assert_eq!(shared.deps.schedule.list().len(), 1);
-        let st_with_timer = shared.device_state();
+        let st_with_timer = shared.device_state().await;
         let timers = st_with_timer.timers.expect("active_timers populated");
         assert_eq!(timers.active_timers.len(), 1);
         assert_eq!(timers.active_timers[0].timer_id, "yt-1");
@@ -2899,7 +2914,7 @@ mod tests {
         )
         .await;
         assert!(shared.deps.schedule.list()[0].paused_left.is_some());
-        assert!(shared.device_state().timers.unwrap().active_timers[0].paused);
+        assert!(shared.device_state().await.timers.unwrap().active_timers[0].paused);
         execute_directives(
             &shared,
             &[crate::device::timer_resume_directive("yt-1")],
@@ -2987,7 +3002,7 @@ mod tests {
             "Подъём",
         );
         execute_directives(&shared, &[alarm_dir], None).await;
-        let state = shared.device_state();
+        let state = shared.device_state().await;
         assert!(state.alarms_state.contains("BEGIN:VCALENDAR"));
         assert!(state.alarms_state.contains("BYDAY=MO,WE,FR"));
         assert!(state.alarm_state.is_some());
@@ -3012,7 +3027,7 @@ mod tests {
             payload_raw: max_lvl_proto.encode_to_vec(),
         };
         execute_directives(&shared, &[max_lvl_dir], None).await;
-        let al_st = shared.device_state().alarm_state.unwrap();
+        let al_st = shared.device_state().await.alarm_state.unwrap();
         assert_eq!(al_st.max_sound_level, 9);
         assert!(al_st.max_sound_level_is_set);
 
@@ -3052,7 +3067,7 @@ mod tests {
             None,
         )
         .await;
-        assert!(shared.device_state().alarms_state.is_empty());
+        assert!(shared.device_state().await.alarms_state.is_empty());
 
         // Verify @@mm_stack_engine_get_next callback capture
         let stack_dir = Directive {
