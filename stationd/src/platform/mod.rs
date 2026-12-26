@@ -23,6 +23,7 @@ use crate::voice::{Heeding, Sounding};
 
 pub mod buttons;
 pub mod clock;
+pub mod dsp;
 mod hls;
 pub mod player;
 pub mod setup;
