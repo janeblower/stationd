@@ -45,6 +45,7 @@ pub const SW_PARAMS: u32 = ioc(READ | WRITE, 0x13, size_of::<SwParams>());
 pub const PREPARE: u32 = ioc(0, 0x40, 0);
 pub const START: u32 = ioc(0, 0x42, 0);
 pub const READI_FRAMES: u32 = ioc(READ, 0x51, size_of::<XferI>());
+#[cfg(target_os = "linux")]
 pub const LINK: u32 = ioc(WRITE, 0x60, size_of::<i32>());
 
 #[repr(C)]
