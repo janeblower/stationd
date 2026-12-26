@@ -616,8 +616,8 @@ pub fn start(
     spots: mpsc::UnboundedReceiver<Spot>,
     pushes: broadcast::Receiver<Vec<Directive>>,
 ) -> Result<()> {
-    let identity = DeviceIdentity::load(&cfg.software_version, Path::new(QUASAR_DATA))
-        .context("load Yandex DeviceIdentity")?;
+    let identity =
+        DeviceIdentity::load(&cfg, Path::new(QUASAR_DATA)).context("load Yandex DeviceIdentity")?;
     log(format_args!(
         "yandex: identity device_id={} type={} uuid={}",
         identity.device_id, identity.device_type, identity.uuid
@@ -626,7 +626,7 @@ pub fn start(
     let signer = Arc::new(KeymasterClient::new(&cfg.keymaster_socket));
     let auth = Arc::new(AuthManager::new(
         http.clone(),
-        AuthEndpoints::default(),
+        AuthEndpoints::new(&identity.device_name),
         &identity.device_id,
         &cfg.account_storage,
     ));
@@ -1985,7 +1985,7 @@ async fn execute_one(shared: &Arc<SharedState>, action: DirectiveAction) {
             tokio::spawn(run_server_action(s, name, payload));
         }
         DirectiveAction::BluetoothSet(on) => {
-            let alias = shared.cfg.device_name.as_str();
+            let alias = shared.identity.device_name.as_str();
             if let Err(err) = shared.deps.bluetooth.set_powered(on, Some(alias)) {
                 log(format_args!("yandex directive bluetooth({on}): {err:#}"));
             } else {
@@ -2497,11 +2497,12 @@ mod tests {
                 app_id: "aliced".into(),
                 app_version: "1.0".into(),
                 uuid: "0123456789abcdef0123456789abcdef".into(),
+                ..DeviceIdentity::default()
             };
             let http = reqwest::Client::new();
             let auth = Arc::new(AuthManager::new(
                 http.clone(),
-                AuthEndpoints::default(),
+                AuthEndpoints::new("Лайт"),
                 &identity.device_id,
                 &acct_path,
             ));

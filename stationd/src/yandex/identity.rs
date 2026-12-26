@@ -8,14 +8,17 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use ring::digest::{SHA256, digest};
 
-use crate::platform::profile;
+use crate::platform::profile::{self, HardwareSpec, ResolvedModel};
+use crate::yandex::YandexConfig;
+use crate::yandex::uniproxy_proto::{YANDEXMICRO_EXPERIMENTS, YANDEXMICRO_SUPPORTED_FEATURES};
 
 pub const CMDLINE_PATH: &str = "/proc/cmdline";
 pub const UNIFYKEYS_DIR: &str = "/sys/class/unifykeys";
-pub const DEFAULT_SOFTWARE_VERSION: &str = "0.369.1.46.4778262442.20261013.297";
+const YANDEXMICRO_SOFTWARE_VERSION: &str = "0.369.1.46.4778262442.20261013.297";
+const YANDEXMICRO_DEVICE_NAME: &str = "Яндекс.Станция Лайт";
 
 /// Resolved device identity used across `auth`, `backend`, `uniproxy`, and `glagol`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DeviceIdentity {
     pub device_id: String,
     pub device_type: String,
@@ -26,18 +29,20 @@ pub struct DeviceIdentity {
     pub app_id: String,
     pub app_version: String,
     pub uuid: String,
+    pub device_name: String,
+    pub supported_features: Vec<String>,
+    pub experiments: Vec<String>,
 }
 
 impl DeviceIdentity {
-    /// Loads hardware identity from standard system paths, using `software_version`
-    /// as fallback if `/etc/os-release` does not override it.
-    pub fn load(software_version: &str, data_dir: &Path) -> Result<Self> {
+    /// Loads hardware identity from standard system paths and `cfg`.
+    pub fn load(cfg: &YandexConfig, data_dir: &Path) -> Result<Self> {
         Self::load_from(
             Path::new(CMDLINE_PATH),
             Path::new(UNIFYKEYS_DIR),
             data_dir,
-            profile::active().device_type,
-            software_version,
+            profile::active(),
+            cfg,
         )
     }
 
@@ -45,23 +50,57 @@ impl DeviceIdentity {
         cmdline_path: &Path,
         unifykeys_dir: &Path,
         data_dir: &Path,
-        device_type: &str,
-        software_version: &str,
+        hw: &HardwareSpec,
+        cfg: &YandexConfig,
     ) -> Result<Self> {
+        let owned = |list: &[&str]| list.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let software_version = known(hw, "software_version", &cfg.software_version, || {
+            YANDEXMICRO_SOFTWARE_VERSION.into()
+        })?;
+        let device_name = known(hw, "device_name", &cfg.device_name, || {
+            YANDEXMICRO_DEVICE_NAME.into()
+        })?;
+        let supported_features = known(hw, "supported_features", &cfg.supported_features, || {
+            owned(YANDEXMICRO_SUPPORTED_FEATURES)
+        })?;
+        let experiments = known(hw, "experiments", &cfg.experiments, || {
+            owned(YANDEXMICRO_EXPERIMENTS)
+        })?;
         let device_id = read_device_id(cmdline_path, unifykeys_dir)
             .context("cannot determine Yandex device_id")?;
         let uuid = load_or_derive_uuid(data_dir, &device_id);
         Ok(Self {
             device_id,
-            device_type: device_type.to_owned(),
+            device_type: hw.device_type.to_owned(),
             manufacturer: "Yandex".into(),
-            software_version: software_version.to_owned(),
+            software_version,
             os: "Linux".into(),
             os_version: "1.0".into(),
             app_id: "aliced".into(),
             app_version: "1.0".into(),
             uuid,
+            device_name,
+            supported_features,
+            experiments,
         })
+    }
+}
+
+/// The configured value, else the one Station Lite's firmware reports; for
+/// other speakers none is known, and a wrong one would misname the device.
+fn known<T: Clone>(
+    hw: &HardwareSpec,
+    field: &str,
+    configured: &Option<T>,
+    lite: impl FnOnce() -> T,
+) -> Result<T> {
+    match (configured, hw.model) {
+        (Some(value), _) => Ok(value.clone()),
+        (None, ResolvedModel::YandexMicro) => Ok(lite()),
+        (None, ResolvedModel::Cucumber) => bail!(
+            "yandex.{field}: no default for {}, set it in the config",
+            hw.device_type
+        ),
     }
 }
 
@@ -219,14 +258,32 @@ mod tests {
             &cmdline,
             &dir.join("no-uk"),
             &dir,
-            "yandexmicro",
-            DEFAULT_SOFTWARE_VERSION,
+            &profile::YANDEXMICRO,
+            &YandexConfig::default(),
         )
         .unwrap();
         assert_eq!(id.device_id, "L00TEST0000001");
         assert_eq!(id.device_type, "yandexmicro");
         assert_eq!(id.uuid.len(), 32);
         assert_eq!(id.uuid, derive_uuid("L00TEST0000001"));
+        assert_eq!(id.device_name, YANDEXMICRO_DEVICE_NAME);
+
+        let midi = |cfg: &YandexConfig| {
+            let hw = &profile::CUCUMBER;
+            DeviceIdentity::load_from(&cmdline, &dir.join("no-uk"), &dir, hw, cfg)
+        };
+        let err = midi(&YandexConfig::default()).unwrap_err().to_string();
+        assert!(err.contains("yandex.software_version"), "{err}");
+        let id = midi(&YandexConfig {
+            software_version: Some("1.2".into()),
+            device_name: Some("Миди".into()),
+            supported_features: Some(vec!["audio_client".into()]),
+            experiments: Some(Vec::new()),
+            ..YandexConfig::default()
+        })
+        .unwrap();
+        assert_eq!(id.device_type, "cucumber");
+        assert_eq!(id.software_version, "1.2");
         let _ = std::fs::remove_dir_all(dir);
     }
 }
