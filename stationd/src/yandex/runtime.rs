@@ -1173,6 +1173,17 @@ async fn ring_out(shared: Arc<SharedState>, is_alarm: bool) {
 
 async fn handle_voice_turn(shared: Arc<SharedState>, mut spot: Spot) {
     let _answering = AnsweringGuard::new(shared.deps.sounding.clone());
+    // `utterance()` feeds PCM into `spot.audio` only while the phrase is polled.
+    let phrase_task = AbortOnDrop(tokio::spawn(async move {
+        let _ = spot.phrase.await;
+    }));
+    if let Some(verdict) = spot.verdict
+        && !verdict.await
+    {
+        return log(format_args!(
+            "yandex voice: dropped, the wake word was not heard"
+        ));
+    }
     // 1. Visual + audio feedback + ducking
     let mut ring_hold = Some(shared.deps.ring.show(Show::Listening));
     let _duck = shared.deps.ducker.hold();
@@ -1218,12 +1229,7 @@ async fn handle_voice_turn(shared: Arc<SharedState>, mut spot: Spot) {
     let voice_msg_id = voice.message_id.clone();
     let voice_req_id = voice.request_id.clone();
 
-    // 2. Drive `spot.phrase` so `utterance()` actually feeds PCM into `spot.audio`!
-    let phrase_task = AbortOnDrop(tokio::spawn(async move {
-        let _ = spot.phrase.await;
-    }));
-
-    // Stream PCM -> Ogg/Opus frames while watching server SpotterValidation & EOU.
+    // 2. Stream PCM -> Ogg/Opus frames while watching server SpotterValidation & EOU.
     let mut opus = match OggOpusStream::new(voice.stream_id) {
         Ok(s) => s,
         Err(err) => {
@@ -2672,6 +2678,21 @@ mod tests {
     #[test]
     fn a_runtime_without_an_identity_is_refused_before_it_takes_the_voice() {
         assert!(prepare(YandexConfig::default()).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_false_wake_word_shows_and_sends_nothing() {
+        let station = Station::new();
+        let state = station.shared.glagol_state.subscribe();
+        let spot = Spot {
+            phrase: Box::pin(async { Err("none".into()) }),
+            audio: mpsc::unbounded_channel().1,
+            confirm: None,
+            verdict: Some(Box::pin(async { false })),
+            button: false,
+        };
+        handle_voice_turn(station.shared.clone(), spot).await;
+        assert!(!state.has_changed().unwrap());
     }
 
     #[tokio::test]
