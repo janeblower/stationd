@@ -3,7 +3,7 @@
 //! Unlike `crate::alice` (which borrows headers and `SynchronizeState` from a
 //! running `aliced` process), this client constructs all `X-UPRX-*` headers and
 //! `SynchronizeStateRequest` directly from [`DeviceIdentity`] + [`Credentials`],
-//! maintains a persistent WebSocket session, streams `VoiceInput` + `SpotterEnd`
+//! maintains a persistent WebSocket session, streams `VoiceInput`
 //! in real time, receives `SpotterValidation`, `AsrResult`, `AliceResponse`,
 //! streaming `TtsSpeak` audio chunks, and asynchronous cloud `Push` directives.
 
@@ -28,9 +28,9 @@ use crate::wire::{self, PREFIX};
 use crate::yandex::auth::Credentials;
 use crate::yandex::identity::DeviceIdentity;
 use crate::yandex::uniproxy_proto::{
-    self, DeviceStateFull, encode_ack, encode_cancel, encode_continue, encode_spotter_end,
-    encode_stream_close, encode_sync_state, encode_text_or_action, encode_voice_input,
-    server_action_event, text_input_event,
+    DeviceStateFull, encode_ack, encode_cancel, encode_continue, encode_stream_close,
+    encode_sync_state, encode_text_or_action, encode_voice_input, server_action_event,
+    text_input_event,
 };
 
 const USER_AGENT: &str = "WebSocket++/0.8.2";
@@ -155,12 +155,6 @@ impl VoiceStream {
     pub fn send_audio(&self, opus_chunk: &[u8]) -> Result<()> {
         self.outbound
             .send(wire::audio_frame(self.stream_id, opus_chunk))
-            .map_err(|_| anyhow::anyhow!("uniproxy session closed"))
-    }
-
-    pub fn send_spotter_end(&self) -> Result<()> {
-        self.outbound
-            .send(encode_spotter_end(i64::from(self.stream_id), &new_id()))
             .map_err(|_| anyhow::anyhow!("uniproxy session closed"))
     }
 
@@ -406,13 +400,6 @@ impl UniProxyHandle {
             .map_err(|_| anyhow::anyhow!("uniproxy session closed"))?;
         Ok(message_id)
     }
-
-    /// Sends a `CancelRequest` for an in-flight turn.
-    pub fn cancel_request(&self, request_message_id: &str) -> Result<()> {
-        self.outbound
-            .send(encode_cancel(&new_id(), request_message_id))
-            .map_err(|_| anyhow::anyhow!("uniproxy session closed"))
-    }
 }
 
 fn new_id() -> String {
@@ -502,19 +489,13 @@ fn decode_with_ack(data: &[u8]) -> Option<(UniProxyEvent, Option<String>)> {
     }
 }
 
-/// Keep reference to `uniproxy_proto` clean.
-#[allow(dead_code)]
-const _: () = {
-    let _ = uniproxy_proto::EVENT_TYPE_VOICE_INPUT;
-};
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::proto::{
         AliceResponseHeader, AsrRecognition, AsrResponseCode, AsrWord, OutputSpeech, Push,
         ServerEvent, SpotterResult, SynchronizeStateResponse, VoiceResponse,
-        client_event::Event as C, client_message, stream_control,
+        client_event::Event as C, client_message,
     };
     use crate::wire::{ClientFrame, decode_client, encode_server};
     use tokio::net::TcpListener;
@@ -529,9 +510,7 @@ mod tests {
             os_version: "1.0".into(),
             app_id: "aliced".into(),
             app_version: "1.0".into(),
-            localization: "ru".into(),
             uuid: "0123456789abcdef0123456789abcdef".into(),
-            chip_id: None,
         }
     }
 
@@ -593,7 +572,7 @@ mod tests {
             .await
             .unwrap();
 
-            // 2. Expect VoiceInput + audio frame + SpotterEnd + Close
+            // 2. Expect VoiceInput + audio frame
             let Message::Binary(v_bytes) = ws.next().await.unwrap().unwrap() else {
                 panic!()
             };
@@ -614,20 +593,6 @@ mod tests {
                 decode_client(&audio_bytes).unwrap(),
                 ClientFrame::Audio { stream: 1, data } if data == b"OggS-test"
             ));
-            let Message::Binary(se_bytes) = ws.next().await.unwrap().unwrap() else {
-                panic!()
-            };
-            assert!(matches!(
-                decode_client(&se_bytes).unwrap(),
-                ClientFrame::Proto(m) if matches!(
-                    m.message,
-                    Some(client_message::Message::StreamControl(crate::proto::StreamControl {
-                        action: Some(stream_control::Action::SpotterEnd(_)),
-                        ..
-                    }))
-                )
-            ));
-
             // Send SpotterValidation::Ok + AsrResult + AliceResponse(should_listen) + TtsSpeak + Audio
             ws.send(Message::binary(server_event(
                 EventHeader {
@@ -762,7 +727,6 @@ mod tests {
             )
             .unwrap();
         stream.send_audio(b"OggS-test").unwrap();
-        stream.send_spotter_end().unwrap();
 
         let mut got_validation = false;
         let mut got_should_listen = false;

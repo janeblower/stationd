@@ -2449,18 +2449,17 @@ mod tests {
         std::fs::write(dir.join("last_vendor_volume"), "6").unwrap();
         std::fs::write(dir.join("is_speaker_muted"), "0").unwrap();
         let acct_path = dir.join("account_storage.dat");
-        let mut storage = AccountStorage::default();
-        storage.upsert(
-            AccountInfo {
+        let storage = AccountStorage {
+            accounts: vec![AccountInfo {
                 id: 42,
                 x_token: "x-rt".into(),
                 auth_token: "tok-rt".into(),
                 refresh_token: "r-rt".into(),
                 x_token_expires_at: u64::MAX,
                 account_type: AccountType::Owner as i32,
-            },
-            true,
-        );
+            }],
+            active_uid: 42,
+        };
         storage.save_atomic(&acct_path).unwrap();
 
         let mixer_val = Arc::new(AtomicU8::new(100));
@@ -2489,9 +2488,7 @@ mod tests {
             os_version: "1.0".into(),
             app_id: "aliced".into(),
             app_version: "1.0".into(),
-            localization: "ru".into(),
             uuid: "0123456789abcdef0123456789abcdef".into(),
-            chip_id: None,
         };
         let http = reqwest::Client::new();
         let auth = Arc::new(AuthManager::new(
