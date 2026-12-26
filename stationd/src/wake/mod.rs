@@ -57,6 +57,7 @@ impl Model {
     /// The model in `dir`, or under [`ACTIVATION`] if `dir` is a bare name.
     pub fn load(dir: &Path) -> Result<Self> {
         let dir = dir_of(dir);
+        log(format_args!("wake: model {}", dir.display()));
         let read = |name: &str| {
             let path = dir.join(name);
             std::fs::read(&path).with_context(|| format!("{}", path.display()))
