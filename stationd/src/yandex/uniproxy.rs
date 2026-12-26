@@ -35,7 +35,10 @@ use crate::yandex::uniproxy_proto::{
 
 const USER_AGENT: &str = "WebSocket++/0.8.2";
 const SPEECHKIT_VERSION: &str = "4.16.1";
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
+const SEND_TIMEOUT: Duration = Duration::from_secs(10);
+/// A link that brings nothing, not even the pong, between two pings is dead.
 const PING_EVERY: Duration = Duration::from_secs(30);
 
 /// Incoming events emitted by the persistent UniProxy connection.
@@ -178,11 +181,12 @@ impl VoiceStream {
 impl UniProxyHandle {
     /// Connects to UniProxy, sends `SynchronizeStateRequest`, waits for
     /// `SynchronizeStateResponse`, and spawns the background reader/writer loop.
+    /// The receiver sees every event of the session, even an early disconnect.
     pub async fn connect(
         settings: UniProxySettings,
         identity: DeviceIdentity,
         creds: Credentials,
-    ) -> Result<(Self, String)> {
+    ) -> Result<(Self, String, broadcast::Receiver<UniProxyEvent>)> {
         let ssid = new_id();
         let mut request = settings
             .url
@@ -195,15 +199,17 @@ impl UniProxyHandle {
                 request.headers_mut().insert(hname, hval);
             }
         }
-        let (mut ws, _) = tokio_tungstenite::connect_async(request)
-            .await
-            .map_err(|err| match err {
-                WsError::Http(resp) if matches!(resp.status().as_u16(), 401 | 403) => {
-                    TokenRefused(format!("HTTP {}", resp.status())).into()
-                }
-                err => anyhow::Error::from(err),
-            })
-            .with_context(|| format!("connect {}", settings.url))?;
+        let (mut ws, _) =
+            tokio::time::timeout(CONNECT_TIMEOUT, tokio_tungstenite::connect_async(request))
+                .await
+                .with_context(|| format!("connect {} timeout", settings.url))?
+                .map_err(|err| match err {
+                    WsError::Http(resp) if matches!(resp.status().as_u16(), 401 | 403) => {
+                        TokenRefused(format!("HTTP {}", resp.status())).into()
+                    }
+                    err => anyhow::Error::from(err),
+                })
+                .with_context(|| format!("connect {}", settings.url))?;
 
         let sync_id = new_id();
         let sync_frame = encode_sync_state(
@@ -215,11 +221,10 @@ impl UniProxyHandle {
             &settings.lang,
             &settings.timezone,
         );
-        ws.send(Message::binary(sync_frame))
-            .await
-            .context("send SynchronizeStateRequest")?;
-
         let session_id = tokio::time::timeout(HELLO_TIMEOUT, async {
+            ws.send(Message::binary(sync_frame))
+                .await
+                .context("send SynchronizeStateRequest")?;
             while let Some(msg) = ws.next().await {
                 let msg = msg.context("read SynchronizeStateResponse")?;
                 match msg {
@@ -256,7 +261,7 @@ impl UniProxyHandle {
         .context("SynchronizeStateResponse timeout")??;
 
         let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-        let (ev_tx, _) = broadcast::channel::<UniProxyEvent>(256);
+        let (ev_tx, ev_rx) = broadcast::channel::<UniProxyEvent>(256);
 
         let loop_ev = ev_tx.clone();
         let loop_out = out_tx.clone();
@@ -265,6 +270,7 @@ impl UniProxyHandle {
             let _ = loop_ev.send(UniProxyEvent::Connected { session_id: sess });
             let mut ping = tokio::time::interval(PING_EVERY);
             ping.tick().await;
+            let mut heard = true;
             let reason = loop {
                 tokio::select! {
                     frame = out_rx.recv() => {
@@ -272,11 +278,12 @@ impl UniProxyHandle {
                             let _ = ws.close(None).await;
                             break "handle dropped".to_owned();
                         };
-                        if let Err(err) = ws.send(Message::binary(frame)).await {
-                            break format!("send: {err}");
+                        if let Err(err) = send(&mut ws, Message::binary(frame)).await {
+                            break format!("send: {err:#}");
                         }
                     }
                     msg = ws.next() => {
+                        heard = true;
                         match msg {
                             Some(Ok(Message::Binary(data))) => {
                                 if let Some((ev, ack_id)) = decode_with_ack(&data) {
@@ -287,8 +294,8 @@ impl UniProxyHandle {
                                 }
                             }
                             Some(Ok(Message::Ping(payload))) => {
-                                if let Err(err) = ws.send(Message::Pong(payload)).await {
-                                    break format!("pong: {err}");
+                                if let Err(err) = send(&mut ws, Message::Pong(payload)).await {
+                                    break format!("pong: {err:#}");
                                 }
                             }
                             Some(Ok(Message::Close(_))) => break "server closed".to_owned(),
@@ -298,8 +305,11 @@ impl UniProxyHandle {
                         }
                     }
                     _ = ping.tick() => {
-                        if let Err(err) = ws.send(Message::Ping(Vec::new().into())).await {
-                            break format!("ping: {err}");
+                        if !std::mem::take(&mut heard) {
+                            break "no pong".to_owned();
+                        }
+                        if let Err(err) = send(&mut ws, Message::Ping(Vec::new().into())).await {
+                            break format!("ping: {err:#}");
                         }
                     }
                 }
@@ -315,7 +325,7 @@ impl UniProxyHandle {
             settings: Arc::new(settings),
             next_stream_id: Arc::new(AtomicI64::new(1)),
         };
-        Ok((handle, session_id))
+        Ok((handle, session_id, ev_rx))
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<UniProxyEvent> {
@@ -408,6 +418,16 @@ impl UniProxyHandle {
             .map_err(|_| anyhow::anyhow!("uniproxy session closed"))?;
         Ok(message_id)
     }
+}
+
+async fn send<S>(ws: &mut S, message: Message) -> Result<()>
+where
+    S: SinkExt<Message, Error = WsError> + Unpin,
+{
+    tokio::time::timeout(SEND_TIMEOUT, ws.send(message))
+        .await
+        .context("timeout")??;
+    Ok(())
 }
 
 fn new_id() -> String {
@@ -711,7 +731,7 @@ mod tests {
             url: format!("ws://{addr}/uni.ws"),
             ..UniProxySettings::default()
         };
-        let (handle, session_id) = UniProxyHandle::connect(
+        let (handle, session_id, mut events) = UniProxyHandle::connect(
             settings,
             test_identity(),
             Credentials {
@@ -723,7 +743,6 @@ mod tests {
         .unwrap();
         assert_eq!(session_id, "sess-lite-1");
 
-        let mut events = handle.subscribe();
         let stream = handle
             .start_voice_input(
                 "tok-123",
@@ -765,5 +784,67 @@ mod tests {
         }
         assert_eq!(got_tts, b"OPUS-TTS-DATA");
         server.await.unwrap();
+    }
+
+    /// Answers the hello and then leaves the session to `after`.
+    async fn session<F>(
+        after: impl FnOnce(tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>) -> F,
+    ) -> (UniProxyHandle, broadcast::Receiver<UniProxyEvent>)
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let settings = UniProxySettings {
+            url: format!("ws://{}/uni.ws", listener.local_addr().unwrap()),
+            ..UniProxySettings::default()
+        };
+        let creds = Credentials {
+            uid: 42,
+            auth_token: "tok-123".into(),
+        };
+        let (connected, server) = tokio::join!(
+            UniProxyHandle::connect(settings, test_identity(), creds),
+            async {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+                ws.next().await.unwrap().unwrap();
+                ws.send(Message::binary(server_event(
+                    EventHeader::default(),
+                    S::SynchronizeStateResponse(SynchronizeStateResponse::default()),
+                )))
+                .await
+                .unwrap();
+                ws
+            }
+        );
+        tokio::spawn(after(server));
+        let (handle, _, events) = connected.unwrap();
+        (handle, events)
+    }
+
+    async fn disconnect_reason(events: &mut broadcast::Receiver<UniProxyEvent>) -> String {
+        loop {
+            if let UniProxyEvent::Disconnected { reason } = events.recv().await.unwrap() {
+                return reason;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_disconnect_right_after_the_hello_is_seen() {
+        let (_handle, mut events) = session(|ws| async { drop(ws) }).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        disconnect_reason(&mut events).await;
+    }
+
+    #[tokio::test]
+    async fn a_silent_link_is_dropped() {
+        let (_handle, mut events) = session(|ws| async {
+            let _open = ws;
+            std::future::pending::<()>().await;
+        })
+        .await;
+        tokio::time::pause();
+        assert_eq!(disconnect_reason(&mut events).await, "no pong");
     }
 }
