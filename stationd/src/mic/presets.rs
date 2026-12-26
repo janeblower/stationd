@@ -81,6 +81,9 @@ pub struct Preset {
     pub default_omni_mic: usize,
     pub omni_gain: f32,
     pub default_output: OutputChannel,
+    /// The library's RC high-pass on the microphones and the references, and
+    /// its postfilter window; otherwise Butterworth on the microphones and a sine.
+    pub library_dsp: bool,
     pub aec: AecPreset,
     pub call_agc: AgcPreset,
 }
@@ -217,6 +220,7 @@ pub const PRESETS: &[Preset] = &[
         default_omni_mic: 6,
         omni_gain: 50.0,
         default_output: OutputChannel::VqeGain,
+        library_dsp: true,
         aec: AecPreset {
             use_new_kalman: true,
             feedback_threshold: 0.0001,
@@ -277,6 +281,7 @@ pub const PRESETS: &[Preset] = &[
         default_omni_mic: 6,
         omni_gain: 30.0,
         default_output: OutputChannel::VqeGain,
+        library_dsp: true,
         aec: AecPreset {
             use_new_kalman: true,
             feedback_threshold: 0.0001,
@@ -337,6 +342,7 @@ pub const PRESETS: &[Preset] = &[
         default_omni_mic: 6,
         omni_gain: 30.0,
         default_output: OutputChannel::VqeGain,
+        library_dsp: true,
         aec: AecPreset {
             use_new_kalman: true,
             feedback_threshold: 0.0001,
@@ -397,6 +403,7 @@ pub const PRESETS: &[Preset] = &[
         default_omni_mic: 6,
         omni_gain: 30.0,
         default_output: OutputChannel::VqeGain,
+        library_dsp: true,
         aec: AecPreset {
             use_new_kalman: true,
             feedback_threshold: 0.0001,
@@ -457,6 +464,7 @@ pub const PRESETS: &[Preset] = &[
         default_omni_mic: 6,
         omni_gain: 30.0,
         default_output: OutputChannel::VqeGain,
+        library_dsp: true,
         aec: AecPreset {
             use_new_kalman: true,
             feedback_threshold: 0.0001,
@@ -517,6 +525,7 @@ pub const PRESETS: &[Preset] = &[
         default_omni_mic: 6,
         omni_gain: 30.0,
         default_output: OutputChannel::VqeGain,
+        library_dsp: true,
         aec: AecPreset {
             use_new_kalman: true,
             feedback_threshold: 0.0001,
@@ -577,6 +586,7 @@ pub const PRESETS: &[Preset] = &[
         default_omni_mic: 6,
         omni_gain: 30.0,
         default_output: OutputChannel::VqeGain,
+        library_dsp: true,
         aec: AecPreset {
             use_new_kalman: true,
             feedback_threshold: 0.0001,
@@ -653,6 +663,7 @@ pub const PRESETS: &[Preset] = &[
         default_omni_mic: 1,
         omni_gain: 30.0,
         default_output: OutputChannel::VqeGain,
+        library_dsp: true,
         aec: AecPreset {
             use_new_kalman: true,
             feedback_threshold: 0.000175989,
@@ -697,6 +708,7 @@ pub const PRESETS: &[Preset] = &[
         default_omni_mic: 3,
         omni_gain: 50.0,
         default_output: OutputChannel::VqeGain,
+        library_dsp: true,
         aec: AecPreset {
             use_new_kalman: false,
             feedback_threshold: 0.0001,
@@ -741,6 +753,7 @@ pub const PRESETS: &[Preset] = &[
         default_omni_mic: 3,
         omni_gain: 50.0,
         default_output: OutputChannel::Vqe0,
+        library_dsp: true,
         aec: AecPreset {
             use_new_kalman: true,
             feedback_threshold: 0.0001,
@@ -785,6 +798,7 @@ pub const PRESETS: &[Preset] = &[
         default_omni_mic: 3,
         omni_gain: 50.0,
         default_output: OutputChannel::Vqe0,
+        library_dsp: true,
         aec: AecPreset {
             use_new_kalman: true,
             feedback_threshold: 0.0001,
@@ -829,6 +843,7 @@ pub const PRESETS: &[Preset] = &[
         default_omni_mic: 3,
         omni_gain: 50.0,
         default_output: OutputChannel::Vqe0,
+        library_dsp: true,
         aec: AecPreset {
             use_new_kalman: true,
             feedback_threshold: 0.0001,
@@ -873,6 +888,7 @@ pub const PRESETS: &[Preset] = &[
         default_omni_mic: 3,
         omni_gain: 50.0,
         default_output: OutputChannel::VqeGain,
+        library_dsp: true,
         aec: AecPreset {
             use_new_kalman: true,
             feedback_threshold: 0.000196373,
@@ -921,6 +937,7 @@ pub const PRESETS: &[Preset] = &[
         default_omni_mic: 1,
         omni_gain: 31.6228,
         default_output: OutputChannel::VqeGain,
+        library_dsp: true,
         aec: AecPreset {
             use_new_kalman: true,
             feedback_threshold: 0.000198455,
@@ -946,6 +963,8 @@ pub const PRESETS: &[Preset] = &[
         },
     },
     // [14] cucumber
+    // Unlike the library's (202 Hz, new Kalman, threshold 0.000102): the chain
+    // was tuned and compared on recordings from a Midi with these.
     Preset {
         name: "cucumber",
         mics: 4,
@@ -968,14 +987,15 @@ pub const PRESETS: &[Preset] = &[
             },
         ],
         in_rate: 96000,
-        hpf_hz: 202.0,
+        hpf_hz: 200.0,
         hpf_order: 4,
         default_omni_mic: 3,
         omni_gain: 50.0,
         default_output: OutputChannel::VqeGain,
+        library_dsp: false,
         aec: AecPreset {
-            use_new_kalman: true,
-            feedback_threshold: 0.000102047,
+            use_new_kalman: false,
+            feedback_threshold: 0.0,
         },
         call_agc: AgcPreset {
             pre_amplify_gain: 72.0,
@@ -1029,6 +1049,7 @@ pub const PRESETS: &[Preset] = &[
         default_omni_mic: 0,
         omni_gain: 50.0,
         default_output: OutputChannel::VqeGain,
+        library_dsp: true,
         aec: AecPreset {
             use_new_kalman: true,
             feedback_threshold: 0.0001,
@@ -1081,6 +1102,7 @@ pub const PRESETS: &[Preset] = &[
         default_omni_mic: 3,
         omni_gain: 30.0,
         default_output: OutputChannel::VqeGain,
+        library_dsp: true,
         aec: AecPreset {
             use_new_kalman: true,
             feedback_threshold: 6.67711e-05,
@@ -1133,6 +1155,7 @@ pub const PRESETS: &[Preset] = &[
         default_omni_mic: 3,
         omni_gain: 30.0,
         default_output: OutputChannel::VqeGain,
+        library_dsp: true,
         aec: AecPreset {
             use_new_kalman: true,
             feedback_threshold: 6.67711e-05,
@@ -1185,6 +1208,7 @@ pub const PRESETS: &[Preset] = &[
         default_omni_mic: 3,
         omni_gain: 30.0,
         default_output: OutputChannel::VqeGain,
+        library_dsp: true,
         aec: AecPreset {
             use_new_kalman: true,
             feedback_threshold: 8.93943e-05,
@@ -1237,6 +1261,7 @@ pub const PRESETS: &[Preset] = &[
         default_omni_mic: 3,
         omni_gain: 30.0,
         default_output: OutputChannel::VqeGain,
+        library_dsp: true,
         aec: AecPreset {
             use_new_kalman: true,
             feedback_threshold: 8.93943e-05,
@@ -1289,6 +1314,7 @@ pub const PRESETS: &[Preset] = &[
         default_omni_mic: 3,
         omni_gain: 30.0,
         default_output: OutputChannel::VqeGain,
+        library_dsp: true,
         aec: AecPreset {
             use_new_kalman: true,
             feedback_threshold: 6.67711e-05,
@@ -1341,6 +1367,7 @@ pub const PRESETS: &[Preset] = &[
         default_omni_mic: 3,
         omni_gain: 30.0,
         default_output: OutputChannel::VqeGain,
+        library_dsp: true,
         aec: AecPreset {
             use_new_kalman: true,
             feedback_threshold: 6.67711e-05,
@@ -1393,6 +1420,7 @@ pub const PRESETS: &[Preset] = &[
         default_omni_mic: 3,
         omni_gain: 30.0,
         default_output: OutputChannel::VqeGain,
+        library_dsp: true,
         aec: AecPreset {
             use_new_kalman: true,
             feedback_threshold: 8.93943e-05,
@@ -1445,6 +1473,7 @@ pub const PRESETS: &[Preset] = &[
         default_omni_mic: 3,
         omni_gain: 30.0,
         default_output: OutputChannel::VqeGain,
+        library_dsp: true,
         aec: AecPreset {
             use_new_kalman: true,
             feedback_threshold: 8.93943e-05,
@@ -1493,6 +1522,7 @@ pub const PRESETS: &[Preset] = &[
         default_omni_mic: 3,
         omni_gain: 30.0,
         default_output: OutputChannel::VqeGain,
+        library_dsp: true,
         aec: AecPreset {
             use_new_kalman: true,
             feedback_threshold: 0.000114822,
@@ -1541,6 +1571,7 @@ pub const PRESETS: &[Preset] = &[
         default_omni_mic: 3,
         omni_gain: 30.0,
         default_output: OutputChannel::VqeGain,
+        library_dsp: true,
         aec: AecPreset {
             use_new_kalman: true,
             feedback_threshold: 0.000114822,
@@ -1589,6 +1620,7 @@ pub const PRESETS: &[Preset] = &[
         default_omni_mic: 3,
         omni_gain: 30.0,
         default_output: OutputChannel::VqeGain,
+        library_dsp: true,
         aec: AecPreset {
             use_new_kalman: true,
             feedback_threshold: 0.000114822,
@@ -1641,6 +1673,7 @@ pub const PRESETS: &[Preset] = &[
         default_omni_mic: 2,
         omni_gain: 30.0,
         default_output: OutputChannel::VqeGain,
+        library_dsp: true,
         aec: AecPreset {
             use_new_kalman: true,
             feedback_threshold: 0.000114822,
@@ -1693,6 +1726,7 @@ pub const PRESETS: &[Preset] = &[
         default_omni_mic: 2,
         omni_gain: 30.0,
         default_output: OutputChannel::VqeGain,
+        library_dsp: true,
         aec: AecPreset {
             use_new_kalman: true,
             feedback_threshold: 0.000114822,
@@ -1737,6 +1771,7 @@ pub const PRESETS: &[Preset] = &[
         default_omni_mic: 3,
         omni_gain: 30.0,
         default_output: OutputChannel::VqeGain,
+        library_dsp: true,
         aec: AecPreset {
             use_new_kalman: true,
             feedback_threshold: 0.0001,
@@ -1781,6 +1816,7 @@ pub const PRESETS: &[Preset] = &[
         default_omni_mic: 3,
         omni_gain: 30.0,
         default_output: OutputChannel::VqeGain,
+        library_dsp: true,
         aec: AecPreset {
             use_new_kalman: true,
             feedback_threshold: 0.0001,
@@ -1825,6 +1861,7 @@ pub const PRESETS: &[Preset] = &[
         default_omni_mic: 3,
         omni_gain: 30.0,
         default_output: OutputChannel::VqeGain,
+        library_dsp: true,
         aec: AecPreset {
             use_new_kalman: true,
             feedback_threshold: 0.0001,
@@ -1869,6 +1906,7 @@ pub const PRESETS: &[Preset] = &[
         default_omni_mic: 3,
         omni_gain: 30.0,
         default_output: OutputChannel::VqeGain,
+        library_dsp: true,
         aec: AecPreset {
             use_new_kalman: true,
             feedback_threshold: 0.0001,
@@ -1913,6 +1951,7 @@ pub const PRESETS: &[Preset] = &[
         default_omni_mic: 3,
         omni_gain: 30.0,
         default_output: OutputChannel::VqeGain,
+        library_dsp: true,
         aec: AecPreset {
             use_new_kalman: true,
             feedback_threshold: 0.000198102,
@@ -1957,6 +1996,7 @@ pub const PRESETS: &[Preset] = &[
         default_omni_mic: 3,
         omni_gain: 30.0,
         default_output: OutputChannel::VqeGain,
+        library_dsp: true,
         aec: AecPreset {
             use_new_kalman: true,
             feedback_threshold: 0.000198102,
@@ -2001,6 +2041,7 @@ pub const PRESETS: &[Preset] = &[
         default_omni_mic: 3,
         omni_gain: 30.0,
         default_output: OutputChannel::VqeGain,
+        library_dsp: true,
         aec: AecPreset {
             use_new_kalman: true,
             feedback_threshold: 0.0001,
@@ -2045,6 +2086,7 @@ pub const PRESETS: &[Preset] = &[
         default_omni_mic: 3,
         omni_gain: 30.0,
         default_output: OutputChannel::VqeGain,
+        library_dsp: true,
         aec: AecPreset {
             use_new_kalman: true,
             feedback_threshold: 0.0001,
@@ -2089,6 +2131,7 @@ pub const PRESETS: &[Preset] = &[
         default_omni_mic: 3,
         omni_gain: 30.0,
         default_output: OutputChannel::VqeGain,
+        library_dsp: true,
         aec: AecPreset {
             use_new_kalman: true,
             feedback_threshold: 0.000198102,
@@ -2133,6 +2176,7 @@ pub const PRESETS: &[Preset] = &[
         default_omni_mic: 3,
         omni_gain: 30.0,
         default_output: OutputChannel::VqeGain,
+        library_dsp: true,
         aec: AecPreset {
             use_new_kalman: true,
             feedback_threshold: 0.000198102,
@@ -2177,6 +2221,7 @@ pub const PRESETS: &[Preset] = &[
         default_omni_mic: 3,
         omni_gain: 30.0,
         default_output: OutputChannel::VqeGain,
+        library_dsp: true,
         aec: AecPreset {
             use_new_kalman: true,
             feedback_threshold: 0.0001,
@@ -2221,6 +2266,7 @@ pub const PRESETS: &[Preset] = &[
         default_omni_mic: 3,
         omni_gain: 30.0,
         default_output: OutputChannel::VqeGain,
+        library_dsp: true,
         aec: AecPreset {
             use_new_kalman: true,
             feedback_threshold: 0.0001,
@@ -2259,6 +2305,7 @@ pub const PRESETS: &[Preset] = &[
         default_omni_mic: 0,
         omni_gain: 50.0,
         default_output: OutputChannel::VqeGain,
+        library_dsp: true,
         aec: AecPreset {
             use_new_kalman: true,
             feedback_threshold: 0.0001,
@@ -2297,6 +2344,7 @@ pub const PRESETS: &[Preset] = &[
         default_omni_mic: 0,
         omni_gain: 50.0,
         default_output: OutputChannel::VqeGain,
+        library_dsp: true,
         aec: AecPreset {
             use_new_kalman: true,
             feedback_threshold: 0.0001,
@@ -2335,6 +2383,7 @@ pub const PRESETS: &[Preset] = &[
         default_omni_mic: 0,
         omni_gain: 50.0,
         default_output: OutputChannel::VqeGain,
+        library_dsp: true,
         aec: AecPreset {
             use_new_kalman: true,
             feedback_threshold: 0.0001063,
@@ -2373,6 +2422,7 @@ pub const PRESETS: &[Preset] = &[
         default_omni_mic: 0,
         omni_gain: 50.0,
         default_output: OutputChannel::VqeGain,
+        library_dsp: true,
         aec: AecPreset {
             use_new_kalman: true,
             feedback_threshold: 0.0001063,
@@ -2411,6 +2461,7 @@ pub const PRESETS: &[Preset] = &[
         default_omni_mic: 0,
         omni_gain: 50.0,
         default_output: OutputChannel::VqeGain,
+        library_dsp: true,
         aec: AecPreset {
             use_new_kalman: true,
             feedback_threshold: 0.0001063,
@@ -2449,6 +2500,7 @@ pub const PRESETS: &[Preset] = &[
         default_omni_mic: 0,
         omni_gain: 50.0,
         default_output: OutputChannel::VqeGain,
+        library_dsp: true,
         aec: AecPreset {
             use_new_kalman: true,
             feedback_threshold: 0.0001063,
@@ -2497,6 +2549,7 @@ pub const PRESETS: &[Preset] = &[
         default_omni_mic: 0,
         omni_gain: 31.6228,
         default_output: OutputChannel::VqeGain,
+        library_dsp: true,
         aec: AecPreset {
             use_new_kalman: true,
             feedback_threshold: 0.0001,
@@ -2541,6 +2594,7 @@ pub const PRESETS: &[Preset] = &[
         default_omni_mic: 1,
         omni_gain: 30.0,
         default_output: OutputChannel::VqeGain,
+        library_dsp: true,
         aec: AecPreset {
             use_new_kalman: true,
             feedback_threshold: 1e-07,
@@ -2579,6 +2633,7 @@ pub const PRESETS: &[Preset] = &[
         default_omni_mic: 0,
         omni_gain: 30.0,
         default_output: OutputChannel::VqeGain,
+        library_dsp: true,
         aec: AecPreset {
             use_new_kalman: true,
             feedback_threshold: 1e-07,
@@ -2623,6 +2678,7 @@ pub const PRESETS: &[Preset] = &[
         default_omni_mic: 0,
         omni_gain: 30.0,
         default_output: OutputChannel::VqeGain,
+        library_dsp: true,
         aec: AecPreset {
             use_new_kalman: true,
             feedback_threshold: 1e-07,
@@ -2661,6 +2717,7 @@ pub const PRESETS: &[Preset] = &[
         default_omni_mic: 0,
         omni_gain: 30.0,
         default_output: OutputChannel::VqeGain,
+        library_dsp: true,
         aec: AecPreset {
             use_new_kalman: true,
             feedback_threshold: 6.12683e-05,
@@ -2721,6 +2778,7 @@ pub const PRESETS: &[Preset] = &[
         default_omni_mic: 0,
         omni_gain: 50.0,
         default_output: OutputChannel::VqeGain,
+        library_dsp: true,
         aec: AecPreset {
             use_new_kalman: true,
             feedback_threshold: 0.0001,
@@ -2789,6 +2847,7 @@ pub const PRESETS: &[Preset] = &[
         default_omni_mic: 0,
         omni_gain: 50.0,
         default_output: OutputChannel::VqeGain,
+        library_dsp: true,
         aec: AecPreset {
             use_new_kalman: true,
             feedback_threshold: 0.0001,
@@ -2849,6 +2908,7 @@ pub const PRESETS: &[Preset] = &[
         default_omni_mic: 0,
         omni_gain: 50.0,
         default_output: OutputChannel::VqeGain,
+        library_dsp: true,
         aec: AecPreset {
             use_new_kalman: true,
             feedback_threshold: 0.0001,
@@ -2909,6 +2969,7 @@ pub const PRESETS: &[Preset] = &[
         default_omni_mic: 0,
         omni_gain: 50.0,
         default_output: OutputChannel::VqeGain,
+        library_dsp: true,
         aec: AecPreset {
             use_new_kalman: true,
             feedback_threshold: 0.0001,
@@ -2953,6 +3014,7 @@ pub const PRESETS: &[Preset] = &[
         default_omni_mic: 0,
         omni_gain: 1.0,
         default_output: OutputChannel::VqeGain,
+        library_dsp: true,
         aec: AecPreset {
             use_new_kalman: true,
             feedback_threshold: 1e-07,
@@ -3009,6 +3071,7 @@ pub const PRESETS: &[Preset] = &[
         default_omni_mic: 6,
         omni_gain: 50.0,
         default_output: OutputChannel::VqeGain,
+        library_dsp: true,
         aec: AecPreset {
             use_new_kalman: true,
             feedback_threshold: 0.0001,
@@ -3069,6 +3132,7 @@ pub const PRESETS: &[Preset] = &[
         default_omni_mic: 6,
         omni_gain: 30.0,
         default_output: OutputChannel::VqeGain,
+        library_dsp: true,
         aec: AecPreset {
             use_new_kalman: true,
             feedback_threshold: 0.0001,
@@ -3129,6 +3193,7 @@ pub const PRESETS: &[Preset] = &[
         default_omni_mic: 6,
         omni_gain: 30.0,
         default_output: OutputChannel::VqeGain,
+        library_dsp: true,
         aec: AecPreset {
             use_new_kalman: true,
             feedback_threshold: 0.0001,
@@ -3189,6 +3254,7 @@ pub const PRESETS: &[Preset] = &[
         default_omni_mic: 6,
         omni_gain: 30.0,
         default_output: OutputChannel::VqeGain,
+        library_dsp: true,
         aec: AecPreset {
             use_new_kalman: true,
             feedback_threshold: 0.0001,
@@ -3249,6 +3315,7 @@ pub const PRESETS: &[Preset] = &[
         default_omni_mic: 6,
         omni_gain: 30.0,
         default_output: OutputChannel::VqeGain,
+        library_dsp: true,
         aec: AecPreset {
             use_new_kalman: true,
             feedback_threshold: 0.0001,
@@ -3309,6 +3376,7 @@ pub const PRESETS: &[Preset] = &[
         default_omni_mic: 6,
         omni_gain: 30.0,
         default_output: OutputChannel::VqeGain,
+        library_dsp: true,
         aec: AecPreset {
             use_new_kalman: true,
             feedback_threshold: 0.0001,

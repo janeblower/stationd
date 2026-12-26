@@ -6,7 +6,7 @@ use std::f32::consts::PI;
 
 use num_complex::Complex32;
 
-use super::presets::AecPreset;
+use super::Preset;
 
 /// New samples a block; a transform spans two.
 pub const BLOCK: usize = 256;
@@ -26,7 +26,7 @@ const FLOOR: f32 = 0.1;
 /// Weight of the previous frame in the decision-directed SNR.
 const DECISION: f32 = 0.9;
 
-/// Kaiser-Bessel Derived (`KBD_beta`) analysis/synthesis window used by all 63
+/// Kaiser-Bessel Derived (`KBD_beta`) analysis/synthesis window of the
 /// stock `libyandex_evil.so` presets (`beta = 4.0`). Satisfies Princen-Bradley
 /// perfect reconstruction (`w[i]^2 + w[i + n/2]^2 == 1`).
 pub fn kbd_window(n: usize, beta: f64) -> Vec<f32> {
@@ -178,7 +178,9 @@ impl Aec {
             far_time: vec![vec![0.0; N]; refs],
             error_power: bins(0.0),
             constrained: 0,
-            window: kbd_window(N, 4.0),
+            window: (0..N)
+                .map(|i| (PI * (i as f32 + 0.5) / N as f32).sin())
+                .collect(),
             error_frame: vec![0.0; N],
             echo_frame: vec![0.0; N],
             smooth: bins(0.0),
@@ -189,14 +191,17 @@ impl Aec {
             clean: bins(0.0),
             overlap: vec![0.0; BLOCK],
             feedback_threshold: 0.0,
-            use_new_kalman: true,
+            use_new_kalman: false,
         }
     }
 
-    pub fn for_preset(preset: &AecPreset, refs: usize) -> Self {
+    pub fn for_preset(preset: &Preset, refs: usize) -> Self {
         let mut aec = Self::with_refs(refs);
-        aec.feedback_threshold = preset.feedback_threshold;
-        aec.use_new_kalman = preset.use_new_kalman;
+        if preset.library_dsp {
+            aec.window = kbd_window(N, 4.0);
+        }
+        aec.feedback_threshold = preset.aec.feedback_threshold;
+        aec.use_new_kalman = preset.aec.use_new_kalman;
         aec
     }
 
