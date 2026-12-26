@@ -4,18 +4,36 @@
 //! Protobuf layout of `quasar.proto.AccountStorage` / `AccountInfo` (verified
 //! against `maind` `0x9bc41a` and live `account_storage.dat`):
 //!   - `AccountStorage { repeated AccountInfo accounts = 1; uint64 active_uid = 2; }`
-//!   - `AccountInfo { uint64 id = 1; string auth_token = 2; string x_token = 3;
+//!   - `AccountInfo { uint64 id = 1; string x_token = 2; string auth_token = 3;
 //!                    string refresh_token = 4; uint64 x_token_expires_at = 5;
 //!                    int32 account_type = 6; }`
 
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use prost::Message;
 use serde::Deserialize;
+
+use crate::journal::log;
+use crate::ui::write_atomic;
+use crate::yandex::HTTP_TIMEOUT;
+
+/// An `x_token` with less than this left is refreshed ahead of time.
+const REFRESH_AHEAD_S: u64 = 3_600;
+const X_TOKEN_TTL_S: u64 = 30 * 86_400;
+/// The shortest time between two refreshes that worked: the cloud may go on
+/// refusing the fresh token too.
+const REFRESH_EVERY: Duration = Duration::from_secs(5 * 60);
+const REFRESH_RETRY: Duration = Duration::from_secs(30);
+const REFRESH_RETRY_MAX: Duration = Duration::from_secs(60 * 60);
+
+/// The cloud refused the token itself, so a new one may help.
+#[derive(Debug, thiserror::Error)]
+#[error("token refused: {0}")]
+pub struct TokenRefused(pub String);
 
 /// OAuth client credentials from Station Lite `quasar.cfg` (`authd` section).
 #[derive(Clone)]
@@ -93,15 +111,8 @@ impl AccountStorage {
     }
 
     pub fn save_atomic(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let tmp = path.with_extension("dat.tmp");
-        std::fs::write(&tmp, self.encode_to_vec())
-            .with_context(|| format!("write {}", tmp.display()))?;
-        std::fs::rename(&tmp, path)
-            .with_context(|| format!("rename {} -> {}", tmp.display(), path.display()))?;
-        Ok(())
+        write_atomic(path, &self.encode_to_vec(), true)
+            .with_context(|| format!("write {}", path.display()))
     }
 
     pub fn active(&self) -> Option<&AccountInfo> {
@@ -109,14 +120,6 @@ impl AccountStorage {
             .iter()
             .find(|a| a.id == self.active_uid)
             .or_else(|| self.accounts.first())
-    }
-
-    pub fn active_mut(&mut self) -> Option<&mut AccountInfo> {
-        let uid = self.active_uid;
-        if let Some(pos) = self.accounts.iter().position(|a| a.id == uid) {
-            return self.accounts.get_mut(pos);
-        }
-        self.accounts.first_mut()
     }
 }
 
@@ -145,6 +148,14 @@ pub struct TokenResponse {
     pub expires_in: Option<u64>,
 }
 
+/// When the tokens may be refreshed next, and which one the cloud refused.
+#[derive(Default)]
+struct Refresh {
+    not_before: Option<Instant>,
+    failures: u32,
+    refused: Option<String>,
+}
+
 /// Manages OAuth2 exchanges, token refreshes, and `account_storage.dat`.
 pub struct AuthManager {
     http: reqwest::Client,
@@ -152,6 +163,7 @@ pub struct AuthManager {
     device_id: String,
     storage_path: PathBuf,
     state: RwLock<AccountStorage>,
+    refresh: tokio::sync::Mutex<Refresh>,
 }
 
 impl AuthManager {
@@ -162,13 +174,17 @@ impl AuthManager {
         storage_path: impl Into<PathBuf>,
     ) -> Self {
         let storage_path = storage_path.into();
-        let state = AccountStorage::load(&storage_path).unwrap_or_default();
+        let state = AccountStorage::load(&storage_path).unwrap_or_else(|err| {
+            log(format_args!("yandex auth: {err:#}"));
+            AccountStorage::default()
+        });
         Self {
             http,
             endpoints,
             device_id: device_id.into(),
             storage_path,
             state: RwLock::new(state),
+            refresh: tokio::sync::Mutex::default(),
         }
     }
 
@@ -176,21 +192,54 @@ impl AuthManager {
     pub fn credentials(&self) -> Option<Credentials> {
         let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
         let acc = guard.active()?;
-        let token = if !acc.auth_token.is_empty() {
-            acc.auth_token.clone()
-        } else if !acc.x_token.is_empty() {
-            acc.x_token.clone()
-        } else {
-            return None;
-        };
-        Some(Credentials {
+        (!acc.auth_token.is_empty()).then(|| Credentials {
             uid: acc.id,
-            auth_token: token,
+            auth_token: acc.auth_token.clone(),
         })
     }
 
-    /// Refreshes the active account's `x_token` (if `refresh_token` is present)
-    /// and obtains a fresh `auth_token`, persisting updates to `account_storage.dat`.
+    /// The credentials for a new request, refreshed first when they are
+    /// missing, about to expire or refused by the cloud. While the refresh
+    /// fails, the stored ones are given.
+    pub async fn fresh_credentials(&self) -> Option<Credentials> {
+        let mut refresh = self.refresh.lock().await;
+        let waits = refresh.not_before.is_some_and(|at| Instant::now() < at);
+        if !waits && self.stale(refresh.refused.as_deref()) {
+            let pause = match self.refresh_active().await {
+                Ok(_) => {
+                    *refresh = Refresh::default();
+                    REFRESH_EVERY
+                }
+                Err(err) => {
+                    log(format_args!("yandex auth: refresh failed: {err:#}"));
+                    let pause = REFRESH_RETRY.saturating_mul(1 << refresh.failures.min(16));
+                    refresh.failures += 1;
+                    pause.min(REFRESH_RETRY_MAX)
+                }
+            };
+            refresh.not_before = Some(Instant::now() + pause);
+        }
+        drop(refresh);
+        self.credentials()
+    }
+
+    /// Notes that the cloud refused `auth_token`, for the next
+    /// [`Self::fresh_credentials`].
+    pub async fn refused(&self, auth_token: &str) {
+        self.refresh.lock().await.refused = Some(auth_token.to_owned());
+    }
+
+    fn stale(&self, refused: Option<&str>) -> bool {
+        let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
+        guard.active().is_some_and(|acc| {
+            acc.auth_token.is_empty()
+                || refused == Some(acc.auth_token.as_str())
+                || (acc.x_token_expires_at > 0 && expires_soon(acc.x_token_expires_at))
+        })
+    }
+
+    /// Refreshes the active account's `x_token` when it is about to expire or
+    /// refused, and obtains a fresh `auth_token`.
     pub async fn refresh_active(&self) -> Result<Credentials> {
         let current = {
             let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
@@ -199,38 +248,52 @@ impl AuthManager {
                 .cloned()
                 .context("no active Yandex account")?
         };
+        let renewable = !current.refresh_token.is_empty();
+        let mut renewed = false;
         let mut x_token = current.x_token.clone();
-        let mut refresh_token = current.refresh_token.clone();
-        let mut expires_at = current.x_token_expires_at;
-
-        if !refresh_token.is_empty() && unix_now().saturating_add(3600) >= expires_at {
-            let refreshed = self.refresh_x_token(&refresh_token).await?;
-            x_token = refreshed.access_token;
-            if let Some(rt) = refreshed.refresh_token.filter(|s| !s.is_empty()) {
-                refresh_token = rt;
-            }
-            expires_at = unix_now().saturating_add(refreshed.expires_in.unwrap_or(86_400 * 30));
+        if renewable && (x_token.is_empty() || expires_soon(current.x_token_expires_at)) {
+            x_token = self.renew_x_token(&current).await?;
+            renewed = true;
         }
-
         if x_token.is_empty() {
             bail!("cannot refresh auth_token: missing x_token");
         }
-        let auth_resp = self.exchange_x_token_for_auth_token(&x_token).await?;
-        let new_auth = auth_resp.access_token;
-        {
-            let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
-            if let Some(acc) = guard.active_mut() {
-                acc.x_token = x_token;
-                acc.refresh_token = refresh_token;
-                acc.x_token_expires_at = expires_at;
-                acc.auth_token = new_auth.clone();
+        let auth_token = match self.exchange_x_token_for_auth_token(&x_token).await {
+            Err(err) if renewable && !renewed && err.is::<TokenRefused>() => {
+                x_token = self.renew_x_token(&current).await?;
+                self.exchange_x_token_for_auth_token(&x_token).await?
             }
-            guard.save_atomic(&self.storage_path)?;
+            exchanged => exchanged?,
         }
+        .access_token;
+        self.update(current.id, |acc| acc.auth_token.clone_from(&auth_token))?;
         Ok(Credentials {
             uid: current.id,
-            auth_token: new_auth,
+            auth_token,
         })
+    }
+
+    /// Trades the refresh token for a new `x_token`. Both are saved at once:
+    /// the old refresh token no longer works.
+    async fn renew_x_token(&self, account: &AccountInfo) -> Result<String> {
+        let new = self.refresh_x_token(&account.refresh_token).await?;
+        let expires_at = unix_now().saturating_add(new.expires_in.unwrap_or(X_TOKEN_TTL_S));
+        self.update(account.id, |acc| {
+            acc.x_token.clone_from(&new.access_token);
+            acc.x_token_expires_at = expires_at;
+            if let Some(rotated) = new.refresh_token.filter(|t| !t.is_empty()) {
+                acc.refresh_token = rotated;
+            }
+        })?;
+        Ok(new.access_token)
+    }
+
+    fn update(&self, id: u64, change: impl FnOnce(&mut AccountInfo)) -> Result<()> {
+        let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(acc) = guard.accounts.iter_mut().find(|a| a.id == id) {
+            change(acc);
+        }
+        guard.save_atomic(&self.storage_path)
     }
 
     pub async fn refresh_x_token(&self, refresh_token: &str) -> Result<TokenResponse> {
@@ -269,10 +332,14 @@ impl AuthManager {
             .post(url)
             .header("Content-Type", "application/x-www-form-urlencoded")
             .body(encode_form(form))
+            .timeout(HTTP_TIMEOUT)
             .send()
             .await
             .with_context(|| format!("POST {url}"))?;
         let status = resp.status();
+        if matches!(status.as_u16(), 400 | 401 | 403) {
+            return Err(TokenRefused(format!("OAuth HTTP {status}")).into());
+        }
         if !status.is_success() {
             bail!("OAuth {url} returned HTTP {status}");
         }
@@ -294,6 +361,10 @@ fn encode_form(fields: &[(&str, &str)]) -> String {
         })
         .collect::<Vec<_>>()
         .join("&")
+}
+
+fn expires_soon(at: u64) -> bool {
+    unix_now().saturating_add(REFRESH_AHEAD_S) >= at
 }
 
 fn unix_now() -> u64 {
@@ -338,64 +409,142 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    #[tokio::test]
-    async fn refreshes_an_expiring_x_token_and_the_auth_token() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-        let server = MockServer::start().await;
+    struct Cloud {
+        server: MockServer,
+        dir: PathBuf,
+    }
 
-        Mock::given(method("POST"))
-            .and(path("/token"))
-            .and(body_string_contains("grant_type=refresh_token"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "access_token": "x-tok-2",
-                "refresh_token": "ref-tok-2",
-                "expires_in": 86400
-            })))
-            .mount(&server)
-            .await;
-
-        Mock::given(method("POST"))
-            .and(path("/token"))
-            .and(body_string_contains("grant_type=x-token"))
-            .and(body_string_contains("access_token=x-tok-2"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "access_token": "auth-tok-2",
-                "expires_in": 3600
-            })))
-            .mount(&server)
-            .await;
-
-        let dir = std::env::temp_dir().join(format!("stationd-auth2-{}", uuid::Uuid::new_v4()));
-        let endpoints = AuthEndpoints {
-            passport_url: server.uri(),
-            ..AuthEndpoints::default()
-        };
-        AccountStorage {
-            accounts: vec![AccountInfo {
-                id: 424242,
-                auth_token: "auth-tok-1".into(),
-                x_token: "x-tok-1".into(),
-                refresh_token: "ref-tok-1".into(),
-                x_token_expires_at: unix_now() + 60,
-                account_type: AccountType::Owner as i32,
-            }],
-            active_uid: 424242,
+    impl Cloud {
+        async fn new() -> Self {
+            let _ = rustls::crypto::ring::default_provider().install_default();
+            Self {
+                server: MockServer::start().await,
+                dir: std::env::temp_dir().join(format!("stationd-auth-{}", uuid::Uuid::new_v4())),
+            }
         }
-        .save_atomic(&dir.join("account_storage.dat"))
-        .unwrap();
-        let mgr = AuthManager::new(
-            reqwest::Client::new(),
-            endpoints,
-            "L00TEST0000001",
-            dir.join("account_storage.dat"),
+
+        fn manager(&self, x_token_expires_at: u64) -> AuthManager {
+            let file = self.dir.join("account_storage.dat");
+            AccountStorage {
+                accounts: vec![AccountInfo {
+                    id: 424242,
+                    auth_token: "auth-tok-1".into(),
+                    x_token: "x-tok-1".into(),
+                    refresh_token: "ref-tok-1".into(),
+                    x_token_expires_at,
+                    account_type: AccountType::Owner as i32,
+                }],
+                active_uid: 424242,
+            }
+            .save_atomic(&file)
+            .unwrap();
+            let endpoints = AuthEndpoints {
+                passport_url: self.server.uri(),
+                ..AuthEndpoints::default()
+            };
+            AuthManager::new(reqwest::Client::new(), endpoints, "L00TEST0000001", file)
+        }
+
+        async fn answer(&self, grant: &str, token: &str, with: ResponseTemplate, times: u64) {
+            Mock::given(method("POST"))
+                .and(path("/token"))
+                .and(body_string_contains(format!("grant_type={grant}")))
+                .and(body_string_contains(format!("={token}")))
+                .respond_with(with)
+                .expect(times)
+                .mount(&self.server)
+                .await;
+        }
+
+        fn stored(&self) -> AccountInfo {
+            let storage = AccountStorage::load(&self.dir.join("account_storage.dat")).unwrap();
+            storage.active().unwrap().clone()
+        }
+    }
+
+    impl Drop for Cloud {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn tokens(access: &str) -> ResponseTemplate {
+        ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "access_token": access,
+            "refresh_token": "ref-tok-2",
+            "expires_in": 86400
+        }))
+    }
+
+    #[tokio::test]
+    async fn an_expiring_x_token_is_refreshed_once() {
+        let cloud = Cloud::new().await;
+        cloud
+            .answer("refresh_token", "ref-tok-1", tokens("x-tok-2"), 1)
+            .await;
+        cloud
+            .answer("x-token", "x-tok-2", tokens("auth-tok-2"), 1)
+            .await;
+        let mgr = cloud.manager(unix_now() + 60);
+        for _ in 0..2 {
+            let creds = mgr.fresh_credentials().await.unwrap();
+            assert_eq!(creds.auth_token, "auth-tok-2");
+        }
+        let stored = cloud.stored();
+        assert_eq!(stored.refresh_token, "ref-tok-2");
+        assert_eq!(stored.auth_token, "auth-tok-2");
+    }
+
+    #[tokio::test]
+    async fn a_refused_token_is_replaced_but_not_over_and_over() {
+        let cloud = Cloud::new().await;
+        cloud
+            .answer("x-token", "x-tok-1", tokens("auth-tok-2"), 1)
+            .await;
+        let mgr = cloud.manager(unix_now() + 86_400);
+        assert_eq!(
+            mgr.fresh_credentials().await.unwrap().auth_token,
+            "auth-tok-1"
         );
+        for refused in ["auth-tok-1", "auth-tok-2"] {
+            mgr.refused(refused).await;
+            let creds = mgr.fresh_credentials().await.unwrap();
+            assert_eq!(creds.auth_token, "auth-tok-2");
+        }
+    }
 
-        let refreshed = mgr.refresh_active().await.unwrap();
-        assert_eq!(refreshed.uid, 424242);
-        assert_eq!(refreshed.auth_token, "auth-tok-2");
+    #[tokio::test]
+    async fn a_refused_x_token_is_renewed() {
+        let cloud = Cloud::new().await;
+        cloud
+            .answer("x-token", "x-tok-1", ResponseTemplate::new(400), 1)
+            .await;
+        cloud
+            .answer("refresh_token", "ref-tok-1", tokens("x-tok-2"), 1)
+            .await;
+        cloud
+            .answer("x-token", "x-tok-2", tokens("auth-tok-2"), 1)
+            .await;
+        let mgr = cloud.manager(unix_now() + 86_400);
+        assert_eq!(mgr.refresh_active().await.unwrap().auth_token, "auth-tok-2");
+    }
 
-        let persisted = AccountStorage::load(&dir.join("account_storage.dat")).unwrap();
-        assert_eq!(persisted.active().unwrap().refresh_token, "ref-tok-2");
-        let _ = std::fs::remove_dir_all(dir);
+    #[tokio::test]
+    async fn a_rotated_refresh_token_outlives_a_failed_exchange() {
+        let cloud = Cloud::new().await;
+        cloud
+            .answer("refresh_token", "ref-tok-1", tokens("x-tok-2"), 1)
+            .await;
+        cloud
+            .answer("x-token", "x-tok-2", ResponseTemplate::new(500), 1)
+            .await;
+        let mgr = cloud.manager(unix_now() + 60);
+        for _ in 0..2 {
+            let creds = mgr.fresh_credentials().await.unwrap();
+            assert_eq!(creds.auth_token, "auth-tok-1", "the stored one until then");
+        }
+        let stored = cloud.stored();
+        assert_eq!(stored.refresh_token, "ref-tok-2");
+        assert_eq!(stored.x_token, "x-tok-2");
     }
 }

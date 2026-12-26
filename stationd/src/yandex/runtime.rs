@@ -47,7 +47,7 @@ use crate::ring::{Flash, Hold, Ring, Show};
 use crate::schedule::{Kind as ScheduleKind, Schedule};
 use crate::voice::{Sounding, ring_gain_max};
 use crate::yandex::YandexConfig;
-use crate::yandex::auth::{AuthEndpoints, AuthManager, Credentials};
+use crate::yandex::auth::{AuthEndpoints, AuthManager, TokenRefused};
 use crate::yandex::backend::{BackendClient, GlagolDevice};
 use crate::yandex::directives::{DirectiveAction, run_sequence};
 use crate::yandex::glagol::{
@@ -611,7 +611,7 @@ async fn sync_loop(
     let mut tick = tokio::time::interval(SYNC_INTERVAL);
     loop {
         tick.tick().await;
-        let creds = match ensure_credentials(&shared.auth).await {
+        let creds = match shared.auth.fresh_credentials().await {
             Some(c) => c,
             None => {
                 log(format_args!("yandex sync: no credentials available yet"));
@@ -626,7 +626,12 @@ async fn sync_loop(
                 ));
                 apply_sync_settings(&shared, &info);
             }
-            Err(err) => log(format_args!("yandex sync: /get_sync_info: {err:#}")),
+            Err(err) => {
+                log(format_args!("yandex sync: /get_sync_info: {err:#}"));
+                if err.is::<TokenRefused>() {
+                    shared.auth.refused(&creds.auth_token).await;
+                }
+            }
         }
         match shared.backend.glagol_device_list(&creds.auth_token).await {
             Ok(list) => {
@@ -642,16 +647,6 @@ async fn sync_loop(
             Err(err) => log(format_args!("yandex sync: /glagol/device_list: {err:#}")),
         }
     }
-}
-
-async fn ensure_credentials(auth: &AuthManager) -> Option<Credentials> {
-    if let Some(creds) = auth.credentials() {
-        return Some(creds);
-    }
-    if let Err(err) = auth.refresh_active().await {
-        log(format_args!("yandex auth: refresh failed: {err:#}"));
-    }
-    auth.credentials()
 }
 
 fn apply_sync_settings(shared: &SharedState, info: &crate::yandex::backend::SyncInfo) {
@@ -799,7 +794,7 @@ fn detect_local_ipv4() -> Option<Ipv4Addr> {
 async fn uniproxy_supervisor(shared: Arc<SharedState>) {
     let mut backoff = INITIAL_BACKOFF;
     loop {
-        let Some(creds) = ensure_credentials(&shared.auth).await else {
+        let Some(creds) = shared.auth.fresh_credentials().await else {
             tokio::time::sleep(Duration::from_secs(5)).await;
             continue;
         };
@@ -810,6 +805,7 @@ async fn uniproxy_supervisor(shared: Arc<SharedState>) {
             timezone: shared.deps.timezone.clone(),
             ..UniProxySettings::default()
         };
+        let auth_token = creds.auth_token.clone();
         match UniProxyHandle::connect(settings, shared.identity.clone(), creds).await {
             Ok((handle, session_id)) => {
                 log(format_args!("yandex uniproxy: connected ({session_id})"));
@@ -846,6 +842,9 @@ async fn uniproxy_supervisor(shared: Arc<SharedState>) {
                     "yandex uniproxy: connect failed ({err:#}), retry in {}s",
                     backoff.as_secs()
                 ));
+                if err.is::<TokenRefused>() {
+                    shared.auth.refused(&auth_token).await;
+                }
             }
         }
         tokio::time::sleep(backoff).await;

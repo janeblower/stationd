@@ -14,7 +14,12 @@ pub mod smart_volume;
 pub mod uniproxy;
 pub mod uniproxy_proto;
 
+use std::time::Duration;
+
 use serde::{Deserialize, Serialize};
+
+/// Bounds each request to the cloud, body included.
+const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Configuration for native Yandex services interoperability (`yandexmicro` defaults).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
