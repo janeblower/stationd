@@ -472,6 +472,16 @@ mod tests {
     }
 
     #[test]
+    fn packs_the_even_slots_and_the_loopback() {
+        let bytes = |s: &[i16]| -> Vec<u8> { s.iter().flat_map(|v| v.to_le_bytes()).collect() };
+        let mics: Vec<i16> = (100..116).collect();
+        let mut out = vec![0; 2 * 12];
+        pack_micro_frames(&bytes(&mics), &bytes(&[-1, -2, -3, -4]), &mut out);
+        let expected = [100, 102, 104, 106, -1, -2, 108, 110, 112, 114, -3, -4];
+        assert_eq!(out, bytes(&expected));
+    }
+
+    #[test]
     fn starts_within_a_chunk() {
         let sw = SwParams::new(1536, 16384);
         assert!(sw.start_threshold <= 1536);

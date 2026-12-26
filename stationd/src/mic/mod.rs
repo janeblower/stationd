@@ -572,17 +572,62 @@ mod tests {
     }
 
     #[test]
-    fn chain_runs_every_rate_class_preset() {
-        for name in ["yandexmicro", "cucumber", "yandexstation", "plum", "chiron"] {
-            let preset = Preset::by_name(name).unwrap();
-            let mut chain = Chain::for_preset(preset);
-            let frames = BLOCK * preset.factor() * 4;
-            let pcm = vec![0i16; frames * preset.channels()];
+    fn the_limiter_holds_a_loud_signal() {
+        // Without the clip, the limiter alone keeps the peaks.
+        let mut agc = AgcLimiter::new(AgcPreset {
+            hard_clip: false,
+            ..YANDEXMICRO_PRESET.call_agc
+        });
+        let mut peak = 0.0f32;
+        for block in 0..60 {
+            let mut loud: Vec<f32> = (0..BLOCK)
+                .map(|i| {
+                    let n = (block * BLOCK + i) as f32;
+                    0.9 * (2.0 * PI * 500.0 * n / OUT_RATE as f32).sin()
+                })
+                .collect();
+            agc.process(&mut loud);
+            if block >= 30 {
+                peak = loud.iter().map(|s| s.abs()).fold(peak, f32::max);
+            }
+        }
+        assert!(peak > 0.5 && peak < 1.5, "peak {peak}");
+
+        let mut clipped = vec![0.9; BLOCK];
+        AgcLimiter::new(YANDEXMICRO_PRESET.call_agc).process(&mut clipped);
+        assert!(clipped.iter().all(|s| s.abs() <= 1.0));
+    }
+
+    /// Two seconds of a 1 kHz tone on the microphones, with the speakers
+    /// silent, must come out at the gain of the preset.
+    #[test]
+    fn every_channel_layout_passes_a_tone_at_its_gain() {
+        for (i, preset) in PRESETS.iter().enumerate() {
+            let layout = |p: &Preset| (p.mics, p.speakers.len(), p.in_rate, p.library_dsp);
+            if PRESETS[..i].iter().any(|p| layout(p) == layout(preset)) {
+                continue;
+            }
+            let pcm: Vec<i16> = (0..2 * preset.in_rate)
+                .flat_map(|n| {
+                    let s = (2.0 * PI * 1000.0 * n as f32 / preset.in_rate as f32).sin();
+                    (0..preset.channels()).map(move |c| {
+                        if c < preset.mics {
+                            (300.0 * s) as i16
+                        } else {
+                            0
+                        }
+                    })
+                })
+                .collect();
             let mut out = Vec::new();
-            chain.push(&pcm, &mut out);
+            Chain::for_preset(preset).push(&pcm, &mut out);
+            let gain = preset.gain_for(preset.default_output);
+            let expected = 20.0 * (300.0 * gain / 32768.0 / 2f32.sqrt()).log10();
+            let level = db(&out[16_000..]);
             assert!(
-                !out.is_empty(),
-                "preset {name} produced no output for {frames} frames"
+                (level - expected).abs() < 1.0,
+                "{}: {level:.1} dB, not {expected:.1}",
+                preset.name
             );
         }
     }
