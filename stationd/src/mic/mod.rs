@@ -67,7 +67,7 @@ impl RcSection {
     }
 }
 
-/// Cascaded RC high-pass filter (4th-order in all 63 stock presets), normalized
+/// Cascaded RC high-pass filter (4th-order in the stock presets), normalized
 /// so the combined -3 dB point lands at `cutoff_hz`.
 #[derive(Clone)]
 pub struct RcHighPass {
@@ -90,6 +90,57 @@ impl RcHighPass {
             x = s.run(x);
         }
         x
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Biquad {
+    b: [f32; 3],
+    a: [f32; 2],
+    z: [f32; 2],
+}
+
+impl Biquad {
+    fn high_pass(cutoff_hz: f32, q: f32) -> Self {
+        let w = 2.0 * PI * cutoff_hz / OUT_RATE as f32;
+        let alpha = w.sin() / (2.0 * q);
+        let a0 = 1.0 + alpha;
+        let edge = (1.0 + w.cos()) / 2.0 / a0;
+        Self {
+            b: [edge, -2.0 * edge, edge],
+            a: [-2.0 * w.cos() / a0, (1.0 - alpha) / a0],
+            z: [0.0; 2],
+        }
+    }
+
+    fn run(&mut self, x: f32) -> f32 {
+        let y = self.b[0] * x + self.z[0];
+        self.z[0] = self.b[1] * x - self.a[0] * y + self.z[1];
+        self.z[1] = self.b[2] * x - self.a[1] * y;
+        y
+    }
+}
+
+enum HighPass {
+    Rc(RcHighPass),
+    /// Butterworth of order 4.
+    Butterworth([Biquad; 2]),
+}
+
+impl HighPass {
+    fn for_preset(preset: &Preset) -> Self {
+        if preset.library_dsp {
+            Self::Rc(RcHighPass::new(preset.hpf_hz, preset.hpf_order, OUT_RATE))
+        } else {
+            Self::Butterworth([0.541_196_1, 1.306_563].map(|q| Biquad::high_pass(preset.hpf_hz, q)))
+        }
+    }
+
+    fn run(&mut self, x: f32) -> f32 {
+        match self {
+            Self::Rc(rc) => rc.run(x),
+            Self::Butterworth([first, second]) => second.run(first.run(x)),
+        }
     }
 }
 
@@ -209,8 +260,8 @@ pub struct Chain {
     input: Vec<Vec<f32>>,
     /// The same at 16 kHz, short of a block.
     pending: Vec<Vec<f32>>,
-    /// Stock 4th-order RC HPF applied to mic AND every speaker ref before AEC.
-    high_pass: Vec<RcHighPass>,
+    /// One per filtered stream, the microphones first.
+    high_pass: Vec<HighPass>,
     level: Vec<f32>,
     in_use: Vec<bool>,
     aec: Aec,
@@ -237,12 +288,12 @@ impl Chain {
             fir: low_pass(preset.in_rate, preset.fir_taps()),
             input: vec![Vec::new(); streams],
             pending: vec![Vec::new(); streams],
-            high_pass: (0..streams)
-                .map(|_| RcHighPass::new(preset.hpf_hz, preset.hpf_order, OUT_RATE))
+            high_pass: (0..if preset.library_dsp { streams } else { 1 })
+                .map(|_| HighPass::for_preset(preset))
                 .collect(),
             level: vec![0.0; preset.mics],
             in_use: vec![true; preset.mics],
-            aec: Aec::for_preset(&preset.aec, refs),
+            aec: Aec::for_preset(preset, refs),
             agc: None,
         }
     }
@@ -548,27 +599,30 @@ mod tests {
             .zip(FIXTURE_SCALE.iter().cycle())
             .map(|(b, scale)| f32::from(i16::from_le_bytes(*b)) / 32768.0 * scale)
             .collect();
-        let mut hp_mic =
-            RcHighPass::new(CUCUMBER_PRESET.hpf_hz, CUCUMBER_PRESET.hpf_order, OUT_RATE);
-        let mut hp_l = RcHighPass::new(CUCUMBER_PRESET.hpf_hz, CUCUMBER_PRESET.hpf_order, OUT_RATE);
-        let mut hp_r = RcHighPass::new(CUCUMBER_PRESET.hpf_hz, CUCUMBER_PRESET.hpf_order, OUT_RATE);
-        let mut aec = Aec::for_preset(&CUCUMBER_PRESET.aec, 2);
-        let (mut before, mut after) = (0.0, 0.0);
-        for (k, block) in samples.as_chunks::<{ 3 * BLOCK }>().0.iter().enumerate() {
-            let signal =
-                |c: usize| -> Vec<f32> { block.iter().skip(c).step_by(3).copied().collect() };
-            let mic: Vec<f32> = signal(0).iter().map(|s| hp_mic.run(*s)).collect();
-            let left: Vec<f32> = signal(1).iter().map(|s| hp_l.run(*s)).collect();
-            let right: Vec<f32> = signal(2).iter().map(|s| hp_r.run(*s)).collect();
-            let out = aec.process(&mic, [&left, &right]);
-            // The room is quiet in the last three seconds.
-            if k * BLOCK >= 5 * 16_000 {
-                before += mic.iter().map(|s| s * s).sum::<f32>();
-                after += out.iter().map(|s| s * s).sum::<f32>();
+        for preset in [&CUCUMBER_PRESET, &YANDEXMICRO_PRESET] {
+            let filtered = if preset.library_dsp { 3 } else { 1 };
+            let mut high_pass: Vec<_> = (0..filtered)
+                .map(|_| HighPass::for_preset(preset))
+                .collect();
+            let mut aec = Aec::for_preset(preset, 2);
+            let (mut before, mut after) = (0.0, 0.0);
+            for (k, block) in samples.as_chunks::<{ 3 * BLOCK }>().0.iter().enumerate() {
+                let mut signals: [Vec<f32>; 3] =
+                    std::array::from_fn(|c| block.iter().skip(c).step_by(3).copied().collect());
+                for (signal, hp) in signals.iter_mut().zip(&mut high_pass) {
+                    signal.iter_mut().for_each(|s| *s = hp.run(*s));
+                }
+                let [mic, left, right] = &signals;
+                let out = aec.process(mic, [left, right]);
+                // The room is quiet in the last three seconds.
+                if k * BLOCK >= 5 * 16_000 {
+                    before += mic.iter().map(|s| s * s).sum::<f32>();
+                    after += out.iter().map(|s| s * s).sum::<f32>();
+                }
             }
+            let erle = 10.0 * (before / after).log10();
+            assert!(erle > FIXTURE_ERLE, "{}: ERLE {erle:.1} dB", preset.name);
         }
-        let erle = 10.0 * (before / after).log10();
-        assert!(erle > FIXTURE_ERLE, "ERLE {erle:.1} dB");
     }
 
     /// The fixture keeps each signal louder than it is, to use its 16 bits.
