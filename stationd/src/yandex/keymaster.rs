@@ -16,6 +16,7 @@
 
 use std::fmt::Write as _;
 use std::future::Future;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::time::Duration;
@@ -23,8 +24,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail, ensure};
 use base64::Engine as _;
 use prost::Message;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::UnixStream;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const DEFAULT_SOCKET: &str = "/dev/keymaster_svc";
 pub const FRAME_MAGIC: u32 = 0x42fa_851f;
@@ -39,7 +39,7 @@ pub const CRYPTOGRAPHY_KEYMASTER_PROXY: &str = "keymaster_proxy";
 /// `quasar.keymaster_proxy_client.proto.Request`
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct Request {
-    #[prost(oneof = "request::Body", tags = "1, 2, 3")]
+    #[prost(oneof = "request::Body", tags = "1")]
     pub body: Option<request::Body>,
 }
 
@@ -48,10 +48,6 @@ pub mod request {
     pub enum Body {
         #[prost(message, tag = "1")]
         Sign(super::SignRequest),
-        #[prost(message, tag = "2")]
-        Decrypt(super::DecryptRequest),
-        #[prost(message, tag = "3")]
-        ExportKey(super::ExportKeyRequest),
     }
 }
 
@@ -61,19 +57,10 @@ pub struct SignRequest {
     pub data: Vec<u8>,
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
-pub struct DecryptRequest {
-    #[prost(bytes = "vec", tag = "1")]
-    pub data: Vec<u8>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, prost::Message)]
-pub struct ExportKeyRequest {}
-
 /// `quasar.keymaster_proxy_client.proto.Response`
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct Response {
-    #[prost(oneof = "response::Body", tags = "1, 2, 3, 4")]
+    #[prost(oneof = "response::Body", tags = "1, 2")]
     pub body: Option<response::Body>,
 }
 
@@ -84,10 +71,6 @@ pub mod response {
         Error(super::ErrorResponse),
         #[prost(message, tag = "2")]
         Sign(super::SignResponse),
-        #[prost(message, tag = "3")]
-        Decrypt(super::DecryptResponse),
-        #[prost(message, tag = "4")]
-        ExportKey(super::ExportKeyResponse),
     }
 }
 
@@ -103,18 +86,6 @@ pub struct ErrorResponse {
 pub struct SignResponse {
     #[prost(bytes = "vec", tag = "1")]
     pub signature: Vec<u8>,
-}
-
-#[derive(Clone, PartialEq, prost::Message)]
-pub struct DecryptResponse {
-    #[prost(bytes = "vec", tag = "1")]
-    pub data: Vec<u8>,
-}
-
-#[derive(Clone, PartialEq, prost::Message)]
-pub struct ExportKeyResponse {
-    #[prost(bytes = "vec", tag = "1")]
-    pub key: Vec<u8>,
 }
 
 /// Abstract hardware signer so HTTP clients can be tested without OP-TEE.
@@ -135,21 +106,11 @@ pub struct KeymasterClient {
     socket_path: PathBuf,
 }
 
-impl Default for KeymasterClient {
-    fn default() -> Self {
-        Self::new(DEFAULT_SOCKET)
-    }
-}
-
 impl KeymasterClient {
     pub fn new(socket_path: impl Into<PathBuf>) -> Self {
         Self {
             socket_path: socket_path.into(),
         }
-    }
-
-    pub fn socket_path(&self) -> &Path {
-        &self.socket_path
     }
 
     pub async fn sign_bytes(&self, data: &[u8]) -> Result<Vec<u8>> {
@@ -165,39 +126,7 @@ impl KeymasterClient {
             Some(response::Body::Error(e)) => {
                 bail!("keymaster sign error {}: {}", e.code, e.message)
             }
-            other => bail!("keymaster unexpected response to SignRequest: {other:?}"),
-        }
-    }
-
-    pub async fn decrypt_bytes(&self, data: &[u8]) -> Result<Vec<u8>> {
-        let resp = self
-            .exchange(Request {
-                body: Some(request::Body::Decrypt(DecryptRequest {
-                    data: data.to_vec(),
-                })),
-            })
-            .await?;
-        match resp.body {
-            Some(response::Body::Decrypt(d)) => Ok(d.data),
-            Some(response::Body::Error(e)) => {
-                bail!("keymaster decrypt error {}: {}", e.code, e.message)
-            }
-            other => bail!("keymaster unexpected response to DecryptRequest: {other:?}"),
-        }
-    }
-
-    pub async fn export_public_key(&self) -> Result<Vec<u8>> {
-        let resp = self
-            .exchange(Request {
-                body: Some(request::Body::ExportKey(ExportKeyRequest {})),
-            })
-            .await?;
-        match resp.body {
-            Some(response::Body::ExportKey(k)) => Ok(k.key),
-            Some(response::Body::Error(e)) => {
-                bail!("keymaster export_key error {}: {}", e.code, e.message)
-            }
-            other => bail!("keymaster unexpected response to ExportKeyRequest: {other:?}"),
+            None => bail!("keymaster unexpected response to SignRequest"),
         }
     }
 
@@ -214,7 +143,7 @@ impl KeymasterClient {
 
         let path = &self.socket_path;
         let fut = async {
-            let mut stream = UnixStream::connect(path)
+            let mut stream = connect(path)
                 .await
                 .with_context(|| format!("connect {}", path.display()))?;
             stream
@@ -245,6 +174,16 @@ impl KeymasterClient {
             .await
             .context("keymaster timeout")?
     }
+}
+
+#[cfg(unix)]
+async fn connect(path: &Path) -> io::Result<impl AsyncRead + AsyncWrite + Unpin> {
+    tokio::net::UnixStream::connect(path).await
+}
+
+#[cfg(not(unix))]
+async fn connect(_: &Path) -> io::Result<impl AsyncRead + AsyncWrite + Unpin> {
+    Err::<tokio::io::Empty, _>(io::ErrorKind::Unsupported.into())
 }
 
 impl Signer for KeymasterClient {
@@ -291,7 +230,6 @@ pub async fn sign_v2_headers(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::net::UnixListener;
 
     #[test]
     fn encodes_signature_v2_as_percent_encoded_base64() {
@@ -301,15 +239,16 @@ mod tests {
         assert_eq!(encode_signature_v2(&[0x01]), "AQ%3D%3D");
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn exchanges_framed_protobuf_over_unix_socket() {
         let dir = std::env::temp_dir().join(format!("stationd-km-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let sock = dir.join("keymaster_svc");
-        let listener = UnixListener::bind(&sock).unwrap();
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
 
         let server = tokio::spawn(async move {
-            for _ in 0..4 {
+            for _ in 0..2 {
                 let (mut conn, _) = listener.accept().await.unwrap();
                 let mut hdr = [0u8; 8];
                 conn.read_exact(&mut hdr).await.unwrap();
@@ -335,16 +274,6 @@ mod tests {
                             body: Some(response::Body::Sign(SignResponse { signature: sig })),
                         }
                     }
-                    Some(request::Body::Decrypt(d)) => Response {
-                        body: Some(response::Body::Decrypt(DecryptResponse {
-                            data: d.data.into_iter().map(|b| b ^ 0x55).collect(),
-                        })),
-                    },
-                    Some(request::Body::ExportKey(_)) => Response {
-                        body: Some(response::Body::ExportKey(ExportKeyResponse {
-                            key: b"PUBKEY".to_vec(),
-                        })),
-                    },
                     None => unreachable!(),
                 };
                 let out = resp.encode_to_vec();
@@ -368,11 +297,6 @@ mod tests {
             (HEADER_SIGNATURE, encode_signature_v2(&expected_sig))
         );
 
-        assert_eq!(
-            client.decrypt_bytes(&[0x55, 0x00]).await.unwrap(),
-            vec![0x00, 0x55]
-        );
-        assert_eq!(client.export_public_key().await.unwrap(), b"PUBKEY");
         let err = client.sign_bytes(b"fail").await.unwrap_err().to_string();
         assert!(err.contains("bad input"), "{err}");
 
