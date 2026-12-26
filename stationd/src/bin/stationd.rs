@@ -57,6 +57,7 @@ const CONNECTION_CHECK_INTERVAL: Duration = Duration::from_secs(60);
 const WARM_UP_INTERVAL: Duration = Duration::from_secs(45);
 const SCHEDULE_TICK: Duration = Duration::from_secs(1);
 const SCHEDULE_FILE: &str = "schedule.json";
+const YANDEX_SCHEDULE_FILE: &str = "yandex-schedule.json";
 const OWN_PLATFORM: &str = "STATIOND_OWN_PLATFORM";
 /// How soon a «громче» past the night cap is taken back.
 const NIGHT_CHECK_INTERVAL: Duration = Duration::from_secs(3);
@@ -117,6 +118,11 @@ async fn main() -> anyhow::Result<()> {
         put_back_ring();
         return stationd::maind::unblock().await.context("unblock");
     }
+    if let [_, flag] = args.as_slice()
+        && flag == "--yandex-probe"
+    {
+        return yandex_probe().await;
+    }
     let [_, config_path] = args.as_slice() else {
         bail!(
             "usage: stationd CONFIG.json | stationd --mcp-tools URL KEY_FILE |              stationd --ask CONFIG.json PHRASE... | stationd --say CONFIG.json TEXT... | stationd --wake MODEL FILE.wav... | stationd --wake-shadow MODEL... |              stationd --capture [-p PORT] [-f FILE.wav [-o OUT.wav]] | stationd --unblock"
@@ -136,6 +142,10 @@ async fn main() -> anyhow::Result<()> {
     let ui_settings = config.ui.clone();
     let voice_mode = config.voice.mode;
     let own_platform = config.platform.clone();
+    let yandex_cfg = config.yandex.clone();
+    let timezone_name = config.timezone.clone();
+    let hw = platform::profile::init(own_platform.model);
+    log(format_args!("hardware profile: {}", hw.device_type));
     let keys_dir = config.dir.join("keys");
     let wake_shadow = config.voice.wake_shadow.clone();
     let local = config.local_asr.clone().map(|settings| {
@@ -198,7 +208,7 @@ async fn main() -> anyhow::Result<()> {
         }),
         VoiceMode::Own => {
             let (spots, heard) = mpsc::unbounded_channel();
-            let ring = Ring::speaker(own_platform.own);
+            let ring = Ring::speaker_for(hw, own_platform.own, own_platform.led_color.as_deref());
             let speaker = Arc::new(Speaker {
                 brain: brain.clone(),
                 capture: capture.clone(),
@@ -208,12 +218,16 @@ async fn main() -> anyhow::Result<()> {
             });
             let pushes = schedule.subscribe_local();
             let sounding: Arc<Sounding> = Arc::default();
+            let mut yandex_follow_up: Option<mpsc::UnboundedSender<()>> = None;
+            let mut yandex_mute: Option<Arc<MicMute>> = None;
             let (heard, own) = if own_platform.own {
                 let (numbers, clock) = mpsc::unbounded_channel();
                 let cue = platform::volume_cue(ring.clone(), numbers);
                 let volume = Arc::new(Volume::speaker().with_cue(cue));
                 let mute = Arc::new(MicMute::default());
                 let (button, listen) = mpsc::unbounded_channel();
+                yandex_follow_up = Some(button.clone());
+                yandex_mute = Some(mute.clone());
                 let shown = ring.shown();
                 let lost = Duration::from_secs(own_platform.wifi_setup_after_min * 60);
                 tokio::spawn(platform::wifi::set_country(
@@ -228,11 +242,15 @@ async fn main() -> anyhow::Result<()> {
                     schedule.clone(),
                     Arc::clone(&sounding),
                     button,
-                    ring,
+                    ring.clone(),
                     setup,
                     announce_setup(brain.clone()),
                 );
-                tokio::spawn(platform::clock::run(tz, clock, shown, password));
+                if hw.has_clock {
+                    tokio::spawn(platform::clock::run(tz, clock, shown, password));
+                } else {
+                    drop((clock, shown, password));
+                }
                 let player = Arc::new(platform::Player::new(schedule.clone())?);
                 let commands = command_model(&own_platform).map(|model| {
                     let (words, heard) = mpsc::unbounded_channel();
@@ -268,13 +286,41 @@ async fn main() -> anyhow::Result<()> {
             } else {
                 (heard, None)
             };
+            let yandex = match (yandex_cfg.filter(|y| y.enabled), &own) {
+                (Some(cfg), Some((volume, player))) => stationd::yandex::runtime::prepare(cfg)
+                    .map_err(|err| {
+                        log(format_args!("yandex off, stationd answers itself: {err:#}"));
+                    })
+                    .ok()
+                    .map(|prepared| (prepared, volume.clone(), player.clone())),
+                _ => None,
+            };
             tokio::spawn(stationd::maind::execute(schedule.subscribe(), own));
-            tokio::spawn(stationd::voice::run(
-                speaker,
-                heard,
-                pushes,
-                Arc::clone(&sounding),
-            ));
+            if let Some((prepared, volume, player)) = yandex {
+                let deps = stationd::yandex::runtime::YandexDeps {
+                    brain: brain.clone(),
+                    volume,
+                    player,
+                    schedule: schedule.clone(),
+                    ring: ring.clone(),
+                    ducker: ducker.clone(),
+                    sounding: Arc::clone(&sounding),
+                    bluetooth: Arc::new(platform::bluetooth::BluetoothController::speaker()),
+                    mute: yandex_mute.unwrap_or_default(),
+                    follow_up: yandex_follow_up,
+                    lang: "ru-RU".into(),
+                    timezone: timezone_name.clone(),
+                    schedule_ids: Path::new(config_path).with_file_name(YANDEX_SCHEDULE_FILE),
+                };
+                stationd::yandex::runtime::start(prepared, deps, heard, pushes);
+            } else {
+                tokio::spawn(stationd::voice::run(
+                    speaker,
+                    heard,
+                    pushes,
+                    Arc::clone(&sounding),
+                ));
+            }
             Some(Listener::Own(spots, sounding))
         }
     };
@@ -309,6 +355,151 @@ async fn main() -> anyhow::Result<()> {
     };
     stationd::journal::flush();
     result
+}
+
+/// Non-destructive live check of Station Lite hardware identity, OP-TEE
+/// `/dev/keymaster_svc`, `account_storage.dat`, `quasar.yandex.net/get_sync_info`,
+/// and `uniproxy.alice.yandex.net` `SynchronizeState`. Never prints tokens.
+async fn yandex_probe() -> anyhow::Result<()> {
+    use stationd::yandex::{
+        YandexConfig,
+        auth::{AuthEndpoints, AuthManager},
+        backend::BackendClient,
+        identity::DeviceIdentity,
+        keymaster::{KeymasterClient, sign_v2_headers},
+        uniproxy::{UniProxyHandle, UniProxySettings},
+    };
+    let cfg = YandexConfig::default();
+    let hw = platform::profile::init(platform::profile::HardwareModel::Auto);
+    println!(
+        "hardware: {} (led={:?}, clock={})",
+        hw.device_type, hw.led_kind, hw.has_clock
+    );
+    let id = DeviceIdentity::load(&cfg, Path::new(stationd::device::QUASAR_DATA))?;
+    println!(
+        "identity: device_id={} type={} uuid={}",
+        id.device_id, id.device_type, id.uuid
+    );
+
+    let km = Arc::new(KeymasterClient::new(&cfg.keymaster_socket));
+    let hdrs = sign_v2_headers(km.as_ref(), "probe=1").await?;
+    println!(
+        "keymaster: ok ({}={}, sig_len={})",
+        hdrs[1].0,
+        hdrs[1].1,
+        hdrs[2].1.len()
+    );
+
+    let http = http_client()?;
+    let auth = AuthManager::new(
+        http.clone(),
+        AuthEndpoints::new(&id.device_name),
+        &id.device_id,
+        &cfg.account_storage,
+    )?;
+    let creds = auth
+        .credentials()
+        .context("no active credentials in account_storage.dat")?;
+    println!("auth: uid={} (token redacted)", creds.uid);
+
+    let backend = BackendClient::new(http, &cfg.backend_url, id.clone(), km);
+    let sync = backend.get_sync_info(&creds.auth_token).await?;
+    println!("backend /get_sync_info: status={:?}", sync.status);
+    let glagol = backend.glagol_device_list(&creds.auth_token).await?;
+    println!(
+        "backend /glagol/device_list: status={:?} devices={}",
+        glagol.status,
+        glagol.devices.len()
+    );
+
+    let settings = UniProxySettings {
+        url: cfg.uniproxy_url,
+        api_key: cfg.api_key,
+        ..UniProxySettings::default()
+    };
+    let (handle, session_id, mut rx) =
+        UniProxyHandle::connect(settings, id.clone(), creds.clone()).await?;
+    println!("uniproxy: connected, session_id={session_id}");
+
+    let (msg_id, req_id) = handle.send_text_input(
+        &creds.auth_token,
+        "привет",
+        stationd::yandex::uniproxy_proto::DeviceStateFull {
+            device_id: id.device_id.clone(),
+            sound_level: 5,
+            ..Default::default()
+        },
+    )?;
+    let reply = tokio::time::timeout(std::time::Duration::from_secs(8), async {
+        let mut text = String::new();
+        let mut tts_bytes = 0usize;
+        let mut tts_stream = None;
+        while let Ok(ev) = rx.recv().await {
+            match ev {
+                stationd::yandex::uniproxy::UniProxyEvent::AliceResponse {
+                    ref_message_id,
+                    response,
+                } if ref_message_id == msg_id => {
+                    if let Some(speech) = response
+                        .voice_response
+                        .as_ref()
+                        .and_then(|v| v.output_speech.as_ref())
+                        .and_then(|o| o.text.as_deref())
+                    {
+                        text = speech.to_owned();
+                    }
+                    if text.is_empty()
+                        && let Some(resp) = response.response.as_ref()
+                    {
+                        text = resp
+                            .cards
+                            .iter()
+                            .filter_map(|c| c.text.as_deref())
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                    }
+                }
+                stationd::yandex::uniproxy::UniProxyEvent::DeferredResponse { response }
+                    if response.request_id == req_id =>
+                {
+                    if let Some(t) = response.answer.map(|a| a.text)
+                        && !t.is_empty()
+                    {
+                        text = t;
+                    }
+                }
+                stationd::yandex::uniproxy::UniProxyEvent::TtsStart {
+                    ref_message_id,
+                    stream_id,
+                    ..
+                } if ref_message_id == msg_id => {
+                    tts_stream = Some(stream_id as u32);
+                }
+                stationd::yandex::uniproxy::UniProxyEvent::TtsAudio { stream_id, data }
+                    if tts_stream == Some(stream_id) =>
+                {
+                    tts_bytes += data.len();
+                }
+                stationd::yandex::uniproxy::UniProxyEvent::StreamClosed { stream_id }
+                    if tts_stream == Some(stream_id as u32) =>
+                {
+                    break;
+                }
+                _ => {}
+            }
+        }
+        (text, tts_bytes)
+    })
+    .await;
+    match reply {
+        Ok((text, tts_bytes)) => {
+            println!("uniproxy TextInput(\"привет\"): reply={text:?}, tts_bytes={tts_bytes}");
+        }
+        Err(_) => {
+            println!("uniproxy TextInput(\"привет\"): timeout waiting for reply");
+        }
+    }
+    Ok(())
 }
 
 /// A stationd that died while answering left maind's player turned down.

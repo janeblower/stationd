@@ -1,0 +1,185 @@
+#!/bin/sh
+# No-maind mode for Yandex Station Lite (yandexmicro).
+# Keeps S49teeinit (keymaster_svc), S51bluetoothd, S52bluealsa, and S99zdropbear intact;
+# no netblock (native Yandex cloud mode uses direct internet access).
+# Rolls back automatically to stock maind if stationd stops pulsing.
+
+PULSE_TIMEOUT=${PULSE_TIMEOUT:-600}
+CHECK_EVERY=${CHECK_EVERY:-30}
+MAIND_WAIT=${MAIND_WAIT:-60}
+
+root=${NOMAIND_ROOT:-}
+dir=$root/data/opt/stationd
+optout=$dir/with-maind
+once=$dir/nomaind.stock-once
+launch=$root/tmp/nomaind-launch.json
+conf=$dir/nomaind/config.json
+log=$dir/nomaind.log
+vqe=$dir/vqe-capture/vqe-capture
+bin=$dir/bin/stationd
+micpid=$root/tmp/nomaind-mic.pid
+quasar=$root/system/vendor/quasar
+stock=$quasar/launch.json
+pulse=$root/tmp/stationd/alive
+vqelog=$dir/log/vqe-capture.log
+pidfile=$root/tmp/nomaind.pid
+maxlog=262144
+
+trim() {
+	if [ -f "$1" ] && [ "$(wc -c <"$1")" -gt $maxlog ]; then cp "$1" "$1.1" && : >"$1"; fi
+}
+
+say() {
+	trim "$log"
+	echo "$(date '+%F %T') $*" >>"$log"
+}
+
+uptime_s() {
+	read -r up _ </proc/uptime
+	echo "${up%.*}"
+}
+
+running() {
+	pid=$(cat "$pidfile" 2>/dev/null) && [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+}
+
+mounted() { grep -q " $stock " "$root/proc/mounts"; }
+
+maind_up() { ps w | grep -q '[m]aind --platformd'; }
+
+# Produces an empty task list for quasar_launcher2 so maind does not start,
+# while preserving keymaster_svc, bluetoothd, bluealsa, and dropbear.
+make_launch() {
+	printf '{"nodes":[{"name":"main","root":".","tasks":[]}]}\n' >"$launch"
+}
+
+stop_quasar() {
+	killall quasar_launcher2 2>/dev/null
+	sleep 3
+	killall -9 maind 2>/dev/null
+}
+
+start_quasar() {
+	(cd "$quasar" && LD_LIBRARY_PATH=$quasar:$quasar/libs PATH=$quasar:$PATH GST_PLUGIN_PATH=$quasar/libs \
+		setsid ./run.sh </dev/null >/dev/null 2>&1)
+}
+
+stop_mic() {
+	p=$(cat "$micpid" 2>/dev/null) && [ -n "$p" ] && kill "$p" 2>/dev/null
+}
+
+rollback() {
+	say "rollback: $1"
+	[ -n "${capid:-}" ] && kill "$capid" 2>/dev/null
+	stop_mic
+	killall vqe-capture 2>/dev/null
+	stop_quasar
+	if mounted && ! umount "$stock" && ! umount -l "$stock"; then
+		say "rollback: cannot unmount $stock, reboot"
+		touch "$once"
+		sync
+		reboot
+		return
+	fi
+	killall stationd 2>/dev/null
+	start_quasar
+	i=0
+	while [ $i -lt "$MAIND_WAIT" ]; do
+		if maind_up; then
+			say "rollback: maind is back"
+			return
+		fi
+		sleep 1
+		i=$((i + 1))
+	done
+	say "rollback: maind did not start, reboot"
+	touch "$once"
+	sync
+	reboot
+}
+
+capture() {
+	mkdir -p "${vqelog%/*}"
+	while :; do
+		if [ -f "$dir/mic-own" ] || [ ! -x "$vqe" ]; then
+			"$bin" --capture -P yandexmicro >>"$vqelog" 2>&1 </dev/null &
+			echo $! >"$micpid"
+			wait $!
+			say "stationd --capture exited ($?)"
+		else
+			LD_LIBRARY_PATH="$quasar:$quasar/libs" "$vqe" -P yandexmicro -d default >>"$vqelog" 2>&1 </dev/null &
+			echo $! >"$micpid"
+			wait $!
+			say "vqe-capture exited ($?)"
+		fi
+		sleep 3
+	done
+}
+
+watch() {
+	t=$(uptime_s)
+	seen=$t last=''
+	say "watchdog: pulse ${PULSE_TIMEOUT}s"
+	while sleep "$CHECK_EVERY"; do
+		trim "$vqelog"
+		t=$(uptime_s)
+		if [ -f "$optout" ]; then
+			rollback "${optout##*/} created"
+			return
+		fi
+		m=$(date -r "$pulse" +%s 2>/dev/null)
+		if [ -n "$m" ] && [ "$m" != "$last" ]; then last=$m seen=$t; fi
+		if [ $((t - seen)) -ge "$PULSE_TIMEOUT" ]; then
+			rollback "no pulse for $((t - seen))s"
+			return
+		fi
+	done
+}
+
+start() {
+	[ -f "$optout" ] && return 0
+	running && return 0
+	if [ -f "$once" ]; then
+		rm -f "$once"
+		say "rolled back before reboot, stock mode"
+		return 0
+	fi
+	if [ ! -x "$vqe" ] && [ ! -x "$bin" ]; then
+		say "missing $vqe and $bin, stock mode"
+		return 0
+	fi
+	if ! mounted && ! { make_launch && mount -o bind "$launch" "$stock"; }; then
+		say "cannot make or mount $launch, stock mode"
+		return 0
+	fi
+	say "no-maind mode (yandexmicro)"
+	setsid sh "$0" run </dev/null >/dev/null 2>&1 &
+	echo $! >"$pidfile"
+}
+
+status() {
+	if [ -f "$optout" ]; then echo "with-maind: on"; else echo "with-maind: off"; fi
+	if mounted; then echo "launch.json: no-maind"; else echo "launch.json: stock"; fi
+	if running; then echo "watchdog: $pid"; else echo "watchdog: stopped"; fi
+	if maind_up; then echo "maind --platformd: running"; else echo "maind --platformd: stopped"; fi
+	if m=$(date -r "$pulse" +%s 2>/dev/null); then echo "pulse: $(($(date +%s) - m))s ago"; fi
+	tail -n 5 "$log" 2>/dev/null
+}
+
+case "$1" in
+start) start ;;
+stop) ;;
+status) status ;;
+rollback)
+	if running; then kill -TERM -"$pid" 2>/dev/null; fi
+	rm -f "$pidfile"
+	rollback "by hand"
+	;;
+run)
+	capture &
+	capid=$!
+	watch
+	rm -f "$pidfile"
+	;;
+*) echo "usage: $0 start|stop|status|rollback" >&2; exit 1 ;;
+esac

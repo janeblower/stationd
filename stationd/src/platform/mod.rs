@@ -21,10 +21,13 @@ use crate::ring::{Flash, Ring, Show};
 use crate::schedule::Schedule;
 use crate::voice::{Heeding, Sounding};
 
+pub mod bluetooth;
 pub mod buttons;
 pub mod clock;
+pub mod dsp;
 mod hls;
 pub mod player;
+pub mod profile;
 pub mod setup;
 pub mod volume;
 pub mod wifi;
@@ -40,6 +43,33 @@ pub use volume::Volume;
 /// Read by onboot.sh's set_monotonic_time.sh: the clock never starts
 /// behind it.
 const MONOTONIC_TIME: &str = "/data/quasar/data/monotonic_time";
+/// Child-lock flag from `quasar.cfg` (`builtin_buttons_capability.flag_path_override`).
+pub const BUTTONS_BLOCKED_FILE: &str = "/data/quasar/data/button_click_prohibited";
+static BUTTONS_BLOCKED: AtomicBool = AtomicBool::new(false);
+
+/// Returns whether touch buttons (`VolumeUp`/`VolumeDown`/short `Action`) are blocked (child lock).
+pub fn buttons_blocked() -> bool {
+    BUTTONS_BLOCKED.load(Ordering::Relaxed)
+}
+
+/// Sets touch button child-lock state and persists it to [`BUTTONS_BLOCKED_FILE`].
+pub fn set_buttons_blocked(blocked: bool) {
+    BUTTONS_BLOCKED.store(blocked, Ordering::Relaxed);
+    let val = if blocked { "1" } else { "0" };
+    if let Err(err) = std::fs::write(BUTTONS_BLOCKED_FILE, val) {
+        log(format_args!("buttons_blocked persist: {err}"));
+    }
+}
+
+fn load_buttons_blocked() {
+    if let Ok(text) = std::fs::read_to_string(BUTTONS_BLOCKED_FILE) {
+        let blocked = matches!(text.trim(), "1" | "true" | "yes");
+        BUTTONS_BLOCKED.store(blocked, Ordering::Relaxed);
+        if blocked {
+            log(format_args!("buttons: child lock active"));
+        }
+    }
+}
 const MONOTONIC_EVERY: Duration = Duration::from_secs(3600);
 const CONGESTION: &str = "/proc/sys/net/ipv4/tcp_congestion_control";
 const VOLUME_STEP: i8 = 1;
@@ -78,13 +108,27 @@ pub fn start(
     tokio::spawn(wifi::watch(wifi.state.clone()));
     tokio::spawn(show_setup(wifi.state.clone(), ring.clone(), announce));
     tokio::spawn(keep_monotonic_time());
+    load_buttons_blocked();
+    let spec = profile::active();
+    let keys_dev = buttons::keys_device(spec.default_keys_dev);
+    let mute_dev = buttons::mute_device(spec.default_mute_dev);
+    log(format_args!(
+        "platform: {} (keys {keys_dev}, mute {mute_dev})",
+        spec.device_type
+    ));
     let muted = mute.clone();
+    let mute_schedule = schedule.clone();
+    let stop_on_mute = spec.model == profile::ResolvedModel::YandexMicro;
     let held = Arc::new(AtomicU64::new(0));
     let action_held = Arc::new(AtomicU64::new(0));
     buttons::follow(
-        buttons::KEYS,
+        keys_dev,
         move |press| match press {
             buttons::Press::VolumeUp | buttons::Press::VolumeDown => {
+                if buttons_blocked() {
+                    log(format_args!("buttons: volume ignored (blocked)"));
+                    return;
+                }
                 let delta = if press == buttons::Press::VolumeUp {
                     VOLUME_STEP
                 } else {
@@ -108,6 +152,10 @@ pub fn start(
                         log(format_args!("buttons: {err}"));
                     }
                 });
+                if buttons_blocked() {
+                    log(format_args!("buttons: action ignored (blocked)"));
+                    return;
+                }
                 // Closed only when stationd is going down.
                 if !muted.muted()
                     && !sounding.playing.load(Ordering::Relaxed)
@@ -129,7 +177,7 @@ pub fn start(
     );
     let follower = mute.clone();
     buttons::follow(
-        buttons::MUTE,
+        mute_dev,
         move |press| {
             if press == buttons::Press::MuteRead {
                 return ring.mute(follower.muted());
@@ -139,6 +187,9 @@ pub fn start(
                     "microphones {}",
                     if muted { "off" } else { "on" }
                 ));
+                if muted && stop_on_mute {
+                    let _ = mute_schedule.send(vec![stop_directive()]);
+                }
                 ring.flash(if muted { Flash::Mute } else { Flash::Unmute });
                 ring.mute(muted);
             }

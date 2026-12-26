@@ -337,6 +337,10 @@ pub struct SynchronizeStateResponse {
 pub struct TtsSpeak {
     #[prost(string, tag = "1")]
     pub format: String,
+    #[prost(bool, tag = "2")]
+    pub is_whisper: bool,
+    #[prost(int32, optional, tag = "6")]
+    pub sound_level: Option<i32>,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
