@@ -5,7 +5,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use super::{CHANNELS, IN_RATE};
+#[cfg(test)]
+use super::CUCUMBER_PRESET;
+use super::{CHANNELS, IN_RATE, Preset};
 use crate::journal::log;
 
 /// In tmpfs: a clip is 15 MB, too much to wear the flash with.
@@ -53,6 +55,10 @@ fn request_in(dir: &Path, limit: u64) {
 /// folder exists.
 pub struct Ring {
     dir: PathBuf,
+    channels: u16,
+    rate: u32,
+    bytes_per_sec: usize,
+    total_bytes: usize,
     raw: Vec<u8>,
     at: usize,
     pushed: usize,
@@ -61,9 +67,21 @@ pub struct Ring {
 }
 
 impl Ring {
+    #[cfg(test)]
     pub fn new(dir: impl Into<PathBuf>) -> Self {
+        Self::for_preset(dir, &CUCUMBER_PRESET)
+    }
+
+    pub fn for_preset(dir: impl Into<PathBuf>, preset: &Preset) -> Self {
+        let channels = preset.channels() as u16;
+        let rate = preset.in_rate;
+        let bytes_per_sec = rate as usize * usize::from(channels) * 2;
         Self {
             dir: dir.into(),
+            channels,
+            rate,
+            bytes_per_sec,
+            total_bytes: SECONDS * bytes_per_sec,
             raw: Vec::new(),
             at: 0,
             pushed: 0,
@@ -73,12 +91,12 @@ impl Ring {
 
     pub fn push(&mut self, chunk: &[u8]) {
         let second =
-            self.pushed / BYTES_PER_SECOND != (self.pushed + chunk.len()) / BYTES_PER_SECOND;
+            self.pushed / self.bytes_per_sec != (self.pushed + chunk.len()) / self.bytes_per_sec;
         self.pushed += chunk.len();
         if second || self.pushed == chunk.len() {
             let on = self.dir.is_dir();
             if on && self.raw.is_empty() {
-                self.raw = vec![0; BYTES];
+                self.raw = vec![0; self.total_bytes];
                 self.at = 0;
             } else if !on {
                 self.raw = Vec::new();
@@ -88,10 +106,10 @@ impl Ring {
         if self.raw.is_empty() {
             return;
         }
-        let (head, tail) = chunk.split_at(chunk.len().min(BYTES - self.at));
+        let (head, tail) = chunk.split_at(chunk.len().min(self.total_bytes - self.at));
         self.raw[self.at..self.at + head.len()].copy_from_slice(head);
         self.raw[..tail.len()].copy_from_slice(tail);
-        self.at = (self.at + chunk.len()) % BYTES;
+        self.at = (self.at + chunk.len()) % self.total_bytes;
         match &mut self.due {
             Some((_, left)) if *left > chunk.len() => *left -= chunk.len(),
             Some(_) => {
@@ -107,7 +125,7 @@ impl Ring {
                         .chars()
                         .filter(|c| c.is_alphanumeric() || *c == '-')
                         .collect();
-                    self.due = Some((name, SECONDS_AFTER * BYTES_PER_SECOND));
+                    self.due = Some((name, SECONDS_AFTER * self.bytes_per_sec));
                 }
             }
         }
@@ -115,7 +133,7 @@ impl Ring {
 
     /// Off the capture's thread: 15 MB take a while even in tmpfs.
     fn write(&self, name: String) {
-        let mut wav = header(BYTES as u32);
+        let mut wav = header_for(self.total_bytes as u32, self.channels, self.rate);
         wav.extend_from_slice(&self.raw[self.at..]);
         wav.extend_from_slice(&self.raw[..self.at]);
         let path = self.dir.join(format!("{name}.wav"));
@@ -126,17 +144,26 @@ impl Ring {
     }
 }
 
+#[cfg(test)]
 pub(super) fn header(data_len: u32) -> Vec<u8> {
-    let frame = (CHANNELS * 2) as u16;
+    header_for(
+        data_len,
+        CUCUMBER_PRESET.channels() as u16,
+        CUCUMBER_PRESET.in_rate,
+    )
+}
+
+pub(super) fn header_for(data_len: u32, channels: u16, rate: u32) -> Vec<u8> {
+    let frame = channels * 2;
     let mut out = Vec::with_capacity(44 + data_len as usize);
     out.extend_from_slice(b"RIFF");
     out.extend_from_slice(&(data_len + 36).to_le_bytes());
     out.extend_from_slice(b"WAVEfmt ");
     out.extend_from_slice(&16u32.to_le_bytes());
     out.extend_from_slice(&1u16.to_le_bytes());
-    out.extend_from_slice(&(CHANNELS as u16).to_le_bytes());
-    out.extend_from_slice(&IN_RATE.to_le_bytes());
-    out.extend_from_slice(&(IN_RATE * u32::from(frame)).to_le_bytes());
+    out.extend_from_slice(&channels.to_le_bytes());
+    out.extend_from_slice(&rate.to_le_bytes());
+    out.extend_from_slice(&(rate * u32::from(frame)).to_le_bytes());
     out.extend_from_slice(&frame.to_le_bytes());
     out.extend_from_slice(&16u16.to_le_bytes());
     out.extend_from_slice(b"data");
