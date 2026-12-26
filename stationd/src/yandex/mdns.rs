@@ -149,10 +149,11 @@ impl ServiceAnnouncement {
     }
 }
 
-/// Runs the mDNS announcer/responder loop until `shutdown` closes.
+/// Announces the service and answers queries for it until `local_ip` gives
+/// another address: the socket joined the group on the old one.
 pub async fn serve(
     announcement: ServiceAnnouncement,
-    mut shutdown: tokio::sync::watch::Receiver<bool>,
+    local_ip: impl Fn() -> Option<Ipv4Addr>,
 ) -> Result<()> {
     let socket = bind_mdns_socket()?;
     let dest = SocketAddr::V4(SocketAddrV4::new(MDNS_ADDR, MDNS_PORT));
@@ -171,20 +172,16 @@ pub async fn serve(
     loop {
         tokio::select! {
             res = socket.recv_from(&mut buf) => {
-                if let Ok((n, _peer)) = res && announcement.matches_query(&buf[..n]) {
+                let (n, _peer) = res.context("receive")?;
+                if announcement.matches_query(&buf[..n]) {
                     let _ = socket.send_to(&response, dest).await;
                 }
             }
             _ = announce.tick() => {
-                let _ = socket.send_to(&response, dest).await;
-            }
-            changed = shutdown.changed() => {
-                if changed.is_err() || *shutdown.borrow() {
-                    // Send goodbye packet (TTL=0)
-                    let goodbye = announcement.build_response(0);
-                    let _ = socket.send_to(&goodbye, dest).await;
+                if local_ip().is_some_and(|ip| ip != announcement.ipv4) {
                     return Ok(());
                 }
+                let _ = socket.send_to(&response, dest).await;
             }
         }
     }

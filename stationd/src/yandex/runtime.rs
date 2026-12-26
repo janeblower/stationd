@@ -65,6 +65,8 @@ use crate::yandex::uniproxy_proto::{
 };
 
 const SYNC_INTERVAL: Duration = Duration::from_secs(30 * 60);
+const SYNC_RETRY_MAX: Duration = Duration::from_secs(5 * 60);
+const MDNS_RETRY: Duration = Duration::from_secs(30);
 const TURN_TIMEOUT: Duration = Duration::from_secs(20);
 const EARCON_MAX: Duration = Duration::from_secs(2);
 const RING_FOR: Duration = Duration::from_secs(10 * 60);
@@ -189,7 +191,7 @@ struct SharedState {
     session: RwLock<Option<UniProxyHandle>>,
     glagol_state: watch::Sender<GlagolState>,
     glagol_updates: broadcast::Sender<GlagolState>,
-    glagol_started: tokio::sync::Mutex<bool>,
+    glagol_task: tokio::sync::Mutex<Option<AbortOnDrop>>,
     current_player: Mutex<Option<ActivePlayer>>,
     pending_next: Mutex<Option<StackCallback>>,
     yandex_schedule_ids: Mutex<HashMap<String, u32>>,
@@ -577,7 +579,7 @@ pub fn start(
         session: RwLock::new(None),
         glagol_state,
         glagol_updates,
-        glagol_started: tokio::sync::Mutex::new(false),
+        glagol_task: tokio::sync::Mutex::new(None),
         current_player: Mutex::new(None),
         pending_next: Mutex::new(None),
         yandex_schedule_ids: Mutex::new(HashMap::new()),
@@ -608,45 +610,62 @@ async fn sync_loop(
     glagol_state_rx: watch::Receiver<GlagolState>,
     glagol_cmd_tx: mpsc::UnboundedSender<GlagolCommand>,
 ) {
-    let mut tick = tokio::time::interval(SYNC_INTERVAL);
+    let mut backoff = INITIAL_BACKOFF;
     loop {
-        tick.tick().await;
-        let creds = match shared.auth.fresh_credentials().await {
-            Some(c) => c,
-            None => {
-                log(format_args!("yandex sync: no credentials available yet"));
-                continue;
-            }
-        };
-        match shared.backend.get_sync_info(&creds.auth_token).await {
-            Ok(info) => {
-                log(format_args!(
-                    "yandex sync: /get_sync_info status={:?}",
-                    info.status
-                ));
-                apply_sync_settings(&shared, &info);
+        let pause = match sync_once(&shared, &glagol_state_rx, &glagol_cmd_tx).await {
+            Ok(()) => {
+                backoff = INITIAL_BACKOFF;
+                SYNC_INTERVAL
             }
             Err(err) => {
-                log(format_args!("yandex sync: /get_sync_info: {err:#}"));
-                if err.is::<TokenRefused>() {
-                    shared.auth.refused(&creds.auth_token).await;
-                }
-            }
-        }
-        match shared.backend.glagol_device_list(&creds.auth_token).await {
-            Ok(list) => {
+                let pause = backoff;
+                backoff = (backoff * 2).min(SYNC_RETRY_MAX);
                 log(format_args!(
-                    "yandex sync: /glagol/device_list devices={}",
-                    list.devices.len()
+                    "yandex sync: {err:#}, retry in {}s",
+                    pause.as_secs()
                 ));
-                if let Some(me) = find_our_device(&list.devices, &shared.identity.device_id) {
-                    maybe_start_glagol(&shared, me, glagol_state_rx.clone(), glagol_cmd_tx.clone())
-                        .await;
-                }
+                pause
             }
-            Err(err) => log(format_args!("yandex sync: /glagol/device_list: {err:#}")),
-        }
+        };
+        tokio::time::sleep(pause).await;
     }
+}
+
+async fn sync_once(
+    shared: &Arc<SharedState>,
+    glagol_state_rx: &watch::Receiver<GlagolState>,
+    glagol_cmd_tx: &mpsc::UnboundedSender<GlagolCommand>,
+) -> Result<()> {
+    let creds = shared
+        .auth
+        .fresh_credentials()
+        .await
+        .context("no credentials available yet")?;
+    let info = match shared.backend.get_sync_info(&creds.auth_token).await {
+        Ok(info) => {
+            log(format_args!(
+                "yandex sync: /get_sync_info status={:?}",
+                info.status
+            ));
+            apply_sync_settings(shared, &info);
+            Ok(())
+        }
+        Err(err) => {
+            if err.is::<TokenRefused>() {
+                shared.auth.refused(&creds.auth_token).await;
+            }
+            Err(err)
+        }
+    };
+    let list = shared.backend.glagol_device_list(&creds.auth_token).await?;
+    log(format_args!(
+        "yandex sync: /glagol/device_list devices={}",
+        list.devices.len()
+    ));
+    if let Some(me) = find_our_device(&list.devices, &shared.identity.device_id) {
+        maybe_start_glagol(shared, me, glagol_state_rx.clone(), glagol_cmd_tx.clone()).await?;
+    }
+    info
 }
 
 fn apply_sync_settings(shared: &SharedState, info: &crate::yandex::backend::SyncInfo) {
@@ -719,33 +738,23 @@ async fn maybe_start_glagol(
     device: &GlagolDevice,
     state_rx: watch::Receiver<GlagolState>,
     cmd_tx: mpsc::UnboundedSender<GlagolCommand>,
-) {
-    let mut started = shared.glagol_started.lock().await;
-    if *started {
-        return;
+) -> Result<()> {
+    let mut task = shared.glagol_task.lock().await;
+    if task.as_ref().is_some_and(|t| !t.0.is_finished()) {
+        return Ok(());
     }
     let Some(sec) = device.glagol.as_ref().and_then(|g| g.security.as_ref()) else {
-        return;
+        return Ok(());
     };
     if sec.server_certificate.is_empty() || sec.server_private_key.is_empty() {
-        return;
+        return Ok(());
     }
-    let acceptor = match build_tls_acceptor(&sec.server_certificate, &sec.server_private_key) {
-        Ok(a) => a,
-        Err(err) => {
-            log(format_args!("glagol: tls cert error: {err:#}"));
-            return;
-        }
-    };
+    let acceptor = build_tls_acceptor(&sec.server_certificate, &sec.server_private_key)?;
     let listener = match TcpListener::bind(format!("[::]:{DEFAULT_GLAGOL_PORT}")).await {
         Ok(l) => l,
-        Err(_) => match TcpListener::bind(format!("0.0.0.0:{DEFAULT_GLAGOL_PORT}")).await {
-            Ok(l) => l,
-            Err(err) => {
-                log(format_args!("glagol: bind :{DEFAULT_GLAGOL_PORT}: {err}"));
-                return;
-            }
-        },
+        Err(_) => TcpListener::bind(format!("0.0.0.0:{DEFAULT_GLAGOL_PORT}"))
+            .await
+            .with_context(|| format!("glagol: bind :{DEFAULT_GLAGOL_PORT}"))?,
     };
     let verifier = Arc::new(CachingVerifier::new(Arc::new(BackendTokenVerifier {
         backend: shared.backend.clone(),
@@ -758,28 +767,37 @@ async fn maybe_start_glagol(
         commands: cmd_tx,
         updates: shared.glagol_updates.clone(),
     });
-    tokio::spawn(async move {
-        if let Err(err) = server.serve(listener, acceptor).await {
-            log(format_args!("glagol: stopped: {err:#}"));
-        }
-    });
-
-    if let Some(ipv4) = detect_local_ipv4() {
-        let announcement = ServiceAnnouncement {
-            device_id: shared.identity.device_id.clone(),
-            platform: shared.identity.device_type.clone(),
-            port: DEFAULT_GLAGOL_PORT,
-            ipv4,
-        };
-        let (_tx, rx) = watch::channel(false);
-        tokio::spawn(async move {
-            let _keep_tx = _tx;
-            if let Err(err) = mdns::serve(announcement, rx).await {
-                log(format_args!("mdns: stopped: {err:#}"));
+    let identity = shared.identity.clone();
+    *task = Some(AbortOnDrop(tokio::spawn(async move {
+        tokio::select! {
+            served = server.serve(listener, acceptor) => {
+                if let Err(err) = served {
+                    log(format_args!("glagol: stopped: {err:#}"));
+                }
             }
-        });
+            () = announce(identity) => {}
+        }
+    })));
+    Ok(())
+}
+
+/// Advertises Glagol at the speaker's address, starting over when it changes.
+async fn announce(identity: DeviceIdentity) {
+    loop {
+        if let Some(ipv4) = detect_local_ipv4() {
+            let announcement = ServiceAnnouncement {
+                device_id: identity.device_id.clone(),
+                platform: identity.device_type.clone(),
+                port: DEFAULT_GLAGOL_PORT,
+                ipv4,
+            };
+            match mdns::serve(announcement, detect_local_ipv4).await {
+                Ok(()) => continue,
+                Err(err) => log(format_args!("mdns: {err:#}")),
+            }
+        }
+        tokio::time::sleep(MDNS_RETRY).await;
     }
-    *started = true;
 }
 
 fn detect_local_ipv4() -> Option<Ipv4Addr> {
@@ -2536,7 +2554,7 @@ mod tests {
             session: RwLock::new(Some(handle)),
             glagol_state,
             glagol_updates,
-            glagol_started: tokio::sync::Mutex::new(true),
+            glagol_task: tokio::sync::Mutex::new(None),
             current_player: Mutex::new(None),
             pending_next: Mutex::new(None),
             yandex_schedule_ids: Mutex::new(HashMap::new()),
