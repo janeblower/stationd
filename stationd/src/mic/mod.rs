@@ -13,8 +13,8 @@ use std::f32::consts::PI;
 
 use aec::{Aec, BLOCK};
 pub use presets::{
-    AecPreset, AgcPreset, BeamformingMode, CUCUMBER_PRESET, OutputChannel, PRESETS, Preset,
-    SpeakerChannel, YANDEXMICRO_PRESET,
+    AecPreset, AgcPreset, CUCUMBER_PRESET, OutputChannel, PRESETS, Preset, SpeakerChannel,
+    YANDEXMICRO_PRESET,
 };
 
 use crate::journal::log;
@@ -170,62 +170,6 @@ impl AgcLimiter {
     }
 }
 
-/// Direction-of-Arrival tracker ported from `libyandex_evil.so` (`DoaTracker`,
-/// `0x27a098`): estimates dominant speaker angle in radians and confidence from
-/// per-microphone RMS across an N-microphone ring.
-#[derive(Clone, Debug)]
-pub struct DoaTracker {
-    angle_offset: f32,
-    confidence_power: f32,
-    history_alpha: f32,
-    angle_rad: f32,
-    confidence: f32,
-}
-
-impl DoaTracker {
-    pub fn new(angle_offset: f32, confidence_power: f32, history_alpha: f32) -> Self {
-        Self {
-            angle_offset,
-            confidence_power,
-            history_alpha,
-            angle_rad: 0.0,
-            confidence: 0.0,
-        }
-    }
-
-    pub fn update(&mut self, mic_rms: &[f32]) -> (f32, f32) {
-        if mic_rms.is_empty() {
-            return (self.angle_rad, self.confidence);
-        }
-        let mut max_i = 0;
-        let (mut max_v, mut min_v) = (mic_rms[0], mic_rms[0]);
-        for (i, &v) in mic_rms.iter().enumerate().skip(1) {
-            if v > max_v {
-                max_v = v;
-                max_i = i;
-            }
-            if v < min_v {
-                min_v = v;
-            }
-        }
-        let raw_angle = self.angle_offset + max_i as f32 * (2.0 * PI / mic_rms.len() as f32);
-        let raw_conf = (max_v - min_v).max(0.0).powf(self.confidence_power);
-        self.angle_rad =
-            self.history_alpha * self.angle_rad + (1.0 - self.history_alpha) * raw_angle;
-        self.confidence =
-            self.history_alpha * self.confidence + (1.0 - self.history_alpha) * raw_conf;
-        (self.angle_rad, self.confidence)
-    }
-
-    pub fn angle_rad(&self) -> f32 {
-        self.angle_rad
-    }
-
-    pub fn confidence(&self) -> f32 {
-        self.confidence
-    }
-}
-
 /// Kaiser-windowed sinc, 60 dB down from 8.8 kHz: nothing above 8 kHz
 /// folds under 7.2 kHz.
 fn low_pass(in_rate: u32, taps: usize) -> Vec<f32> {
@@ -269,7 +213,6 @@ pub struct Chain {
     high_pass: Vec<RcHighPass>,
     level: Vec<f32>,
     in_use: Vec<bool>,
-    doa: DoaTracker,
     aec: Aec,
     agc: Option<AgcLimiter>,
 }
@@ -299,7 +242,6 @@ impl Chain {
                 .collect(),
             level: vec![0.0; preset.mics],
             in_use: vec![true; preset.mics],
-            doa: DoaTracker::new(0.0, 4.0, 0.7),
             aec: Aec::for_preset(&preset.aec, refs),
             agc: None,
         }
@@ -317,10 +259,6 @@ impl Chain {
 
     pub fn preset(&self) -> &'static Preset {
         self.preset
-    }
-
-    pub fn doa(&self) -> &DoaTracker {
-        &self.doa
     }
 
     /// Takes interleaved frames and appends what they complete of the
@@ -407,7 +345,6 @@ impl Chain {
             return;
         }
         let n = count as f64;
-        let mut rms_now = Vec::with_capacity(self.level.len());
         for (c, level) in self.level.iter_mut().enumerate() {
             let (sum, squares) =
                 pcm.chunks_exact(channels)
@@ -418,10 +355,7 @@ impl Chain {
             // The variance: the DC offsets of the microphones differ.
             let power = (squares / n - (sum / n).powi(2)).max(0.0) as f32;
             *level += LEVEL_RATE * (power - *level);
-            rms_now.push(power.sqrt() / 32768.0);
         }
-        self.doa.update(&rms_now);
-
         let mut sorted = self.level.clone();
         sorted.sort_by(f32::total_cmp);
         let mid = sorted.len() / 2;
