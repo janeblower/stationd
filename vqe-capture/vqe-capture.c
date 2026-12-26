@@ -85,8 +85,10 @@ static const char *detect_preset(void) {
     buf[n] = '\0';
     for (size_t i = 0; i < n; i++)
       if (buf[i] == '\0') buf[i] = ' ';
-    if (strstr(buf, "yandexmicro") || strstr(buf, "axg")) return "yandexmicro";
+    if (strstr(buf, "yandexmicro") || strstr(buf, "station-micro")) return "yandexmicro";
+    if (strstr(buf, "cucumber")) return "cucumber";
   }
+  fprintf(stderr, "vqe-capture: unknown model, running as cucumber; choose a preset with -P\n");
   return "cucumber";
 }
 

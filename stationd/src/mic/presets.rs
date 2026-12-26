@@ -5,6 +5,7 @@
 //! adaptation switches, omni output gain, and call-mode AGC/limiter parameters.
 
 use super::OUT_RATE;
+use crate::journal::log;
 
 /// One speaker loopback channel from `speakerDescr`.
 ///
@@ -151,18 +152,41 @@ impl Preset {
             .find(|p| p.name.eq_ignore_ascii_case(canonical))
     }
 
+    /// The preset named in a device tree's `compatible`: NUL-separated strings,
+    /// the most specific first, like `yandex,cucumber-dvt2`.
+    fn from_compatible(compatible: &[u8]) -> Option<&'static Self> {
+        compatible.split(|b| *b == 0).find_map(|entry| {
+            let entry = String::from_utf8_lossy(entry).to_ascii_lowercase();
+            // `yandexstation_2` is not a `yandexstation`: the name must end there.
+            let named = |name: &str| {
+                entry.match_indices(name).any(|(at, _)| {
+                    !entry[at + name.len()..]
+                        .starts_with(|c: char| c == '_' || c.is_ascii_alphanumeric())
+                })
+            };
+            if named("station-micro") {
+                return Some(&YANDEXMICRO_PRESET);
+            }
+            PRESETS
+                .iter()
+                .filter(|p| named(&p.name.to_ascii_lowercase()))
+                .max_by_key(|p| p.name.len())
+        })
+    }
+
     /// Detects the active speaker hardware preset, defaulting to `cucumber`.
     pub fn detect() -> &'static Self {
         if std::path::Path::new("/sys/class/leds/micro:red:ring1").exists() {
             return &YANDEXMICRO_PRESET;
         }
-        if let Ok(raw) = std::fs::read("/proc/device-tree/compatible") {
-            let text = String::from_utf8_lossy(&raw);
-            if text.contains("yandexmicro") || text.contains("axg") {
-                return &YANDEXMICRO_PRESET;
-            }
-        }
-        &CUCUMBER_PRESET
+        let compatible = std::fs::read("/proc/device-tree/compatible").unwrap_or_default();
+        Self::from_compatible(&compatible).unwrap_or_else(|| {
+            log(format_args!(
+                "capture: unknown model {:?}, running as cucumber; choose a preset with -P",
+                String::from_utf8_lossy(&compatible)
+            ));
+            &CUCUMBER_PRESET
+        })
     }
 
     /// Best-effort preset inference from a raw capture WAV's `(channels, rate)`.
@@ -3420,6 +3444,26 @@ mod tests {
             assert!(p.default_omni_mic < p.mics, "{}: bad default mic", p.name);
             assert_eq!(Preset::by_name(p.name), Some(p));
         }
+    }
+
+    #[test]
+    fn models_are_told_by_the_compatible_string() {
+        let name = |compatible: &[u8]| Preset::from_compatible(compatible).map(|p| p.name);
+        assert_eq!(
+            name(b"yandex,cucumber-dvt2\0yandex,cucumber\0amlogic, a5\0"),
+            Some("cucumber")
+        );
+        assert_eq!(
+            name(b"amlogic,station-micro\0amlogic, axg\0"),
+            Some("yandexmicro")
+        );
+        for p in PRESETS {
+            let compatible = format!("yandex,{}\0amlogic, axg\0", p.name);
+            assert_eq!(name(compatible.as_bytes()), Some(p.name));
+        }
+        assert_eq!(name(b"yandex,yandexstation_2\0"), None);
+        assert_eq!(name(b"amlogic, axg\0"), None);
+        assert_eq!(name(b""), None);
     }
 
     #[test]
