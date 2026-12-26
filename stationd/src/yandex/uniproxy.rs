@@ -15,9 +15,9 @@ use anyhow::{Context, Result, bail};
 use futures_util::{SinkExt, StreamExt};
 use prost::Message as _;
 use tokio::sync::{broadcast, mpsc};
-use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::{HeaderName, HeaderValue};
+use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 
 use crate::journal::log;
 use crate::proto::{
@@ -25,7 +25,7 @@ use crate::proto::{
     ServerMessage, SpotterValidation, TtsSpeak, server_event::Event as S, server_message,
 };
 use crate::wire::{self, PREFIX};
-use crate::yandex::auth::Credentials;
+use crate::yandex::auth::{Credentials, TokenRefused};
 use crate::yandex::identity::DeviceIdentity;
 use crate::yandex::uniproxy_proto::{
     DeviceStateFull, encode_ack, encode_cancel, encode_continue, encode_stream_close,
@@ -197,6 +197,12 @@ impl UniProxyHandle {
         }
         let (mut ws, _) = tokio_tungstenite::connect_async(request)
             .await
+            .map_err(|err| match err {
+                WsError::Http(resp) if matches!(resp.status().as_u16(), 401 | 403) => {
+                    TokenRefused(format!("HTTP {}", resp.status())).into()
+                }
+                err => anyhow::Error::from(err),
+            })
             .with_context(|| format!("connect {}", settings.url))?;
 
         let sync_id = new_id();
@@ -231,10 +237,12 @@ impl UniProxyHandle {
                         ));
                     }
                     Message::Text(text) => {
-                        bail!("UniProxy replied with text during hello: {text}");
+                        let reason = format!("text during hello: {text}");
+                        return Err(TokenRefused(reason).into());
                     }
                     Message::Close(frame) => {
-                        bail!("UniProxy closed during hello: {frame:?}");
+                        let reason = format!("closed during hello: {frame:?}");
+                        return Err(TokenRefused(reason).into());
                     }
                     Message::Ping(p) => {
                         let _ = ws.send(Message::Pong(p)).await;

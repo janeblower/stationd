@@ -13,6 +13,8 @@ use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::yandex::HTTP_TIMEOUT;
+use crate::yandex::auth::TokenRefused;
 use crate::yandex::identity::DeviceIdentity;
 use crate::yandex::keymaster::{self, Signer};
 
@@ -172,7 +174,7 @@ impl BackendClient {
     ) -> Result<T> {
         let url = format!("{}{endpoint}?{url_params}", self.base_url);
         let sig_headers = keymaster::sign_v2_headers(self.signer.as_ref(), url_params).await?;
-        let mut req = self.http.request(method, &url);
+        let mut req = self.http.request(method, &url).timeout(HTTP_TIMEOUT);
         for (name, val) in sig_headers {
             req = req.header(name, val);
         }
@@ -189,6 +191,9 @@ impl BackendClient {
         let status = resp.status();
         if !status.is_success() {
             let text = resp.text().await.unwrap_or_default();
+            if matches!(status.as_u16(), 401 | 403) {
+                return Err(TokenRefused(format!("{endpoint} HTTP {status}: {text}")).into());
+            }
             bail!("quasar backend {endpoint} HTTP {status}: {text}");
         }
         resp.json::<T>()
