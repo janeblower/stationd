@@ -614,6 +614,29 @@ async fn the_example_plugin_imports_and_exports_unchanged() {
 }
 
 #[tokio::test]
+async fn the_yandex_api_key_is_write_only() {
+    let f = Fixture::new();
+    let mut config = current_config(&f);
+    config["yandex"] = json!({ "api_key": "ya-secret" });
+    std::fs::write(f.dir.join("config.json"), config.to_string()).unwrap();
+
+    let cookie = f.session().await;
+    let view = f
+        .server
+        .handle(&request("GET", "/api/config", Some(&cookie)))
+        .await;
+    assert!(!String::from_utf8_lossy(&view.body).contains("ya-secret"));
+
+    let mut config = body_json(&view)["config"].clone();
+    assert_eq!(f.saved(json!({ "config": config })).await.status, 200);
+    assert_eq!(current_config(&f)["yandex"]["api_key"], "ya-secret");
+
+    config["yandex"]["api_key"] = "ya-new".into();
+    assert_eq!(f.saved(json!({ "config": config })).await.status, 200);
+    assert_eq!(current_config(&f)["yandex"]["api_key"], "ya-new");
+}
+
+#[tokio::test]
 async fn connection_secrets_are_write_only() {
     let f = Fixture::new();
     let mut config = with_api(&f, "https://api.example");

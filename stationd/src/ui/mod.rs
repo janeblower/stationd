@@ -279,7 +279,10 @@ impl Server {
         // revision only makes the next save ask to reload.
         let revision = self.revision();
         match Config::load(&self.config_path) {
-            Ok(config) => {
+            Ok(mut config) => {
+                if let Some(yandex) = &mut config.yandex {
+                    yandex.api_key.clear();
+                }
                 let keys: BTreeMap<&str, bool> = config
                     .providers
                     .iter()
@@ -343,6 +346,14 @@ impl Server {
             ..
         } = save;
         config.dir = self.config_dir();
+        // The view leaves the key out, so an empty one means it was not changed.
+        if let Some(yandex) = config.yandex.as_mut().filter(|y| y.api_key.is_empty()) {
+            yandex.api_key = Config::load(&self.config_path)
+                .ok()
+                .and_then(|old| old.yandex)
+                .unwrap_or_default()
+                .api_key;
+        }
         config
             .validate()
             .map_err(|e| Response::error(400, &e.to_string()))?;
