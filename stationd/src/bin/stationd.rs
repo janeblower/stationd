@@ -296,6 +296,7 @@ async fn main() -> anyhow::Result<()> {
             if yandex_active && let Some((ref volume, ref player)) = own {
                 let ycfg = yandex_cfg.clone().unwrap();
                 let deps = stationd::yandex::runtime::YandexDeps {
+                    brain: brain.clone(),
                     volume: volume.clone(),
                     player: player.clone(),
                     schedule: schedule.clone(),
