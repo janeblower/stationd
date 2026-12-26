@@ -172,20 +172,20 @@ impl AuthManager {
         endpoints: AuthEndpoints,
         device_id: impl Into<String>,
         storage_path: impl Into<PathBuf>,
-    ) -> Self {
+    ) -> Result<Self> {
         let storage_path = storage_path.into();
-        let state = AccountStorage::load(&storage_path).unwrap_or_else(|err| {
-            log(format_args!("yandex auth: {err:#}"));
-            AccountStorage::default()
-        });
-        Self {
+        let state = AccountStorage::load(&storage_path)?;
+        if state.active().is_none() {
+            bail!("no Yandex account in {}", storage_path.display());
+        }
+        Ok(Self {
             http,
             endpoints,
             device_id: device_id.into(),
             storage_path,
             state: RwLock::new(state),
             refresh: tokio::sync::Mutex::default(),
-        }
+        })
     }
 
     /// Returns currently stored active credentials (without network I/O).
@@ -442,7 +442,7 @@ mod tests {
                 passport_url: self.server.uri(),
                 ..AuthEndpoints::new("Лайт")
             };
-            AuthManager::new(reqwest::Client::new(), endpoints, "L00TEST0000001", file)
+            AuthManager::new(reqwest::Client::new(), endpoints, "L00TEST0000001", file).unwrap()
         }
 
         async fn answer(&self, grant: &str, token: &str, with: ResponseTemplate, times: u64) {

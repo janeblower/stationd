@@ -292,13 +292,21 @@ async fn main() -> anyhow::Result<()> {
             } else {
                 (heard, None)
             };
-            let yandex_active = yandex_cfg.as_ref().is_some_and(|y| y.enabled);
-            if yandex_active && let Some((ref volume, ref player)) = own {
-                let ycfg = yandex_cfg.clone().unwrap();
+            let yandex = match (yandex_cfg.filter(|y| y.enabled), &own) {
+                (Some(cfg), Some((volume, player))) => stationd::yandex::runtime::prepare(cfg)
+                    .map_err(|err| {
+                        log(format_args!("yandex off, stationd answers itself: {err:#}"));
+                    })
+                    .ok()
+                    .map(|prepared| (prepared, volume.clone(), player.clone())),
+                _ => None,
+            };
+            tokio::spawn(stationd::maind::execute(schedule.subscribe(), own));
+            if let Some((prepared, volume, player)) = yandex {
                 let deps = stationd::yandex::runtime::YandexDeps {
                     brain: brain.clone(),
-                    volume: volume.clone(),
-                    player: player.clone(),
+                    volume,
+                    player,
                     schedule: schedule.clone(),
                     ring: ring.clone(),
                     ducker: ducker.clone(),
@@ -310,14 +318,8 @@ async fn main() -> anyhow::Result<()> {
                     timezone: timezone_name.clone(),
                     schedule_ids: Path::new(config_path).with_file_name(YANDEX_SCHEDULE_FILE),
                 };
-                if let Err(err) =
-                    stationd::yandex::runtime::start(ycfg, http_client()?, deps, heard, pushes)
-                {
-                    log(format_args!("yandex runtime failed to start: {err:#}"));
-                }
-                tokio::spawn(stationd::maind::execute(schedule.subscribe(), own));
+                stationd::yandex::runtime::start(prepared, deps, heard, pushes);
             } else {
-                tokio::spawn(stationd::maind::execute(schedule.subscribe(), own));
                 tokio::spawn(stationd::voice::run(
                     speaker,
                     heard,
@@ -400,7 +402,7 @@ async fn yandex_probe() -> anyhow::Result<()> {
         AuthEndpoints::new(&id.device_name),
         &id.device_id,
         &cfg.account_storage,
-    );
+    )?;
     let creds = auth
         .credentials()
         .context("no active credentials in account_storage.dat")?;
