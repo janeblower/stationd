@@ -2,18 +2,17 @@
 //! BlueZ system D-Bus (`org.bluez.Adapter1`, `org.bluez.Device1`,
 //! `org.bluez.MediaPlayer1`).
 //!
-//! Uses `dbus-send` on Linux so static `aarch64-unknown-linux-musl` builds need
+//! Runs `dbus-send` so static `aarch64-unknown-linux-musl` builds need
 //! no libdbus C dependency while staying 100% compatible with Station Lite's
 //! stock `bluetoothd`.
 
-use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result, bail};
-use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_ADAPTER: &str = "/org/bluez/hci0";
-pub const KNOWN_DEVICES_FILE: &str = "/data/quasar/data/bt_known_devices.dat";
+/// Without it a stuck bluetoothd holds the caller for 25 s.
+const REPLY_TIMEOUT: &str = "--reply-timeout=5000";
 
 /// Abstraction over BlueZ D-Bus calls for testability.
 pub trait BluezBus: Send + Sync {
@@ -30,6 +29,7 @@ impl BluezBus for SystemDbus {
             .args([
                 "--system",
                 "--print-reply",
+                REPLY_TIMEOUT,
                 "--dest=org.bluez",
                 path,
                 "org.freedesktop.DBus.Properties.Set",
@@ -53,6 +53,7 @@ impl BluezBus for SystemDbus {
         cmd.args([
             "--system",
             "--print-reply",
+            REPLY_TIMEOUT,
             "--dest=org.bluez",
             path,
             &format!("{iface}.{method}"),
@@ -71,33 +72,30 @@ impl BluezBus for SystemDbus {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct KnownDevice {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectedDevice {
     pub mac: String,
     pub name: String,
+    /// Its `MediaPlayer1`, if it has one.
+    pub player: Option<String>,
 }
 
-/// High-level Bluetooth A2DP sink & AVRCP controller.
+/// High-level Bluetooth A2DP sink & AVRCP controller. Its calls block until
+/// BlueZ answers.
 pub struct BluetoothController {
     bus: Box<dyn BluezBus>,
     adapter: String,
-    devices_path: PathBuf,
 }
 
 impl BluetoothController {
     pub fn speaker() -> Self {
-        Self::new(Box::new(SystemDbus), DEFAULT_ADAPTER, KNOWN_DEVICES_FILE)
+        Self::new(Box::new(SystemDbus), DEFAULT_ADAPTER)
     }
 
-    pub fn new(
-        bus: Box<dyn BluezBus>,
-        adapter: impl Into<String>,
-        devices_path: impl Into<PathBuf>,
-    ) -> Self {
+    pub fn new(bus: Box<dyn BluezBus>, adapter: impl Into<String>) -> Self {
         Self {
             bus,
             adapter: adapter.into(),
-            devices_path: devices_path.into(),
         }
     }
 
@@ -141,157 +139,92 @@ impl BluetoothController {
         )
     }
 
-    /// Connects or disconnects a paired device by MAC (`AA:BB:CC:DD:EE:FF`).
-    pub fn connect_device(&self, mac: &str, connect: bool) -> Result<()> {
-        let path = self.device_path(mac);
-        let method = if connect { "Connect" } else { "Disconnect" };
-        self.bus.call(&path, "org.bluez.Device1", method, &[])?;
-        Ok(())
-    }
-
-    /// Sends an AVRCP MediaPlayer1 command (`Play`, `Pause`, `Next`, `Previous`, `Stop`).
-    pub fn avrcp(&self, mac: &str, action: &str) -> Result<()> {
-        let player_path = format!("{}/player0", self.device_path(mac));
-        self.bus
-            .call(&player_path, "org.bluez.MediaPlayer1", action, &[])?;
-        Ok(())
-    }
-
-    /// Queries BlueZ ObjectManager for currently connected devices.
-    pub fn connected_devices(&self) -> Vec<KnownDevice> {
-        let Ok(out) = self.bus.call(
+    /// The devices connected now.
+    pub fn connected_devices(&self) -> Result<Vec<ConnectedDevice>> {
+        let objects = self.bus.call(
             "/",
             "org.freedesktop.DBus.ObjectManager",
             "GetManagedObjects",
             &[],
-        ) else {
-            return Vec::new();
-        };
-        parse_connected_devices(&out)
+        )?;
+        Ok(parse_connected_devices(&objects))
     }
 
-    /// Sends an AVRCP MediaPlayer1 command to the first currently connected device.
+    /// Sends a MediaPlayer1 command (`Play`, `Pause`, `Next`, `Previous`,
+    /// `Stop`) to the first connected device with a player; `false` if there
+    /// is none.
     pub fn avrcp_active(&self, action: &str) -> Result<bool> {
-        let devices = self.connected_devices();
-        let Some(dev) = devices.first() else {
+        let devices = self.connected_devices()?;
+        let Some(player) = devices.into_iter().find_map(|d| d.player) else {
             return Ok(false);
         };
-        self.avrcp(&dev.mac, action)?;
+        self.bus
+            .call(&player, "org.bluez.MediaPlayer1", action, &[])?;
         Ok(true)
     }
+}
 
-    pub fn load_known_devices(&self) -> Vec<KnownDevice> {
-        read_known(&self.devices_path)
+/// The connected `Device1`s of a `GetManagedObjects` answer as `dbus-send
+/// --print-reply` prints it, each with the `MediaPlayer1` below it.
+fn parse_connected_devices(dbus_out: &str) -> Vec<ConnectedDevice> {
+    #[derive(Default)]
+    struct Object {
+        path: String,
+        mac: String,
+        name: String,
+        connected: bool,
+        player: bool,
     }
-
-    pub fn remember_device(&self, mac: &str, name: &str) -> Result<()> {
-        let mut list = read_known(&self.devices_path);
-        let mac_up = mac.to_ascii_uppercase();
-        if let Some(existing) = list.iter_mut().find(|d| d.mac == mac_up) {
-            existing.name = name.to_owned();
-        } else {
-            list.push(KnownDevice {
-                mac: mac_up,
-                name: name.to_owned(),
+    let mut objects: Vec<Object> = Vec::new();
+    let (mut interface, mut key) = (String::new(), String::new());
+    for line in dbus_out.lines().map(str::trim) {
+        if let Some(path) = line.strip_prefix("object path ") {
+            objects.push(Object {
+                path: path.trim_matches('"').to_owned(),
+                ..Object::default()
             });
+            interface.clear();
+            continue;
         }
-        if let Some(parent) = self.devices_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(&self.devices_path, serde_json::to_string_pretty(&list)?)?;
-        Ok(())
-    }
-
-    fn device_path(&self, mac: &str) -> String {
-        let norm = mac.trim().to_ascii_uppercase().replace(':', "_");
-        format!("{}/dev_{norm}", self.adapter)
-    }
-}
-
-fn read_known(path: &Path) -> Vec<KnownDevice> {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
-}
-
-/// Parses `dbus-send --print-reply / org.freedesktop.DBus.ObjectManager.GetManagedObjects`
-/// output to extract connected `org.bluez.Device1` entries (`Address`, `Name`/`Alias`, `Connected=true`).
-fn parse_connected_devices(dbus_out: &str) -> Vec<KnownDevice> {
-    let mut devices = Vec::new();
-    let mut in_device = false;
-    let mut cur_mac = String::new();
-    let mut cur_name = String::new();
-    let mut cur_connected = false;
-    let mut last_key = String::new();
-
-    let flush =
-        |out: &mut Vec<KnownDevice>, mac: &mut String, name: &mut String, conn: &mut bool| {
-            if *conn && !mac.is_empty() {
-                out.push(KnownDevice {
-                    mac: mac.to_ascii_uppercase(),
-                    name: if name.is_empty() {
-                        mac.clone()
-                    } else {
-                        name.clone()
-                    },
-                });
-            }
-            mac.clear();
-            name.clear();
-            *conn = false;
+        let Some(object) = objects.last_mut() else {
+            continue;
         };
-
-    for raw in dbus_out.lines() {
-        let line = raw.trim();
-        if line.starts_with("object path \"") {
-            flush(
-                &mut devices,
-                &mut cur_mac,
-                &mut cur_name,
-                &mut cur_connected,
-            );
-            in_device = false;
-            last_key.clear();
-        } else if line == "string \"org.bluez.Device1\"" {
-            in_device = true;
-            last_key.clear();
-        } else if in_device && line.starts_with("string \"org.bluez.") {
-            in_device = false;
-            last_key.clear();
-        } else if in_device {
-            if let Some(val) = extract_quoted(line, "string \"")
-                && !line.starts_with("variant ")
-            {
-                last_key = val.to_owned();
-            } else if let Some(rest) = line.strip_prefix("variant ") {
-                match last_key.as_str() {
-                    "Address" => {
-                        if let Some(v) = extract_quoted(rest, "string \"") {
-                            cur_mac = v.to_owned();
-                        }
-                    }
-                    "Name" | "Alias" if cur_name.is_empty() => {
-                        if let Some(v) = extract_quoted(rest, "string \"") {
-                            cur_name = v.to_owned();
-                        }
-                    }
-                    "Connected" => {
-                        cur_connected = rest.contains("boolean true");
-                    }
-                    _ => {}
+        if let Some(value) = line.strip_prefix("variant ") {
+            let text = || {
+                extract_quoted(value, "string \"")
+                    .unwrap_or_default()
+                    .to_owned()
+            };
+            match (interface.as_str(), key.as_str()) {
+                ("org.bluez.Device1", "Address") => object.mac = text().to_ascii_uppercase(),
+                ("org.bluez.Device1", "Name") => object.name = text(),
+                ("org.bluez.Device1", "Alias") if object.name.is_empty() => object.name = text(),
+                ("org.bluez.Device1", "Connected") => {
+                    object.connected = value.contains("boolean true");
                 }
-                last_key.clear();
+                _ => {}
             }
+            key.clear();
+        } else if let Some(word) = extract_quoted(line, "string \"") {
+            if word.starts_with("org.") {
+                object.player |= word == "org.bluez.MediaPlayer1";
+                word.clone_into(&mut interface);
+            }
+            word.clone_into(&mut key);
         }
     }
-    flush(
-        &mut devices,
-        &mut cur_mac,
-        &mut cur_name,
-        &mut cur_connected,
-    );
-    devices
+    objects
+        .iter()
+        .filter(|o| o.connected && !o.mac.is_empty())
+        .map(|o| ConnectedDevice {
+            mac: o.mac.clone(),
+            name: if o.name.is_empty() { &o.mac } else { &o.name }.clone(),
+            player: objects
+                .iter()
+                .find(|p| p.player && p.path.starts_with(&format!("{}/", o.path)))
+                .map(|p| p.path.clone()),
+        })
+        .collect()
 }
 
 fn extract_quoted<'a>(line: &'a str, prefix: &str) -> Option<&'a str> {
@@ -306,7 +239,10 @@ mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
 
-    struct MockBus(Arc<Mutex<Vec<String>>>);
+    struct MockBus {
+        calls: Arc<Mutex<Vec<String>>>,
+        objects: Option<&'static str>,
+    }
 
     impl BluezBus for MockBus {
         fn set_property(
@@ -316,66 +252,45 @@ mod tests {
             prop: &str,
             typed_value: &str,
         ) -> Result<()> {
-            self.0
-                .lock()
-                .unwrap()
-                .push(format!("SET {path} {iface}.{prop}={typed_value}"));
+            let call = format!("SET {path} {iface}.{prop}={typed_value}");
+            self.calls.lock().unwrap().push(call);
             Ok(())
         }
 
         fn call(&self, path: &str, iface: &str, method: &str, _args: &[&str]) -> Result<String> {
-            self.0
-                .lock()
-                .unwrap()
-                .push(format!("CALL {path} {iface}.{method}"));
-            Ok(String::new())
+            let call = format!("CALL {path} {iface}.{method}");
+            self.calls.lock().unwrap().push(call);
+            Ok(self.objects.context("no bluetoothd")?.to_owned())
         }
     }
 
-    #[test]
-    fn powers_adapter_pairs_controls_avrcp_and_persists_known_devices() {
-        let dir = std::env::temp_dir().join(format!("stationd-bt-{}", uuid::Uuid::new_v4()));
-        let calls = Arc::new(Mutex::new(Vec::new()));
-        let bt = BluetoothController::new(
-            Box::new(MockBus(calls.clone())),
-            DEFAULT_ADAPTER,
-            dir.join("bt_known_devices.dat"),
-        );
+    fn controller(objects: Option<&'static str>) -> (BluetoothController, Arc<Mutex<Vec<String>>>) {
+        let calls = Arc::default();
+        let bus = MockBus {
+            calls: Arc::clone(&calls),
+            objects,
+        };
+        (
+            BluetoothController::new(Box::new(bus), DEFAULT_ADAPTER),
+            calls,
+        )
+    }
 
-        bt.set_powered(true, Some("Yandex Station Lite B0VCB"))
-            .unwrap();
-        bt.set_pairing(true, 180).unwrap();
-        bt.connect_device("aa:bb:cc:dd:ee:ff", true).unwrap();
-        bt.avrcp("aa:bb:cc:dd:ee:ff", "Next").unwrap();
-        bt.remember_device("aa:bb:cc:dd:ee:ff", "Pixel").unwrap();
-
-        let log = calls.lock().unwrap();
-        assert!(
-            log.iter()
-                .any(|c| c == "SET /org/bluez/hci0 org.bluez.Adapter1.Powered=boolean:true")
-        );
-        assert!(
-            log.iter()
-                .any(|c| c == "SET /org/bluez/hci0 org.bluez.Adapter1.Discoverable=boolean:true")
-        );
-        assert!(
-            log.iter().any(
-                |c| c == "CALL /org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF org.bluez.Device1.Connect"
+    const PHONE: &str = r#"
+      dict entry(
+         object path "/org/bluez/hci0/dev_11_22_33_44_55_66/player1"
+         array [
+            dict entry(
+               string "org.bluez.MediaPlayer1"
+               array [
+                  dict entry(
+                     string "Name"
+                     variant                         string "Player"
+                  )
+               ]
             )
-        );
-        assert!(log.iter().any(|c| c
-            == "CALL /org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF/player0 org.bluez.MediaPlayer1.Next"));
-
-        let known = bt.load_known_devices();
-        assert_eq!(
-            known,
-            vec![KnownDevice {
-                mac: "AA:BB:CC:DD:EE:FF".into(),
-                name: "Pixel".into()
-            }]
-        );
-
-        let sample_dbus = r#"
+         ]
+      )
       dict entry(
          object path "/org/bluez/hci0/dev_11_22_33_44_55_66"
          array [
@@ -391,6 +306,10 @@ mod tests {
                      variant                         string "My Phone"
                   )
                   dict entry(
+                     string "Adapter"
+                     variant                         object path "/org/bluez/hci0"
+                  )
+                  dict entry(
                      string "Connected"
                      variant                         boolean true
                   )
@@ -399,13 +318,42 @@ mod tests {
          ]
       )
 "#;
+
+    #[test]
+    fn powers_the_adapter_and_pairs() {
+        let (bt, calls) = controller(Some(""));
+        bt.set_powered(true, Some("Speaker")).unwrap();
+        bt.set_pairing(true, 180).unwrap();
+        let calls = calls.lock().unwrap();
+        for want in ["Powered=boolean:true", "Discoverable=boolean:true"] {
+            let want = format!("SET /org/bluez/hci0 org.bluez.Adapter1.{want}");
+            assert!(calls.contains(&want), "{want}");
+        }
+    }
+
+    #[test]
+    fn controls_the_player_of_the_connected_device() {
+        let (bt, calls) = controller(Some(PHONE));
+        let player = "/org/bluez/hci0/dev_11_22_33_44_55_66/player1";
         assert_eq!(
-            parse_connected_devices(sample_dbus),
-            vec![KnownDevice {
+            bt.connected_devices().unwrap(),
+            [ConnectedDevice {
                 mac: "11:22:33:44:55:66".into(),
                 name: "My Phone".into(),
+                player: Some(player.into()),
             }]
         );
-        let _ = std::fs::remove_dir_all(dir);
+        assert!(bt.avrcp_active("Next").unwrap());
+        let want = format!("CALL {player} org.bluez.MediaPlayer1.Next");
+        assert_eq!(calls.lock().unwrap().last(), Some(&want));
+    }
+
+    #[test]
+    fn a_dead_bus_is_an_error_not_an_empty_list() {
+        let (bt, _) = controller(None);
+        assert!(bt.connected_devices().is_err());
+        assert!(bt.avrcp_active("Next").is_err());
+        let (bt, _) = controller(Some(""));
+        assert!(!bt.avrcp_active("Next").unwrap());
     }
 }
