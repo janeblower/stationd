@@ -379,10 +379,7 @@ async fn yandex_probe() -> anyhow::Result<()> {
         "hardware: {} (led={:?}, clock={})",
         hw.device_type, hw.led_kind, hw.has_clock
     );
-    let id = DeviceIdentity::load(
-        &cfg.software_version,
-        Path::new(stationd::device::QUASAR_DATA),
-    )?;
+    let id = DeviceIdentity::load(&cfg, Path::new(stationd::device::QUASAR_DATA))?;
     println!(
         "identity: device_id={} type={} uuid={}",
         id.device_id, id.device_type, id.uuid
@@ -400,7 +397,7 @@ async fn yandex_probe() -> anyhow::Result<()> {
     let http = http_client()?;
     let auth = AuthManager::new(
         http.clone(),
-        AuthEndpoints::default(),
+        AuthEndpoints::new(&id.device_name),
         &id.device_id,
         &cfg.account_storage,
     );

@@ -46,15 +46,15 @@ pub struct AuthEndpoints {
     pub device_name: String,
 }
 
-impl Default for AuthEndpoints {
-    fn default() -> Self {
+impl AuthEndpoints {
+    pub fn new(device_name: impl Into<String>) -> Self {
         Self {
             passport_url: "https://oauth.yandex.ru".into(),
             x_token_client_id: "ee06d0aa5b0b4fbe8ae476bb33d13721".into(),
             x_token_client_secret: "8308d2ea7299475a84be851fe32a57d3".into(),
             auth_token_client_id: "0f7488e7bfdf49be85c64158f2b67c6c".into(),
             auth_token_client_secret: "8e9800ee9c9f4a5db6933b8fb88fef6a".into(),
-            device_name: "Яндекс.Станция Лайт".into(),
+            device_name: device_name.into(),
         }
     }
 }
@@ -440,7 +440,7 @@ mod tests {
             .unwrap();
             let endpoints = AuthEndpoints {
                 passport_url: self.server.uri(),
-                ..AuthEndpoints::default()
+                ..AuthEndpoints::new("Лайт")
             };
             AuthManager::new(reqwest::Client::new(), endpoints, "L00TEST0000001", file)
         }

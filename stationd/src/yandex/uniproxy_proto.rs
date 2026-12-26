@@ -523,12 +523,12 @@ struct AckPayload {
     header: Option<EventHeader>,
 }
 
-pub fn experiments_proto(flags: &[&str]) -> ExperimentsProto {
+fn experiments_proto(flags: &[String]) -> ExperimentsProto {
     ExperimentsProto {
         storage: flags
             .iter()
-            .map(|&f| ExperimentEntry {
-                key: f.to_owned(),
+            .map(|f| ExperimentEntry {
+                key: f.clone(),
                 value: Some(ExperimentValue { string: "1".into() }),
             })
             .collect(),
@@ -559,11 +559,8 @@ pub fn encode_sync_state(
         oauth_token: oauth_token.to_owned(),
         api_key: api_key.to_owned(),
         application: Some(app),
-        supported_features: YANDEXMICRO_SUPPORTED_FEATURES
-            .iter()
-            .map(|s| (*s).to_owned())
-            .collect(),
-        experiments: Some(experiments_proto(YANDEXMICRO_EXPERIMENTS)),
+        supported_features: identity.supported_features.clone(),
+        experiments: Some(experiments_proto(&identity.experiments)),
         supported_proto_alice_api_events: SUPPORTED_PROTO_ALICE_API_EVENTS.to_vec(),
         user_accounts: vec![SyncUserAccount {
             oauth_token: oauth_token.to_owned(),
@@ -611,14 +608,11 @@ pub fn encode_voice_input(
                 payload: None,
                 name: None,
             }),
-            experiments: Some(experiments_proto(YANDEXMICRO_EXPERIMENTS)),
+            experiments: Some(experiments_proto(&identity.experiments)),
             device_state: Some(device_state),
             additional_options: Some(AdditionalOptions {
                 oauth_token: oauth_token.to_owned(),
-                supported_features: YANDEXMICRO_SUPPORTED_FEATURES
-                    .iter()
-                    .map(|s| (*s).to_owned())
-                    .collect(),
+                supported_features: identity.supported_features.clone(),
             }),
             voice_session: true,
         }),
@@ -662,14 +656,11 @@ pub fn encode_text_or_action(
         application: Some(Application::from_identity(identity, lang, timezone)),
         request: Some(FullAliceRequestBody {
             event: Some(event),
-            experiments: Some(experiments_proto(YANDEXMICRO_EXPERIMENTS)),
+            experiments: Some(experiments_proto(&identity.experiments)),
             device_state: Some(device_state),
             additional_options: Some(AdditionalOptions {
                 oauth_token: oauth_token.to_owned(),
-                supported_features: YANDEXMICRO_SUPPORTED_FEATURES
-                    .iter()
-                    .map(|s| (*s).to_owned())
-                    .collect(),
+                supported_features: identity.supported_features.clone(),
             }),
             voice_session,
         }),
@@ -791,6 +782,7 @@ mod tests {
             app_id: "aliced".into(),
             app_version: "1.0".into(),
             uuid: "0123456789abcdef0123456789abcdef".into(),
+            ..DeviceIdentity::default()
         }
     }
 

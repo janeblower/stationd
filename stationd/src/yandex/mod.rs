@@ -21,7 +21,8 @@ use serde::{Deserialize, Serialize};
 /// Bounds each request to the cloud, body included.
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// Configuration for native Yandex services interoperability (`yandexmicro` defaults).
+/// Configuration for native Yandex services interoperability .
+/// What the speaker reports about itself has a default on Station Lite only.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct YandexConfig {
@@ -37,10 +38,14 @@ pub struct YandexConfig {
     pub account_storage: String,
     #[serde(default = "default_api_key")]
     pub api_key: String,
-    #[serde(default = "default_software_version")]
-    pub software_version: String,
-    #[serde(default = "default_device_name")]
-    pub device_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub software_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supported_features: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub experiments: Option<Vec<String>>,
 }
 
 impl Default for YandexConfig {
@@ -52,8 +57,10 @@ impl Default for YandexConfig {
             keymaster_socket: default_keymaster_socket(),
             account_storage: default_account_storage(),
             api_key: default_api_key(),
-            software_version: default_software_version(),
-            device_name: default_device_name(),
+            software_version: None,
+            device_name: None,
+            supported_features: None,
+            experiments: None,
         }
     }
 }
@@ -76,12 +83,4 @@ fn default_account_storage() -> String {
 
 fn default_api_key() -> String {
     "51ae06cc-5c8f-48dc-93ae-7214517679e6".into()
-}
-
-fn default_software_version() -> String {
-    "0.369.1.46.4778262442.20261013.297".into()
-}
-
-fn default_device_name() -> String {
-    "Яндекс.Станция Лайт".into()
 }

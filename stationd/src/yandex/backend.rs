@@ -235,6 +235,7 @@ mod tests {
             app_id: "aliced".into(),
             app_version: "1.0".into(),
             uuid: "0123456789abcdef0123456789abcdef".into(),
+            ..DeviceIdentity::default()
         }
     }
 
