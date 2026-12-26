@@ -6,7 +6,7 @@
 //!   (`glagol.security.server_certificate` / `server_private_key`).
 //! - Incoming JSON frames carry `conversationToken`, `id`, and `payload`
 //!   (`command`: `ping`, `sendText`, `play`, `stop`, `next`,
-//!   `prev`, `rewind`, `setVolume`, `setAlarm`, `vinsRequest`, `update_state`).
+//!   `prev`, `rewind`, `setVolume`, `update_state`); others are refused.
 //! - Token is validated via [`TokenVerifier`] (with in-memory caching).
 //! - Broadcasts updated [`GlagolState`] snapshots to all connected clients.
 
@@ -132,11 +132,8 @@ pub enum GlagolCommand {
     Shuffle(bool),
     StopAlarm,
     SetVolume(f64),
-    SetAlarm(Value),
-    VinsRequest(Value),
     ServerAction { name: String, payload: Value },
-    UpdateState(Value),
-    Other { command: String, payload: Value },
+    UpdateState,
 }
 
 #[derive(Debug, Deserialize)]
@@ -268,12 +265,20 @@ impl GlagolServer {
                                 continue;
                             }
                             authorized = true;
-                            let cmd = parse_command(&frame.payload);
-                            if cmd != GlagolCommand::Ping {
-                                let _ = self.commands.send(cmd);
-                            }
+                            let status = match parse_command(&frame.payload) {
+                                Some(GlagolCommand::Ping) => "SUCCESS",
+                                Some(cmd) => {
+                                    let _ = self.commands.send(cmd);
+                                    "SUCCESS"
+                                }
+                                None => {
+                                    let command = &frame.payload["command"];
+                                    log(format_args!("glagol: unsupported command {command}"));
+                                    "UNSUPPORTED"
+                                }
+                            };
                             let state = self.state.borrow().clone();
-                            let reply = self.state_envelope(Some(&frame.id), "SUCCESS", &state);
+                            let reply = self.state_envelope(Some(&frame.id), status, &state);
                             send(&mut tx, Message::Text(reply.to_string().into())).await?;
                         }
                         Message::Ping(p) => {
@@ -322,12 +327,13 @@ impl GlagolServer {
     }
 }
 
-pub fn parse_command(payload: &Value) -> GlagolCommand {
+/// `None` for a command nothing here carries out.
+pub fn parse_command(payload: &Value) -> Option<GlagolCommand> {
     let cmd = payload
         .get("command")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    match cmd {
+    let cmd = match cmd {
         "ping" => GlagolCommand::Ping,
         "sendText" => GlagolCommand::SendText(
             payload
@@ -367,8 +373,6 @@ pub fn parse_command(payload: &Value) -> GlagolCommand {
                 .unwrap_or(0.5)
                 .clamp(0.0, 1.0),
         ),
-        "setAlarm" => GlagolCommand::SetAlarm(payload.clone()),
-        "vinsRequest" => GlagolCommand::VinsRequest(payload.clone()),
         "serverAction" => GlagolCommand::ServerAction {
             name: payload
                 .get("serverActionEventPayload")
@@ -383,12 +387,10 @@ pub fn parse_command(payload: &Value) -> GlagolCommand {
                 .cloned()
                 .unwrap_or(Value::Null),
         },
-        "update_state" | "updateState" => GlagolCommand::UpdateState(payload.clone()),
-        other => GlagolCommand::Other {
-            command: other.to_owned(),
-            payload: payload.clone(),
-        },
-    }
+        "update_state" | "updateState" => GlagolCommand::UpdateState,
+        _ => return None,
+    };
+    Some(cmd).filter(|c| !matches!(c, GlagolCommand::ServerAction { name, .. } if name.is_empty()))
 }
 
 fn now_ms() -> u64 {
@@ -621,7 +623,26 @@ mod tests {
         let _ = ws.next().await.unwrap().unwrap();
         assert_eq!(f.commands.recv().await, Some(GlagolCommand::SetVolume(0.8)));
 
-        // 4. Broadcast state push reaches authorized client
+        // 4. A command nothing carries out is not a success
+        ws.send(Message::Text(
+            serde_json::json!({
+                "conversationToken": "valid-jwt",
+                "id": "r4",
+                "payload": {"command": "setAlarm"}
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        let Message::Text(resp) = ws.next().await.unwrap().unwrap() else {
+            panic!()
+        };
+        let v: Value = serde_json::from_str(&resp).unwrap();
+        assert_eq!(v["status"], "UNSUPPORTED");
+        assert!(f.commands.try_recv().is_err());
+
+        // 5. Broadcast state push reaches authorized client
         let next_state = GlagolState {
             alice_state: "LISTENING".into(),
             playing: false,
