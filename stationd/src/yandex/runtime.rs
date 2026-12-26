@@ -211,6 +211,43 @@ struct SharedState {
 }
 
 impl SharedState {
+    fn new(
+        cfg: YandexConfig,
+        identity: DeviceIdentity,
+        auth: Arc<AuthManager>,
+        backend: Arc<BackendClient>,
+        deps: YandexDeps,
+        glagol_state: watch::Sender<GlagolState>,
+    ) -> Self {
+        Self {
+            cfg,
+            identity,
+            auth,
+            backend,
+            deps: Arc::new(deps),
+            session: RwLock::new(None),
+            glagol_state,
+            glagol_updates: broadcast::channel(64).0,
+            glagol_task: tokio::sync::Mutex::new(None),
+            current_player: Mutex::new(None),
+            pending_next: Mutex::new(None),
+            yandex_schedule_ids: Mutex::new(HashMap::new()),
+            ring_task: tokio::sync::Mutex::new(None),
+            ringing_is_alarm: AtomicBool::new(false),
+            alarm_max_level: AtomicU8::new(7),
+            alarm_max_level_set: AtomicBool::new(false),
+            alarm_sound_action: Mutex::new(None),
+            repeat_mode: Mutex::new("none".into()),
+            shuffle: AtomicBool::new(false),
+            bt_powered: AtomicBool::new(false),
+            bt_ring_hold: tokio::sync::Mutex::new(None),
+            notif_ring_hold: tokio::sync::Mutex::new(None),
+            dnd: AtomicBool::new(false),
+            smart_volume: SmartVolume::new(false),
+            follow_up_pending: AtomicBool::new(false),
+        }
+    }
+
     fn set_alice_state(&self, alice_state: &str) {
         let playing = self.deps.sounding.playing.load(Ordering::Relaxed);
         let has_next = self.pending_next.lock().ok().is_some_and(|g| g.is_some());
@@ -567,36 +604,16 @@ pub fn start(
         ..GlagolState::default()
     };
     let (glagol_state, glagol_state_rx) = watch::channel(initial_glagol);
-    let (glagol_updates, _) = broadcast::channel(64);
     let (glagol_cmd_tx, glagol_cmd_rx) = mpsc::unbounded_channel();
 
-    let shared = Arc::new(SharedState {
+    let shared = Arc::new(SharedState::new(
         cfg,
         identity,
         auth,
         backend,
-        deps: Arc::new(deps),
-        session: RwLock::new(None),
+        deps,
         glagol_state,
-        glagol_updates,
-        glagol_task: tokio::sync::Mutex::new(None),
-        current_player: Mutex::new(None),
-        pending_next: Mutex::new(None),
-        yandex_schedule_ids: Mutex::new(HashMap::new()),
-        ring_task: tokio::sync::Mutex::new(None),
-        ringing_is_alarm: AtomicBool::new(false),
-        alarm_max_level: AtomicU8::new(7),
-        alarm_max_level_set: AtomicBool::new(false),
-        alarm_sound_action: Mutex::new(None),
-        repeat_mode: Mutex::new("none".into()),
-        shuffle: AtomicBool::new(false),
-        bt_powered: AtomicBool::new(false),
-        bt_ring_hold: tokio::sync::Mutex::new(None),
-        notif_ring_hold: tokio::sync::Mutex::new(None),
-        dnd: AtomicBool::new(false),
-        smart_volume: SmartVolume::new(false),
-        follow_up_pending: AtomicBool::new(false),
-    });
+    ));
 
     tokio::spawn(sync_loop(shared.clone(), glagol_state_rx, glagol_cmd_tx));
     tokio::spawn(uniproxy_supervisor(shared.clone()));
@@ -1537,16 +1554,61 @@ async fn run_text_turn(shared: &Arc<SharedState>, text: &str) {
     shared.set_alice_state("IDLE");
 }
 
+/// What a Glagol command asks the cloud for.
+enum Asked {
+    Text(String),
+    Action {
+        name: String,
+        payload: Option<prost_types::Struct>,
+    },
+}
+
+/// Asks the cloud one thing at a time beside the command loop, so that a stop
+/// or a volume change does not wait for the answer.
+struct Asker {
+    queue: mpsc::UnboundedSender<Asked>,
+    _task: AbortOnDrop,
+}
+
+impl Asker {
+    fn new(shared: Arc<SharedState>) -> Self {
+        let (queue, mut asked) = mpsc::unbounded_channel();
+        let task = tokio::spawn(async move {
+            while let Some(asked) = asked.recv().await {
+                match asked {
+                    Asked::Text(text) => run_text_turn(&shared, &text).await,
+                    Asked::Action { name, payload } => {
+                        run_server_action(shared.clone(), name, payload).await;
+                    }
+                }
+            }
+        });
+        Self {
+            queue,
+            _task: AbortOnDrop(task),
+        }
+    }
+
+    fn text(&self, text: impl Into<String>) {
+        let _ = self.queue.send(Asked::Text(text.into()));
+    }
+
+    fn action(&self, name: String, payload: Option<prost_types::Struct>) {
+        let _ = self.queue.send(Asked::Action { name, payload });
+    }
+}
+
 async fn glagol_command_loop(
     shared: Arc<SharedState>,
     mut cmds: mpsc::UnboundedReceiver<GlagolCommand>,
 ) {
+    let mut asker = Asker::new(shared.clone());
     while let Some(cmd) = cmds.recv().await {
         match cmd {
             GlagolCommand::Ping => {}
             GlagolCommand::SendText(text) => {
                 log(format_args!("glagol: sendText {text:?}"));
-                run_text_turn(&shared, &text).await;
+                asker.text(text);
             }
             GlagolCommand::SetVolume(vol) => {
                 let level = (vol.clamp(0.0, 1.0) * 10.0).round() as u8;
@@ -1557,6 +1619,7 @@ async fn glagol_command_loop(
                 }
             }
             GlagolCommand::Stop => {
+                asker = Asker::new(shared.clone());
                 let _ = shared.stop_ring().await;
                 let _ = shared
                     .deps
@@ -1579,19 +1642,19 @@ async fn glagol_command_loop(
                     shared.deps.ring.flash(Flash::PlayerContinue);
                     shared.set_alice_state("IDLE");
                 } else {
-                    run_text_turn(&shared, "продолжи").await;
+                    asker.text("продолжи");
                 }
             }
             GlagolCommand::Next => {
                 if let Some(cb) = shared.take_pending_next() {
                     shared.deps.ring.flash(Flash::PlayerNext);
-                    run_server_action(shared.clone(), cb.name, cb.payload).await;
+                    asker.action(cb.name, cb.payload);
                 } else {
-                    run_text_turn(&shared, "следующий трек").await;
+                    asker.text("следующий трек");
                 }
             }
             GlagolCommand::Prev => {
-                run_text_turn(&shared, "предыдущий трек").await;
+                asker.text("предыдущий трек");
             }
             GlagolCommand::Rewind(pos_secs) => {
                 let target_ms = (pos_secs.max(0.0) * 1000.0) as u64;
@@ -1616,7 +1679,7 @@ async fn glagol_command_loop(
                     "all" => "включи повтор",
                     _ => "выключи повтор",
                 };
-                run_text_turn(&shared, phrase).await;
+                asker.text(phrase);
             }
             GlagolCommand::Shuffle(on) => {
                 let phrase = if on {
@@ -1624,7 +1687,7 @@ async fn glagol_command_loop(
                 } else {
                     "выключи перемешивание"
                 };
-                run_text_turn(&shared, phrase).await;
+                asker.text(phrase);
             }
             GlagolCommand::StopAlarm => {
                 if shared.stop_ring().await {
@@ -1632,17 +1695,12 @@ async fn glagol_command_loop(
                 }
             }
             GlagolCommand::ServerAction { name, payload } => {
-                if !name.is_empty() {
-                    let s_payload = payload.as_object().cloned().map(crate::device::json_struct);
-                    run_server_action(shared.clone(), name, s_payload).await;
-                }
+                let payload = payload.as_object().cloned().map(crate::device::json_struct);
+                asker.action(name, payload);
             }
-            GlagolCommand::UpdateState(_) => {
+            GlagolCommand::UpdateState => {
                 let state = shared.glagol_state.borrow().alice_state.clone();
                 shared.set_alice_state(&state);
-            }
-            other => {
-                log(format_args!("glagol: unhandled command {other:?}"));
             }
         }
     }
@@ -2311,6 +2369,172 @@ mod tests {
         })
     }
 
+    /// A runtime with fake hardware and no session yet.
+    struct Station {
+        dir: std::path::PathBuf,
+        shared: Arc<SharedState>,
+        follow_up: mpsc::UnboundedReceiver<()>,
+    }
+
+    impl Station {
+        fn new() -> Self {
+            let _ = rustls::crypto::ring::default_provider().install_default();
+            let dir = std::env::temp_dir().join(format!("stationd-rt-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("last_vendor_volume"), "6").unwrap();
+            std::fs::write(dir.join("is_speaker_muted"), "0").unwrap();
+            let acct_path = dir.join("account_storage.dat");
+            let storage = AccountStorage {
+                accounts: vec![AccountInfo {
+                    id: 42,
+                    x_token: "x-rt".into(),
+                    auth_token: "tok-rt".into(),
+                    refresh_token: "r-rt".into(),
+                    x_token_expires_at: u64::MAX,
+                    account_type: AccountType::Owner as i32,
+                }],
+                active_uid: 42,
+            };
+            storage.save_atomic(&acct_path).unwrap();
+
+            let mixer_val = Arc::new(AtomicU8::new(100));
+            let volume = Arc::new(Volume::new(Box::new(FakeMixer(mixer_val.clone())), &dir));
+            let tz = jiff::tz::TimeZone::get("UTC").unwrap();
+            let schedule = Arc::new(Schedule::load(None, tz).unwrap().ringing_here(true));
+            let player = Arc::new(MediaPlayer::new(schedule.clone()).unwrap());
+            let ring = Ring::spawn(&dir.join("fb"), &dir, &dir.join("left"), true);
+            let ducker = Arc::new(Ducker::new(
+                Box::new(FakeMixer(mixer_val.clone())),
+                dir.join("duck"),
+            ));
+            let sounding = Arc::new(Sounding::default());
+            let bluetooth = Arc::new(BluetoothController::new(
+                Box::new(FakeBus),
+                "/org/bluez/hci0",
+                dir.join("bt.dat"),
+            ));
+
+            let identity = DeviceIdentity {
+                device_id: "L00TEST0000001".into(),
+                device_type: "yandexmicro".into(),
+                manufacturer: "Yandex".into(),
+                software_version: "0.369.1".into(),
+                os: "Linux".into(),
+                os_version: "1.0".into(),
+                app_id: "aliced".into(),
+                app_version: "1.0".into(),
+                uuid: "0123456789abcdef0123456789abcdef".into(),
+            };
+            let http = reqwest::Client::new();
+            let auth = Arc::new(AuthManager::new(
+                http.clone(),
+                AuthEndpoints::default(),
+                &identity.device_id,
+                &acct_path,
+            ));
+            let backend = Arc::new(BackendClient::new(
+                http,
+                "http://127.0.0.1:1",
+                identity.clone(),
+                Arc::new(FakeSigner),
+            ));
+            let (follow_tx, follow_up) = mpsc::unbounded_channel();
+            let mute = Arc::new(MicMute::default());
+            let deps = YandexDeps {
+                volume,
+                player,
+                schedule,
+                ring,
+                ducker,
+                sounding,
+                bluetooth,
+                mute,
+                follow_up: Some(follow_tx),
+                lang: "ru-RU".into(),
+                timezone: "UTC".into(),
+            };
+            let shared = SharedState::new(
+                YandexConfig::default(),
+                identity,
+                auth,
+                backend,
+                deps,
+                watch::channel(GlagolState::default()).0,
+            );
+            Self {
+                dir,
+                shared: Arc::new(shared),
+                follow_up,
+            }
+        }
+
+        async fn connect(&self, addr: SocketAddr) {
+            let settings = UniProxySettings {
+                url: format!("ws://{addr}/uni.ws"),
+                ..UniProxySettings::default()
+            };
+            let (handle, _, _) = UniProxyHandle::connect(
+                settings,
+                self.shared.identity.clone(),
+                self.shared.auth.credentials().unwrap(),
+            )
+            .await
+            .unwrap();
+            *self.shared.session.write().await = Some(handle);
+        }
+    }
+
+    impl Drop for Station {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// Answers the hello and nothing after it.
+    async fn mute_cloud() -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            ws.next().await.unwrap().unwrap();
+            ws.send(Message::binary(server_event(
+                EventHeader::default(),
+                S::SynchronizeStateResponse(SynchronizeStateResponse::default()),
+            )))
+            .await
+            .unwrap();
+            while ws.next().await.is_some() {}
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn a_volume_command_does_not_wait_for_a_text_turn() {
+        let station = Station::new();
+        station.connect(mute_cloud().await).await;
+        let shared = station.shared.clone();
+        let mut state = shared.glagol_state.subscribe();
+        let (commands, received) = mpsc::unbounded_channel();
+        let _task = AbortOnDrop(tokio::spawn(glagol_command_loop(shared, received)));
+        commands
+            .send(GlagolCommand::SendText("расскажи сказку".into()))
+            .unwrap();
+        let asking = state.wait_for(|s| s.alice_state == "THINKING");
+        drop(asking.await.unwrap());
+        commands.send(GlagolCommand::SetVolume(0.4)).unwrap();
+        commands.send(GlagolCommand::Stop).unwrap();
+        let stopped = state.wait_for(|s| s.alice_state == "IDLE");
+        drop(
+            tokio::time::timeout(Duration::from_secs(5), stopped)
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+        let level = std::fs::read_to_string(station.dir.join("last_vendor_volume")).unwrap();
+        assert_eq!(level, "8");
+    }
+
     #[tokio::test]
     async fn glagol_text_turn_and_directives_drive_uniproxy_and_volume() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2460,118 +2684,11 @@ mod tests {
             };
         });
 
-        let dir = std::env::temp_dir().join(format!("stationd-rt-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("last_vendor_volume"), "6").unwrap();
-        std::fs::write(dir.join("is_speaker_muted"), "0").unwrap();
-        let acct_path = dir.join("account_storage.dat");
-        let storage = AccountStorage {
-            accounts: vec![AccountInfo {
-                id: 42,
-                x_token: "x-rt".into(),
-                auth_token: "tok-rt".into(),
-                refresh_token: "r-rt".into(),
-                x_token_expires_at: u64::MAX,
-                account_type: AccountType::Owner as i32,
-            }],
-            active_uid: 42,
-        };
-        storage.save_atomic(&acct_path).unwrap();
-
-        let mixer_val = Arc::new(AtomicU8::new(100));
-        let volume = Arc::new(Volume::new(Box::new(FakeMixer(mixer_val.clone())), &dir));
-        let tz = jiff::tz::TimeZone::get("UTC").unwrap();
-        let schedule = Arc::new(Schedule::load(None, tz).unwrap().ringing_here(true));
-        let player = Arc::new(MediaPlayer::new(schedule.clone()).unwrap());
-        let ring = Ring::spawn(&dir.join("fb"), &dir, &dir.join("left"), true);
-        let ducker = Arc::new(Ducker::new(
-            Box::new(FakeMixer(mixer_val.clone())),
-            dir.join("duck"),
-        ));
-        let sounding = Arc::new(Sounding::default());
-        let bluetooth = Arc::new(BluetoothController::new(
-            Box::new(FakeBus),
-            "/org/bluez/hci0",
-            dir.join("bt.dat"),
-        ));
-
-        let identity = DeviceIdentity {
-            device_id: "L00TEST0000001".into(),
-            device_type: "yandexmicro".into(),
-            manufacturer: "Yandex".into(),
-            software_version: "0.369.1".into(),
-            os: "Linux".into(),
-            os_version: "1.0".into(),
-            app_id: "aliced".into(),
-            app_version: "1.0".into(),
-            uuid: "0123456789abcdef0123456789abcdef".into(),
-        };
-        let http = reqwest::Client::new();
-        let auth = Arc::new(AuthManager::new(
-            http.clone(),
-            AuthEndpoints::default(),
-            &identity.device_id,
-            &acct_path,
-        ));
-        let backend = Arc::new(BackendClient::new(
-            http,
-            "http://127.0.0.1:1",
-            identity.clone(),
-            Arc::new(FakeSigner),
-        ));
-        let (glagol_state, glagol_rx) = watch::channel(GlagolState::default());
-        let (glagol_updates, _) = broadcast::channel(16);
-
-        let settings = UniProxySettings {
-            url: format!("ws://{addr}/uni.ws"),
-            ..UniProxySettings::default()
-        };
-        let (handle, _, _) =
-            UniProxyHandle::connect(settings, identity.clone(), auth.credentials().unwrap())
-                .await
-                .unwrap();
-
-        let (follow_tx, mut follow_rx) = mpsc::unbounded_channel();
-        let mute = Arc::new(MicMute::default());
-        let shared = Arc::new(SharedState {
-            cfg: YandexConfig::default(),
-            identity,
-            auth,
-            backend,
-            deps: Arc::new(YandexDeps {
-                volume,
-                player,
-                schedule,
-                ring,
-                ducker,
-                sounding,
-                bluetooth,
-                mute,
-                follow_up: Some(follow_tx),
-                lang: "ru-RU".into(),
-                timezone: "UTC".into(),
-            }),
-            session: RwLock::new(Some(handle)),
-            glagol_state,
-            glagol_updates,
-            glagol_task: tokio::sync::Mutex::new(None),
-            current_player: Mutex::new(None),
-            pending_next: Mutex::new(None),
-            yandex_schedule_ids: Mutex::new(HashMap::new()),
-            ring_task: tokio::sync::Mutex::new(None),
-            ringing_is_alarm: AtomicBool::new(false),
-            alarm_max_level: AtomicU8::new(7),
-            alarm_max_level_set: AtomicBool::new(false),
-            alarm_sound_action: Mutex::new(None),
-            repeat_mode: Mutex::new("none".into()),
-            shuffle: AtomicBool::new(false),
-            bt_powered: AtomicBool::new(false),
-            bt_ring_hold: tokio::sync::Mutex::new(None),
-            notif_ring_hold: tokio::sync::Mutex::new(None),
-            dnd: AtomicBool::new(false),
-            smart_volume: SmartVolume::new(false),
-            follow_up_pending: AtomicBool::new(false),
-        });
+        let mut station = Station::new();
+        station.connect(addr).await;
+        let shared = station.shared.clone();
+        let dir = station.dir.clone();
+        let glagol_rx = shared.glagol_state.subscribe();
 
         run_text_turn(&shared, "громкость 8").await;
         assert_eq!(
@@ -2786,9 +2903,8 @@ mod tests {
             "8"
         );
         assert_eq!(glagol_rx.borrow().alice_state, "IDLE");
-        assert!(follow_rx.try_recv().is_err());
+        assert!(station.follow_up.try_recv().is_err());
 
         server.await.unwrap();
-        let _ = std::fs::remove_dir_all(dir);
     }
 }
