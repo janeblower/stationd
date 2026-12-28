@@ -289,7 +289,7 @@ pub struct Sounding {
     pub playing: AtomicBool,
     /// Held while an answer, a reminder or a ring is heard; a reminder
     /// waits for the answer before it, and the other way round.
-    speaking: Mutex<()>,
+    pub(crate) speaking: Mutex<()>,
     pub(crate) ringing: AtomicBool,
     /// From the wake word to the end of its answer.
     pub(crate) answering: AtomicBool,
@@ -566,6 +566,13 @@ impl Tracked {
                     continue;
                 }
                 "player_pause" => "paused",
+                "player_continue" => {
+                    if let Some(p) = self.player.as_mut().filter(|p| p.state == "paused") {
+                        p.state = "playing";
+                        self.since = Some(now);
+                    }
+                    continue;
+                }
                 "audio_stop" => "stopped",
                 // A stream that ended after another began says nothing.
                 PLAYED_ACTION
@@ -1039,6 +1046,21 @@ mod tests {
         assert_eq!(tracked.now(t0).unwrap().state, "playing");
         tracked.follow(&[played_directive("s2")], t0);
         assert_eq!(tracked.now(t0).unwrap().state, "finished");
+    }
+
+    #[test]
+    fn a_resumed_stream_plays_on_from_where_it_was_paused() {
+        let t0 = Instant::now();
+        let at = |s| t0 + Duration::from_secs(s);
+        let go_on = [crate::device::player_continue_directive()];
+        let mut tracked = Tracked::default();
+        tracked.follow(&go_on, t0);
+        assert!(tracked.now(t0).is_none());
+        tracked.follow(&[audio_play_directive("s", "http://x/a.mp3", "", 0)], t0);
+        tracked.follow(&player_pause_directives(), at(5));
+        tracked.follow(&go_on, at(60));
+        let now = tracked.now(at(62)).unwrap();
+        assert_eq!((now.state, now.offset_ms), ("playing", 7_000));
     }
 
     #[tokio::test]

@@ -45,6 +45,8 @@ use crate::yandex::identity::DeviceIdentity;
 use crate::yandex::keymaster::Signer;
 use crate::yandex::uniproxy::{UniProxyHandle, UniProxySettings};
 
+mod native;
+
 struct FakeMixer(Arc<AtomicU8>);
 impl Mixer for FakeMixer {
     fn get(&self) -> io::Result<u8> {
@@ -98,6 +100,10 @@ impl Station {
     }
 
     fn at(dir: PathBuf) -> Self {
+        Self::answering(dir, false)
+    }
+
+    fn answering(dir: PathBuf, pipeline: bool) -> Self {
         let _ = rustls::crypto::ring::default_provider().install_default();
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("last_vendor_volume"), "6").unwrap();
@@ -107,7 +113,7 @@ impl Station {
             accounts: vec![AccountInfo {
                 id: 42,
                 x_token: "x-rt".into(),
-                auth_token: "tok-rt".into(),
+                auth_token: "y0_test".into(),
                 refresh_token: "r-rt".into(),
                 x_token_expires_at: u64::MAX,
                 account_type: AccountType::Owner as i32,
@@ -183,6 +189,7 @@ impl Station {
             lang: "ru-RU".into(),
             timezone: "UTC".into(),
             schedule_ids: dir.join("yandex-schedule.json"),
+            pipeline,
         };
         let shared = SharedState::new(
             YandexConfig::default(),
@@ -200,8 +207,12 @@ impl Station {
     }
 
     async fn connect(&self, addr: SocketAddr) {
+        self.connect_to(format!("ws://{addr}/uni.ws")).await;
+    }
+
+    async fn connect_to(&self, url: String) {
         let settings = UniProxySettings {
-            url: format!("ws://{addr}/uni.ws"),
+            url,
             ..UniProxySettings::default()
         };
         let (handle, _, _) = UniProxyHandle::connect(
