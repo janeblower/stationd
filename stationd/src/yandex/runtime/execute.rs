@@ -1,9 +1,10 @@
 //! Carries out the cloud's directives.
 
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use anyhow::{Result, bail};
 use jiff::Timestamp;
 use prost_types::value::Kind;
 
@@ -19,17 +20,24 @@ use crate::playback;
 use crate::proto::{Directive, activation_day::Day};
 use crate::ring::{Flash, Show};
 use crate::schedule::Kind as ScheduleKind;
-use crate::yandex::directives::{DirectiveAction, run_sequence};
+use crate::yandex::directives::{DirectiveAction, parse_directive, run_sequence};
 
 const SNOOZE_SECS: i64 = 5 * 60;
+
+/// What became of a directive, by its name.
+pub(super) type Outcome = (String, Result<()>);
 
 pub(super) async fn execute_directives(
     shared: &Arc<SharedState>,
     directives: &[Directive],
     tts_task: Option<AbortOnDrop>,
-) {
+) -> Vec<Outcome> {
     let tts_slot = Arc::new(tokio::sync::Mutex::new(tts_task));
-    let shared_for_exec = shared.clone();
+    let mut names = directives
+        .iter()
+        .filter(|d| parse_directive(d) != DirectiveAction::TtsPlaceholder)
+        .map(|d| d.name.clone());
+    let outcomes = Arc::new(Mutex::new(Vec::new()));
     run_sequence(
         directives,
         move || {
@@ -40,35 +48,39 @@ pub(super) async fn execute_directives(
                 }
             })
         },
-        move |action| {
-            let shared = shared_for_exec.clone();
+        |action| {
+            let (shared, outcomes) = (shared.clone(), outcomes.clone());
+            let name = names.next().unwrap_or_default();
             Box::pin(async move {
-                execute_one(&shared, action).await;
+                let done = execute_one(&shared, action).await;
+                if let Err(err) = &done {
+                    log(format_args!("yandex directive {name}: {err:#}"));
+                }
+                if let Ok(mut outcomes) = outcomes.lock() {
+                    outcomes.push((name, done));
+                }
             })
         },
     )
     .await;
+    outcomes
+        .lock()
+        .map(|mut o| std::mem::take(&mut *o))
+        .unwrap_or_default()
 }
 
-async fn execute_one(shared: &Arc<SharedState>, action: DirectiveAction) {
+pub(super) async fn execute_one(shared: &Arc<SharedState>, action: DirectiveAction) -> Result<()> {
     match action {
         DirectiveAction::TtsPlaceholder => {}
         DirectiveAction::VolumeSet(level) => {
-            if let Err(err) = shared.deps.volume.set(level) {
-                log(format_args!("yandex directive volume set: {err:#}"));
-            } else {
-                shared.update_volume_state(level);
-            }
+            shared.deps.volume.set(level)?;
+            shared.update_volume_state(level);
         }
-        DirectiveAction::VolumeDelta(delta) => match shared.deps.volume.step(delta) {
-            Ok(level) => shared.update_volume_state(level),
-            Err(err) => log(format_args!("yandex directive volume step: {err:#}")),
-        },
-        DirectiveAction::VolumeMute(muted) => {
-            if let Err(err) = shared.deps.volume.mute(muted) {
-                log(format_args!("yandex directive mute: {err:#}"));
-            }
+        DirectiveAction::VolumeDelta(delta) => {
+            let level = shared.deps.volume.step(delta)?;
+            shared.update_volume_state(level);
         }
+        DirectiveAction::VolumeMute(muted) => shared.deps.volume.mute(muted)?,
         DirectiveAction::AudioPlay { directive } => {
             let stream_id = stream_field(&directive, "id")
                 .and_then(|k| match k {
@@ -86,37 +98,33 @@ async fn execute_one(shared: &Arc<SharedState>, action: DirectiveAction) {
             let started_cb = extract_audio_callback(&directive, "on_started");
             let stopped_cb = extract_audio_callback(&directive, "on_stopped");
             let next_cb = extract_audio_callback(&directive, "on_finished");
-            if let Some(Err(err)) = shared.deps.player.carry_out(&directive) {
-                log(format_args!("yandex directive audio_play: {err:#}"));
+            if let Err(err) = shared.drive_player(&directive) {
                 if let Some(cb) = extract_audio_callback(&directive, "on_failed") {
                     fire_callback(shared, &cb).await;
                 }
-            } else {
-                shared.set_current_player(Some(ActivePlayer {
-                    stream_id,
-                    title,
-                    subtitle,
-                    duration_ms,
-                    started: Some(Instant::now()),
-                    offset_ms,
-                    on_stopped: stopped_cb,
-                }));
-                if next_cb.is_some() {
-                    shared.set_pending_next(next_cb);
-                }
-                shared.deps.sounding.playing.store(true, Ordering::Relaxed);
-                shared.deps.ring.flash(Flash::PlayerContinue);
-                shared.set_alice_state("IDLE");
-                if let Some(cb) = started_cb {
-                    fire_callback(shared, &cb).await;
-                }
+                return Err(err);
+            }
+            shared.set_current_player(Some(ActivePlayer {
+                stream_id,
+                title,
+                subtitle,
+                duration_ms,
+                started: Some(Instant::now()),
+                offset_ms,
+                on_stopped: stopped_cb,
+            }));
+            if next_cb.is_some() {
+                shared.set_pending_next(next_cb);
+            }
+            shared.deps.sounding.playing.store(true, Ordering::Relaxed);
+            shared.deps.ring.flash(Flash::PlayerContinue);
+            shared.set_alice_state("IDLE");
+            if let Some(cb) = started_cb {
+                fire_callback(shared, &cb).await;
             }
         }
         DirectiveAction::AudioStop => {
-            let _ = shared
-                .deps
-                .player
-                .carry_out(&crate::device::audio_stop_directive());
+            let stopped = shared.drive_player(&crate::device::audio_stop_directive());
             let prev = shared.current_player.lock().ok().and_then(|mut g| g.take());
             shared.set_pending_next(None);
             shared.deps.sounding.playing.store(false, Ordering::Relaxed);
@@ -125,13 +133,14 @@ async fn execute_one(shared: &Arc<SharedState>, action: DirectiveAction) {
             if let Some(cb) = prev.and_then(|p| p.on_stopped) {
                 fire_callback(shared, &cb).await;
             }
+            stopped?;
         }
         DirectiveAction::PlayerPause => {
             let pause_dir = crate::device::player_pause_directives()
                 .into_iter()
                 .next()
                 .unwrap_or_else(crate::device::audio_stop_directive);
-            let _ = shared.deps.player.carry_out(&pause_dir);
+            let paused = shared.drive_player(&pause_dir);
             let mut stop_cb = None;
             if let Ok(mut g) = shared.current_player.lock()
                 && let Some(p) = g.as_mut()
@@ -146,9 +155,10 @@ async fn execute_one(shared: &Arc<SharedState>, action: DirectiveAction) {
             if let Some(cb) = stop_cb {
                 fire_callback(shared, &cb).await;
             }
+            paused?;
         }
         DirectiveAction::PlayerContinue => {
-            if matches!(shared.deps.player.resume(), Ok(true)) {
+            if shared.resume_player() {
                 if let Ok(mut g) = shared.current_player.lock()
                     && let Some(p) = g.as_mut()
                 {
@@ -234,30 +244,26 @@ async fn execute_one(shared: &Arc<SharedState>, action: DirectiveAction) {
         }
         DirectiveAction::BluetoothSet(on) => {
             let alias = shared.identity.device_name.clone();
-            if let Err(err) = shared
+            shared
                 .bluetooth(move |bt| bt.set_powered(on, Some(&alias)))
-                .await
-            {
-                log(format_args!("yandex directive bluetooth({on}): {err:#}"));
-            } else {
-                shared.bt_powered.store(on, Ordering::Relaxed);
-                if on {
-                    let _ = shared.bluetooth(|bt| bt.set_pairing(true, 180)).await;
-                    let devices = shared.bluetooth(|bt| bt.connected_devices()).await;
-                    let show = if devices.unwrap_or_default().is_empty() {
-                        Show::BluetoothPairing
-                    } else {
-                        Show::BluetoothPlaying
-                    };
-                    *shared.bt_ring_hold.lock().await = Some(shared.deps.ring.show(show));
-                    play_stock_cue(&shared.deps.ducker, playback::BT_ON_JINGLE).await;
-                    play_stock_cue(&shared.deps.ducker, playback::BT_ON).await;
+                .await?;
+            shared.bt_powered.store(on, Ordering::Relaxed);
+            if on {
+                let _ = shared.bluetooth(|bt| bt.set_pairing(true, 180)).await;
+                let devices = shared.bluetooth(|bt| bt.connected_devices()).await;
+                let show = if devices.unwrap_or_default().is_empty() {
+                    Show::BluetoothPairing
                 } else {
-                    let _ = shared.bluetooth(|bt| bt.set_pairing(false, 0)).await;
-                    *shared.bt_ring_hold.lock().await = None;
-                    play_stock_cue(&shared.deps.ducker, playback::BT_OFF_JINGLE).await;
-                    play_stock_cue(&shared.deps.ducker, playback::BT_OFF).await;
-                }
+                    Show::BluetoothPlaying
+                };
+                *shared.bt_ring_hold.lock().await = Some(shared.deps.ring.show(show));
+                play_stock_cue(&shared.deps.ducker, playback::BT_ON_JINGLE).await;
+                play_stock_cue(&shared.deps.ducker, playback::BT_ON).await;
+            } else {
+                let _ = shared.bluetooth(|bt| bt.set_pairing(false, 0)).await;
+                *shared.bt_ring_hold.lock().await = None;
+                play_stock_cue(&shared.deps.ducker, playback::BT_OFF_JINGLE).await;
+                play_stock_cue(&shared.deps.ducker, playback::BT_OFF).await;
             }
         }
         DirectiveAction::BluetoothMedia(action) => {
@@ -271,14 +277,13 @@ async fn execute_one(shared: &Arc<SharedState>, action: DirectiveAction) {
                     };
                     shared.deps.ring.flash(flash);
                 }
-                Ok(false) => log(format_args!("yandex bt {action}: no connected device")),
-                Err(err) => log(format_args!("yandex bt {action}: {err:#}")),
+                Ok(false) => bail!("no connected device"),
+                Err(err) => return Err(err),
             }
         }
         DirectiveAction::TimerSet(ts) => {
             let Some(t) = ts.timer else {
-                log(format_args!("yandex timer_set: empty timer"));
-                return;
+                bail!("empty timer");
             };
             let secs = i64::from(if t.remaining > 0 {
                 t.remaining
@@ -298,7 +303,7 @@ async fn execute_one(shared: &Arc<SharedState>, action: DirectiveAction) {
                         t.timer_id, entry.id, t.title
                     ));
                 }
-                Err(err) => log(format_args!("yandex timer set: {err:#}")),
+                Err(err) => return Err(err),
             }
         }
         DirectiveAction::TimerCancel(id) => {
@@ -311,44 +316,38 @@ async fn execute_one(shared: &Arc<SharedState>, action: DirectiveAction) {
                             "yandex timer cancelled: id={id} local={local_id}"
                         ));
                     }
-                    Err(err) => log(format_args!("yandex timer cancel: {err:#}")),
+                    Err(err) => return Err(err),
                 }
             }
         }
         DirectiveAction::TimerPause(id) => {
             if let Some(local_id) = shared.resolve_schedule_id(&id, ScheduleKind::Timer) {
-                if let Err(err) = shared.deps.schedule.pause(Timestamp::now(), local_id, true) {
-                    log(format_args!("yandex timer pause: {err:#}"));
-                } else {
-                    log(format_args!(
-                        "yandex timer paused: id={id} local={local_id}"
-                    ));
-                }
+                shared
+                    .deps
+                    .schedule
+                    .pause(Timestamp::now(), local_id, true)?;
+                log(format_args!(
+                    "yandex timer paused: id={id} local={local_id}"
+                ));
             }
         }
         DirectiveAction::TimerResume(id) => {
             if let Some(local_id) = shared.resolve_schedule_id(&id, ScheduleKind::Timer) {
-                if let Err(err) = shared
+                shared
                     .deps
                     .schedule
-                    .pause(Timestamp::now(), local_id, false)
-                {
-                    log(format_args!("yandex timer resume: {err:#}"));
-                } else {
-                    log(format_args!(
-                        "yandex timer resumed: id={id} local={local_id}"
-                    ));
-                }
+                    .pause(Timestamp::now(), local_id, false)?;
+                log(format_args!(
+                    "yandex timer resumed: id={id} local={local_id}"
+                ));
             }
         }
         DirectiveAction::AlarmAdd(add) => {
             let Some(alarm) = add.alarm else {
-                log(format_args!("yandex alarm_add: empty alarm"));
-                return;
+                bail!("empty alarm");
             };
             let Some(lt) = alarm.local_time else {
-                log(format_args!("yandex alarm_add: missing local_time"));
-                return;
+                bail!("missing local_time");
             };
             let hhmm = format!("{:02}:{:02}", lt.hours % 24, lt.minutes % 60);
             let mut days: Vec<u8> = Vec::new();
@@ -379,7 +378,7 @@ async fn execute_one(shared: &Arc<SharedState>, action: DirectiveAction) {
                         alarm.alarm_id, entry.id
                     ));
                 }
-                Err(err) => log(format_args!("yandex alarm set: {err:#}")),
+                Err(err) => return Err(err),
             }
         }
         DirectiveAction::AlarmCancel(id) => {
@@ -392,7 +391,7 @@ async fn execute_one(shared: &Arc<SharedState>, action: DirectiveAction) {
                             "yandex alarm cancelled: id={id} local={local_id}"
                         ));
                     }
-                    Err(err) => log(format_args!("yandex alarm cancel: {err:#}")),
+                    Err(err) => return Err(err),
                 }
             }
         }
@@ -412,7 +411,7 @@ async fn execute_one(shared: &Arc<SharedState>, action: DirectiveAction) {
                     "yandex alarm snoozed for {SNOOZE_SECS}s (local={})",
                     entry.id
                 )),
-                Err(err) => log(format_args!("yandex alarm snooze: {err:#}")),
+                Err(err) => return Err(err),
             }
         }
         DirectiveAction::AlarmSetMaxLevel(level) => {
@@ -469,9 +468,66 @@ async fn execute_one(shared: &Arc<SharedState>, action: DirectiveAction) {
         DirectiveAction::LedAnimation(name) => {
             log(format_args!("yandex directive led animation: {name}"));
         }
-        DirectiveAction::Unknown { name, .. } => {
-            log(format_args!("yandex directive unhandled: {name}"));
+        DirectiveAction::Unknown { .. } => bail!("unhandled"),
+    }
+    Ok(())
+}
+
+/// Whether [`execute_one`] would do what the action says with the pipeline
+/// answering: not where it only notes or shows it, nor where what the action
+/// is about is missing.
+pub(super) fn can_execute(shared: &SharedState, action: &DirectiveAction) -> bool {
+    let scheduled = |id: &str, kind| shared.resolve_schedule_id(id, kind).is_some();
+    match action {
+        DirectiveAction::AudioPlay { directive } => stream_field(directive, "url")
+            .is_some_and(|k| matches!(k, Kind::StringValue(url) if url.starts_with("http"))),
+        DirectiveAction::PlayerContinue | DirectiveAction::PlaybackSpeed(_) => {
+            shared.deps.player.loaded()
         }
+        // The pipeline keeps the position of its own streams and would lose it.
+        DirectiveAction::PlayerRewind { .. } => {
+            shared.current_player.lock().is_ok_and(|p| p.is_some())
+                && shared.deps.player.seekable()
+        }
+        DirectiveAction::PlayerNext => {
+            shared.pending_next.lock().is_ok_and(|next| next.is_some())
+        }
+        DirectiveAction::TimerSet(t) => t.timer.is_some(),
+        DirectiveAction::TimerCancel(id)
+        | DirectiveAction::TimerPause(id)
+        | DirectiveAction::TimerResume(id) => scheduled(id, ScheduleKind::Timer),
+        DirectiveAction::AlarmAdd(add) => {
+            add.alarm.as_ref().is_some_and(|a| a.local_time.is_some())
+        }
+        DirectiveAction::AlarmCancel(id) => scheduled(id, ScheduleKind::Alarm),
+        DirectiveAction::BluetoothMedia(_) => shared.bt_powered.load(Ordering::Relaxed),
+        DirectiveAction::TtsPlaceholder
+        | DirectiveAction::LedAnimation(_)
+        | DirectiveAction::VolumeSet(_)
+        | DirectiveAction::VolumeDelta(_)
+        | DirectiveAction::VolumeMute(_)
+        | DirectiveAction::AudioStop
+        | DirectiveAction::PlayerPause
+        | DirectiveAction::ClearQueue
+        | DirectiveAction::StackEngineGetNext(_)
+        | DirectiveAction::EqualizerFixed(_)
+        | DirectiveAction::AlarmStop
+        | DirectiveAction::AlarmSnooze
+        | DirectiveAction::ButtonsBlocked(_)
+        | DirectiveAction::BluetoothSet(_)
+        | DirectiveAction::DoNotDisturb(_)
+        | DirectiveAction::Notify { .. }
+        | DirectiveAction::ServerAction { .. } => true,
+        DirectiveAction::PlayerPrevious
+        | DirectiveAction::PlayerRepeat(_)
+        | DirectiveAction::PlayerShuffle(_)
+        | DirectiveAction::PlayerLike(_)
+        | DirectiveAction::PlayerDislike(_)
+        // The pipeline rings its own way, at its own level.
+        | DirectiveAction::AlarmSetMaxLevel(_)
+        | DirectiveAction::AlarmSetSound { .. }
+        | DirectiveAction::AlarmResetSound
+        | DirectiveAction::Unknown { .. } => false,
     }
 }
 

@@ -49,6 +49,7 @@ use stationd::voice_features::{self, Style};
 use stationd::wake;
 use stationd::wire::{audio_frame, decode_client, encode_server};
 use stationd::yandex::YandexConfig;
+use stationd::yandex::runtime::{self, Native, YandexDeps};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, broadcast, mpsc};
 use tokio::task::JoinHandle;
@@ -141,7 +142,13 @@ async fn main() -> anyhow::Result<()> {
         config.validate()?;
         log(format_args!("{OWN_PLATFORM}: platform.own"));
     }
-    stationd::alice::apply_firewall(config.alice());
+    if config.yandex_runs() {
+        config.use_native(Some(Native::default()));
+    }
+    let native = config.native.clone();
+    let alice_takes_phrases = config.alice_takes_phrases();
+    // The native session needs no exception: S71netblock is off for it.
+    stationd::alice::apply_firewall(config.alice().filter(|_| native.is_none()));
     let keys = config.load_keys()?;
     let listen = config.listen.clone();
     let ui_settings = config.ui.clone();
@@ -292,7 +299,7 @@ async fn main() -> anyhow::Result<()> {
                 (heard, None)
             };
             let yandex = match (yandex_cfg.filter(|y| y.enabled), &own) {
-                (Some(cfg), Some((volume, player))) => stationd::yandex::runtime::prepare(cfg)
+                (Some(cfg), Some((volume, player))) => runtime::prepare(cfg)
                     .map_err(|err| {
                         log(format_args!("yandex off, stationd answers itself: {err:#}"));
                     })
@@ -301,8 +308,9 @@ async fn main() -> anyhow::Result<()> {
                 _ => None,
             };
             tokio::spawn(stationd::maind::execute(schedule.subscribe(), own));
+            let mut heard = Some(heard);
             if let Some((prepared, volume, player)) = yandex {
-                let deps = stationd::yandex::runtime::YandexDeps {
+                let deps = YandexDeps {
                     brain: brain.clone(),
                     volume,
                     player,
@@ -316,9 +324,13 @@ async fn main() -> anyhow::Result<()> {
                     lang: "ru-RU".into(),
                     timezone: timezone_name.clone(),
                     schedule_ids: Path::new(config_path).with_file_name(YANDEX_SCHEDULE_FILE),
+                    pipeline: !alice_takes_phrases,
                 };
-                stationd::yandex::runtime::start(prepared, deps, heard, pushes);
-            } else {
+                let taken = heard.take_if(|_| alice_takes_phrases);
+                let native = native.unwrap_or_default();
+                runtime::start(prepared, deps, &native, taken, schedule.subscribe_local());
+            }
+            if let Some(heard) = heard {
                 tokio::spawn(stationd::voice::run(
                     speaker,
                     heard,

@@ -133,6 +133,18 @@ impl Player {
         *lock(&self.eq_gains)
     }
 
+    /// Whether there is a stream, playing or paused.
+    pub fn loaded(&self) -> bool {
+        lock(&self.last).is_some()
+    }
+
+    /// Whether [`Self::rewind`] can move it.
+    pub fn seekable(&self) -> bool {
+        lock(&self.last)
+            .as_ref()
+            .is_some_and(|t| !t.at.live.load(Ordering::Relaxed))
+    }
+
     /// Resumes the paused stream where it was, a live one at its live edge;
     /// `false` if there is none.
     pub fn resume(&self) -> anyhow::Result<bool> {
