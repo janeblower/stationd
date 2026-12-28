@@ -11,14 +11,14 @@ use anyhow::Result;
 use futures_util::{SinkExt, StreamExt};
 use jiff::Timestamp;
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{broadcast, mpsc, watch};
 use tokio_tungstenite::tungstenite::Message;
 
 use super::commands::glagol_command_loop;
 use super::execute::execute_directives;
 use super::ringing::remind;
 use super::state::SharedState;
-use super::turn::run_text_turn;
+use super::turn::{TURN_TIMEOUT, run_server_action, run_text_turn};
 use super::voice::handle_voice_turn;
 use super::{AbortOnDrop, YandexDeps, prepare};
 use crate::brain::Brain;
@@ -36,7 +36,7 @@ use crate::proto::{
 use crate::ring::Ring;
 use crate::schedule::{Kind as ScheduleKind, Schedule};
 use crate::voice::Sounding;
-use crate::wire::{ClientFrame, decode_client, encode_server};
+use crate::wire::{ClientFrame, audio_frame, decode_client, encode_server};
 use crate::yandex::YandexConfig;
 use crate::yandex::auth::{AccountInfo, AccountStorage, AccountType, AuthEndpoints, AuthManager};
 use crate::yandex::backend::BackendClient;
@@ -221,8 +221,14 @@ impl Drop for Station {
     }
 }
 
-/// Answers the hello and nothing after it.
-async fn mute_cloud() -> SocketAddr {
+/// Answers the hello, then the first request with the frames `reply` makes for
+/// its message ID, and hangs up if asked. A voice request is answered once its
+/// audio ends, or at once if `early`.
+async fn cloud(
+    reply: impl FnOnce(&str) -> Vec<Vec<u8>> + Send + 'static,
+    early: bool,
+    hang_up: bool,
+) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -235,9 +241,253 @@ async fn mute_cloud() -> SocketAddr {
         )))
         .await
         .unwrap();
-        while ws.next().await.is_some() {}
+        let mut id = None;
+        while let Some(Ok(Message::Binary(frame))) = ws.next().await {
+            let ClientFrame::Proto(message) = decode_client(&frame).unwrap() else {
+                continue;
+            };
+            match message.message {
+                Some(client_message::Message::Event(event)) if id.is_none() => {
+                    id = Some(event.header.unwrap().message_id);
+                    if early || !matches!(event.event, Some(C::VoiceInput(_))) {
+                        break;
+                    }
+                }
+                Some(client_message::Message::StreamControl(_)) => break,
+                _ => {}
+            }
+        }
+        for frame in reply(&id.unwrap()) {
+            ws.send(Message::binary(frame)).await.unwrap();
+        }
+        if !hang_up {
+            while ws.next().await.is_some() {}
+        }
     });
     addr
+}
+
+fn answer(id: &str, voice: VoiceResponse, directives: Vec<Directive>) -> Vec<u8> {
+    server_event(
+        EventHeader {
+            ref_message_id: id.into(),
+            ..Default::default()
+        },
+        S::AliceResponse(Box::new(AliceResponse {
+            voice_response: Some(voice),
+            response: Some(Response {
+                cards: vec![],
+                directives,
+            }),
+            ..Default::default()
+        })),
+    )
+}
+
+/// Stream 2 with one chunk of speech, up to its end.
+fn speech(id: &str) -> Vec<Vec<u8>> {
+    let start = EventHeader {
+        ref_message_id: id.into(),
+        stream_id: Some(2),
+        ..Default::default()
+    };
+    let end = ServerMessage {
+        message: Some(server_message::Message::StreamControl(
+            crate::proto::StreamControl {
+                stream_id: 2,
+                ..Default::default()
+            },
+        )),
+    };
+    vec![
+        server_event(start, S::TtsSpeak(TtsSpeak::default())),
+        audio_frame(2, b"OggS"),
+        encode_server(&end),
+    ]
+}
+
+fn spoken(should_listen: bool) -> VoiceResponse {
+    VoiceResponse {
+        has_voice_response: true,
+        should_listen,
+        ..Default::default()
+    }
+}
+
+/// Speech for another request, then an answer with speech and volume 8.
+fn spoken_answer(id: &str) -> Vec<Vec<u8>> {
+    let loud = vec![sound_set_level_directive(8)];
+    let mut frames = vec![answer("other", spoken(true), vec![])];
+    frames.extend(speech("other"));
+    frames.push(answer(id, spoken(true), loud));
+    frames.extend(speech(id));
+    frames
+}
+
+/// A phrase that has ended, or one that goes on until the sender is dropped.
+fn phrase(goes_on: bool) -> (Spot, Option<mpsc::UnboundedSender<Arc<[i16]>>>) {
+    let (pcm, audio) = mpsc::unbounded_channel();
+    pcm.send(Arc::from(vec![100i16; 1600])).unwrap();
+    let spot = Spot {
+        phrase: Box::pin(async { Err("none".into()) }),
+        audio,
+        confirm: None,
+        verdict: None,
+        button: true,
+    };
+    (spot, goes_on.then_some(pcm))
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Turn {
+    Voice,
+    Text,
+    Action,
+}
+
+impl Turn {
+    async fn run(self, station: &Station) -> bool {
+        let shared = station.shared.clone();
+        match self {
+            Self::Voice => handle_voice_turn(shared, phrase(false).0).await,
+            Self::Text => return run_text_turn(&shared, "привет").await,
+            Self::Action => run_server_action(shared, "next".into(), None).await,
+        }
+        false
+    }
+}
+
+/// The states Glagol clients were told, without repeats.
+fn told(updates: &mut broadcast::Receiver<GlagolState>) -> Vec<String> {
+    let mut states: Vec<String> =
+        std::iter::from_fn(|| updates.try_recv().ok().map(|s| s.alice_state)).collect();
+    states.dedup();
+    states
+}
+
+#[tokio::test]
+async fn each_turn_carries_out_a_spoken_answer_and_shows_what_it_should() {
+    for (turn, states, shows, said, follows) in [
+        (
+            Turn::Voice,
+            &["LISTENING", "THINKING", "SPEAKING", "IDLE"][..],
+            3,
+            false,
+            true,
+        ),
+        (
+            Turn::Text,
+            &["THINKING", "SPEAKING", "IDLE"][..],
+            2,
+            true,
+            false,
+        ),
+        (Turn::Action, &["IDLE"][..], 0, false, false),
+    ] {
+        let mut station = Station::new();
+        station
+            .connect(cloud(spoken_answer, false, false).await)
+            .await;
+        let mut updates = station.shared.glagol_updates.subscribe();
+        assert_eq!(turn.run(&station).await, said, "{turn:?}");
+        assert_eq!(told(&mut updates), states, "{turn:?}");
+        let shown = station.shared.deps.ring.shown().borrow().0;
+        assert_eq!(shown, shows, "{turn:?}");
+        let level = std::fs::read_to_string(station.dir.join("last_vendor_volume")).unwrap();
+        assert_eq!(level, "16", "{turn:?}");
+        assert_eq!(station.follow_up.try_recv().is_ok(), follows, "{turn:?}");
+        assert!(
+            !station
+                .shared
+                .deps
+                .sounding
+                .answering
+                .load(Ordering::Relaxed)
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_answer_without_speech_ends_each_turn_at_once() {
+    for turn in [Turn::Voice, Turn::Text, Turn::Action] {
+        let station = Station::new();
+        let quiet = |id: &str| {
+            let loud = vec![sound_set_level_directive(8)];
+            vec![answer(id, VoiceResponse::default(), loud)]
+        };
+        station.connect(cloud(quiet, false, false).await).await;
+        let ended = tokio::time::timeout(Duration::from_secs(5), turn.run(&station)).await;
+        assert_eq!(ended, Ok(false), "{turn:?}");
+        let level = std::fs::read_to_string(station.dir.join("last_vendor_volume")).unwrap();
+        assert_eq!(level, "16", "{turn:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_lost_link_ends_each_turn_at_once() {
+    for turn in [Turn::Voice, Turn::Text, Turn::Action] {
+        let station = Station::new();
+        let cut = |id: &str| {
+            vec![answer(
+                id,
+                spoken(false),
+                vec![sound_set_level_directive(8)],
+            )]
+        };
+        station.connect(cloud(cut, false, true).await).await;
+        let ended = tokio::time::timeout(Duration::from_secs(5), turn.run(&station)).await;
+        assert_eq!(ended, Ok(false), "{turn:?}");
+        let level = std::fs::read_to_string(station.dir.join("last_vendor_volume")).unwrap();
+        assert_eq!(level, "16", "{turn:?}: what came is carried out");
+    }
+}
+
+#[tokio::test]
+async fn each_turn_gives_a_silent_cloud_the_same_time() {
+    for turn in [Turn::Voice, Turn::Text, Turn::Action] {
+        let station = Station::new();
+        station.connect(cloud(|_| vec![], false, false).await).await;
+        tokio::time::pause();
+        let started = tokio::time::Instant::now();
+        assert!(!turn.run(&station).await);
+        let took = started.elapsed();
+        tokio::time::resume();
+        assert!(
+            (TURN_TIMEOUT..TURN_TIMEOUT + Duration::from_secs(1)).contains(&took),
+            "{turn:?}: {took:?}"
+        );
+        assert_eq!(station.shared.glagol_state.borrow().alice_state, "IDLE");
+    }
+}
+
+#[tokio::test]
+async fn an_answer_before_the_end_of_the_phrase_is_kept() {
+    let mut station = Station::new();
+    station
+        .connect(cloud(spoken_answer, true, false).await)
+        .await;
+    let (spot, _going_on) = phrase(true);
+    handle_voice_turn(station.shared.clone(), spot).await;
+    let level = std::fs::read_to_string(station.dir.join("last_vendor_volume")).unwrap();
+    assert_eq!(level, "16");
+    assert!(station.follow_up.try_recv().is_ok());
+}
+
+#[tokio::test]
+async fn music_in_the_answer_leaves_no_follow_up() {
+    let mut station = Station::new();
+    let music = |id: &str| {
+        let play = Directive {
+            name: "audio_play".into(),
+            ..Default::default()
+        };
+        let mut frames = vec![answer(id, spoken(true), vec![play])];
+        frames.extend(speech(id));
+        frames
+    };
+    station.connect(cloud(music, false, false).await).await;
+    handle_voice_turn(station.shared.clone(), phrase(false).0).await;
+    assert!(station.follow_up.try_recv().is_err());
 }
 
 #[tokio::test]
@@ -315,7 +565,7 @@ async fn a_false_wake_word_shows_and_sends_nothing() {
 #[tokio::test]
 async fn a_volume_command_does_not_wait_for_a_text_turn() {
     let station = Station::new();
-    station.connect(mute_cloud().await).await;
+    station.connect(cloud(|_| vec![], false, false).await).await;
     let shared = station.shared.clone();
     let mut state = shared.glagol_state.subscribe();
     let (commands, received) = mpsc::unbounded_channel();
