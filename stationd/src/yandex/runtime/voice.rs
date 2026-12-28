@@ -107,6 +107,19 @@ pub(super) async fn voice_loop(
                     }
                     log(format_args!("yandex player: stopped"));
                 }
+                let track_nav: Vec<Directive> = directives
+                    .iter()
+                    .filter(|d| {
+                        matches!(
+                            d.name.as_str(),
+                            "player_next_track" | "player_previous_track"
+                        )
+                    })
+                    .cloned()
+                    .collect();
+                if !track_nav.is_empty() {
+                    super::execute::execute_directives(&shared, &track_nav, None).await;
+                }
                 for text in directives.iter().filter_map(|d| said_text(d.payload.as_ref())) {
                     tokio::spawn(remind(shared.clone(), text.to_owned()));
                 }
