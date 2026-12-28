@@ -2,12 +2,11 @@
 //! (`quasar.cfg` `ntpd.timeOverHttpUrl = "http://scbh.yandex.net/generate_204"`).
 //!
 //! Embedded speakers without a battery-backed RTC boot with a stale clock
-//! (`monotonic_time`). If UDP NTP (port 123) is slow or blocked, TLS
-//! handshakes fail until wall time is roughly valid. Querying plain HTTP
-//! `generate_204` and reading the RFC 7231 `Date` header bootstraps the clock
-//! immediately.
+//! (`monotonic_time`). If UDP NTP (port 123) is blocked, TLS handshakes may
+//! fail until wall time is roughly valid. The RFC 7231 `Date` header of a
+//! plain HTTP `generate_204` bootstraps the clock then. Nobody vouches for
+//! that answer, so it is asked for only when NTP has not set the clock.
 
-use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::journal::log;
@@ -18,6 +17,9 @@ pub const TIME_HTTP_URLS: &[&str] = &[
     "http://www.google.com/generate_204",
 ];
 
+const NTP_WAIT: Duration = Duration::from_secs(20);
+/// A date further ahead is left for NTP to confirm.
+const MAX_STEP: u64 = 366 * 24 * 3600;
 const RETRY_EVERY: Duration = Duration::from_secs(30);
 const MAX_ATTEMPTS: usize = 20;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(4);
@@ -96,37 +98,47 @@ pub async fn fetch_http_time(client: &reqwest::Client, urls: &[&str]) -> Option<
     None
 }
 
-/// Steps the system realtime clock to `epoch_secs` on Linux when the local
-/// clock lags behind by more than 2 seconds (never moves a valid clock backwards).
+/// Whether a clock at `now` may be moved to `then`: forward only, and not
+/// absurdly far unless it is surely wrong.
+fn worth_stepping(now: u64, then: u64) -> bool {
+    now < SANE_MIN_EPOCH || (now + 2..=now + MAX_STEP).contains(&then)
+}
+
+/// Whether NTP keeps the clock, by the kernel's word.
 #[cfg(target_os = "linux")]
-fn set_system_clock(epoch_secs: u64) -> std::io::Result<bool> {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    let needs_step = now < SANE_MIN_EPOCH || epoch_secs > now.saturating_add(2);
-    if !needs_step {
-        return Ok(false);
-    }
+fn synchronized() -> bool {
+    // SAFETY: `timex` is plain data, and all zeroes ask to read only.
+    let mut state: libc::timex = unsafe { std::mem::zeroed() };
+    // SAFETY: `state` is a valid `timex` for the call to fill.
+    let rc = unsafe { libc::adjtimex(&mut state) };
+    rc >= 0 && state.status & libc::STA_UNSYNC == 0
+}
+
+#[cfg(not(target_os = "linux"))]
+fn synchronized() -> bool {
+    true
+}
+
+#[cfg(target_os = "linux")]
+fn set_system_clock(epoch_secs: u64) -> std::io::Result<()> {
     let ts = libc::timespec {
         tv_sec: epoch_secs as libc::time_t,
         tv_nsec: 0,
     };
     // SAFETY: `ts` is a valid initialized `libc::timespec`.
-    let rc = unsafe { libc::clock_settime(libc::CLOCK_REALTIME, &ts) };
-    if rc != 0 {
-        return Err(std::io::Error::last_os_error());
+    match unsafe { libc::clock_settime(libc::CLOCK_REALTIME, &ts) } {
+        0 => Ok(()),
+        _ => Err(std::io::Error::last_os_error()),
     }
-    Ok(true)
 }
 
 #[cfg(not(target_os = "linux"))]
-fn set_system_clock(_epoch_secs: u64) -> std::io::Result<bool> {
-    Ok(false)
+fn set_system_clock(_epoch_secs: u64) -> std::io::Result<()> {
+    Ok(())
 }
 
-/// Background boot helper: ensures the wall clock is synchronized via plain
-/// HTTP `Date` if NTP hasn't stepped it yet, and refreshes `monotonic_time`.
-pub async fn sync_on_boot(monotonic_path: &'static str) {
+/// Background boot helper: sets the clock by an HTTP `Date` if NTP does not.
+pub async fn sync_on_boot() {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let Ok(client) = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
@@ -134,25 +146,28 @@ pub async fn sync_on_boot(monotonic_path: &'static str) {
     else {
         return;
     };
+    tokio::time::sleep(NTP_WAIT).await;
     for _ in 0..MAX_ATTEMPTS {
-        if let Some(epoch) = fetch_http_time(&client, TIME_HTTP_URLS).await {
-            match set_system_clock(epoch) {
-                Ok(true) => {
-                    log(format_args!(
-                        "time_sync: stepped wall clock via HTTP Date to {epoch}"
-                    ));
-                    let _ = std::fs::write(Path::new(monotonic_path), format!("{epoch}\n"));
-                }
-                Ok(false) => {
-                    log(format_args!("time_sync: clock already in sync ({epoch})"));
-                }
-                Err(err) => {
-                    log(format_args!("time_sync: clock_settime failed: {err}"));
-                }
-            }
+        if synchronized() {
             return;
         }
-        tokio::time::sleep(RETRY_EVERY).await;
+        let Some(then) = fetch_http_time(&client, TIME_HTTP_URLS).await else {
+            tokio::time::sleep(RETRY_EVERY).await;
+            continue;
+        };
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        if synchronized() || !worth_stepping(now, then) {
+            return;
+        }
+        match set_system_clock(then) {
+            Ok(()) => log(format_args!(
+                "time_sync: no NTP, clock set from {now} to {then} by HTTP"
+            )),
+            Err(err) => log(format_args!("time_sync: clock_settime: {err}")),
+        }
+        return;
     }
 }
 
@@ -175,6 +190,16 @@ mod tests {
         );
         assert_eq!(parse_http_date("not a date"), None);
         assert_eq!(parse_http_date("Fri, 25 Dec 2026 12:30:45 PST"), None);
+    }
+
+    #[test]
+    fn the_clock_only_goes_forward_and_not_absurdly_far() {
+        let now = 1_798_201_845;
+        assert!(worth_stepping(now, now + 3600));
+        assert!(!worth_stepping(now, now + 1), "close enough");
+        assert!(!worth_stepping(now, now - 3600));
+        assert!(!worth_stepping(now, now + 10 * MAX_STEP));
+        assert!(worth_stepping(0, now), "a clock without a battery");
     }
 
     #[tokio::test]
