@@ -493,10 +493,21 @@ impl Brain {
             (Some(d), Some(router)) => router.routes.get(&d.route),
             _ => None,
         };
+        let mut alice_tried = first;
+        if !first
+            && route.is_some_and(|r| r.alice_first)
+            && let Some((p, llm)) = self.alice_model()
+        {
+            alice_tried = true;
+            match self.alice_answer(p, &llm, user, &mouth, &used).await {
+                Ok(done) => return Ok(done),
+                Err(err) => lock(&used).push(err.to_string()),
+            }
+        }
         if let Some(category) = route.and_then(|r| r.filler) {
             mouth.fill(self, category);
         }
-        let answering = self.answer(user, route, &style.hints, &mouth, &used, first);
+        let answering = self.answer(user, route, &style.hints, &mouth, &used, alice_tried);
         let silence = || {
             mouth.fill(self, Category::Generic);
         };
@@ -1084,6 +1095,17 @@ impl Brain {
     fn alice_first_model(&self) -> Option<(&AliceProvider, &LlmRoute)> {
         let route = self.config.llm.first()?;
         Some((self.alice_of(route)?, route))
+    }
+
+    /// Alice for a route that asks her first, whether or not she is in the
+    /// chain, with her route there or a plain one.
+    fn alice_model(&self) -> Option<(&AliceProvider, LlmRoute)> {
+        let chained = self.config.llm.iter();
+        let mut chained = chained.filter_map(|r| Some((self.alice_of(r)?, r.clone())));
+        chained.next().or_else(|| {
+            let mut providers = self.config.providers.iter();
+            providers.find_map(|(name, p)| Some((p.alice()?, LlmRoute::alice(name))))
+        })
     }
 
     /// Alice's answer as the turn's, remembered for follow-up questions.
@@ -1954,6 +1976,76 @@ mod tests {
             1,
             "alice is not asked twice"
         );
+    }
+
+    /// Alice off the chain, asked first on route `chat` alone.
+    async fn alice_route_brain(server: &MockServer, says: &'static str) -> Brain {
+        let mut cfg = alice_brain(server, says).await.config;
+        cfg.llm.remove(0);
+        cfg.router = Some(
+            serde_json::from_value(json!({
+                "routes": {
+                    "chat": {"description": "talk", "skills": [], "alice_first": true},
+                    "home": {"description": "home", "skills": []},
+                },
+                "rules": [
+                    {"pattern": "время", "route": "chat"},
+                    {"pattern": "свет", "route": "home"},
+                ],
+            }))
+            .unwrap(),
+        );
+        brain_with(cfg)
+    }
+
+    async fn routed(b: &Brain, phrase: &str) -> Success<Thought> {
+        let decision = b.route(phrase).await;
+        let (tx, _rx) = mpsc::unbounded_channel();
+        b.think_as(phrase, decision.as_ref(), &Style::default(), &tx)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_route_may_ask_alice_first_and_the_others_do_not() {
+        let server = MockServer::start().await;
+        Mock::given(path("/free/chat/completions"))
+            .respond_with(completion("Ответ модели."))
+            .mount(&server)
+            .await;
+        let b = alice_route_brain(&server, "Сейчас 13:45.").await;
+        let answer = routed(&b, "сколько время").await;
+        assert_eq!(
+            (answer.route.as_str(), answer.value.text.as_str()),
+            ("llm alice/alice", "Сейчас 13:45.")
+        );
+        assert!(llm_bodies(&server).await.is_empty());
+        assert_eq!(routed(&b, "включи свет").await.route, "llm free/llm");
+    }
+
+    #[tokio::test]
+    async fn what_alice_declines_goes_on_along_the_route_once() {
+        let server = MockServer::start().await;
+        Mock::given(path("/free/chat/completions"))
+            .respond_with(completion("Ответ модели."))
+            .mount(&server)
+            .await;
+        let mut cfg = alice_route_brain(&server, "Я пока не умею.").await.config;
+        // Now also a spare in the chain: not to be asked again.
+        cfg.llm.insert(0, LlmRoute::alice("alice"));
+        cfg.llm.swap(0, 1);
+        let b = brain_with(cfg);
+        let answer = routed(&b, "сколько время").await;
+        assert_eq!(answer.route, "llm free/llm");
+        let asked = |t: &&String| t.contains("alice handed over");
+        assert_eq!(answer.value.tools.iter().filter(asked).count(), 1);
+
+        let mut cfg = alice_route_brain(&server, "Сейчас 13:45.").await.config;
+        if let Some(Provider::Alice(p)) = cfg.providers.get_mut("alice") {
+            p.enabled = false;
+        }
+        let answer = routed(&brain_with(cfg), "сколько время").await;
+        assert_eq!(answer.route, "llm free/llm", "off, she is passed over");
     }
 
     #[tokio::test]

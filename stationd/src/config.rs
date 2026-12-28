@@ -397,6 +397,21 @@ pub struct LlmRoute {
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
+impl LlmRoute {
+    /// A plain route to the Alice provider `provider`.
+    pub fn alice(provider: &str) -> Self {
+        Self {
+            provider: provider.to_owned(),
+            model: ALICE_MODEL.into(),
+            timeout_ms: default_llm_timeout(),
+            max_tokens: None,
+            temperature: None,
+            api: LlmApi::default(),
+            extra: serde_json::Map::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TtsRoute {
