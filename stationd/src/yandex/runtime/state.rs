@@ -14,6 +14,7 @@ use super::{AbortOnDrop, YandexDeps};
 use crate::device::{QUASAR_DATA, volume_now};
 use crate::journal::log;
 use crate::platform::bluetooth::BluetoothController;
+use crate::platform::profile;
 use crate::proto::{AudioPlayer, CurrentlyPlaying};
 use crate::ring::Hold;
 use crate::schedule::{Kind as ScheduleKind, Schedule};
@@ -141,7 +142,7 @@ impl SharedState {
             bt_ring_hold: tokio::sync::Mutex::new(None),
             notif_ring_hold: tokio::sync::Mutex::new(None),
             dnd: AtomicBool::new(false),
-            smart_volume: SmartVolume::new(false),
+            smart_volume: SmartVolume::new(profile::active().smart_volume, false),
             follow_up_pending: AtomicBool::new(false),
         };
         shared.forget_gone_schedule_ids();

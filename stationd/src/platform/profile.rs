@@ -37,6 +37,18 @@ pub enum LedKind {
     SysfsAw9110,
 }
 
+/// `(loudest_ambient_spl, target_percent)`; no SPL is any, no target keeps the volume.
+pub type ThresholdRule = (Option<f64>, Option<u8>);
+
+/// What `smart_volume` in the model's `quasar.cfg` says of its microphones and speaker.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SmartVolumeSpec {
+    /// `splCalibShift`: SPL of a full-scale signal, in dB.
+    pub spl_calib_shift: f64,
+    /// `percentThresholds`: rules for each volume up to `from`, in percent.
+    pub percent_thresholds: &'static [(f64, &'static [ThresholdRule])],
+}
+
 /// Static hardware capabilities for the active speaker model.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HardwareSpec {
@@ -61,6 +73,7 @@ pub struct HardwareSpec {
     /// True when `KEY_MUTE` reports absolute hardware latch state (1 = muted,
     /// 0 = unmuted), as `gpio-keys-filter` (`btn_mute_state`) on Station Lite.
     pub mute_key_is_state: bool,
+    pub smart_volume: SmartVolumeSpec,
 }
 
 pub const CUCUMBER: HardwareSpec = HardwareSpec {
@@ -79,6 +92,22 @@ pub const CUCUMBER: HardwareSpec = HardwareSpec {
     softvol_min_db: -60.0,
     alsa_at_1: 49,
     mute_key_is_state: false,
+    smart_volume: SmartVolumeSpec {
+        spl_calib_shift: 121.8,
+        percent_thresholds: &[
+            (0.0, &[(None, Some(10))]),
+            (14.9999, &[(Some(36.65), None), (None, Some(30))]),
+            (24.9999, &[(Some(40.65), None), (None, Some(40))]),
+            (34.9999, &[(Some(45.15), None), (None, Some(50))]),
+            (44.9999, &[(Some(50.15), None), (None, Some(60))]),
+            (54.9999, &[(Some(55.15), None), (None, Some(70))]),
+            (64.9999, &[(Some(59.65), None), (None, Some(80))]),
+            (74.9999, &[(Some(55.15), Some(50)), (None, None)]),
+            (84.9999, &[(Some(59.65), Some(60)), (None, None)]),
+            (94.9999, &[(Some(64.65), Some(70)), (None, None)]),
+            (100.0, &[(Some(69.65), Some(80)), (None, None)]),
+        ],
+    },
 };
 
 pub const YANDEXMICRO: HardwareSpec = HardwareSpec {
@@ -97,6 +126,22 @@ pub const YANDEXMICRO: HardwareSpec = HardwareSpec {
     softvol_min_db: -51.0,
     alsa_at_1: 0,
     mute_key_is_state: true,
+    smart_volume: SmartVolumeSpec {
+        spl_calib_shift: 125.3,
+        percent_thresholds: &[
+            (0.0, &[(None, Some(10))]),
+            (14.9999, &[(Some(27.85), None), (None, Some(30))]),
+            (24.9999, &[(Some(31.35), None), (None, Some(40))]),
+            (34.9999, &[(Some(36.35), None), (None, Some(50))]),
+            (44.9999, &[(Some(40.85), None), (None, Some(60))]),
+            (54.9999, &[(Some(45.85), None), (None, Some(70))]),
+            (64.9999, &[(Some(52.85), None), (None, Some(80))]),
+            (74.9999, &[(None, None)]),
+            (84.9999, &[(None, None)]),
+            (94.9999, &[(Some(55.85), Some(70)), (None, None)]),
+            (100.0, &[(Some(62.85), Some(80)), (None, None)]),
+        ],
+    },
 };
 
 static ACTIVE: OnceLock<HardwareSpec> = OnceLock::new();
