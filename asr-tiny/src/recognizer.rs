@@ -5,7 +5,7 @@ use anyhow::{Context, Result, anyhow};
 use tinyasr::{DEFAULT_BEAM, DEFAULT_CONTEXT_SCORE, Models, Transcription};
 
 const LANGUAGE: &str = "ru";
-/// A third core gains nothing and is needed for the sound.
+/// Leaves two cores to the wake word and the sound.
 const THREADS: usize = 2;
 /// The speaker's recordings peak near 0.01, too quiet for tinyasr's VAD.
 const PEAK: f32 = 0.5;
