@@ -36,7 +36,7 @@ cargo test
 `stationd/ui/src`:
 
 ```sh
-cd stationd/ui && npm ci && npm run build
+cd stationd/ui && pnpm install --frozen-lockfile && pnpm build
 ```
 
 ## Установка
