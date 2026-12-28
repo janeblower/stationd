@@ -3,6 +3,8 @@
 //! the speech mixes with maind's own playback and follows its volume. With
 //! a gain, the speech goes past that softvol (see [`crate::duck`]).
 
+use std::io::Cursor;
+use std::path::Path;
 use std::process::Stdio;
 use std::sync::OnceLock;
 
@@ -10,13 +12,16 @@ use tokio::io::AsyncWriteExt;
 use tokio::process::{Child, ChildStdin, Command};
 
 use crate::audio::{Decoder, OPUS_RATE, Resampler, resample};
+use crate::platform::profile;
 use crate::speech::convert::pcm_bytes;
 
 /// The speaker's own 32-bit `aplay`: stationd is static aarch64-musl and
 /// cannot share alsa-lib's dmix with maind itself.
 pub(crate) const APLAY: &str = "aplay";
-/// `pcm.mixer` in /etc/asound.conf: the dmix every speaker sound ends in.
+/// `pcm.mixer` in Station Midi's /etc/asound.conf (default in unit tests).
+#[cfg(test)]
 const MIXER_RATE: u32 = 96_000;
+#[cfg(test)]
 const MIXER_CHANNELS: usize = 4;
 /// aliced's sound for «listening» (`playStartVoiceInputEarcon`).
 const EARCON: &str = "/system/vendor/quasar/sounds/common/spotter_start.mp3";
@@ -31,6 +36,16 @@ pub const VOLUME: &str = "/system/vendor/quasar/sounds/common/volume_sound.mp3";
 /// both MP3.
 pub const RADIO_ERROR: &str = "/system/vendor/quasar/sounds/ru-RU/radio_error.wav";
 pub const PLAYBACK_ERROR: &str = "/system/vendor/quasar/sounds/ru-RU/playback_error.mp3";
+/// Stock Station Lite system & notification sounds (`.opus`).
+pub const NOTIFICATION: &str = "/system/vendor/quasar/sounds/common/notification_sound.opus";
+pub const BT_ON_JINGLE: &str =
+    "/system/vendor/quasar/sounds/common/bluetooth_turning_on_jingle.opus";
+pub const BT_OFF_JINGLE: &str =
+    "/system/vendor/quasar/sounds/common/bluetooth_turning_off_jingle.opus";
+pub const BT_ON: &str = "/system/vendor/quasar/sounds/ru-RU/bluetooth_turning_on.opus";
+pub const BT_OFF: &str = "/system/vendor/quasar/sounds/ru-RU/bluetooth_turning_off.opus";
+pub const NO_INTERNET: &str = "/system/vendor/quasar/sounds/ru-RU/no_internet.opus";
+pub const BACKEND_UNAVAILABLE: &str = "/system/vendor/quasar/sounds/ru-RU/backend_unavailable.opus";
 /// Speech between two looks at the gain: a volume change mid-answer is
 /// heard within about this much.
 const GAIN_EVERY: usize = OPUS_RATE as usize / 4;
@@ -89,24 +104,40 @@ struct Direct {
     gain: Gain,
     last: f32,
     up: Resampler,
+    channels: usize,
 }
 
 impl Player {
     /// Starts `aplay` for 48 kHz mono speech: through maind's volume, or
     /// with `gain` instead of it.
     pub fn spawn(gain: Option<Gain>) -> Result<Self, PlaybackError> {
+        let spec = profile::active();
         let Some(gain) = gain else {
             let rate = OPUS_RATE.to_string();
             let args = [
-                "-q", "-D", "speakers", "-t", "raw", "-f", "S16_LE", "-r", &rate, "-c", "1", "-",
+                "-q",
+                "-D",
+                spec.playback_device,
+                "-t",
+                "raw",
+                "-f",
+                "S16_LE",
+                "-r",
+                &rate,
+                "-c",
+                "1",
+                "-",
             ];
             return Self::spawn_with(APLAY, &args);
         };
-        let (rate, channels) = (MIXER_RATE.to_string(), MIXER_CHANNELS.to_string());
+        let (rate, channels) = (
+            spec.direct_rate.to_string(),
+            spec.direct_channels.to_string(),
+        );
         let args = [
             "-q",
             "-D",
-            "plug:mixer",
+            spec.direct_device,
             "-t",
             "raw",
             "-f",
@@ -117,15 +148,27 @@ impl Player {
             &channels,
             "-",
         ];
-        Ok(Self::spawn_with(APLAY, &args)?.direct(gain))
+        Ok(
+            Self::spawn_with(APLAY, &args)?.direct_for(
+                gain,
+                spec.direct_rate,
+                spec.direct_channels,
+            ),
+        )
     }
 
-    fn direct(mut self, gain: Gain) -> Self {
-        let up = Resampler::new(OPUS_RATE, MIXER_RATE);
+    #[cfg(all(test, unix))]
+    fn direct(self, gain: Gain) -> Self {
+        self.direct_for(gain, MIXER_RATE, MIXER_CHANNELS)
+    }
+
+    fn direct_for(mut self, gain: Gain, rate: u32, channels: usize) -> Self {
+        let up = Resampler::new(OPUS_RATE, rate);
         self.direct = Some(Direct {
             gain,
             last: 0.0,
             up,
+            channels,
         });
         self
     }
@@ -177,7 +220,7 @@ impl Player {
                 break;
             };
             direct.last = (direct.gain)();
-            let bytes = frames(direct.last, &direct.up.push(chunk));
+            let bytes = frames(direct.last, &direct.up.push(chunk), direct.channels);
             self.write(&bytes).await?;
         }
         Ok(())
@@ -196,8 +239,11 @@ impl Player {
 
     /// Waits until everything pushed has been played.
     pub async fn finish(mut self) -> Result<(), PlaybackError> {
-        if let Some(Direct { last, up, .. }) = self.direct.take() {
-            self.write(&frames(last, &up.finish())).await?;
+        if let Some(Direct {
+            last, up, channels, ..
+        }) = self.direct.take()
+        {
+            self.write(&frames(last, &up.finish(), channels)).await?;
         }
         drop(self.stdin.take());
         match self.child.wait().await {
@@ -226,11 +272,11 @@ impl Player {
 }
 
 /// `pcm` at `gain` on each of the dmix's channels.
-fn frames(gain: f32, pcm: &[i16]) -> Vec<u8> {
+fn frames(gain: f32, pcm: &[i16], channels: usize) -> Vec<u8> {
     pcm.iter()
         .flat_map(|&s| {
             let s = (f32::from(s) * gain) as i16;
-            std::iter::repeat_n(s.to_le_bytes(), MIXER_CHANNELS).flatten()
+            std::iter::repeat_n(s.to_le_bytes(), channels).flatten()
         })
         .collect()
 }
@@ -240,7 +286,7 @@ fn frames(gain: f32, pcm: &[i16]) -> Vec<u8> {
 pub fn earcon() -> Option<&'static [i16]> {
     static EARCON_PCM: OnceLock<Option<Vec<i16>>> = OnceLock::new();
     EARCON_PCM
-        .get_or_init(|| mp3_mono(&std::fs::read(EARCON).ok()?))
+        .get_or_init(|| read_stock_audio(EARCON))
         .as_deref()
 }
 
@@ -248,18 +294,121 @@ pub fn earcon() -> Option<&'static [i16]> {
 /// speaker.
 pub fn ring_sound() -> Option<&'static [i16]> {
     static RING_PCM: OnceLock<Option<Vec<i16>>> = OnceLock::new();
-    RING_PCM
-        .get_or_init(|| mp3_mono(&std::fs::read(RING).ok()?))
-        .as_deref()
+    RING_PCM.get_or_init(|| read_stock_audio(RING)).as_deref()
 }
 
-/// One of the speaker's MP3 sounds as 48 kHz mono; `None` off the speaker.
+/// One of the speaker's stock sounds (Ogg/Opus, MP3, or WAV) as 48 kHz mono;
+/// falls back to the `.opus` sibling used on Station Lite.
 pub fn stock_sound(path: &str) -> Option<Vec<i16>> {
-    let sound = std::fs::read(path).ok().and_then(|mp3| mp3_mono(&mp3));
+    let sound = read_stock_audio(path);
     if sound.is_none() {
         crate::journal::log(format_args!("no sound in {path}"));
     }
     sound
+}
+
+fn read_stock_audio(path: &str) -> Option<Vec<i16>> {
+    let mut candidates = vec![Path::new(path).to_path_buf()];
+    let opus = Path::new(path).with_extension("opus");
+    if opus != Path::new(path) {
+        candidates.push(opus);
+    }
+    if path == RADIO_ERROR {
+        candidates.push(Path::new(PLAYBACK_ERROR).with_extension("opus"));
+    }
+    for candidate in candidates {
+        if let Ok(bytes) = std::fs::read(&candidate)
+            && let Some(pcm) = decode_stock_audio(&bytes)
+        {
+            return Some(pcm);
+        }
+    }
+    None
+}
+
+/// Decodes an Ogg/Opus, WAV, or MP3 stock sound to 48 kHz mono PCM.
+pub fn decode_stock_audio(data: &[u8]) -> Option<Vec<i16>> {
+    if data.starts_with(b"OggS") {
+        return ogg_opus_mono(data);
+    }
+    if data.starts_with(b"RIFF")
+        && let Ok(wav) = crate::speech::convert::parse_wav(data)
+    {
+        return Some(resample(&wav.pcm, wav.rate, OPUS_RATE));
+    }
+    mp3_mono(data)
+}
+
+fn ogg_opus_mono(data: &[u8]) -> Option<Vec<i16>> {
+    let mut reader = ogg::PacketReader::new(Cursor::new(data));
+    let mut channels: usize = 1;
+    let mut pre_skip: usize = 0;
+    let mut raw_dec: *mut unsafe_libopus::OpusDecoder = std::ptr::null_mut();
+    let mut mono = Vec::new();
+    let max_per_ch = OPUS_RATE as usize * 120 / 1000;
+    let mut buf = Vec::new();
+
+    while let Ok(Some(pkt)) = reader.read_packet() {
+        let p = &pkt.data;
+        if p.starts_with(b"OpusHead") {
+            if p.len() < 19 {
+                break;
+            }
+            channels = usize::from(p[9]);
+            if channels != 1 && channels != 2 {
+                break;
+            }
+            pre_skip = usize::from(u16::from_le_bytes([p[10], p[11]]));
+            let mut err = 0;
+            // SAFETY: valid rate (48000) and channels (1 or 2); `err` outlives call.
+            raw_dec = unsafe {
+                unsafe_libopus::opus_decoder_create(OPUS_RATE as i32, channels as i32, &mut err)
+            };
+            if raw_dec.is_null() {
+                break;
+            }
+            buf.resize(max_per_ch * channels, 0i16);
+            continue;
+        }
+        if p.starts_with(b"OpusTags") || raw_dec.is_null() {
+            continue;
+        }
+        let Ok(len) = i32::try_from(p.len()) else {
+            continue;
+        };
+        // SAFETY: `raw_dec` is a valid OpusDecoder and `buf` holds `max_per_ch * channels` samples.
+        let n = unsafe {
+            unsafe_libopus::opus_decode(
+                raw_dec,
+                p.as_ptr(),
+                len,
+                buf.as_mut_ptr(),
+                max_per_ch as i32,
+                0,
+            )
+        };
+        if n <= 0 {
+            continue;
+        }
+        let frames = n as usize;
+        if channels == 1 {
+            mono.extend_from_slice(&buf[..frames]);
+        } else {
+            for frame in buf[..frames * 2].as_chunks::<2>().0 {
+                mono.push(((i32::from(frame[0]) + i32::from(frame[1])) / 2) as i16);
+            }
+        }
+    }
+    if !raw_dec.is_null() {
+        // SAFETY: created by opus_decoder_create and destroyed once here.
+        unsafe { unsafe_libopus::opus_decoder_destroy(raw_dec) };
+    }
+    if mono.is_empty() {
+        return None;
+    }
+    let drop_n = pre_skip.min(mono.len());
+    mono.drain(..drop_n);
+    (!mono.is_empty()).then_some(mono)
 }
 
 /// Plays one of the speaker's sounds through maind's volume.
@@ -420,9 +569,9 @@ mod tests {
     #[test]
     fn direct_speech_is_scaled_to_the_mixer_format() {
         let mut up = Resampler::new(OPUS_RATE, MIXER_RATE);
-        let mut bytes = frames(0.5, &up.push(&[8_000; 4_800]));
-        bytes.extend(frames(0.5, &up.push(&[8_000; 4_800])));
-        bytes.extend(frames(0.5, &up.finish()));
+        let mut bytes = frames(0.5, &up.push(&[8_000; 4_800]), MIXER_CHANNELS);
+        bytes.extend(frames(0.5, &up.push(&[8_000; 4_800]), MIXER_CHANNELS));
+        bytes.extend(frames(0.5, &up.finish(), MIXER_CHANNELS));
         let played = crate::audio::pcm_from_le_bytes(&bytes);
         assert_eq!(played.len(), 9_600 * 2 * MIXER_CHANNELS);
         let frame = &played[9_600 * MIXER_CHANNELS..][..MIXER_CHANNELS];
@@ -487,6 +636,23 @@ mod tests {
     #[test]
     fn only_mp3_makes_an_earcon() {
         assert_eq!(mp3_mono(b"not an mp3"), None);
+    }
+
+    #[test]
+    fn decodes_ogg_opus_stock_sound_and_falls_back_to_opus_extension() {
+        let ogg = tone();
+        let pcm = decode_stock_audio(&ogg).unwrap();
+        assert!(pcm.len() > 40_000);
+        assert!(pcm.iter().any(|s| s.unsigned_abs() > 2_000));
+
+        let dir = std::env::temp_dir().join(format!("stationd-opus-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let opus_path = dir.join("spotter_start.opus");
+        std::fs::write(&opus_path, &ogg).unwrap();
+        let mp3_path = dir.join("spotter_start.mp3");
+        let loaded = stock_sound(mp3_path.to_str().unwrap()).unwrap();
+        assert_eq!(loaded.len(), pcm.len());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[cfg(unix)]
