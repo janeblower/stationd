@@ -14,7 +14,7 @@ use crate::proto::{AsrRecognition, AsrResult, DeferredAliceResponse, DeferredAns
 use crate::providers::ProviderError;
 use crate::yandex::runtime::Native;
 use crate::yandex::runtime::follow::note;
-use crate::yandex::runtime::state::ActivePlayer;
+use crate::yandex::runtime::state::{ActivePlayer, StackCallback};
 
 /// A station whose phrases go along the pipeline, at a cloud that answers
 /// each event with `answer`, and the provider that uses its session.
@@ -293,6 +293,35 @@ async fn beside_the_pipeline_the_player_and_the_ring_have_one_owner() {
     assert!(shared.stop_ring().await);
     assert_eq!(pushed.try_recv().unwrap(), [stop_directive()]);
     assert!(pushed.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn the_next_track_button_asks_the_cloud_only_while_its_stream_has_one() {
+    let (told, mut asked) = mpsc::unbounded_channel();
+    let (station, _) = pipeline(move |_, _, event| {
+        if matches!(event, C::TextInput(_)) {
+            told.send(()).unwrap();
+        }
+        vec![]
+    })
+    .await;
+    let shared = &station.shared;
+    let next = Directive {
+        name: "player_next_track".into(),
+        ..Default::default()
+    };
+    note(shared, &next).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(asked.try_recv().is_err(), "nothing of the cloud's plays");
+
+    shared.set_pending_next(Some(StackCallback {
+        name: "next".into(),
+        payload: None,
+    }));
+    note(shared, &next).await;
+    let by = Duration::from_secs(5);
+    let asked = tokio::time::timeout(by, asked.recv()).await;
+    assert_eq!(asked.unwrap(), Some(()));
 }
 
 /// The journal's lines of the turn whose lines hold `mark`, without the time

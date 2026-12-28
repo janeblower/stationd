@@ -297,17 +297,14 @@ pub fn follow(
 
 /// Stock `maind` `ButtonsClickLimiter` (`buttons_click_limiter.cpp`):
 /// suppresses capacitive touch floods (`numEventsThreshold = 10` per
-/// `slidingWindowPeriodMs = 1000`), ultra-short phantom glitches
-/// (`shortClickDurationMs`), and bounce clicks (`minDelayBetweenClicksMs`).
+/// `slidingWindowPeriodMs = 1000`) and bounce clicks (`minDelayBetweenClicksMs`).
 #[derive(Debug, Clone)]
 pub struct ClickLimiter {
     window: Duration,
     max_events: usize,
     min_delay: Duration,
-    short_click: Duration,
     recent: VecDeque<Instant>,
     last_accepted: Option<Instant>,
-    pressed_at: Option<Instant>,
 }
 
 impl Default for ClickLimiter {
@@ -316,29 +313,20 @@ impl Default for ClickLimiter {
             window: Duration::from_millis(1000),
             max_events: 10,
             min_delay: Duration::from_millis(50),
-            short_click: Duration::ZERO,
             recent: VecDeque::with_capacity(16),
             last_accepted: None,
-            pressed_at: None,
         }
     }
 }
 
 impl ClickLimiter {
-    pub fn with_limits(
-        window: Duration,
-        max_events: usize,
-        min_delay: Duration,
-        short_click: Duration,
-    ) -> Self {
+    pub fn with_limits(window: Duration, max_events: usize, min_delay: Duration) -> Self {
         Self {
             window,
             max_events: max_events.max(1),
             min_delay,
-            short_click,
             recent: VecDeque::with_capacity(max_events + 2),
             last_accepted: None,
-            pressed_at: None,
         }
     }
 
@@ -362,17 +350,7 @@ impl ClickLimiter {
             return false;
         }
         self.last_accepted = Some(now);
-        self.pressed_at = Some(now);
         true
-    }
-
-    /// Records a release at `now` and returns `false` if the click was shorter
-    /// than `short_click` (capacitive spike).
-    pub fn check_release(&mut self, now: Instant) -> bool {
-        let Some(start) = self.pressed_at.take() else {
-            return true;
-        };
-        now.saturating_duration_since(start) >= self.short_click
     }
 }
 
@@ -464,6 +442,34 @@ impl TouchGestures {
             self.last_action = None;
         }
         None
+    }
+}
+
+/// Longer than a gesture waits for its next touch.
+const TAP_WAIT: Duration = Duration::from_millis(300);
+
+/// The touch pad while something plays, when a touch may be a part of a
+/// gesture: a tap on Action takes effect only once no gesture came of it.
+#[derive(Default)]
+pub struct Pad {
+    gestures: TouchGestures,
+    tap: Arc<AtomicU64>,
+}
+
+impl Pad {
+    pub fn suppressed(&self, now: Instant) -> bool {
+        self.gestures.suppressed(now)
+    }
+
+    /// The gesture `press` completes, which calls the pending tap off.
+    pub fn observe(&mut self, press: Press, now: Instant) -> Option<Gesture> {
+        let gesture = self.gestures.observe(press, now)?;
+        self.tap.fetch_add(1, Ordering::SeqCst);
+        Some(gesture)
+    }
+
+    pub fn tapped(&self, act: impl FnOnce() + Send + 'static) {
+        after_hold(&self.tap, TAP_WAIT, act);
     }
 }
 
@@ -609,21 +615,15 @@ mod tests {
     }
 
     #[test]
-    fn click_limiter_drops_flood_and_short_glitches() {
-        let mut lim = ClickLimiter::with_limits(
-            Duration::from_millis(1000),
-            3,
-            Duration::from_millis(50),
-            Duration::from_millis(30),
-        );
+    fn click_limiter_drops_floods_and_bounces() {
+        let mut lim =
+            ClickLimiter::with_limits(Duration::from_millis(1000), 3, Duration::from_millis(50));
         let t0 = Instant::now();
         assert!(lim.allow_press(t0));
         assert!(!lim.allow_press(t0 + Duration::from_millis(20)));
-        assert!(!lim.check_release(t0 + Duration::from_millis(10)));
         assert!(lim.allow_press(t0 + Duration::from_millis(100)));
         assert!(!lim.allow_press(t0 + Duration::from_millis(200)));
         assert!(lim.allow_press(t0 + Duration::from_millis(1500)));
-        assert!(lim.check_release(t0 + Duration::from_millis(1550)));
     }
 
     #[test]
@@ -659,5 +659,36 @@ mod tests {
             g.observe(Press::Action, t2 + Duration::from_millis(180)),
             Some(Gesture::ActionDoubleClick)
         );
+    }
+
+    #[test]
+    fn a_tap_waits_for_the_gesture_it_may_begin() {
+        let stops = Arc::new(AtomicU64::new(0));
+        let touch = |pad: &mut Pad, press, at| {
+            let gesture = pad.observe(press, at);
+            if gesture.is_none() && press == Press::Action {
+                let stops = stops.clone();
+                pad.tapped(move || {
+                    stops.fetch_add(1, Ordering::SeqCst);
+                });
+            }
+            gesture
+        };
+        let mut pad = Pad::default();
+        let t = Instant::now();
+        let after = |ms| t + Duration::from_millis(ms);
+        assert_eq!(touch(&mut pad, Press::VolumeDown, t), None);
+        assert_eq!(touch(&mut pad, Press::Action, after(80)), None);
+        let swipe = touch(&mut pad, Press::VolumeUp, after(160));
+        assert_eq!(swipe, Some(Gesture::SwipeRight));
+        assert_eq!(touch(&mut pad, Press::Action, after(900)), None);
+        let twice = touch(&mut pad, Press::Action, after(1000));
+        assert_eq!(twice, Some(Gesture::ActionDoubleClick));
+        std::thread::sleep(TAP_WAIT * 2);
+        assert_eq!(stops.load(Ordering::SeqCst), 0, "a gesture stops nothing");
+
+        assert_eq!(touch(&mut pad, Press::Action, after(5000)), None);
+        std::thread::sleep(TAP_WAIT * 2);
+        assert_eq!(stops.load(Ordering::SeqCst), 1);
     }
 }

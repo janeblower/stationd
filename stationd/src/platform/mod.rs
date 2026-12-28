@@ -11,7 +11,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::mpsc;
 
-use crate::device::{audio_stop_directive, player_pause_directives, say_directive, stop_directive};
+use crate::device::{
+    QUASAR_DATA, audio_stop_directive, player_pause_directives, say_directive, stop_directive,
+    volume_now,
+};
 use crate::eou;
 use crate::journal::log;
 use crate::maind::{CONFIRM_BEFORE, Confirm, Spot};
@@ -123,7 +126,8 @@ pub fn start(
     let held = Arc::new(AtomicU64::new(0));
     let action_held = Arc::new(AtomicU64::new(0));
     let mut limiter = buttons::ClickLimiter::default();
-    let mut gestures = buttons::TouchGestures::default();
+    let mut pad = buttons::Pad::default();
+    let mut level_before = None;
     buttons::follow(
         keys_dev,
         move |press| {
@@ -136,30 +140,39 @@ pub fn start(
                     log(format_args!("buttons: dropped burst/bounce {press:?}"));
                     return;
                 }
-                if is_lite && gestures.suppressed(now) {
+                if is_lite && pad.suppressed(now) {
                     return;
                 }
-                if is_lite && let Some(gesture) = gestures.observe(press, now) {
+                let playing = sounding.playing.load(Ordering::Relaxed);
+                if is_lite
+                    && playing
+                    && let Some(gesture) = pad.observe(press, now)
+                {
                     held.fetch_add(1, Ordering::SeqCst);
                     action_held.fetch_add(1, Ordering::SeqCst);
                     if buttons_blocked() {
                         return;
                     }
-                    let directive_name = match gesture {
+                    let name = match gesture {
                         buttons::Gesture::SwipeRight | buttons::Gesture::ActionDoubleClick => {
                             "player_next_track"
                         }
                         buttons::Gesture::SwipeLeft => "player_previous_track",
                     };
-                    log(format_args!(
-                        "buttons: gesture {gesture:?} -> {directive_name}"
-                    ));
-                    if sounding.playing.load(Ordering::Relaxed) {
-                        let d = Directive {
-                            name: directive_name.into(),
-                            ..Default::default()
-                        };
-                        let _ = schedule.send(vec![d]);
+                    log(format_args!("buttons: gesture {gesture:?} -> {name}"));
+                    // A swipe begins on a volume key, which has moved the level.
+                    if gesture != buttons::Gesture::ActionDoubleClick
+                        && let Some(level) = level_before.take()
+                        && let Err(err) = volume.set(level)
+                    {
+                        log(format_args!("buttons: volume: {err:#}"));
+                    }
+                    let switch = Directive {
+                        name: name.into(),
+                        ..Default::default()
+                    };
+                    if let Err(err) = schedule.send(vec![switch]) {
+                        log(format_args!("buttons: {name}: {err:#}"));
                     }
                     return;
                 }
@@ -175,17 +188,18 @@ pub fn start(
                     } else {
                         -VOLUME_STEP
                     };
+                    if is_lite {
+                        level_before = volume_now(Path::new(QUASAR_DATA)).ok().map(|(l, _)| l);
+                    }
                     let volume = volume.clone();
                     let (delay, every) = (buttons::REPEAT_DELAY, buttons::REPEAT_EVERY);
                     buttons::repeat(&held, delay, every, move || step(&volume, delta));
                 }
                 buttons::Press::VolumeReleased => {
                     held.fetch_add(1, Ordering::SeqCst);
-                    limiter.check_release(now);
                 }
                 buttons::Press::ActionReleased => {
                     action_held.fetch_add(1, Ordering::SeqCst);
-                    limiter.check_release(now);
                 }
                 buttons::Press::Action => {
                     let wifi = wifi.clone();
@@ -206,12 +220,21 @@ pub fn start(
                     {
                         return;
                     }
-                    let mut stop = vec![stop_directive()];
-                    if sounding.playing.load(Ordering::Relaxed) {
-                        stop.push(audio_stop_directive());
+                    let playing = sounding.playing.load(Ordering::Relaxed);
+                    let mut directives = vec![stop_directive()];
+                    if playing {
+                        directives.push(audio_stop_directive());
                     }
-                    if let Err(err) = schedule.send(stop) {
-                        log(format_args!("buttons: stop: {err:#}"));
+                    let schedule = schedule.clone();
+                    let stop = move || {
+                        if let Err(err) = schedule.send(directives) {
+                            log(format_args!("buttons: stop: {err:#}"));
+                        }
+                    };
+                    if is_lite && playing {
+                        pad.tapped(stop);
+                    } else {
+                        stop();
                     }
                 }
                 _ => {}

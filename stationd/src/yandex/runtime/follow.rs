@@ -8,7 +8,7 @@ use tokio::sync::broadcast;
 
 use super::execute::fire_callback;
 use super::state::{ActivePlayer, OWN_PUSH, SharedState, StackCallback};
-use super::voice::stream_ended;
+use super::voice::{stream_ended, switch_track};
 use crate::device::{played_id, rings_alarm, stream_field};
 use crate::journal::log;
 use crate::proto::Directive;
@@ -39,6 +39,7 @@ pub(super) async fn note(shared: &Arc<SharedState>, d: &Directive) {
     if let Some(id) = played_id(d) {
         stream_ended(shared, id);
     }
+    switch_track(shared, d).await;
     if let Some(callback) = stopped(shared, d) {
         fire_callback(shared, &callback).await;
     }
