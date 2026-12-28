@@ -135,6 +135,15 @@ DirectiveSequencer maind по :9875 (`maind::execute`), без `aliced`: те ж
 stationd берёт на себя то, что делал `maind --platformd` (`platform/`).
 Чем заменены библиотеки прошивки — [yandex-libs.md](yandex-libs.md).
 
+С разделом [`yandex`](setup.md#yandex) рядом работает `yandex/runtime`:
+соединение с облаком, синхронизация и приложение Яндекса. Фразы при
+заполненных цепочках ведёт `voice.rs`, как обычно; он же звонит и говорит
+напоминания. Рантайм отдаёт провайдеру `alice` своё соединение
+(`runtime/native.rs`), выполняет директивы облака, плеером управляет через
+те же пуши расписания, что и навыки, и по ним же узнаёт, что стало с его
+потоком (`runtime/follow.rs`). Без цепочек фразы целиком берёт
+`runtime/voice.rs`.
+
 - **Громкость.** При старте `Master Playback Volume` выставляется из
   `/data/quasar/data/last_vendor_volume` (шкала maind 0–20, два шага на
   уровень) и `is_speaker_muted` по таблице maind: 0 → 0, 1 → 49,

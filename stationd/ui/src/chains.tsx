@@ -2,8 +2,9 @@ import type { JSX } from "@solidjs/web";
 import { createSignal, For, Match, Repeat, Show, Switch, onCleanup, onSettled, snapshot } from "solid-js";
 import { api, apiJson, errorMessage, parseJson } from "./api.ts";
 import { Area, Check, Num, Pick, Text } from "./fields.tsx";
-import { HaEntity } from "./speechkinds.tsx";
-import { cfg, edit, kindOf, providerNames, put, voiceNames } from "./state.ts";
+import { href } from "./nav.ts";
+import { HaEntity, freshProvider } from "./speechkinds.tsx";
+import { aliceName, aliceNative, cfg, edit, kindOf, providerNames, put, voiceNames } from "./state.ts";
 import type {
   JsonObject,
   JsonValue,
@@ -91,7 +92,16 @@ const needsModel = (r: BaseRoute): boolean => {
   const k = kindAt(r);
   return k === "openai" || k === "home_assistant";
 };
-const needRoute = (r: BaseRoute): string => (!r.provider ? "нет провайдера" : needsModel(r) && !r.model.trim() ? "нет модели" : "");
+const aliceOff = (r: BaseRoute): boolean => kindAt(r) === "alice" && !cfg.providers?.[r.provider]?.enabled;
+const needRoute = (r: BaseRoute): string => {
+  if (!r.provider) {
+    return "нет провайдера";
+  }
+  if (aliceOff(r)) {
+    return "Алиса выключена";
+  }
+  return needsModel(r) && !r.model.trim() ? "нет модели" : "";
+};
 const modelTitle = (r: BaseRoute): readonly [string, string] =>
   r.model || needsModel(r) ? [r.model || "модель не задана", r.provider || "?"] : [r.provider || "?", ""];
 
@@ -149,6 +159,8 @@ type QueueProps<K extends QueueListKey> = {
   heading: string;
   note: string;
   fresh: () => QueueListMap[K];
+  /** A route to the Alice provider `provider`. */
+  alice: (provider: string) => QueueListMap[K];
   title: (r: QueueListMap[K]) => readonly [string, string];
   label: (r: QueueListMap[K]) => string;
   meta: (r: QueueListMap[K]) => ReadonlyArray<string | false | 0 | undefined>;
@@ -251,6 +263,17 @@ function Queue<K extends QueueListKey>(props: QueueProps<K>): JSX.Element {
     });
     setOpen(n);
   };
+  const addAlice = (): void => {
+    const n = items().length;
+    edit((s) => {
+      const name = aliceName() ?? "alice";
+      s.providers ??= {};
+      const alice = (s.providers[name] ??= freshProvider("alice"));
+      alice.enabled = true;
+      ensureQueue(s, props.list).push(props.alice(name));
+    });
+    setOpen(n);
+  };
   onSettled(() => {
     void loadStatus();
   });
@@ -268,7 +291,14 @@ function Queue<K extends QueueListKey>(props: QueueProps<K>): JSX.Element {
         <span class="hint">{props.note}</span>
       </header>
       <ol class="queue">
-        <For each={items()} fallback={<li class="empty alert bad">Список пуст: stationd не запустится.</li>}>
+        <For
+          each={items()}
+          fallback={
+            <Show when={aliceNative()} fallback={<li class="empty alert bad">Список пуст: stationd не запустится.</li>}>
+              <li class="empty alert warn">Список пуст: Алиса забирает фразу целиком, мимо правил, навыков и других моделей.</li>
+            </Show>
+          }
+        >
           {(r, i) => {
             const main = (): string => props.title(r)[0];
             const sub = (): string => props.title(r)[1];
@@ -304,6 +334,11 @@ function Queue<K extends QueueListKey>(props: QueueProps<K>): JSX.Element {
                 <Show when={isOpen()}>
                   <div class="grid qbody">
                     {props.children(r, set(i()), i())}
+                    <Show when={aliceOff(r)}>
+                      <p class="bad wide">
+                        Провайдер выключен, эта строка пропускается. <a href={href("providers", r.provider)}>Включить Алису</a>
+                      </p>
+                    </Show>
                     <div class="bar qacts wide">
                       <MoveButtons i={i()} n={items().length} onMove={(by) => shift(i(), by)} />
                       <span class="grow" />
@@ -322,6 +357,11 @@ function Queue<K extends QueueListKey>(props: QueueProps<K>): JSX.Element {
         <button type="button" onClick={add}>
           + Добавить
         </button>
+        <Show when={!items().some((r) => kindAt(r) === "alice")}>
+          <button type="button" onClick={addAlice}>
+            + Алиса
+          </button>
+        </Show>
       </footer>
     </section>
   );
@@ -337,6 +377,7 @@ export function Hear(): JSX.Element {
         heading="Распознавание по очереди"
         note="если первое не ответило, пробуем следующее"
         fresh={() => ({ provider: providerNames("stt")[0] ?? "", model: "", language: "ru" })}
+        alice={(provider) => ({ provider, model: "" })}
         title={modelTitle}
         label={(r) => `stt ${r.provider}/${r.model}`}
         meta={(r) => [r.language ? `язык ${r.language}` : "язык авто", `ждать ${seconds(r.timeout_ms, 4000)}`]}
@@ -362,6 +403,7 @@ export function Models(): JSX.Element {
       heading="Модели по очереди"
       note="если первая не ответила, спрашиваем следующую"
       fresh={() => ({ provider: providerNames("llm")[0] ?? "", model: "" })}
+      alice={(provider) => ({ provider, model: "alice" })}
       title={(r) => [r.model || "модель не задана", r.provider || "?"]}
       label={(r) => `llm ${r.provider}/${r.model}`}
       meta={(r) => [`ждать ${seconds(r.timeout_ms, 6000)}`, r.max_tokens ? `до ${r.max_tokens} токенов` : false]}
@@ -389,6 +431,13 @@ export function Voices(): JSX.Element {
         heading="Голоса по очереди"
         note="если голос не ответил, звучит следующий"
         fresh={() => ({ name: freeVoiceName(), provider: providerNames("tts")[0] ?? "", model: "", voice: "", pcm_rate: 24_000 })}
+        alice={(provider) => ({
+          name: voiceNames().includes("alice") ? freeVoiceName() : "alice",
+          provider,
+          model: "",
+          voice: "",
+          pcm_rate: 24_000,
+        })}
         title={(r) => [r.name, [r.provider, r.model, VOICE_ID.test(r.voice ?? "") ? "" : r.voice].filter(Boolean).join(" · ")]}
         label={(r) => `tts ${r.name}`}
         meta={(r) => [`ждать ${seconds(r.timeout_ms, 4000)}`]}

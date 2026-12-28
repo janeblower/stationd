@@ -267,7 +267,7 @@ async fn a_text_request_carries_the_phrase_and_returns_text_and_directives() {
     assert_eq!(answer.text, "Время пошло!");
     assert_eq!(
         answer.directives,
-        [("set_timer".to_owned(), json!({"duration": 300.0}))]
+        [directive("set_timer", json!({"duration": 300.0}))]
     );
 }
 
@@ -336,25 +336,31 @@ fn speech_is_said_mapped_actions_run_and_the_rest_is_handed_over() {
     let p = AliceProvider::new();
     let speech = |text: &str| Answer {
         text: text.into(),
-        directives: vec![("tts_play_placeholder".into(), json!({"channel": "Dialog"}))],
+        directives: vec![directive(
+            "tts_play_placeholder",
+            json!({"channel": "Dialog"}),
+        )],
     };
     assert_eq!(
         judge(&p, &speech("Сейчас 13:45.")),
-        Verdict::Say { tools: Vec::new() }
+        Verdict::Say { steps: Vec::new() }
     );
     let timer = Answer {
         text: "Время пошло!".into(),
-        directives: vec![("set_timer".into(), json!({"duration": 300.0}))],
+        directives: vec![directive("set_timer", json!({"duration": 300.0}))],
     };
     assert_eq!(
         judge(&p, &timer),
         Verdict::Say {
-            tools: vec![("set_timer".into(), json!({"seconds": 300}))]
+            steps: vec![Step::Tool("set_timer".into(), json!({"seconds": 300}))]
         }
     );
     let alarm = Answer {
         text: "Завела!".into(),
-        directives: vec![("alarms_update".into(), json!({"state": "BEGIN:VCALENDAR"}))],
+        directives: vec![directive(
+            "alarms_update",
+            json!({"state": "BEGIN:VCALENDAR"}),
+        )],
     };
     assert!(matches!(judge(&p, &alarm), Verdict::HandOver(why) if why.contains("alarms_update")));
     assert!(matches!(
