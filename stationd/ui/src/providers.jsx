@@ -190,7 +190,7 @@ function ProviderCard(props) {
 const DEFAULT_SOURCES = ["tavily", "model"];
 const findSkill = (plugin, id) => all(cfg, "skills").find((s) => s.plugin === plugin && s.id === id);
 
-/** The five ways Alice can be used, each with its state and where it is switched. */
+/** The ways Alice can be used, each with its state and where it is switched. */
 function AliceUses(props) {
   const at = (list) => (list ?? []).findIndex((r) => r.provider === props.name);
   const chain = (list, first, spare) => {
@@ -219,6 +219,10 @@ function AliceUses(props) {
       const r = c.router.routes.alice;
       if (r.skills && !r.skills.includes("alice")) r.skills.push("alice");
     });
+  const firstOn = () => {
+    const routes = Object.entries(cfg.router?.routes ?? {}).filter(([, r]) => r.alice_first);
+    return routes.length ? routes.map(([n]) => `«${routeTitle(n)}»`).join(", ") : null;
+  };
   const tts = () => cfg.tts?.[at(cfg.tts)];
   const uses = () => [
     { title: "Слух", state: chain(cfg.stt, "распознаёт речь первой", "запасное распознавание"), where: ["path", "hear"], place: "Путь фразы → Слух" },
@@ -228,6 +232,7 @@ function AliceUses(props) {
       where: ["path", "model"],
       place: "Путь фразы → Модель",
     },
+    { title: "Первая на маршрутах", state: firstOn(), where: ["path", "route"], place: "Путь фразы → Маршрут" },
     { title: "Голос", state: tts() && `голос «${tts().name}» в цепочке синтеза`, where: ["path", "voice"], place: "Путь фразы → Голос" },
     { title: "Источник поиска", state: search(), where: ["skills", "skill", "search", "search"], place: "Навыки → Поиск в интернете" },
     { title: "«Спросить Алису»", state: ask(), where: ["path", "route"], place: "Путь фразы → Маршрут", none: "ни в одном маршруте: модель не может спросить Алису", add: cfg.router && !routesWith("alice").length },

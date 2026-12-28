@@ -5,7 +5,7 @@ const STAMP = /^(\d\d):(\d\d):(\d\d)\.(\d{3}) (.*)$/;
 const DAY_MS = 86_400_000;
 // Events that only a request logs; a head like "ui" or "fillers" never has one of these after it.
 const PHRASE_EVENT =
-  /^(player |stt |local phrase |no local phrase|dropped silently|noisy and unsure|route |llm |reply |tool |tts |first audio|cancelled$|done in |saying |voice|utterance |speaker answered |\S+ phrase failed)/;
+  /^(player |typed: |stt |local phrase |no local phrase|dropped silently|noisy and unsure|route |llm |reply |tool |tts |first audio|cancelled$|done in |saying |voice|utterance |speaker answered |\S+ phrase failed)/;
 const PEER = /:\d+$/;
 
 /** A log line split into its stamp, its head (a request id, a peer, "balance x"…) and the rest. */
@@ -63,6 +63,10 @@ function args(json) {
 
 // One parser per event that shows in the step line; the rest stays in the raw lines only.
 const EVENTS = [
+  [/^typed: (.*)$/, (c, [, text]) => {
+    c.text = text;
+    return { stage: "hear", title: "Текстом", sub: "из приложения или от самой колонки" };
+  }],
   [/^stt (\d+) ms via (.+?)(?: after \[(.*)\])?: (.*)$/, (c, [, ms, route, after, text]) => {
     c.hear = +ms;
     c.text = text;

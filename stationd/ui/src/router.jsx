@@ -4,7 +4,8 @@ import { ask } from "./dialog.jsx";
 import { Area, Check, Num, Pick, Text } from "./fields.jsx";
 import { FILLER_CATEGORIES, FILLER_LABELS } from "./fillers.jsx";
 import { all, routerDefaults } from "./model.js";
-import { cfg, edit, kindOf, put } from "./state.js";
+import { href } from "./nav.js";
+import { aliceOn, cfg, edit, kindOf, put } from "./state.js";
 import { ROUTE_TITLES } from "./talklog.js";
 
 export { ROUTE_TITLES };
@@ -261,6 +262,7 @@ function RouteRow(props) {
     [
       !route().skills ? "все инструменты" : route().skills.length ? route().skills.map(skillTitle).join(", ") : "без инструментов",
       route().call && `сразу ${route().call}`,
+      route().alice_first && "сначала Алиса",
       route().filler && `фраза «${FILLER_LABELS[route().filler] ?? route().filler}»`,
     ]
       .filter(Boolean)
@@ -285,6 +287,18 @@ function RouteRow(props) {
           <Show when={route().call}>
             <p class="hint">
               {route().call} получает слова пользователя как <code>query</code>, затем модель отвечает по результату без инструментов.
+            </p>
+          </Show>
+          <Check
+            label="Сначала спросить Алису"
+            value={!!route().alice_first}
+            onValue={(on) => edit((c) => put(at(c.router), "alice_first", on || undefined))}
+          />
+          <Show when={route().alice_first}>
+            <p class={["hint", { bad: !aliceOn() }]}>
+              <Show when={aliceOn()} fallback={<>Алиса выключена, маршрут идёт сразу к модели. <a href={href("providers")}>Включить</a></>}>
+                Отказ, ошибка и действие, которого колонка не умеет, уходят модели с навыками этого маршрута.
+              </Show>
             </p>
           </Show>
           <Check

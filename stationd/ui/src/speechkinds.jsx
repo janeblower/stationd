@@ -1,7 +1,7 @@
 import { createSignal, For, Match, Show, Switch, snapshot } from "solid-js";
 import { api } from "./api.js";
 import { Check, Json, Lines, Num, Pairs, Pick, Text } from "./fields.jsx";
-import { cfg, connectionIds, kindOf, serves } from "./state.js";
+import { aliceNative, cfg, connectionIds, kindOf, serves } from "./state.js";
 
 export const KINDS = {
   openai: "OpenAI-совместимый API",
@@ -19,7 +19,7 @@ export const KIND_HINTS = {
   websocket: "Потоковое распознавание: vosk-server или сервер sherpa-onnx (в том числе GigaAM). Только распознавание.",
   http: "Любой HTTP API по шаблону запроса. Секрет и разрешённые хосты берутся из HTTP-подключения.",
   alice:
-    "Настоящая Алиса через облако Яндекса с учётными данными колонки: слух, текст, голос, источник поиска и ответы на вопросы модели. Пока провайдер выключен, колонка от Яндекса отрезана полностью.",
+    "Настоящая Алиса через облако Яндекса с учётными данными колонки: слух, текст, голос, источник поиска и ответы на вопросы модели.",
 };
 
 const IP = /^(\d{1,3}(\.\d{1,3}){3}|[0-9a-fA-F:]+)$/;
@@ -123,10 +123,16 @@ export function AliceSummary(props) {
       <div class="bar">
         <span class={["badge", p().enabled ? "warn" : "ok"]}>{p().enabled ? "включён" : "выключен"}</span>
       </div>
-      <Show
-        when={p().enabled}
-        fallback={<p class="hint">Колонка отрезана от Яндекса полностью: исключений в файрволе нет, соединений нет.</p>}
-      >
+      <Show when={aliceNative()}>
+        <p class="hint">
+          Соединение — через аккаунт колонки (раздел <code>yandex</code> конфига): stationd держит его сам, aliced не нужен.
+          {p().enabled ? " Всё, что уходит в Алису, Яндекс связывает с этим аккаунтом." : " Оно есть и при выключенном провайдере, но фразы в него не идут."}
+        </p>
+      </Show>
+      <Show when={!aliceNative() && !p().enabled}>
+        <p class="hint">Колонка отрезана от Яндекса полностью: исключений в файрволе нет, соединений нет.</p>
+      </Show>
+      <Show when={!aliceNative() && p().enabled}>
         <p class="hint">
           Открыто только для stationd: TCP 443 к {addresses().join(", ")}, соединение с меткой {hex(p().mark)}. Остальные процессы колонки от Яндекса
           отрезаны, имена Яндекса не резолвятся.
@@ -143,18 +149,20 @@ function AliceFields(props) {
   return (
     <>
       <Check class="wide" label="Провайдер включён" value={!!p().enabled} onValue={set("enabled", true)} />
-      <p class="hint wide">Включённый провайдер ничего не делает сам: что из пяти применений включено и где каждое переключается — в списке «Где используется Алиса».</p>
+      <p class="hint wide">Включённый провайдер ничего не делает сам: что из применений включено и где каждое переключается — в списке «Где используется Алиса».</p>
       <Show when={props.error}>
         <p class="bad wide">{props.error}</p>
       </Show>
-      <details class="sub wide">
-        <summary>Сеть</summary>
-        <div class="grid">
-          <Text class="wide" label="Адрес Uniproxy" placeholder={ALICE.url} value={p().url} onValue={set("url")} />
-          <Lines label="IP-адреса, по одному в строке" rows={2} placeholder={ALICE.addresses.join("\n")} value={p().addresses} onValue={set("addresses")} />
-          <Num label={`Метка соединения, ${hex(p().mark)}`} placeholder={String(ALICE.mark)} value={p().mark} onValue={set("mark")} />
-        </div>
-      </details>
+      <Show when={!aliceNative()}>
+        <details class="sub wide">
+          <summary>Сеть</summary>
+          <div class="grid">
+            <Text class="wide" label="Адрес Uniproxy" placeholder={ALICE.url} value={p().url} onValue={set("url")} />
+            <Lines label="IP-адреса, по одному в строке" rows={2} placeholder={ALICE.addresses.join("\n")} value={p().addresses} onValue={set("addresses")} />
+            <Num label={`Метка соединения, ${hex(p().mark)}`} placeholder={String(ALICE.mark)} value={p().mark} onValue={set("mark")} />
+          </div>
+        </details>
+      </Show>
       <details class="sub wide">
         <summary>Речь</summary>
         <div class="grid">
