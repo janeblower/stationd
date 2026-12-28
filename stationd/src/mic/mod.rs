@@ -252,6 +252,89 @@ fn low_pass(in_rate: u32, taps: usize) -> Vec<f32> {
         .collect()
 }
 
+/// Stock `maind` `BrokenMicDetector` (`broken_mic_detector.cpp`, `quasar.cfg`
+/// `audiod.brokenMicDetector`): checks pairwise RMS ratios across all raw
+/// microphones (`|rms[i] - rms[j]| / max(rms[i], rms[j]) >= threshold`) for
+/// `exceeded_count` consecutive blocks to flag a dead or clogged microphone.
+#[derive(Clone, Debug)]
+pub struct BrokenMicDetector {
+    rms_ratio_threshold: f32,
+    exceeded_count: usize,
+    consecutive: usize,
+    detected: Option<usize>,
+    last_max_ratio: f32,
+}
+
+impl Default for BrokenMicDetector {
+    fn default() -> Self {
+        Self::new(0.80, 25)
+    }
+}
+
+impl BrokenMicDetector {
+    pub fn new(rms_ratio_threshold: f32, exceeded_count: usize) -> Self {
+        Self {
+            rms_ratio_threshold: rms_ratio_threshold.clamp(0.1, 0.999),
+            exceeded_count: exceeded_count.max(1),
+            consecutive: 0,
+            detected: None,
+            last_max_ratio: 0.0,
+        }
+    }
+
+    /// Evaluates one block's per-microphone RMS values; returns `Some(true)`
+    /// when a broken mic transitions to detected, `Some(false)` when cleared.
+    pub fn observe(&mut self, mic_rms: &[f32]) -> Option<bool> {
+        if mic_rms.len() < 2 {
+            return None;
+        }
+        let mut max_ratio = 0.0f32;
+        for i in 0..mic_rms.len() {
+            for j in (i + 1)..mic_rms.len() {
+                let a = mic_rms[i];
+                let b = mic_rms[j];
+                let peak = a.max(b);
+                let ratio = if peak >= f32::EPSILON {
+                    (a - b).abs() / peak
+                } else {
+                    0.0
+                };
+                if ratio > max_ratio {
+                    max_ratio = ratio;
+                }
+            }
+        }
+        self.last_max_ratio = max_ratio;
+        if max_ratio >= self.rms_ratio_threshold {
+            self.consecutive = self.consecutive.saturating_add(1);
+            if self.consecutive >= self.exceeded_count && self.detected.is_none() {
+                let worst = mic_rms
+                    .iter()
+                    .enumerate()
+                    .min_by(|a, b| a.1.total_cmp(b.1))
+                    .map(|(idx, _)| idx)
+                    .unwrap_or(0);
+                self.detected = Some(worst);
+                return Some(true);
+            }
+        } else {
+            self.consecutive = 0;
+            if self.detected.take().is_some() {
+                return Some(false);
+            }
+        }
+        None
+    }
+
+    pub fn broken_channel(&self) -> Option<usize> {
+        self.detected
+    }
+
+    pub fn last_max_ratio(&self) -> f32 {
+        self.last_max_ratio
+    }
+}
+
 pub struct Chain {
     preset: &'static Preset,
     output_channel: OutputChannel,
@@ -264,6 +347,7 @@ pub struct Chain {
     high_pass: Vec<HighPass>,
     level: Vec<f32>,
     in_use: Vec<bool>,
+    broken_mic: BrokenMicDetector,
     aec: Aec,
     agc: Option<AgcLimiter>,
 }
@@ -293,9 +377,14 @@ impl Chain {
                 .collect(),
             level: vec![0.0; preset.mics],
             in_use: vec![true; preset.mics],
+            broken_mic: BrokenMicDetector::default(),
             aec: Aec::for_preset(preset, refs),
             agc: None,
         }
+    }
+
+    pub fn broken_mic(&self) -> Option<usize> {
+        self.broken_mic.broken_channel()
     }
 
     pub fn with_output_channel(mut self, channel: OutputChannel) -> Self {
@@ -396,6 +485,7 @@ impl Chain {
             return;
         }
         let n = count as f64;
+        let mut rms_now = Vec::with_capacity(self.level.len());
         for (c, level) in self.level.iter_mut().enumerate() {
             let (sum, squares) =
                 pcm.chunks_exact(channels)
@@ -406,6 +496,16 @@ impl Chain {
             // The variance: the DC offsets of the microphones differ.
             let power = (squares / n - (sum / n).powi(2)).max(0.0) as f32;
             *level += LEVEL_RATE * (power - *level);
+            rms_now.push(power.sqrt() / 32768.0);
+        }
+        match self.broken_mic.observe(&rms_now) {
+            Some(true) => log(format_args!(
+                "capture: broken mic detected on ch {} (max rms ratio {:.2})",
+                self.broken_mic.broken_channel().unwrap_or(0),
+                self.broken_mic.last_max_ratio()
+            )),
+            Some(false) => log(format_args!("capture: broken mic condition cleared")),
+            None => {}
         }
         let mut sorted = self.level.clone();
         sorted.sort_by(f32::total_cmp);
@@ -673,4 +773,18 @@ mod tests {
     /// The fixture keeps each signal louder than it is, to use its 16 bits.
     const FIXTURE_SCALE: [f32; 3] = [1.0 / 8.0, 1.0 / 4.0, 1.0 / 16.0];
     const FIXTURE_ERLE: f32 = 28.0;
+
+    #[test]
+    fn broken_mic_detector_flags_and_clears_after_consecutive_ratio_exceedance() {
+        let mut det = BrokenMicDetector::new(0.80, 3);
+        assert_eq!(det.observe(&[0.10, 0.11, 0.09, 0.10]), None);
+        assert_eq!(det.broken_channel(), None);
+        assert_eq!(det.observe(&[0.10, 0.10, 0.01, 0.10]), None);
+        assert_eq!(det.observe(&[0.10, 0.10, 0.01, 0.10]), None);
+        assert_eq!(det.observe(&[0.10, 0.10, 0.01, 0.10]), Some(true));
+        assert_eq!(det.broken_channel(), Some(2));
+        assert_eq!(det.observe(&[0.10, 0.10, 0.01, 0.10]), None);
+        assert_eq!(det.observe(&[0.10, 0.10, 0.09, 0.10]), Some(false));
+        assert_eq!(det.broken_channel(), None);
+    }
 }
