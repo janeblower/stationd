@@ -15,7 +15,7 @@ use crate::journal::log;
 pub const DEFAULT_DND_STORAGE: &str = "/data/quasar/data/dndStorage";
 
 /// Quiet-hours schedule (`starts` / `ends` in minutes from local midnight `0..1440`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct DndSchedule {
     pub enabled: bool,
     pub start_min: u16,
@@ -65,6 +65,9 @@ pub struct ForceDndState {
     #[serde(default)]
     pub interval_to: u64,
     pub dnd_active: bool,
+    /// The schedule it was made under: a later change in the app wins.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<DndSchedule>,
 }
 
 /// Stateful Do-Not-Disturb evaluator combining cloud schedule + manual override.
@@ -72,6 +75,8 @@ pub struct ForceDndState {
 pub struct DndController {
     storage_path: PathBuf,
     schedule: DndSchedule,
+    /// Whether `schedule` came from the cloud.
+    synced: bool,
     force: Option<ForceDndState>,
 }
 
@@ -86,6 +91,7 @@ impl DndController {
         let mut ctrl = Self {
             storage_path,
             schedule: DndSchedule::default(),
+            synced: false,
             force: None,
         };
         ctrl.load_force_state();
@@ -137,11 +143,11 @@ impl DndController {
             return false;
         };
         if let Some(enabled) = node.as_bool() {
-            self.schedule = DndSchedule {
+            self.set_schedule(DndSchedule {
                 enabled,
                 start_min: 0,
                 end_min: 0,
-            };
+            });
             return true;
         }
         let Some(obj) = node.as_object() else {
@@ -161,18 +167,38 @@ impl DndController {
             .or_else(|| obj.get("end_time"))
             .and_then(parse_hhmm_value)
             .unwrap_or(self.schedule.end_min);
-        self.schedule = DndSchedule {
+        self.set_schedule(DndSchedule {
             enabled,
             start_min,
             end_min,
-        };
+        });
         true
+    }
+
+    /// Takes a schedule from the cloud; one that differs from what the manual
+    /// override was made under ends the override.
+    fn set_schedule(&mut self, schedule: DndSchedule) {
+        self.schedule = schedule;
+        self.synced = true;
+        let Some(force) = &mut self.force else {
+            return;
+        };
+        if force.schedule == Some(schedule) {
+            return;
+        }
+        if force.schedule.is_some() {
+            self.force = None;
+        } else {
+            force.schedule = Some(schedule);
+        }
+        self.save_force_state();
     }
 
     /// Applies a manual override (e.g. voice directive `set_do_not_disturb_directive`).
     /// When a schedule is active, the override expires at the next boundary,
     /// matching stock `maind`'s `updateForceStateAndCreateNewState`.
     pub fn set_force(&mut self, active: bool, minute_of_day: u16, now_unix: u64) {
+        let schedule = self.synced.then_some(self.schedule);
         if self.schedule.enabled {
             let secs = self.schedule.secs_until_next_boundary(minute_of_day);
             self.force = Some(ForceDndState {
@@ -181,6 +207,7 @@ impl DndController {
                 interval_from: now_unix,
                 interval_to: now_unix.saturating_add(secs),
                 dnd_active: active,
+                schedule,
             });
         } else {
             self.force = Some(ForceDndState {
@@ -189,6 +216,7 @@ impl DndController {
                 interval_from: 0,
                 interval_to: 0,
                 dnd_active: active,
+                schedule,
             });
         }
         self.save_force_state();
@@ -319,6 +347,35 @@ mod tests {
 
         // After 07:00 boundary expires, next night at 23:30 reverts to schedule (true)
         assert!(reloaded.is_active(23 * 60 + 30, 1_700_086_400));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn a_change_in_the_app_ends_an_override_made_without_a_schedule() {
+        let path = std::env::temp_dir().join(format!("stationd-dnd-{}", uuid::Uuid::new_v4()));
+        let off = serde_json::json!({"dndMode": {"enabled": false}});
+        let night = serde_json::json!({
+            "dndMode": {"enabled": true, "starts": "23:00", "ends": "07:00"}
+        });
+        let (noon, midnight, now) = (12 * 60, 0, 1_700_000_000);
+
+        // Said before the first sync, which is then no change.
+        let mut ctrl = DndController::new(path.clone());
+        ctrl.set_force(true, noon, now);
+        ctrl.apply_device_config(&off);
+        assert!(ctrl.is_active(noon, now));
+
+        let mut ctrl = DndController::new(path.clone());
+        ctrl.apply_device_config(&off);
+        assert!(ctrl.is_active(noon, now), "it outlives a restart");
+        ctrl.apply_device_config(&night);
+        assert!(!ctrl.is_active(noon, now), "the new schedule rules");
+        assert!(ctrl.is_active(midnight, now));
+
+        ctrl.apply_device_config(&off);
+        ctrl.set_force(false, noon, now);
+        ctrl.apply_device_config(&night);
+        assert!(ctrl.is_active(midnight, now));
         let _ = std::fs::remove_file(path);
     }
 }
