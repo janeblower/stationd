@@ -4,6 +4,7 @@
 //! segment that needs it. AES-128 segments are decrypted with their key.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use aes::cipher::{BlockModeDecrypt, KeyIvInit, block_padding::Pkcs7};
@@ -27,11 +28,12 @@ const FAILURES: u32 = 5;
 const SEEN: usize = 64;
 
 /// The audio of the HLS stream at `url`, segment by segment, until the
-/// playlist ends.
+/// playlist ends; `live` is set if it has no end yet.
 pub async fn audio(
     client: reqwest::Client,
     url: Url,
     tx: mpsc::Sender<Vec<u8>>,
+    live: &AtomicBool,
 ) -> anyhow::Result<()> {
     let (mut url, mut playlist) = fetch_playlist(&client, url).await?;
     if !playlist.variants.is_empty() {
@@ -39,6 +41,7 @@ pub async fn audio(
         url = url.join(&variant.uri)?;
         (url, playlist) = fetch_playlist(&client, url).await?;
     }
+    live.store(!playlist.end, Ordering::Relaxed);
     let mut seen = VecDeque::new();
     let mut first = true;
     let mut failures = 0;
@@ -460,7 +463,8 @@ s6.aac
         let url = format!("{}/enc/a.m3u8", server.uri()).parse().unwrap();
         let (tx, mut rx) = mpsc::channel(4);
         let _ = rustls::crypto::ring::default_provider().install_default();
-        let fetching = audio(reqwest::Client::new(), url, tx);
+        let live = AtomicBool::new(false);
+        let fetching = audio(reqwest::Client::new(), url, tx, &live);
         let draining = async {
             let mut all = Vec::new();
             while let Some(piece) = rx.recv().await {
@@ -519,7 +523,8 @@ main.mp4
         let url = format!("{}/fmp4/a.m3u8", server.uri()).parse().unwrap();
         let (tx, mut rx) = mpsc::channel(4);
         let _ = rustls::crypto::ring::default_provider().install_default();
-        let fetching = audio(reqwest::Client::new(), url, tx);
+        let live = AtomicBool::new(false);
+        let fetching = audio(reqwest::Client::new(), url, tx, &live);
         let draining = async {
             let mut all = Vec::new();
             while let Some(piece) = rx.recv().await {
@@ -555,7 +560,8 @@ main.mp4
             .unwrap();
         let (tx, mut rx) = mpsc::channel(4);
         let _ = rustls::crypto::ring::default_provider().install_default();
-        let fetching = audio(reqwest::Client::new(), url, tx);
+        let live = AtomicBool::new(false);
+        let fetching = audio(reqwest::Client::new(), url, tx, &live);
         let draining = async {
             let mut all = Vec::new();
             while let Some(piece) = rx.recv().await {

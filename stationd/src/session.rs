@@ -185,6 +185,7 @@ impl<I: IdSource> Session<I> {
                 Some(stream),
                 ServerEv::TtsSpeak(TtsSpeak {
                     format: TTS_FORMAT.into(),
+                    ..Default::default()
                 }),
             ),
         ]

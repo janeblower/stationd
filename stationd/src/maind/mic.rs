@@ -8,9 +8,11 @@ use prost::Message;
 use super::frame::{self, Envelope};
 
 pub const SAMPLE_RATE: u32 = 16_000;
-/// The channel with echo cancellation and gain; it comes only with
-/// `request_all`, not with `request_vqe`.
+/// The channel with echo cancellation and gain; on Station Midi it is
+/// `vqe_gain` (from `request_all` or `vqe-capture`), on Station Lite stock
+/// maind also serves `vqe_0`.
 const CHANNEL: &str = "vqe_gain";
+const FALLBACK_CHANNEL: &str = "vqe_0";
 const TYPE_IO_CHANNEL_REQUEST: i32 = 159;
 const TYPE_IO_AUDIO_CHANNELS_DATA: i32 = 158;
 /// Blocks come every 32 ms; a longer pause (the mute button, a maind
@@ -67,11 +69,16 @@ pub fn samples(env: &Envelope) -> Result<Option<Vec<i16>>, String> {
         return Ok(None);
     }
     let data = ChannelsData::decode(env.payload.as_slice()).map_err(|err| err.to_string())?;
-    let Some(ch) = data.channels.into_iter().find(|c| c.name == CHANNEL) else {
+    let Some(ch) = data
+        .channels
+        .iter()
+        .find(|c| c.name == CHANNEL)
+        .or_else(|| data.channels.iter().find(|c| c.name == FALLBACK_CHANNEL))
+    else {
         return Ok(None);
     };
     if ch.sample_rate != SAMPLE_RATE as i32 {
-        return Err(format!("{CHANNEL} at {} Hz", ch.sample_rate));
+        return Err(format!("{} at {} Hz", ch.name, ch.sample_rate));
     }
     Ok(Some(
         ch.data
