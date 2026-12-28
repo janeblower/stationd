@@ -389,7 +389,7 @@ export function Voices(): JSX.Element {
         heading="Голоса по очереди"
         note="если голос не ответил, звучит следующий"
         fresh={() => ({ name: freeVoiceName(), provider: providerNames("tts")[0] ?? "", model: "", voice: "", pcm_rate: 24_000 })}
-        title={(r) => [r.name, [r.provider, r.model, VOICE_ID.test(r.voice) ? "" : r.voice].filter(Boolean).join(" · ")]}
+        title={(r) => [r.name, [r.provider, r.model, VOICE_ID.test(r.voice ?? "") ? "" : r.voice].filter(Boolean).join(" · ")]}
         label={(r) => `tts ${r.name}`}
         meta={(r) => [`ждать ${seconds(r.timeout_ms, 4000)}`]}
         check={checkVoice}
@@ -643,7 +643,7 @@ function checkVoice(r: TtsRoute, index: number): string {
   if ((cfg.tts ?? []).some((o, i) => i !== index && o.name === r.name)) {
     return "имя повторяется";
   }
-  if (kindAt(r) === "openai" && !r.voice.trim()) {
+  if (kindAt(r) === "openai" && !r.voice?.trim()) {
     return "нет голоса";
   }
   if (!(r.pcm_rate > 0)) {

@@ -449,9 +449,9 @@ export function ParamsEditor(props: ParamsEditorProps): JSX.Element {
                 onInput={(e) => change(i, { name: e.currentTarget.value })}
               />
               <select aria-label={`Тип параметра ${i + 1}`} onChange={(e) => setProp(i, "type", e.currentTarget.value)}>
-                <For each={[...new Set([...Object.keys(PARAM_TYPES), r().p.type ?? "string"])]}>
+                <For each={[...new Set([...Object.keys(PARAM_TYPES), String(r().p.type ?? "string")])]}>
                   {(t) => (
-                    <option value={t} selected={(r().p.type ?? "string") === t}>
+                    <option value={t} selected={String(r().p.type ?? "string") === t}>
                       {PARAM_TYPES[t] ?? t}
                     </option>
                   )}

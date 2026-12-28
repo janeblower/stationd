@@ -281,7 +281,7 @@ const EVENTS: ReadonlyArray<EventParser> = [
         sub: join(
           by
             .replace(/^router (?:.*\/)?/, "выбрала ")
-            .replace(/^rule /, "по правилу")
+            .replace(/^rule/, "по правилу")
             .replace(/^volume$/, "громкость"),
           sure ? `${Math.round(+sure * 100)}%` : "",
         ),

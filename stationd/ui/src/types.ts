@@ -86,7 +86,7 @@ export type TtsRoute = {
   name: string;
   provider: string;
   model: string;
-  voice: string;
+  voice?: string;
   language?: string;
   pcm_rate: number;
   timeout_ms?: number;
@@ -247,7 +247,7 @@ export type ConnectionHealth = {
 };
 
 export type JsonSchemaProperty = {
-  type?: string;
+  type?: string | Array<string>;
   description?: string;
   [key: string]: JsonValue | undefined;
 };
@@ -276,7 +276,7 @@ export type ToolImplementation = {
 };
 
 export type ToolConfig = {
-  description: string;
+  description?: string;
   uses?: Array<string>;
   parameters?: JsonSchemaObject;
   implementation?: ToolImplementation;

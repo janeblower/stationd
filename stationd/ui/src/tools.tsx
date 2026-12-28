@@ -611,7 +611,7 @@ function ToolForm(props: { kind: "http" | "rhai"; plugin?: string; guard: GuardF
       all(cfg, "tools").map((t) => t.name),
     );
   const descriptionError = (): string | false =>
-    !draft.description.trim() && "Опишите, что делает инструмент: модель выбирает по описанию.";
+    !draft.description?.trim() && "Опишите, что делает инструмент: модель выбирает по описанию.";
   const apply = (c: StationConfig): void => {
     choice.apply(c);
     c.plugins ??= {};
