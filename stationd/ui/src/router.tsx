@@ -5,7 +5,8 @@ import { ask } from "./dialog.tsx";
 import { Area, Check, Num, Pick, Text } from "./fields.tsx";
 import { FILLER_CATEGORIES, FILLER_LABELS } from "./fillers.tsx";
 import { all, routerDefaults } from "./model.ts";
-import { cfg, edit, kindOf, put } from "./state.ts";
+import { href } from "./nav.ts";
+import { aliceOn, cfg, edit, kindOf, put } from "./state.ts";
 import { ROUTE_TITLES } from "./talklog.ts";
 import type { ProviderConfig, RouterConfig, StationConfig } from "./types.ts";
 
@@ -369,6 +370,7 @@ function RouteRow(props: { name: string; open: boolean; onToggle: () => void }):
     return [
       !r.skills ? "все инструменты" : r.skills.length > 0 ? r.skills.map(skillTitle).join(", ") : "без инструментов",
       r.call ? `сразу ${r.call}` : false,
+      r.alice_first ? "сначала Алиса" : false,
       r.filler ? `фраза «${fillerLabel(r.filler)}»` : false,
     ]
       .filter(Boolean)
@@ -409,6 +411,25 @@ function RouteRow(props: { name: string; open: boolean; onToggle: () => void }):
               <Show when={r().call}>
                 <p class="hint">
                   {r().call} получает слова пользователя как <code>query</code>, затем модель отвечает по результату без инструментов.
+                </p>
+              </Show>
+              <Check
+                label="Сначала спросить Алису"
+                value={Boolean(r().alice_first)}
+                onValue={(on) => write(at, "alice_first")(on || undefined)}
+              />
+              <Show when={r().alice_first}>
+                <p class={["hint", { bad: !aliceOn() }]}>
+                  <Show
+                    when={aliceOn()}
+                    fallback={
+                      <>
+                        Алиса выключена, маршрут идёт сразу к модели. <a href={href("providers")}>Включить</a>
+                      </>
+                    }
+                  >
+                    Отказ, ошибка и действие, которого колонка не умеет, уходят модели с навыками этого маршрута.
+                  </Show>
                 </p>
               </Show>
               <Check

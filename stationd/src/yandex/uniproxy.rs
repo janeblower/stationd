@@ -332,6 +332,23 @@ impl UniProxyHandle {
         self.events.subscribe()
     }
 
+    /// Sends a frame as it is.
+    pub fn send(&self, frame: Vec<u8>) -> Result<()> {
+        self.outbound
+            .send(frame)
+            .map_err(|_| anyhow::anyhow!("uniproxy session closed"))
+    }
+
+    /// The ID for a new stream of audio to the cloud.
+    pub fn new_stream(&self) -> u32 {
+        self.next_stream_id.fetch_add(2, Ordering::Relaxed) as u32
+    }
+
+    /// Takes back the request sent as `message_id`.
+    pub fn cancel(&self, message_id: &str) -> Result<()> {
+        self.send(encode_cancel(&new_id(), message_id))
+    }
+
     /// Starts a streaming `VoiceInput` turn.
     pub fn start_voice_input(
         &self,

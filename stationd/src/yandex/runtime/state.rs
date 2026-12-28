@@ -11,11 +11,11 @@ use jiff::Timestamp;
 use tokio::sync::{RwLock, broadcast, watch};
 
 use super::{AbortOnDrop, YandexDeps};
-use crate::device::{QUASAR_DATA, volume_now};
+use crate::device::{QUASAR_DATA, player_continue_directive, stop_directive, volume_now};
 use crate::journal::log;
 use crate::platform::bluetooth::BluetoothController;
 use crate::platform::profile;
-use crate::proto::{AudioPlayer, CurrentlyPlaying};
+use crate::proto::{AudioPlayer, CurrentlyPlaying, Directive};
 use crate::ring::{Hold, Show};
 use crate::schedule::{Kind as ScheduleKind, Schedule};
 use crate::ui::write_atomic;
@@ -32,6 +32,8 @@ use crate::yandex::uniproxy_proto::{
     DeviceStateFull, ReminderItem, TimersState,
 };
 
+/// Marks the runtime's own player directives among what the schedule pushes.
+pub(super) const OWN_PUSH: &str = "yandex";
 const BLUETOOTH_STATE_WAIT: Duration = Duration::from_millis(500);
 
 #[derive(Clone)]
@@ -370,7 +372,33 @@ impl SharedState {
         })
     }
 
+    /// Carries out a player directive. The pipeline follows the player by
+    /// what the schedule pushes, so there it goes that way.
+    pub(super) fn drive_player(&self, d: &Directive) -> Result<()> {
+        if self.deps.pipeline {
+            let analytics_type = OWN_PUSH.into();
+            return self.deps.schedule.send(vec![Directive {
+                analytics_type,
+                ..d.clone()
+            }]);
+        }
+        self.deps.player.carry_out(d).unwrap_or(Ok(()))
+    }
+
+    /// Resumes the paused stream; `false` if there is none.
+    pub(super) fn resume_player(&self) -> bool {
+        if self.deps.pipeline {
+            return self.deps.player.loaded()
+                && self.drive_player(&player_continue_directive()).is_ok();
+        }
+        matches!(self.deps.player.resume(), Ok(true))
+    }
+
     pub(super) async fn stop_ring(&self) -> bool {
+        if self.deps.pipeline {
+            return self.deps.sounding.ringing.load(Ordering::Relaxed)
+                && self.deps.schedule.send(vec![stop_directive()]).is_ok();
+        }
         let mut slot = self.ring_task.lock().await;
         match slot.take() {
             Some(task) => {
