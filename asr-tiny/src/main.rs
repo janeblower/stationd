@@ -13,6 +13,11 @@ use recognizer::Recognizer;
 
 const WAV_HEADER: usize = 44;
 
+/// musl's own allocator grows with every phrase.
+#[cfg(target_env = "musl")]
+#[global_allocator]
+static ALLOCATOR: dlmalloc::GlobalDlmalloc = dlmalloc::GlobalDlmalloc;
+
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.as_slice() {
