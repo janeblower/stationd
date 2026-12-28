@@ -234,7 +234,7 @@ cargo test
 
 ## Веб-панель
 
-Исходники — `stationd/ui/src`, Solid 2 и Vite с
+Исходники — `stationd/ui/src`, TypeScript (`tsrs`), Solid 2 и Vite с
 `vite-plugin-singlefile`: сборка даёт один самодостаточный
 `ui/dist/index.html`, который `include_str!` встраивает в бинарник.
 `dist/index.html` лежит в git, поэтому для сборки `stationd` Node.js не
@@ -242,9 +242,10 @@ cargo test
 
 ```sh
 cd stationd/ui
-npm ci
-npm run build    # пересобрать dist/index.html после правки src
-npm run dev      # dev-сервер; /api проксируется на STATIOND_UI или http://127.0.0.1:8080
+pnpm install --frozen-lockfile
+pnpm check       # tsrs --noEmit, oxlint и oxfmt --check
+pnpm build       # пересобрать dist/index.html после правки src
+pnpm dev         # dev-сервер; /api проксируется на STATIOND_UI или http://127.0.0.1:8080
 ```
 
 После правки `src` пересоберите `dist` и закоммитьте его вместе с
@@ -272,7 +273,7 @@ npm run dev      # dev-сервер; /api проксируется на STATIOND
    намеренной правки описания он пересоздаётся тестом с
    `STATIOND_SNAPSHOT=1`.
 5. Если новое подключение настраивается — строки в
-   `ui/src/connections.jsx`, сборка панели.
+   `ui/src/connections.tsx`, сборка панели.
 6. Документация: `docs/skills/<навык>.md` и строка в
    `docs/skills/README.md`, `docs/tools.md`, `docs/concepts.md`, при
    необходимости `docs/connections.md`.
