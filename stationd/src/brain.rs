@@ -1546,6 +1546,7 @@ mod tests {
             user_voice: None,
             voice: Default::default(),
             platform: Default::default(),
+            yandex: None,
             ui: None,
             dir: Default::default(),
         }
