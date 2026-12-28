@@ -31,6 +31,8 @@ pidfile=$root/tmp/stationd-supervisor.pid
 stpid=$root/tmp/stationd.pid
 # Optional offline recognizer for the stt chain (docs/speech-engines.md).
 asr=$dir/asr-golos
+# And one for the phrases that one is unsure of.
+tiny=$dir/asr-tiny
 # stationd starts the wake word verifier itself, by this link.
 verify=$dir/wake-verify
 # The NPU helpers are 64-bit when lib64 is installed; this file brings
@@ -98,6 +100,9 @@ supervise() {
 		for port in 2700 2701; do
 			while :; do "$asr/asr-golos" -t 2 "$asr/model" $port >>"$errlog" 2>&1 </dev/null; sleep 1; done &
 		done
+	fi
+	if [ -x "$tiny/asr-tiny" ]; then
+		while :; do "$tiny/asr-tiny" "$tiny" 2702 >>"$errlog" 2>&1 </dev/null; sleep 5; done &
 	fi
 	delay=1
 	while :; do
