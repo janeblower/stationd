@@ -49,6 +49,7 @@ use stationd::voice_features::{self, Style};
 use stationd::wake;
 use stationd::wire::{audio_frame, decode_client, encode_server};
 use stationd::yandex::YandexConfig;
+use stationd::yandex::runtime::{self, Native, YandexDeps};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, broadcast, mpsc};
 use tokio::task::JoinHandle;
@@ -90,6 +91,11 @@ async fn main() -> anyhow::Result<()> {
         && flag == "--wake"
     {
         return spot(Path::new(model), files);
+    }
+    if let [_, flag, model, files @ ..] = args.as_slice()
+        && flag == "--vad"
+    {
+        return run_vad(Path::new(model), files);
     }
     if let [_, flag, models @ ..] = args.as_slice()
         && flag == "--wake-shadow"
@@ -141,7 +147,13 @@ async fn main() -> anyhow::Result<()> {
         config.validate()?;
         log(format_args!("{OWN_PLATFORM}: platform.own"));
     }
-    stationd::alice::apply_firewall(config.alice());
+    if config.yandex_runs() {
+        config.use_native(Some(Native::default()));
+    }
+    let native = config.native.clone();
+    let alice_takes_phrases = config.alice_takes_phrases();
+    // The native session needs no exception: S71netblock is off for it.
+    stationd::alice::apply_firewall(config.alice().filter(|_| native.is_none()));
     let keys = config.load_keys()?;
     let listen = config.listen.clone();
     let ui_settings = config.ui.clone();
@@ -297,7 +309,7 @@ async fn main() -> anyhow::Result<()> {
                 (heard, None)
             };
             let yandex = match (yandex_cfg.filter(|y| y.enabled), &own) {
-                (Some(cfg), Some((volume, player))) => stationd::yandex::runtime::prepare(cfg)
+                (Some(cfg), Some((volume, player))) => runtime::prepare(cfg)
                     .map_err(|err| {
                         log(format_args!("yandex off, stationd answers itself: {err:#}"));
                     })
@@ -306,8 +318,9 @@ async fn main() -> anyhow::Result<()> {
                 _ => None,
             };
             tokio::spawn(stationd::maind::execute(schedule.subscribe(), own));
+            let mut heard = Some(heard);
             if let Some((prepared, volume, player)) = yandex {
-                let deps = stationd::yandex::runtime::YandexDeps {
+                let deps = YandexDeps {
                     brain: brain.clone(),
                     volume,
                     player,
@@ -321,9 +334,13 @@ async fn main() -> anyhow::Result<()> {
                     lang: "ru-RU".into(),
                     timezone: timezone_name.clone(),
                     schedule_ids: Path::new(config_path).with_file_name(YANDEX_SCHEDULE_FILE),
+                    pipeline: !alice_takes_phrases,
                 };
-                stationd::yandex::runtime::start(prepared, deps, heard, pushes);
-            } else {
+                let taken = heard.take_if(|_| alice_takes_phrases);
+                let native = native.unwrap_or_default();
+                runtime::start(prepared, deps, &native, taken, schedule.subscribe_local());
+            }
+            if let Some(heard) = heard {
                 tokio::spawn(stationd::voice::run(
                     speaker,
                     heard,
@@ -921,6 +938,29 @@ fn command_model(platform: &config::Platform) -> Option<wake::Model> {
             None
         }
     }
+}
+
+fn run_vad(model: &Path, files: &[String]) -> anyhow::Result<()> {
+    for file in files {
+        let wav = std::fs::read(file).with_context(|| format!("read {file}"))?;
+        let speech = stationd::speech::convert::parse_wav(&wav)?;
+        anyhow::ensure!(speech.rate == 16_000, "{file}: {} Hz", speech.rate);
+        let mut vad = wake::vad::Vad::load(model)?;
+        let started = Instant::now();
+        for (i, block) in speech.pcm.chunks(512).enumerate() {
+            for ev in vad.feed(block) {
+                let at = (i * 512) as f64 / 16_000.0;
+                println!("{file}: {ev:?} at {at:.2} s (p={:.2})", vad.speech_prob());
+            }
+        }
+        let audio = speech.pcm.len() as f64 / 16_000.0;
+        let took = started.elapsed().as_secs_f64();
+        println!(
+            "{file}: {audio:.1} s in {took:.2} s, {:.1}% of a core",
+            100.0 * took / audio.max(1e-6)
+        );
+    }
+    Ok(())
 }
 
 fn spot(model: &Path, files: &[String]) -> anyhow::Result<()> {

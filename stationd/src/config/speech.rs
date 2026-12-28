@@ -7,6 +7,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
 use super::plugins::{Connection, HA, Plugin};
+use crate::yandex::runtime::Native;
 
 /// A provider by `kind`; a provider without one is OpenAI-compatible, as
 /// every provider was before kinds existed.
@@ -60,10 +61,11 @@ fn yes() -> bool {
     true
 }
 
-/// Yandex Alice through the real Uniproxy, with the credentials aliced
-/// sends: recognition, text answers and synthesis. Only stationd's own
-/// socket, marked `mark`, may reach `addresses`; the rest of the speaker
-/// stays cut off from Yandex.
+/// Yandex Alice through the real Uniproxy: recognition, text answers and
+/// synthesis. With `yandex` running they go through its session, and `url`,
+/// `addresses` and `mark` are not used. Otherwise the credentials are those
+/// aliced sends, and only stationd's own socket, marked `mark`, may reach
+/// `addresses`; the rest of the speaker stays cut off from Yandex.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AliceProvider {
@@ -97,6 +99,9 @@ pub struct AliceProvider {
     /// How long to wait for an answer she sends after the response.
     #[serde(default = "default_deferred_ms")]
     pub deferred_ms: u64,
+    /// The `yandex` session, set by [`super::Config::use_native`].
+    #[serde(skip)]
+    pub native: Option<Native>,
 }
 
 /// A tool run for one of Alice's directives. A string argument that is a

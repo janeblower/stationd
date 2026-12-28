@@ -279,6 +279,10 @@ pub fn player_pause_directives() -> Vec<Directive> {
     ]
 }
 
+pub fn player_continue_directive() -> Directive {
+    json_directive("player_continue", serde_json::json!({}))
+}
+
 /// Sets the volume to `level` on the Yandex scale 0–10.
 pub fn sound_set_level_directive(level: u8) -> Directive {
     json_directive("sound_set_level", serde_json::json!({"new_level": level}))

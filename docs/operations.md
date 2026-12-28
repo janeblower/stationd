@@ -51,6 +51,8 @@ $SSH 'grep "first audio" /tmp/stationd/stationd.log | tail'
 | `<id>: no local phrase` | Фраза не появилась в `maind.log` за `wait_ms` |
 | `<id>: stt N ms via stt …` | Облачное распознавание; `after [...]` перечисляет маршруты, которые не ответили |
 | `<id>: stt failed: …` | Не сработал ни один маршрут STT |
+| `<id>: typed: …` | Текст, который ушёл Алисе из приложения Яндекса или от самого stationd (раздел `yandex`) |
+| `<id>: tool <директива> N ms (yandex): …` | Действие Алисы, выполненное stationd |
 | `<id>: llm first sentence after N ms` | Время до первого предложения модели |
 | `<id>: tool <имя>{…} N ms: …` | Вызов инструмента и начало результата |
 | `… cut by max_tokens` | Ответ модели обрезан пределом; незаконченные вызовы отброшены |

@@ -55,6 +55,8 @@ pub struct Detector {
     last: usize,
     /// Recent levels, when the room is followed as it goes.
     room: Option<VecDeque<f32>>,
+    /// Optional neural human-speech VAD (`spotter_models/vad/acoustic_model.nnet`).
+    vad: Option<crate::wake::vad::Vad>,
 }
 
 impl Detector {
@@ -75,7 +77,15 @@ impl Detector {
             first: None,
             last: 0,
             room: None,
+            vad: None,
         }
+    }
+
+    /// Attaches a pure-Rust neural human-speech VAD so quiet/whispered speech
+    /// is still detected as speech and non-speech bursts can be distinguished.
+    pub fn with_vad(mut self, vad: crate::wake::vad::Vad) -> Self {
+        self.vad = Some(vad);
+        self
     }
 
     /// For a phrase that cut a ring short. The room before the word was
@@ -108,7 +118,13 @@ impl Detector {
         let mut used = 0;
         let mut end = None;
         while end.is_none() && self.pending.len() - used >= FRAME {
-            end = self.step(level(&self.pending[used..used + FRAME]));
+            let chunk = &self.pending[used..used + FRAME];
+            let lvl = level(chunk);
+            let vad_speaking = self.vad.as_mut().map(|v| {
+                let _ = v.feed(chunk);
+                v.is_speaking()
+            });
+            end = self.step(lvl, vad_speaking);
             used += FRAME;
         }
         self.pending.drain(..used);
@@ -125,7 +141,7 @@ impl Detector {
         ms(self.first.map_or(0, |first| self.last - first))
     }
 
-    fn step(&mut self, level: f32) -> Option<End> {
+    fn step(&mut self, level: f32, vad_speaking: Option<bool>) -> Option<End> {
         let mut threshold = self.threshold;
         if let Some(room) = &mut self.room {
             room.push_back(level);
@@ -137,7 +153,8 @@ impl Detector {
                 threshold = threshold.max(percentile(&levels, NOISE_PERCENTILE) + RISE_DB);
             }
         }
-        if level > threshold {
+        let is_speech = level > threshold || vad_speaking == Some(true);
+        if is_speech {
             self.speech += 1;
             self.first.get_or_insert(self.frames);
             self.last = self.frames + 1;
@@ -306,5 +323,15 @@ mod tests {
         assert_eq!(eou.push(&[8_000; 4_800]), None);
         assert_eq!(eou.push(&quiet[..samples(HANGOVER)]), Some(End::Spoken));
         assert_eq!(eou.speech(), Duration::from_millis(300));
+    }
+
+    #[test]
+    fn neural_vad_can_drive_eou_without_false_starts_on_silence() {
+        let quiet = [0; 32_000];
+        let vad = crate::wake::vad::Vad::identity_for_test();
+        let mut eou = Detector::new(&quiet).with_vad(vad);
+        let silence = vec![0i16; samples(NO_SPEECH)];
+        let end = silence.chunks(512).find_map(|b| eou.push(b));
+        assert_eq!(end, Some(End::Silent));
     }
 }

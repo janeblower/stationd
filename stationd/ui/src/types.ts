@@ -127,6 +127,7 @@ export type RouterRouteConfig = {
   skills?: Array<string>;
   call?: string;
   filler?: string;
+  alice_first?: boolean;
 };
 
 export type RouterBackend = {
@@ -411,6 +412,10 @@ export type VoiceConfig = {
   mode?: string;
 };
 
+export type YandexConfig = {
+  enabled?: boolean;
+};
+
 export type UiConfig = {
   listen?: string;
   password_file?: string;
@@ -422,6 +427,7 @@ export type StationConfig = {
   tool_timeout_ms?: number;
   assistant?: AssistantConfig;
   voice?: VoiceConfig;
+  yandex?: YandexConfig;
   ui?: UiConfig;
   providers?: Record<string, ProviderConfig>;
   stt?: Array<SttRoute>;

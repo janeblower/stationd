@@ -17,6 +17,7 @@ use crate::journal::log;
 
 mod fbank;
 mod nnet;
+pub mod vad;
 mod verify;
 
 pub use verify::Verifier;

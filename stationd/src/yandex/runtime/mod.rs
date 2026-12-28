@@ -17,9 +17,12 @@
 mod cloud;
 mod commands;
 mod execute;
+mod follow;
+mod native;
 mod ringing;
 mod sound;
 mod state;
+mod talk;
 #[cfg(test)]
 mod tests;
 mod turn;
@@ -53,6 +56,9 @@ use crate::yandex::identity::DeviceIdentity;
 use crate::yandex::keymaster::KeymasterClient;
 use cloud::{sync_loop, uniproxy_supervisor};
 use commands::glagol_command_loop;
+use follow::follow;
+pub(crate) use native::Link;
+pub use native::Native;
 use state::SharedState;
 use voice::voice_loop;
 
@@ -122,6 +128,9 @@ pub struct YandexDeps {
     pub timezone: String,
     /// Keeps which local timer or alarm each cloud ID stands for.
     pub schedule_ids: PathBuf,
+    /// The phrases go along stationd's own chains, which also ring, speak
+    /// the reminders and follow the player.
+    pub pipeline: bool,
 }
 
 /// A runtime that has all it needs from the speaker and the config.
@@ -163,11 +172,14 @@ pub fn prepare(cfg: YandexConfig) -> Result<Prepared> {
     })
 }
 
-/// Starts the full native Yandex runtime (sync, UniProxy, voice turns, Glagol + mDNS).
+/// Starts the native Yandex runtime (sync, UniProxy, Glagol + mDNS), with
+/// `native` a way in for the `alice` provider. `spots` come only if it takes
+/// the phrases whole.
 pub fn start(
     prepared: Prepared,
     deps: YandexDeps,
-    spots: mpsc::UnboundedReceiver<Spot>,
+    native: &Native,
+    spots: Option<mpsc::UnboundedReceiver<Spot>>,
     pushes: broadcast::Receiver<Vec<Directive>>,
 ) {
     let Prepared {
@@ -193,8 +205,12 @@ pub fn start(
         glagol_state,
     ));
 
+    native.started(shared.clone());
     tokio::spawn(sync_loop(shared.clone(), glagol_state_rx, glagol_cmd_tx));
     tokio::spawn(uniproxy_supervisor(shared.clone()));
-    tokio::spawn(voice_loop(shared.clone(), spots, pushes));
+    match spots {
+        Some(spots) => tokio::spawn(voice_loop(shared.clone(), spots, pushes)),
+        None => tokio::spawn(follow(shared.clone(), pushes)),
+    };
     tokio::spawn(glagol_command_loop(shared, glagol_cmd_rx));
 }
