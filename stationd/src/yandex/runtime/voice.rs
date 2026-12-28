@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
 
-use super::execute::fire_callback;
+use super::execute::{can_execute, execute_one, fire_callback};
 use super::ringing::{remind, start_ring};
 use super::sound::play_pcm;
 use super::state::SharedState;
@@ -24,6 +24,7 @@ use crate::platform::player::RewindMode;
 use crate::playback;
 use crate::proto::{CloseReason, Directive, SpotterResult};
 use crate::ring::{Flash, Show};
+use crate::yandex::directives::parse_directive;
 use crate::yandex::uniproxy::UniProxyEvent;
 
 const EARCON_MAX: Duration = Duration::from_secs(2);
@@ -109,6 +110,9 @@ pub(super) async fn voice_loop(
                     }
                     log(format_args!("yandex player: stopped"));
                 }
+                for d in &directives {
+                    switch_track(&shared, d).await;
+                }
                 for text in directives.iter().filter_map(|d| said_text(d.payload.as_ref())) {
                     tokio::spawn(remind(shared.clone(), text.to_owned()));
                 }
@@ -121,6 +125,23 @@ pub(super) async fn voice_loop(
     let _ = shared.stop_ring().await;
     if let Some(prev) = active {
         prev.abort();
+    }
+}
+
+/// Carries out the buttons' `player_next_track` and `player_previous_track`
+/// if the cloud's stream can be switched.
+pub(super) async fn switch_track(shared: &Arc<SharedState>, d: &Directive) {
+    if !matches!(
+        d.name.as_str(),
+        "player_next_track" | "player_previous_track"
+    ) {
+        return;
+    }
+    let action = parse_directive(d);
+    if !can_execute(shared, &action) {
+        log(format_args!("yandex {}: no track to go to", d.name));
+    } else if let Err(err) = execute_one(shared, action).await {
+        log(format_args!("yandex {}: {err:#}", d.name));
     }
 }
 
