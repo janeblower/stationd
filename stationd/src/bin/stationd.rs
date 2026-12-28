@@ -71,6 +71,12 @@ const FILLER_CHECK_INTERVAL: Duration = Duration::from_secs(600);
 /// The stock words for a speaker without a network, an MP3.
 const NO_INTERNET: &str = "/system/vendor/quasar/sounds/ru-RU/no_internet.mp3";
 
+/// musl's own allocator grows without end, the live heap constant, as
+/// Home Assistant's megabyte of services is parsed every minute.
+#[cfg(target_env = "musl")]
+#[global_allocator]
+static ALLOCATOR: dlmalloc::GlobalDlmalloc = dlmalloc::GlobalDlmalloc;
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().collect();
