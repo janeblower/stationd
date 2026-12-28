@@ -13,6 +13,9 @@
 //! `stationd --capture`: the microphone without maind, see `mic::serve`.
 //! `stationd --unblock`: lets aliced answer the wake word again after
 //! `voice.mode = "own"` and exits.
+//! `stationd --yandex-probe [CONFIG.json]`: checks the speaker's identity,
+//! keymaster, account and Yandex's cloud, and exits. The config may be left
+//! out on Station Lite only.
 //!
 //! Local Uniproxy replacement: answers aliced's voice requests with the
 //! STT → LLM → TTS cascade described in the config.
@@ -45,6 +48,7 @@ use stationd::voice::{Sounding, Speaker};
 use stationd::voice_features::{self, Style};
 use stationd::wake;
 use stationd::wire::{audio_frame, decode_client, encode_server};
+use stationd::yandex::YandexConfig;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, broadcast, mpsc};
 use tokio::task::JoinHandle;
@@ -118,14 +122,15 @@ async fn main() -> anyhow::Result<()> {
         put_back_ring();
         return stationd::maind::unblock().await.context("unblock");
     }
-    if let [_, flag] = args.as_slice()
+    if let [_, flag, config_path @ ..] = args.as_slice()
         && flag == "--yandex-probe"
+        && config_path.len() <= 1
     {
-        return yandex_probe().await;
+        return yandex_probe(config_path.first().map(Path::new)).await;
     }
     let [_, config_path] = args.as_slice() else {
         bail!(
-            "usage: stationd CONFIG.json | stationd --mcp-tools URL KEY_FILE |              stationd --ask CONFIG.json PHRASE... | stationd --say CONFIG.json TEXT... | stationd --wake MODEL FILE.wav... | stationd --wake-shadow MODEL... |              stationd --capture [-p PORT] [-f FILE.wav [-o OUT.wav]] | stationd --unblock"
+            "usage: stationd CONFIG.json | stationd --mcp-tools URL KEY_FILE |              stationd --ask CONFIG.json PHRASE... | stationd --say CONFIG.json TEXT... | stationd --wake MODEL FILE.wav... | stationd --wake-shadow MODEL... |              stationd --capture [-p PORT] [-f FILE.wav [-o OUT.wav]] | stationd --unblock | stationd --yandex-probe [CONFIG.json]"
         );
     };
     stationd::journal::to_file_from_env().context("STATIOND_LOG")?;
@@ -357,20 +362,31 @@ async fn main() -> anyhow::Result<()> {
     result
 }
 
-/// Non-destructive live check of Station Lite hardware identity, OP-TEE
+/// The speaker's model and `yandex` section as the daemon takes them from the
+/// config, or the defaults without one.
+fn probe_settings(
+    config_path: Option<&Path>,
+) -> anyhow::Result<(platform::profile::HardwareModel, YandexConfig)> {
+    let Some(path) = config_path else {
+        return Ok(Default::default());
+    };
+    let config = Config::load(path)?;
+    Ok((config.platform.model, config.yandex.unwrap_or_default()))
+}
+
+/// Non-destructive live check of the speaker's hardware identity, OP-TEE
 /// `/dev/keymaster_svc`, `account_storage.dat`, `quasar.yandex.net/get_sync_info`,
 /// and `uniproxy.alice.yandex.net` `SynchronizeState`. Never prints tokens.
-async fn yandex_probe() -> anyhow::Result<()> {
+async fn yandex_probe(config_path: Option<&Path>) -> anyhow::Result<()> {
     use stationd::yandex::{
-        YandexConfig,
         auth::{AuthEndpoints, AuthManager},
         backend::BackendClient,
         identity::DeviceIdentity,
         keymaster::{KeymasterClient, sign_v2_headers},
         uniproxy::{UniProxyHandle, UniProxySettings},
     };
-    let cfg = YandexConfig::default();
-    let hw = platform::profile::init(platform::profile::HardwareModel::Auto);
+    let (model, cfg) = probe_settings(config_path)?;
+    let hw = platform::profile::init(model);
     println!(
         "hardware: {} (led={:?}, clock={})",
         hw.device_type, hw.led_kind, hw.has_clock
@@ -1058,4 +1074,34 @@ fn now_micros() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_micros() as u64)
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use stationd::platform::profile::HardwareModel;
+
+    use super::*;
+
+    #[test]
+    fn the_probe_goes_by_the_config_or_the_defaults() {
+        let defaults = (HardwareModel::Auto, YandexConfig::default());
+        assert_eq!(probe_settings(None).unwrap(), defaults);
+
+        let path = std::env::temp_dir().join(format!("stationd-probe-{}", uuid::Uuid::new_v4()));
+        assert!(probe_settings(Some(&path)).is_err(), "no such file");
+        let config = r#"{
+            "listen": "127.0.0.1:0",
+            "timezone": "UTC",
+            "voice": {"mode": "own"},
+            "platform": {"own": true, "model": "cucumber"},
+            "yandex": {"enabled": true, "software_version": "1.2", "device_name": "Миди"}
+        }"#;
+        std::fs::write(&path, config).unwrap();
+        let settings = probe_settings(Some(&path));
+        std::fs::remove_file(&path).unwrap();
+        let (model, yandex) = settings.unwrap();
+        assert_eq!(model, HardwareModel::Cucumber);
+        assert_eq!(yandex.software_version.as_deref(), Some("1.2"));
+        assert_eq!(yandex.device_name.as_deref(), Some("Миди"));
+    }
 }
