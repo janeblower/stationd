@@ -92,6 +92,11 @@ async fn main() -> anyhow::Result<()> {
     {
         return spot(Path::new(model), files);
     }
+    if let [_, flag, model, files @ ..] = args.as_slice()
+        && flag == "--vad"
+    {
+        return run_vad(Path::new(model), files);
+    }
     if let [_, flag, models @ ..] = args.as_slice()
         && flag == "--wake-shadow"
     {
@@ -928,6 +933,29 @@ fn command_model(platform: &config::Platform) -> Option<wake::Model> {
             None
         }
     }
+}
+
+fn run_vad(model: &Path, files: &[String]) -> anyhow::Result<()> {
+    for file in files {
+        let wav = std::fs::read(file).with_context(|| format!("read {file}"))?;
+        let speech = stationd::speech::convert::parse_wav(&wav)?;
+        anyhow::ensure!(speech.rate == 16_000, "{file}: {} Hz", speech.rate);
+        let mut vad = wake::vad::Vad::load(model)?;
+        let started = Instant::now();
+        for (i, block) in speech.pcm.chunks(512).enumerate() {
+            for ev in vad.feed(block) {
+                let at = (i * 512) as f64 / 16_000.0;
+                println!("{file}: {ev:?} at {at:.2} s (p={:.2})", vad.speech_prob());
+            }
+        }
+        let audio = speech.pcm.len() as f64 / 16_000.0;
+        let took = started.elapsed().as_secs_f64();
+        println!(
+            "{file}: {audio:.1} s in {took:.2} s, {:.1}% of a core",
+            100.0 * took / audio.max(1e-6)
+        );
+    }
+    Ok(())
 }
 
 fn spot(model: &Path, files: &[String]) -> anyhow::Result<()> {
