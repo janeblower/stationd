@@ -1,8 +1,9 @@
 import { createSignal, For, Match, Repeat, Show, Switch, onCleanup, onSettled, snapshot } from "solid-js";
 import { api } from "./api.js";
 import { Area, Check, Num, Pick, Text } from "./fields.jsx";
-import { cfg, edit, kindOf, providerNames, put, voiceNames } from "./state.js";
-import { HaEntity } from "./speechkinds.jsx";
+import { href } from "./nav.js";
+import { aliceName, aliceNative, cfg, edit, kindOf, providerNames, put, voiceNames } from "./state.js";
+import { freshProvider, HaEntity } from "./speechkinds.jsx";
 
 const SAMPLE = "Привет! Я ваша колонка. Чем могу помочь?";
 const DAYS = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"];
@@ -57,7 +58,8 @@ export const seconds = (ms, dflt) => `${((ms ?? dflt) / 1000).toLocaleString("ru
 const kindAt = (r) => kindOf(cfg.providers?.[r.provider]);
 // Wyoming, WebSocket and HTTP engines run without a model name.
 const needsModel = (r) => ["openai", "home_assistant"].includes(kindAt(r));
-const needRoute = (r) => (!r.provider ? "нет провайдера" : needsModel(r) && !r.model?.trim() ? "нет модели" : "");
+const aliceOff = (r) => kindAt(r) === "alice" && !cfg.providers[r.provider].enabled;
+const needRoute = (r) => (aliceOff(r) ? "Алиса выключена" : !r.provider ? "нет провайдера" : needsModel(r) && !r.model?.trim() ? "нет модели" : "");
 const modelTitle = (r) => (r.model || needsModel(r) ? [r.model || "модель не задана", r.provider || "?"] : [r.provider || "?"]);
 
 // Cooldowns as the running stationd reported them, counted down here between reloads.
@@ -121,6 +123,15 @@ function Queue(props) {
     edit((s) => void (s[props.list] ??= []).push(props.fresh()));
     setOpen(n);
   };
+  const addAlice = () => {
+    const n = items().length;
+    edit((s) => {
+      const name = aliceName() ?? "alice";
+      ((s.providers ??= {})[name] ??= freshProvider("alice")).enabled = true;
+      (s[props.list] ??= []).push(props.alice(name));
+    });
+    setOpen(n);
+  };
   onSettled(() => {
     loadStatus();
   });
@@ -134,7 +145,14 @@ function Queue(props) {
         <span class="hint">{props.note}</span>
       </header>
       <ol class="queue">
-        <For each={items()} fallback={<li class="empty alert bad">Список пуст: stationd не запустится.</li>}>
+        <For
+          each={items()}
+          fallback={
+            <Show when={aliceNative()} fallback={<li class="empty alert bad">Список пуст: stationd не запустится.</li>}>
+              <li class="empty alert warn">Список пуст: Алиса забирает фразу целиком, мимо правил, навыков и других моделей.</li>
+            </Show>
+          }
+        >
           {(r, i) => {
             const [main, sub] = [() => props.title(r)[0], () => props.title(r)[1]];
             const isOpen = () => open() === i();
@@ -169,6 +187,11 @@ function Queue(props) {
                 <Show when={isOpen()}>
                   <div class="grid qbody">
                     {props.children(r, set(i()), i())}
+                    <Show when={aliceOff(r)}>
+                      <p class="bad wide">
+                        Провайдер выключен, эта строка пропускается. <a href={href("providers", r.provider)}>Включить Алису</a>
+                      </p>
+                    </Show>
                     <div class="bar qacts wide">
                       <MoveButtons i={i()} n={items().length} onMove={(by) => shift(i(), by)} />
                       <span class="grow" />
@@ -185,6 +208,9 @@ function Queue(props) {
       </ol>
       <footer>
         <button onClick={add}>+ Добавить</button>
+        <Show when={!items().some((r) => kindAt(r) === "alice")}>
+          <button onClick={addAlice}>+ Алиса</button>
+        </Show>
       </footer>
     </section>
   );
@@ -200,6 +226,7 @@ export function Hear() {
         heading="Распознавание по очереди"
         note="если первое не ответило, пробуем следующее"
         fresh={() => ({ provider: providerNames("stt")[0] ?? "", model: "", language: "ru" })}
+        alice={(provider) => ({ provider, model: "" })}
         title={modelTitle}
         label={(r) => `stt ${r.provider}/${r.model ?? ""}`}
         meta={(r) => [r.language ? `язык ${r.language}` : "язык авто", `ждать ${seconds(r.timeout_ms, 4000)}`]}
@@ -225,6 +252,7 @@ export function Models() {
       heading="Модели по очереди"
       note="если первая не ответила, спрашиваем следующую"
       fresh={() => ({ provider: providerNames("llm")[0] ?? "", model: "" })}
+      alice={(provider) => ({ provider, model: "alice" })}
       title={(r) => [r.model || "модель не задана", r.provider || "?"]}
       label={(r) => `llm ${r.provider}/${r.model ?? ""}`}
       meta={(r) => [`ждать ${seconds(r.timeout_ms, 6000)}`, r.max_tokens && `до ${r.max_tokens} токенов`]}
@@ -252,6 +280,7 @@ export function Voices() {
         heading="Голоса по очереди"
         note="если голос не ответил, звучит следующий"
         fresh={() => ({ name: freeVoiceName(), provider: providerNames("tts")[0] ?? "", model: "", voice: "", pcm_rate: 24000 })}
+        alice={(provider) => ({ name: voiceNames().includes("alice") ? freeVoiceName() : "alice", provider, model: "", voice: "", pcm_rate: 24000 })}
         title={(r) => [r.name, [r.provider, r.model, VOICE_ID.test(r.voice ?? "") ? "" : r.voice].filter(Boolean).join(" · ")]}
         label={(r) => `tts ${r.name}`}
         meta={(r) => [`ждать ${seconds(r.timeout_ms, 4000)}`]}

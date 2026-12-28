@@ -1,10 +1,10 @@
 import "./path.css";
-import { For, Match, Switch } from "solid-js";
+import { For, Match, Show, Switch } from "solid-js";
 import { Hear, Models, Voices } from "./chains.jsx";
 import { Fillers } from "./fillers.jsx";
 import { href, route } from "./nav.js";
 import { Router } from "./router.jsx";
-import { cfg } from "./state.js";
+import { aliceTakesPhrases, cfg } from "./state.js";
 import { UserVoice } from "./uservoice.jsx";
 
 const DAY_FROM_MONDAY = () => (new Date().getDay() + 6) % 7;
@@ -47,6 +47,12 @@ export function Path() {
       <div class="head">
         <h1>Путь фразы</h1>
       </div>
+      <Show when={aliceTakesPhrases()}>
+        <p class="alert warn">
+          Включён раздел <code>yandex</code>, а одна из цепочек пуста: Алиса забирает фразу целиком, стадии ниже не работают. Чтобы они работали,
+          заполните «Слух», «Модель» и «Голос» — там можно выбрать и Алису.
+        </p>
+      </Show>
       <nav class="stages" aria-label="Стадии">
         <For each={STAGES}>
           {([id, name, summary]) => (

@@ -12,7 +12,7 @@ import { Seg, ToolDialog, ToolList, ToolPage, hideBuiltin, plural, NotFound } fr
 import { LOCAL_ABILITIES, SKILL_STATES, all, blockers, plugins, routerDefaults, skillState } from "./model.js";
 import { href, route } from "./nav.js";
 import { addDefaultRoute, routeTitle, routesWith } from "./router.jsx";
-import { cfg, edit, getPath, providerNames, prune, savedConfig, setPath } from "./state.js";
+import { aliceOn, cfg, edit, getPath, providerNames, prune, savedConfig, setPath } from "./state.js";
 
 const skillPath = (s) => `plugins.${s.plugin}.skills.${s.id}`;
 const findSkill = (id, c = cfg) => all(c, "skills").find((s) => s.id === id);
@@ -529,7 +529,6 @@ const SOURCES = {
   alice: ["Алиса Яндекса", "нужен включённый провайдер «Алиса»"],
 };
 const DEFAULT_SOURCES = ["tavily", "model"];
-const aliceOn = () => Object.values(cfg.providers ?? {}).some((p) => p?.kind === "alice" && p.enabled);
 
 /** web_search's sources: the checked ones are asked top to bottom. */
 function SearchSources(props) {
