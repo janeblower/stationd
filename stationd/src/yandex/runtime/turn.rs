@@ -180,6 +180,11 @@ pub(super) fn run_server_action(
 
 /// Whether the cloud answered aloud.
 pub(super) async fn run_text_turn(shared: &Arc<SharedState>, text: &str) -> bool {
+    // The pipeline's answers, reminders and rings wait for one another.
+    let _speaking = match shared.deps.pipeline {
+        true => Some(shared.deps.sounding.speaking.lock().await),
+        false => None,
+    };
     let _answering = AnsweringGuard::new(shared.deps.sounding.clone());
     let Some(handle) = shared.session.read().await.clone() else {
         log(format_args!("yandex text: no active UniProxy session"));

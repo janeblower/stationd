@@ -289,7 +289,7 @@ pub struct Sounding {
     pub playing: AtomicBool,
     /// Held while an answer, a reminder or a ring is heard; a reminder
     /// waits for the answer before it, and the other way round.
-    speaking: Mutex<()>,
+    pub(crate) speaking: Mutex<()>,
     pub(crate) ringing: AtomicBool,
     /// From the wake word to the end of its answer.
     pub(crate) answering: AtomicBool,
@@ -566,6 +566,13 @@ impl Tracked {
                     continue;
                 }
                 "player_pause" => "paused",
+                "player_continue" => {
+                    if let Some(p) = self.player.as_mut().filter(|p| p.state == "paused") {
+                        p.state = "playing";
+                        self.since = Some(now);
+                    }
+                    continue;
+                }
                 "audio_stop" => "stopped",
                 // A stream that ended after another began says nothing.
                 PLAYED_ACTION

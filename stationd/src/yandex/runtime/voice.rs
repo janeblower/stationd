@@ -111,35 +111,7 @@ pub(super) async fn voice_loop(
                     tokio::spawn(remind(shared.clone(), text.to_owned()));
                 }
                 for ended_id in directives.iter().filter_map(played_id) {
-                    let repeat_one = shared
-                        .repeat_mode
-                        .lock()
-                        .ok()
-                        .is_some_and(|m| m.as_str() == "one");
-                    if repeat_one
-                        && matches!(shared.deps.player.rewind(RewindMode::Absolute, 0), Ok(true))
-                    {
-                        if let Ok(mut g) = shared.current_player.lock()
-                            && let Some(p) = g.as_mut()
-                        {
-                            p.offset_ms = 0;
-                            p.started = Some(Instant::now());
-                        }
-                        log(format_args!("yandex player: repeating track {ended_id}"));
-                        continue;
-                    }
-                    if shared.clear_player_if_matches(Some(ended_id)) {
-                        shared.deps.sounding.playing.store(false, Ordering::Relaxed);
-                        shared.set_alice_state("IDLE");
-                        if let Some(cb) = shared.take_pending_next() {
-                            log(format_args!(
-                                "yandex stack: track {ended_id} finished, requesting {}",
-                                cb.name
-                            ));
-                            let s = shared.clone();
-                            tokio::spawn(run_server_action(s, cb.name, cb.payload));
-                        }
-                    }
+                    stream_ended(&shared, ended_id);
                 }
             }
         }
@@ -147,6 +119,37 @@ pub(super) async fn voice_loop(
     let _ = shared.stop_ring().await;
     if let Some(prev) = active {
         prev.abort();
+    }
+}
+
+/// Repeats the stream that ended or asks the cloud for the one after it.
+pub(super) fn stream_ended(shared: &Arc<SharedState>, ended_id: &str) {
+    let repeat_one = shared
+        .repeat_mode
+        .lock()
+        .ok()
+        .is_some_and(|m| m.as_str() == "one");
+    if repeat_one && matches!(shared.deps.player.rewind(RewindMode::Absolute, 0), Ok(true)) {
+        if let Ok(mut g) = shared.current_player.lock()
+            && let Some(p) = g.as_mut()
+        {
+            p.offset_ms = 0;
+            p.started = Some(Instant::now());
+        }
+        log(format_args!("yandex player: repeating track {ended_id}"));
+        return;
+    }
+    if shared.clear_player_if_matches(Some(ended_id)) {
+        shared.deps.sounding.playing.store(false, Ordering::Relaxed);
+        shared.set_alice_state("IDLE");
+        if let Some(cb) = shared.take_pending_next() {
+            log(format_args!(
+                "yandex stack: track {ended_id} finished, requesting {}",
+                cb.name
+            ));
+            let s = shared.clone();
+            tokio::spawn(run_server_action(s, cb.name, cb.payload));
+        }
     }
 }
 
