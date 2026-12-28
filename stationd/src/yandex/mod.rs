@@ -5,6 +5,7 @@
 pub mod auth;
 pub mod backend;
 pub mod directives;
+pub mod dnd;
 pub mod glagol;
 pub mod identity;
 pub mod keymaster;

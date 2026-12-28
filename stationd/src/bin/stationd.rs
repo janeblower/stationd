@@ -210,6 +210,11 @@ async fn main() -> anyhow::Result<()> {
     tokio::spawn(stationd::skills::sounds::serve(sounds));
     tokio::spawn(keep_night(brain.clone(), schedule.clone()));
     tokio::spawn(stationd::sysload::watch());
+    tokio::spawn(stationd::sysload::watch_rss(
+        stationd::sysload::DEFAULT_RSS_LIMIT_KB,
+        Duration::from_secs(60),
+        3,
+    ));
     let ducker = Arc::new(Ducker::speaker());
     put_back_duck(&ducker);
     if voice_mode != VoiceMode::Own {

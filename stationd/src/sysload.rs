@@ -9,7 +9,12 @@ use std::collections::VecDeque;
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
+use crate::journal::log;
+
 const INTERVAL: Duration = Duration::from_secs(2);
+/// Process RSS worth a warning, in kB: about twice what stationd takes on a
+/// Station Midi with everything on.
+pub const DEFAULT_RSS_LIMIT_KB: u64 = 128 * 1024;
 /// Ten minutes of samples.
 const KEPT: usize = 300;
 /// NPU time of one network run: an encoder pass of speech recognition takes
@@ -135,6 +140,62 @@ pub async fn watch() {
     }
 }
 
+/// Resident set size in kB parsed from `/proc/self/statm` (2nd column is RSS in pages).
+fn parse_statm_rss_kb(text: &str, page_size_bytes: u64) -> Option<u64> {
+    let rss_pages: u64 = text.split_whitespace().nth(1)?.parse().ok()?;
+    Some((rss_pages * page_size_bytes) / 1024)
+}
+
+/// Current process RSS in kB on Linux (returns `None` on non-Linux or unreadable `/proc`).
+pub fn self_rss_kb() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    // SAFETY: `sysconf` only reads a constant of the system.
+    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64;
+    #[cfg(not(target_os = "linux"))]
+    let page_size = 4096u64;
+    read("/proc/self/statm")
+        .as_deref()
+        .and_then(|s| parse_statm_rss_kb(s, page_size))
+}
+
+/// Says once that the process has kept over `limit_kb` for `checks` checks in
+/// a row, and once that it is back under.
+pub async fn watch_rss(limit_kb: u64, period: Duration, checks: usize) {
+    let mut tick = tokio::time::interval(period);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut over = Over::default();
+    loop {
+        tick.tick().await;
+        let Some(rss) = self_rss_kb() else { continue };
+        match over.check(rss > limit_kb, checks) {
+            Some(true) => log(format_args!("sysload: RSS {rss} kB, over {limit_kb} kB")),
+            Some(false) => log(format_args!(
+                "sysload: RSS {rss} kB, back under {limit_kb} kB"
+            )),
+            None => {}
+        }
+    }
+}
+
+#[derive(Default)]
+struct Over {
+    streak: usize,
+    said: bool,
+}
+
+impl Over {
+    /// What to say after a check, if anything: over the limit or back under.
+    fn check(&mut self, over: bool, checks: usize) -> Option<bool> {
+        self.streak = if over { self.streak + 1 } else { 0 };
+        let now = if over {
+            self.said || self.streak >= checks
+        } else {
+            false
+        };
+        (std::mem::replace(&mut self.said, now) != now).then_some(now)
+    }
+}
+
 /// The samples, oldest first, for `GET /api/load`.
 pub fn view() -> serde_json::Value {
     let history = HISTORY.lock().unwrap_or_else(PoisonError::into_inner);
@@ -143,6 +204,7 @@ pub fn view() -> serde_json::Value {
         "interval_s": INTERVAL.as_secs(),
         "kept": KEPT,
         "mem_total_mb": *MEM_TOTAL_MB.lock().unwrap_or_else(PoisonError::into_inner),
+        "self_rss_kb": self_rss_kb(),
         "cpu": column(|s| s.cpu),
         "ram_mb": history.iter().map(|s| s.ram_mb).collect::<Vec<_>>(),
         "npu": column(|s| s.npu.map(npu_percent)),
@@ -212,5 +274,21 @@ mod tests {
         assert_eq!(npu_percent(16.0), 96.0);
         assert_eq!(npu_percent(40.0), 100.0);
         assert_eq!(mb(997788), 974);
+        assert_eq!(
+            parse_statm_rss_kb("12345 4096 1024 10 0 2048 0\n", 4096),
+            Some(16_384)
+        );
+        assert_eq!(parse_statm_rss_kb("bad", 4096), None);
+    }
+
+    #[test]
+    fn a_lasting_excess_is_said_once() {
+        let mut over = Over::default();
+        let checks = [true, true, false, true, true, true, true, false, false];
+        let said: Vec<_> = checks.iter().map(|&o| over.check(o, 3)).collect();
+        let mut want = [None; 9];
+        want[5] = Some(true);
+        want[7] = Some(false);
+        assert_eq!(said, want);
     }
 }

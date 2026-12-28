@@ -32,6 +32,7 @@ mod hls;
 pub mod player;
 pub mod profile;
 pub mod setup;
+pub mod time_sync;
 pub mod volume;
 pub mod wifi;
 pub mod wpa;
@@ -110,6 +111,7 @@ pub fn start(
     }
     tokio::spawn(wifi::watch(wifi.state.clone()));
     tokio::spawn(show_setup(wifi.state.clone(), ring.clone(), announce));
+    tokio::spawn(time_sync::sync_on_boot());
     tokio::spawn(keep_monotonic_time());
     load_buttons_blocked();
     let spec = profile::active();

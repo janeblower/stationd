@@ -165,6 +165,12 @@ async fn what_the_speaker_can_do_is_settled_before_anything_is_done() {
         directive("alarm_set_max_level", json!({"new_level": 3})),
         directive("player_continue", json!({})),
         directive("player_next_track", json!({})),
+        directive("player_previous_track", json!({})),
+        directive("alice_block_directive", json!({})),
+        directive(
+            "set_speech_mode_options_directive",
+            json!({"mode": "whisper"}),
+        ),
     ] {
         let name = beyond.name.clone();
         let verdict = judge(&p, &action(vec![loud.clone(), beyond]));

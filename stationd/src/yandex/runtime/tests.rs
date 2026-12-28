@@ -825,7 +825,7 @@ async fn glagol_text_turn_and_directives_drive_uniproxy_and_volume() {
         payload_raw: dnd_proto.encode_to_vec(),
     };
     execute_directives(&shared, &[dnd_dir], None).await;
-    assert!(shared.dnd.load(Ordering::Relaxed));
+    assert!(shared.is_dnd_active());
 
     // Verify TNotifyDirective (in DND -> passive hold; cleared when empty)
     let notif_proto = crate::yandex::uniproxy_proto::NotifyDirective {

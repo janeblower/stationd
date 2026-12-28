@@ -16,12 +16,13 @@ use crate::journal::log;
 use crate::platform::bluetooth::BluetoothController;
 use crate::platform::profile;
 use crate::proto::{AudioPlayer, CurrentlyPlaying, Directive};
-use crate::ring::Hold;
+use crate::ring::{Hold, Show};
 use crate::schedule::{Kind as ScheduleKind, Schedule};
 use crate::ui::write_atomic;
 use crate::yandex::YandexConfig;
 use crate::yandex::auth::AuthManager;
 use crate::yandex::backend::BackendClient;
+use crate::yandex::dnd::DndController;
 use crate::yandex::glagol::GlagolState;
 use crate::yandex::identity::DeviceIdentity;
 use crate::yandex::smart_volume::SmartVolume;
@@ -102,7 +103,11 @@ pub(super) struct SharedState {
     pub(super) bt_powered: AtomicBool,
     pub(super) bt_ring_hold: tokio::sync::Mutex<Option<Hold>>,
     pub(super) notif_ring_hold: tokio::sync::Mutex<Option<Hold>>,
-    pub(super) dnd: AtomicBool,
+    pub(super) dnd: Mutex<DndController>,
+    pub(super) alice_pro: AtomicBool,
+    pub(super) whisper_mode: AtomicBool,
+    pub(super) auto_listen_invalidated: AtomicBool,
+    pub(super) alice_blocked: AtomicBool,
     pub(super) smart_volume: SmartVolume,
     pub(super) follow_up_pending: AtomicBool,
 }
@@ -120,6 +125,7 @@ impl SharedState {
             log(format_args!("yandex: timer and alarm IDs: {err:#}"));
             HashMap::new()
         });
+        let dnd_path = deps.schedule_ids.with_file_name("dndStorage");
         let shared = Self {
             cfg,
             identity,
@@ -143,12 +149,47 @@ impl SharedState {
             bt_powered: AtomicBool::new(false),
             bt_ring_hold: tokio::sync::Mutex::new(None),
             notif_ring_hold: tokio::sync::Mutex::new(None),
-            dnd: AtomicBool::new(false),
+            dnd: Mutex::new(DndController::new(dnd_path)),
+            alice_pro: AtomicBool::new(false),
+            whisper_mode: AtomicBool::new(false),
+            auto_listen_invalidated: AtomicBool::new(false),
+            alice_blocked: AtomicBool::new(false),
             smart_volume: SmartVolume::new(profile::active().smart_volume, false),
             follow_up_pending: AtomicBool::new(false),
         };
         shared.forget_gone_schedule_ids();
         shared
+    }
+
+    pub(super) fn is_dnd_active(&self) -> bool {
+        self.dnd
+            .lock()
+            .ok()
+            .is_some_and(|mut d| d.is_active_now(&self.deps.timezone))
+    }
+
+    pub(super) fn show_listening(&self) -> Show {
+        if self.alice_pro.load(Ordering::Relaxed) {
+            Show::AliceProListening
+        } else {
+            Show::Listening
+        }
+    }
+
+    pub(super) fn show_thinking(&self) -> Show {
+        if self.alice_pro.load(Ordering::Relaxed) {
+            Show::AliceProThinking
+        } else {
+            Show::Thinking
+        }
+    }
+
+    pub(super) fn show_speaking(&self) -> Show {
+        if self.alice_pro.load(Ordering::Relaxed) {
+            Show::AliceProSpeaking
+        } else {
+            Show::Speaking
+        }
     }
 
     pub(super) fn set_alice_state(&self, alice_state: &str) {

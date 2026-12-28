@@ -23,6 +23,7 @@ use crate::schedule::Kind as ScheduleKind;
 use crate::yandex::directives::{DirectiveAction, parse_directive, run_sequence};
 
 const SNOOZE_SECS: i64 = 5 * 60;
+const RESTART_AFTER_MS: u64 = 5_000;
 
 /// What became of a directive, by its name.
 pub(super) type Outcome = (String, Result<()>);
@@ -177,7 +178,25 @@ pub(super) async fn execute_one(shared: &Arc<SharedState>, action: DirectiveActi
             }
         }
         DirectiveAction::PlayerPrevious => {
-            shared.deps.ring.flash(Flash::PlayerPrev);
+            // Stock maind: "Making rewind instead of prev track" when past 5s.
+            if past_start(shared)
+                && matches!(shared.deps.player.rewind(RewindMode::Absolute, 0), Ok(true))
+            {
+                if let Ok(mut g) = shared.current_player.lock()
+                    && let Some(p) = g.as_mut()
+                {
+                    p.offset_ms = 0;
+                    p.started = Some(Instant::now());
+                }
+                shared.deps.sounding.playing.store(true, Ordering::Relaxed);
+                shared.deps.ring.flash(Flash::PlayerPrev);
+                shared.set_alice_state("IDLE");
+                log(format_args!(
+                    "yandex player prev: making rewind instead of prev track"
+                ));
+            } else {
+                shared.deps.ring.flash(Flash::PlayerPrev);
+            }
         }
         DirectiveAction::PlayerRewind { mode, amount_ms } => {
             if matches!(shared.deps.player.rewind(mode, amount_ms), Ok(true)) {
@@ -235,7 +254,7 @@ pub(super) async fn execute_one(shared: &Arc<SharedState>, action: DirectiveActi
             }));
         }
         DirectiveAction::ServerAction { name, payload } => {
-            if name == "reminders_on_shoot_semantic_frame" && !shared.dnd.load(Ordering::Relaxed) {
+            if name == "reminders_on_shoot_semantic_frame" && !shared.is_dnd_active() {
                 play_stock_cue(&shared.deps.ducker, playback::NOTIFICATION).await;
             }
             log(format_args!("yandex server_action: {name}"));
@@ -423,14 +442,16 @@ pub(super) async fn execute_one(shared: &Arc<SharedState>, action: DirectiveActi
             log(format_args!("yandex buttons blocked: {blocked}"));
         }
         DirectiveAction::DoNotDisturb(on) => {
-            shared.dnd.store(on, Ordering::Relaxed);
+            if let Ok(mut dnd) = shared.dnd.lock() {
+                dnd.set_force_now(on, &shared.deps.timezone);
+            }
             log(format_args!("yandex dnd: {on}"));
         }
         DirectiveAction::Notify { count, ring } => {
             if count == 0 {
                 *shared.notif_ring_hold.lock().await = None;
                 log(format_args!("yandex notify: cleared"));
-            } else if ring == 1 && !shared.dnd.load(Ordering::Relaxed) {
+            } else if ring == 1 && !shared.is_dnd_active() {
                 *shared.notif_ring_hold.lock().await =
                     Some(shared.deps.ring.show(Show::NotificationAvailable));
                 play_stock_cue(&shared.deps.ducker, playback::NOTIFICATION).await;
@@ -440,6 +461,23 @@ pub(super) async fn execute_one(shared: &Arc<SharedState>, action: DirectiveActi
                     Some(shared.deps.ring.show(Show::NotificationPassive));
                 log(format_args!("yandex notify: {count} unread (passive/dnd)"));
             }
+        }
+        DirectiveAction::SpeechMode { whisper } => {
+            shared.whisper_mode.store(whisper, Ordering::Relaxed);
+            log(format_args!("yandex speech mode: whisper={whisper}"));
+        }
+        DirectiveAction::InvalidateAutoListen => {
+            shared
+                .auto_listen_invalidated
+                .store(true, Ordering::Relaxed);
+            log(format_args!("yandex auto-listen invalidated"));
+        }
+        DirectiveAction::CommandPhrasesEnabled(on) => {
+            log(format_args!("yandex command phrases enabled: {on}"));
+        }
+        DirectiveAction::AliceBlock(blocked) => {
+            shared.alice_blocked.store(blocked, Ordering::Relaxed);
+            log(format_args!("yandex alice blocked: {blocked}"));
         }
         DirectiveAction::LedAnimation(name) => {
             log(format_args!("yandex directive led animation: {name}"));
@@ -469,6 +507,12 @@ async fn cancel_scheduled(shared: &SharedState, id: &str, kind: ScheduleKind) ->
     Ok(())
 }
 
+/// Whether the track is far enough in for «previous» to start it over.
+fn past_start(shared: &SharedState) -> bool {
+    let position = shared.deps.player.position_ms();
+    position.is_some_and(|ms| ms >= RESTART_AFTER_MS)
+}
+
 /// Whether [`execute_one`] would do what the action says with the pipeline
 /// answering: not where it only notes or shows it, nor where what the action
 /// is about is missing.
@@ -483,6 +527,11 @@ pub(super) fn can_execute(shared: &SharedState, action: &DirectiveAction) -> boo
         DirectiveAction::PlayerRewind { .. } => {
             shared.current_player.lock().is_ok_and(|p| p.is_some())
                 && shared.deps.player.seekable()
+        }
+        DirectiveAction::PlayerPrevious => {
+            shared.current_player.lock().is_ok_and(|p| p.is_some())
+                && shared.deps.player.seekable()
+                && past_start(shared)
         }
         DirectiveAction::PlayerNext => {
             shared.pending_next.lock().is_ok_and(|next| next.is_some())
@@ -512,9 +561,10 @@ pub(super) fn can_execute(shared: &SharedState, action: &DirectiveAction) -> boo
         | DirectiveAction::BluetoothSet(_)
         | DirectiveAction::DoNotDisturb(_)
         | DirectiveAction::Notify { .. }
-        | DirectiveAction::ServerAction { .. } => true,
-        DirectiveAction::PlayerPrevious
-        | DirectiveAction::PlayerRepeat(_)
+        | DirectiveAction::ServerAction { .. }
+        // The pipeline never listens on by itself.
+        | DirectiveAction::InvalidateAutoListen => true,
+        DirectiveAction::PlayerRepeat(_)
         | DirectiveAction::PlayerShuffle(_)
         | DirectiveAction::PlayerLike(_)
         | DirectiveAction::PlayerDislike(_)
@@ -522,6 +572,10 @@ pub(super) fn can_execute(shared: &SharedState, action: &DirectiveAction) -> boo
         | DirectiveAction::AlarmSetMaxLevel(_)
         | DirectiveAction::AlarmSetSound { .. }
         | DirectiveAction::AlarmResetSound
+        // Only the turns that take the whole phrase heed these.
+        | DirectiveAction::SpeechMode { .. }
+        | DirectiveAction::CommandPhrasesEnabled(_)
+        | DirectiveAction::AliceBlock(_)
         | DirectiveAction::Unknown { .. } => false,
     }
 }

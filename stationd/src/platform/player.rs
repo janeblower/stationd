@@ -133,6 +133,14 @@ impl Player {
         *lock(&self.eq_gains)
     }
 
+    /// Returns the current playback position of the active or paused track in
+    /// milliseconds, if any.
+    pub fn position_ms(&self) -> Option<u64> {
+        lock(&self.last)
+            .as_ref()
+            .map(|t| t.at.ms.load(Ordering::Relaxed))
+    }
+
     /// Whether there is a stream, playing or paused.
     pub fn loaded(&self) -> bool {
         lock(&self.last).is_some()
