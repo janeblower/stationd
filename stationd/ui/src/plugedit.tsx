@@ -25,6 +25,7 @@ import type {
   FillerPickValue,
   GuardFn,
   JsonSchemaObject,
+  JsonSchemaProperty,
   JsonValue,
   McpToolsResponse,
   PluginConnectionView,
@@ -120,14 +121,14 @@ function asSchema(v: JsonValue | undefined): JsonSchemaObject | undefined {
   if (typeof v !== "object" || v === null || Array.isArray(v)) {
     return undefined;
   }
-  const properties: Record<string, { type?: string; description?: string; [key: string]: JsonValue | undefined }> = {};
+  const properties: Record<string, JsonSchemaProperty> = {};
   const rawProps = v.properties;
   if (typeof rawProps === "object" && rawProps !== null && !Array.isArray(rawProps)) {
     for (const [k, prop] of Object.entries(rawProps)) {
       if (typeof prop === "object" && prop !== null && !Array.isArray(prop)) {
         properties[k] = {
           ...prop,
-          type: typeof prop.type === "string" ? prop.type : undefined,
+          type: asString(prop.type) ?? asStringArray(prop.type),
           description: typeof prop.description === "string" ? prop.description : undefined,
         };
       }
@@ -971,7 +972,7 @@ type SkillToolsProps = {
 
 const findToolInfo = (name: string): PluginToolView | undefined => all(cfg, "tools").find((t) => t.name === name);
 
-const schemaType = (tool: string, param: string): string | undefined => {
+const schemaType = (tool: string, param: string): JsonSchemaProperty["type"] => {
   const info = findToolInfo(tool);
   return (
     info?.parameters?.properties?.[param]?.type ??
