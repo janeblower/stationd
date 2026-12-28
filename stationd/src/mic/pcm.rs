@@ -1,16 +1,23 @@
-//! LOOPBACK-A read straight from the kernel: the speaker's libasound is
-//! 32-bit, stationd is static aarch64-musl. The layouts are those of
-//! `<sound/asound.h>` on a 64-bit kernel.
+//! Raw ALSA capture read straight from the kernel: the speaker's libasound is
+//! 32-bit, stationd can be static musl or armhf. The layouts are those of
+//! `<sound/asound.h>`.
 
 use std::fs::File;
 use std::io;
 
+use super::Preset;
+#[cfg(test)]
 use super::{CHANNELS, IN_RATE};
 
 pub const PATH: &str = "/dev/snd/pcmC0D2c";
-/// maind's period and buffer.
+pub const MICRO_MICS_PATH: &str = "/dev/snd/pcmC0D1c";
+pub const MICRO_LOOPBACK_PATH: &str = "/dev/snd/pcmC0D0c";
+/// maind's period and buffer on Station Midi (`cucumber`).
 const PERIOD: u32 = 4096;
 const BUFFER: u32 = 16384;
+/// maind's period and buffer on Station Lite (`yandexmicro`, 48 kHz).
+const MICRO_PERIOD: u32 = 512;
+const MICRO_BUFFER: u32 = 2048;
 
 const ACCESS_RW_INTERLEAVED: u32 = 3;
 const FORMAT_S16_LE: u32 = 2;
@@ -38,6 +45,8 @@ pub const SW_PARAMS: u32 = ioc(READ | WRITE, 0x13, size_of::<SwParams>());
 pub const PREPARE: u32 = ioc(0, 0x40, 0);
 pub const START: u32 = ioc(0, 0x42, 0);
 pub const READI_FRAMES: u32 = ioc(READ, 0x51, size_of::<XferI>());
+#[cfg(target_os = "linux")]
+pub const LINK: u32 = ioc(WRITE, 0x60, size_of::<i32>());
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -93,7 +102,12 @@ struct XferI {
 impl HwParams {
     /// LOOPBACK-A's format with maind's period and buffer, everything else
     /// left to the driver.
+    #[cfg(test)]
     pub fn new() -> Self {
+        Self::for_stream(CHANNELS as u32, IN_RATE, PERIOD, BUFFER)
+    }
+
+    pub fn for_stream(channels: u32, rate: u32, period: u32, buffer: u32) -> Self {
         let any = Interval {
             min: 0,
             max: u32::MAX,
@@ -124,11 +138,11 @@ impl HwParams {
         }
         for (param, value) in [
             (PARAM_SAMPLE_BITS, 16),
-            (PARAM_FRAME_BITS, 16 * CHANNELS as u32),
-            (PARAM_CHANNELS, CHANNELS as u32),
-            (PARAM_RATE, IN_RATE),
-            (PARAM_PERIOD_SIZE, PERIOD),
-            (PARAM_BUFFER_SIZE, BUFFER),
+            (PARAM_FRAME_BITS, 16 * channels),
+            (PARAM_CHANNELS, channels),
+            (PARAM_RATE, rate),
+            (PARAM_PERIOD_SIZE, period),
+            (PARAM_BUFFER_SIZE, buffer),
         ] {
             p.intervals[param - FIRST_INTERVAL] = Interval {
                 min: value,
@@ -159,33 +173,42 @@ impl SwParams {
     }
 }
 
-/// The capture device, open and running.
-pub struct Pcm {
+/// One open raw ALSA capture stream.
+struct RawPcm {
+    path: String,
     file: File,
+    channels: usize,
 }
 
-impl Pcm {
-    /// `chunk` is the frames of a read.
-    pub fn open(chunk: usize) -> io::Result<Self> {
-        let file = File::options().read(true).write(true).open(PATH)?;
-        let pcm = Self { file };
-        let mut hw = HwParams::new();
+impl RawPcm {
+    fn open(
+        path: &str,
+        channels: usize,
+        rate: u32,
+        period: u32,
+        buffer: u32,
+        chunk: usize,
+    ) -> io::Result<Self> {
+        let file = File::options().read(true).write(true).open(path)?;
+        let pcm = Self {
+            path: path.to_owned(),
+            file,
+            channels,
+        };
+        let mut hw = HwParams::for_stream(channels as u32, rate, period, buffer);
         pcm.ioctl(HW_PARAMS, (&raw mut hw).cast())?;
-        let buffer = hw.frames(PARAM_BUFFER_SIZE);
-        let mut sw = SwParams::new(chunk, buffer);
+        let actual_buf = hw.frames(PARAM_BUFFER_SIZE);
+        let mut sw = SwParams::new(chunk.min(actual_buf), actual_buf);
         pcm.ioctl(SW_PARAMS, (&raw mut sw).cast())?;
-        pcm.restart()?;
         crate::journal::log(format_args!(
-            "capture: {PATH}: period {}, buffer {buffer} frames",
+            "capture: {path}: {channels}ch @ {rate} Hz, period {}, buffer {actual_buf} frames",
             hw.frames(PARAM_PERIOD_SIZE)
         ));
         Ok(pcm)
     }
 
-    /// Fills `buf` with whole frames. An overrun or a suspend loses what
-    /// the buffer held: the device is started again and reading goes on.
-    pub fn read(&mut self, buf: &mut [u8]) -> io::Result<()> {
-        let frame = 2 * CHANNELS;
+    fn read_exact(&self, buf: &mut [u8]) -> io::Result<()> {
+        let frame = 2 * self.channels;
         let mut done = 0;
         while done < buf.len() {
             let rest = &mut buf[done..];
@@ -197,19 +220,34 @@ impl Pcm {
             match self.ioctl(READI_FRAMES, (&raw mut x).cast()) {
                 Ok(()) => done += x.result as usize * frame,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(e) if recoverable(&e) => {
-                    crate::journal::log(format_args!("capture: {PATH}: {e}, restarting"));
-                    self.restart()?;
-                }
                 Err(e) => return Err(e),
             }
         }
         Ok(())
     }
 
-    fn restart(&self) -> io::Result<()> {
-        self.ioctl(PREPARE, std::ptr::null_mut())?;
+    fn prepare(&self) -> io::Result<()> {
+        self.ioctl(PREPARE, std::ptr::null_mut())
+    }
+
+    fn start(&self) -> io::Result<()> {
         self.ioctl(START, std::ptr::null_mut())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn link_to(&self, other: &Self) -> io::Result<()> {
+        use std::os::fd::AsRawFd;
+        // Linux ALSA `SNDRV_PCM_IOCTL_LINK` takes the target fd directly as the ioctl arg.
+        let r = unsafe { libc::ioctl(self.file.as_raw_fd(), LINK as _, other.file.as_raw_fd()) };
+        if r < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn link_to(&self, _other: &Self) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
     }
 
     #[cfg(target_os = "linux")]
@@ -228,6 +266,161 @@ impl Pcm {
     fn ioctl(&self, _: u32, _: *mut u8) -> io::Result<()> {
         let _ = &self.file;
         Err(io::ErrorKind::Unsupported.into())
+    }
+}
+
+enum PcmInner {
+    /// Single interleaved capture stream (e.g. Station Midi LOOPBACK-A `hw:0,2`).
+    Single(RawPcm),
+    /// Station Lite (`yandexmicro` / `yandexmini_2` / `blackthorn`): linked
+    /// 8-ch PDM mics (`hw:0,1`, even slots `0,2,4,6`) + 2-ch hardware loopback
+    /// (`hw:0,0`) at 48 kHz -> 6-ch interleaved.
+    LinkedMicro {
+        mics: RawPcm,
+        loopback: RawPcm,
+        mic_buf: Vec<u8>,
+        spk_buf: Vec<u8>,
+    },
+}
+
+/// The capture device, open and running.
+pub struct Pcm(PcmInner);
+
+fn is_linked_micro_preset(preset: &Preset) -> bool {
+    matches!(preset.name, "yandexmicro" | "yandexmini_2" | "blackthorn")
+}
+
+impl Pcm {
+    pub fn display_path(preset: &Preset, device_override: Option<&str>) -> String {
+        if let Some(dev) = device_override {
+            return dev.to_owned();
+        }
+        if is_linked_micro_preset(preset) {
+            "pcmC0D1c+pcmC0D0c".to_owned()
+        } else {
+            PATH.to_owned()
+        }
+    }
+
+    /// Opens the capture device for `preset`, reading `chunk` frames per call.
+    pub fn open_preset(
+        preset: &Preset,
+        device_override: Option<&str>,
+        chunk: usize,
+    ) -> io::Result<Self> {
+        if device_override.is_none() && is_linked_micro_preset(preset) {
+            let mics = RawPcm::open(
+                MICRO_MICS_PATH,
+                8,
+                preset.in_rate,
+                MICRO_PERIOD,
+                MICRO_BUFFER,
+                chunk,
+            )?;
+            let loopback = RawPcm::open(
+                MICRO_LOOPBACK_PATH,
+                2,
+                preset.in_rate,
+                MICRO_PERIOD,
+                MICRO_BUFFER,
+                chunk,
+            )?;
+            mics.link_to(&loopback)?;
+            mics.prepare()?;
+            mics.start()?;
+            return Ok(Self(PcmInner::LinkedMicro {
+                mics,
+                loopback,
+                mic_buf: vec![0u8; chunk * 8 * 2],
+                spk_buf: vec![0u8; chunk * 2 * 2],
+            }));
+        }
+        let path = device_override.unwrap_or(PATH);
+        let (period, buffer) = if preset.in_rate == 96_000 {
+            (PERIOD, BUFFER)
+        } else {
+            (MICRO_PERIOD, MICRO_BUFFER)
+        };
+        let raw = RawPcm::open(
+            path,
+            preset.channels(),
+            preset.in_rate,
+            period,
+            buffer,
+            chunk,
+        )?;
+        raw.prepare()?;
+        raw.start()?;
+        Ok(Self(PcmInner::Single(raw)))
+    }
+
+    /// Fills `buf` with whole interleaved frames. An overrun or suspend loses
+    /// what the buffer held: the device is started again and reading goes on.
+    pub fn read(&mut self, buf: &mut [u8]) -> io::Result<()> {
+        match &mut self.0 {
+            PcmInner::Single(raw) => loop {
+                match raw.read_exact(buf) {
+                    Ok(()) => return Ok(()),
+                    Err(e) if recoverable(&e) => {
+                        crate::journal::log(format_args!("capture: {}: {e}, restarting", raw.path));
+                        raw.prepare()?;
+                        raw.start()?;
+                    }
+                    Err(e) => return Err(e),
+                }
+            },
+            PcmInner::LinkedMicro {
+                mics,
+                loopback,
+                mic_buf,
+                spk_buf,
+            } => {
+                let frames = buf.len() / (6 * 2);
+                mic_buf.resize(frames * 8 * 2, 0);
+                spk_buf.resize(frames * 2 * 2, 0);
+                loop {
+                    let r1 = mics.read_exact(mic_buf);
+                    let r2 = match r1 {
+                        Ok(()) => loopback.read_exact(spk_buf),
+                        Err(e) => Err(e),
+                    };
+                    match r2 {
+                        Ok(()) => {
+                            pack_micro_frames(mic_buf, spk_buf, buf);
+                            return Ok(());
+                        }
+                        Err(e) if recoverable(&e) => {
+                            crate::journal::log(format_args!(
+                                "capture: micro linked: {e}, restarting"
+                            ));
+                            mics.prepare()?;
+                            mics.start()?;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Packs Station Lite `hw:0,1` (8ch, even slots `0,2,4,6`) + `hw:0,0` (2ch)
+/// into 6-channel interleaved S16_LE frames matching `asound.conf` `multi_capture`.
+fn pack_micro_frames(mic_8ch: &[u8], spk_2ch: &[u8], out_6ch: &mut [u8]) {
+    for ((m, s), dst) in mic_8ch
+        .as_chunks::<16>()
+        .0
+        .iter()
+        .zip(spk_2ch.as_chunks::<4>().0.iter())
+        .zip(out_6ch.as_chunks_mut::<12>().0.iter_mut())
+    {
+        // Even PDM slots 0, 2, 4, 6 -> output channels 0, 1, 2, 3
+        dst[0..2].copy_from_slice(&m[0..2]);
+        dst[2..4].copy_from_slice(&m[4..6]);
+        dst[4..6].copy_from_slice(&m[8..10]);
+        dst[6..8].copy_from_slice(&m[12..14]);
+        // Hardware loopback channels 0, 1 -> output channels 4, 5
+        dst[8..12].copy_from_slice(s);
     }
 }
 
@@ -277,6 +470,16 @@ mod tests {
         }
         // Period time, untouched.
         assert_eq!(p.intervals[12 - FIRST_INTERVAL].max, u32::MAX);
+    }
+
+    #[test]
+    fn packs_the_even_slots_and_the_loopback() {
+        let bytes = |s: &[i16]| -> Vec<u8> { s.iter().flat_map(|v| v.to_le_bytes()).collect() };
+        let mics: Vec<i16> = (100..116).collect();
+        let mut out = vec![0; 2 * 12];
+        pack_micro_frames(&bytes(&mics), &bytes(&[-1, -2, -3, -4]), &mut out);
+        let expected = [100, 102, 104, 106, -1, -2, 108, 110, 112, 114, -3, -4];
+        assert_eq!(out, bytes(&expected));
     }
 
     #[test]
