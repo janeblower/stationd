@@ -83,10 +83,7 @@ pub(super) async fn glagol_command_loop(
             GlagolCommand::Stop => {
                 asker = Asker::new(shared.clone());
                 let _ = shared.stop_ring().await;
-                let _ = shared
-                    .deps
-                    .player
-                    .carry_out(&crate::device::audio_stop_directive());
+                let _ = shared.drive_player(&crate::device::audio_stop_directive());
                 shared.set_current_player(None);
                 shared.set_pending_next(None);
                 shared.deps.sounding.playing.store(false, Ordering::Relaxed);
@@ -94,7 +91,7 @@ pub(super) async fn glagol_command_loop(
                 shared.set_alice_state("IDLE");
             }
             GlagolCommand::Play => {
-                if matches!(shared.deps.player.resume(), Ok(true)) {
+                if shared.resume_player() {
                     if let Ok(mut g) = shared.current_player.lock()
                         && let Some(p) = g.as_mut()
                     {

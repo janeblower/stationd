@@ -99,6 +99,7 @@ impl Server {
             Err(resp) => return resp,
         };
         config.dir = dir;
+        config.use_native(self.brain.native());
         if !config.providers.contains_key(&provider) {
             return Response::error(400, &format!("unknown provider {provider}"));
         }
@@ -151,6 +152,7 @@ impl Server {
             Err(resp) => return resp,
         };
         config.dir = dir;
+        config.use_native(self.brain.native());
         let engines = self.brain.engines(&config);
         let probes = config
             .providers

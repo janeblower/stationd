@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::voices::VoicePolicy;
+use crate::yandex::runtime::Native;
 
 mod legacy;
 mod plugins;
@@ -104,6 +105,9 @@ pub struct Config {
     /// `keys/`, so a plugin cannot point them at another file.
     #[serde(skip)]
     pub dir: PathBuf,
+    /// The `yandex` session, for the Alice providers; see [`Self::use_native`].
+    #[serde(skip)]
+    pub native: Option<Native>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -393,6 +397,21 @@ pub struct LlmRoute {
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
+impl LlmRoute {
+    /// A plain route to the Alice provider `provider`.
+    pub fn alice(provider: &str) -> Self {
+        Self {
+            provider: provider.to_owned(),
+            model: ALICE_MODEL.into(),
+            timeout_ms: default_llm_timeout(),
+            max_tokens: None,
+            temperature: None,
+            api: LlmApi::default(),
+            extra: serde_json::Map::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TtsRoute {
@@ -542,6 +561,32 @@ impl Config {
     /// The enabled Alice provider, if any.
     pub fn alice(&self) -> Option<&AliceProvider> {
         self.providers.values().find_map(Provider::alice)
+    }
+
+    /// Whether the native Yandex runtime runs: it needs stationd's own
+    /// voice, volume and player.
+    pub fn yandex_runs(&self) -> bool {
+        self.yandex.as_ref().is_some_and(|y| y.enabled)
+            && self.voice.mode == VoiceMode::Own
+            && self.platform.own
+    }
+
+    /// Whether native Alice takes the phrases whole. Only for want of a
+    /// chain: with all three, a phrase goes along them, and Alice is one of
+    /// their providers.
+    pub fn alice_takes_phrases(&self) -> bool {
+        self.yandex_runs() && (self.stt.is_empty() || self.llm.is_empty() || self.tts.is_empty())
+    }
+
+    /// Gives the Alice providers the native session; without one they use
+    /// aliced's credentials.
+    pub fn use_native(&mut self, native: Option<Native>) {
+        for p in self.providers.values_mut() {
+            if let Provider::Alice(p) = p {
+                p.native.clone_from(&native);
+            }
+        }
+        self.native = native;
     }
 
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
@@ -739,6 +784,27 @@ mod tests {
 
     fn sample() -> Config {
         Config::from_json(SAMPLE).unwrap()
+    }
+
+    #[test]
+    fn alice_takes_the_phrases_whole_only_for_want_of_a_chain() {
+        let mut c = sample();
+        c.yandex = Some(serde_json::from_str(r#"{"enabled": true}"#).unwrap());
+        assert!(!c.yandex_runs(), "aliced still answers");
+        c = c.with_own_platform();
+        assert!(c.yandex_runs() && !c.alice_takes_phrases());
+        for chain in ["stt", "llm", "tts"] {
+            let mut c = c.clone();
+            match chain {
+                "stt" => c.stt.clear(),
+                "llm" => c.llm.clear(),
+                _ => c.tts.clear(),
+            }
+            assert!(c.alice_takes_phrases(), "no {chain}");
+        }
+        c.yandex = None;
+        c.stt.clear();
+        assert!(!c.alice_takes_phrases());
     }
 
     #[test]

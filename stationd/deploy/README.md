@@ -7,7 +7,7 @@
 | `install-stationd.sh` | Запускается на колонке | Скачивает релиз, сверяет sha256, запускает `stationd-setup` |
 | `package.sh` | Запускается на компьютере или в CI | Собирает `.yap` и `.tar.gz` |
 | `yap-index.sh` | Запускается в CI | Пишет `index.json` реестра yse |
-| `S96stationd` | `/etc/init.d/S96stationd` | Автозапуск `stationd` и, если установлен, `asr-golos`; выбор 64- или 32-битных NPU-помощников |
+| `S96stationd` | `/etc/init.d/S96stationd` | Автозапуск `stationd` и, если установлены, `asr-golos` и `asr-tiny`; выбор 64- или 32-битных NPU-помощников |
 | `fetch-lib64.sh` | Запускается на компьютере | Скачивает 64-битный рантайм NPU (`lib64`) со сверкой sha256 |
 | `S71netblock` | `/etc/init.d/S71netblock` | Сетевая блокировка Яндекса |
 | `S95nomaind` | `/etc/init.d/S95nomaind` | Режим без maind (по умолчанию), сторож отката |

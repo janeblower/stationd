@@ -302,7 +302,12 @@ const addAliceRoute = (): void =>
     }
   });
 
-/** The five ways Alice can be used, each with its state and where it is switched. */
+function aliceFirstOn(): string | null {
+  const routes = Object.entries(cfg.router?.routes ?? {}).flatMap(([n, r]) => (r.alice_first ? [`«${routeTitle(n)}»`] : []));
+  return routes.length > 0 ? routes.join(", ") : null;
+}
+
+/** The ways Alice can be used, each with its state and where it is switched. */
 function AliceUses(props: { name: string; on: boolean }): JSX.Element {
   const at = (list: ReadonlyArray<{ provider: string }> | undefined): number => (list ?? []).findIndex((r) => r.provider === props.name);
   const chain = (list: ReadonlyArray<{ provider: string }> | undefined, first: string, spare: string): string | null => {
@@ -328,6 +333,12 @@ function AliceUses(props: { name: string; on: boolean }): JSX.Element {
         ),
         where: ["path", "model"],
         place: "Путь фразы → Модель",
+      },
+      {
+        title: "Первая на маршрутах",
+        state: aliceFirstOn(),
+        where: ["path", "route"],
+        place: "Путь фразы → Маршрут",
       },
       {
         title: "Голос",

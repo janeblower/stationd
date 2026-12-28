@@ -9,10 +9,12 @@ use std::time::Duration;
 use tokio::sync::{broadcast, mpsc};
 use tokio::time::Instant;
 
-use super::execute::execute_directives;
+use super::execute::{Outcome, execute_directives};
 use super::sound::{play_stream, tts_level_override};
 use super::state::SharedState;
+use super::talk::Talk;
 use super::{AbortOnDrop, AnsweringGuard};
+use crate::alice::{answer_of, best_text};
 use crate::journal::log;
 use crate::proto::{AliceResponse, Directive};
 use crate::ring::{Hold, Show};
@@ -25,6 +27,8 @@ pub(super) const TURN_TIMEOUT: Duration = Duration::from_secs(20);
 pub(super) struct Reply {
     pub(super) directives: Vec<Directive>,
     pub(super) should_listen: bool,
+    /// What Alice says, as text.
+    pub(super) text: String,
     /// Whether any speech came.
     spoken: bool,
     tts: Option<AbortOnDrop>,
@@ -33,6 +37,7 @@ pub(super) struct Reply {
 impl Reply {
     /// Takes in a response and returns whether speech is to follow it.
     pub(super) fn take(&mut self, response: AliceResponse) -> bool {
+        self.text = answer_of(&response).text;
         if let Some(response) = response.response {
             self.directives = response.directives;
         }
@@ -43,8 +48,21 @@ impl Reply {
     }
 
     /// Carries the directives out around the speech and waits for its end.
-    pub(super) async fn carry_out(self, shared: &Arc<SharedState>) {
-        execute_directives(shared, &self.directives, self.tts).await;
+    pub(super) async fn carry_out(self, shared: &Arc<SharedState>) -> Vec<Outcome> {
+        execute_directives(shared, &self.directives, self.tts).await
+    }
+
+    /// [`Self::carry_out`], journalled.
+    pub(super) async fn finish(self, shared: &Arc<SharedState>, talk: &mut Talk) {
+        if !self.spoken && self.text.is_empty() && self.directives.is_empty() {
+            talk.failed("llm", "no answer");
+            self.carry_out(shared).await;
+            return;
+        }
+        talk.answered(&self.text);
+        let outcomes = self.carry_out(shared).await;
+        talk.acted(&outcomes);
+        talk.done();
     }
 }
 
@@ -54,10 +72,10 @@ pub(super) struct Request<'a> {
     pub(super) deadline: Instant,
     /// Shows the speech on the ring and to Glagol clients.
     pub(super) ring: Option<&'a mut Hold>,
-    /// Logs what is said.
-    pub(super) log_speech: bool,
-    /// The request ID whose deferred answer is logged, and under what name.
-    pub(super) deferred: Option<(&'a str, &'a str)>,
+    /// The request ID whose deferred answer is taken for the text.
+    pub(super) deferred: Option<&'a str>,
+    /// The phrase may be recognized in full only after its end.
+    pub(super) talk: Option<&'a mut Talk>,
 }
 
 impl Request<'_> {
@@ -79,23 +97,26 @@ impl Request<'_> {
                     ref_message_id,
                     response,
                 } if ref_message_id == self.message_id => {
-                    if self.log_speech
-                        && let Some(voice) = response.voice_response.as_ref()
-                        && let Some(said) = voice.output_speech.as_ref()
-                        && let Some(text) = said.text.as_deref()
-                    {
-                        log(format_args!("yandex alice: {text}"));
+                    if let Some(talk) = self.talk.as_mut() {
+                        talk.answers();
                     }
                     if !reply.take(*response) && speech.is_none() {
                         break;
                     }
                 }
+                UniProxyEvent::AsrResult {
+                    ref_message_id,
+                    result,
+                } if ref_message_id == self.message_id => {
+                    if let Some(talk) = self.talk.as_mut() {
+                        talk.hears(best_text(&result));
+                    }
+                }
                 UniProxyEvent::DeferredResponse { response } => {
-                    if let Some((request_id, name)) = self.deferred
-                        && response.request_id == request_id
+                    if self.deferred == Some(response.request_id.as_str())
                         && let Some(answer) = response.answer
                     {
-                        log(format_args!("{name}: {}", answer.text));
+                        reply.text = answer.text.trim().to_owned();
                     }
                 }
                 UniProxyEvent::TtsStart {
@@ -170,8 +191,8 @@ pub(super) fn run_server_action(
             message_id: &msg_id,
             deadline: Instant::now() + TURN_TIMEOUT,
             ring: None,
-            log_speech: false,
             deferred: None,
+            talk: None,
         };
         request.receive(&shared, &mut events, &mut reply).await;
         reply.carry_out(&shared).await;
@@ -180,9 +201,16 @@ pub(super) fn run_server_action(
 
 /// Whether the cloud answered aloud.
 pub(super) async fn run_text_turn(shared: &Arc<SharedState>, text: &str) -> bool {
+    // The pipeline's answers, reminders and rings wait for one another.
+    let _speaking = match shared.deps.pipeline {
+        true => Some(shared.deps.sounding.speaking.lock().await),
+        false => None,
+    };
     let _answering = AnsweringGuard::new(shared.deps.sounding.clone());
     let Some(handle) = shared.session.read().await.clone() else {
-        log(format_args!("yandex text: no active UniProxy session"));
+        let mut talk = Talk::new(&uuid::Uuid::new_v4().to_string());
+        talk.typed(text);
+        talk.failed("llm", "no session with the cloud");
         return false;
     };
     let Some(creds) = shared.auth.credentials() else {
@@ -197,6 +225,8 @@ pub(super) async fn run_text_turn(shared: &Arc<SharedState>, text: &str) -> bool
                 return false;
             }
         };
+    let mut talk = Talk::new(&req_id);
+    talk.typed(text);
     let _duck = shared.deps.ducker.hold();
     let mut ring_hold = shared.deps.ring.show(Show::Thinking);
     shared.set_alice_state("THINKING");
@@ -206,12 +236,12 @@ pub(super) async fn run_text_turn(shared: &Arc<SharedState>, text: &str) -> bool
         message_id: &msg_id,
         deadline: Instant::now() + TURN_TIMEOUT,
         ring: Some(&mut ring_hold),
-        log_speech: false,
-        deferred: Some((&req_id, "yandex alice")),
+        deferred: Some(&req_id),
+        talk: Some(&mut talk),
     };
     request.receive(shared, &mut events, &mut reply).await;
     let spoken = reply.spoken;
-    reply.carry_out(shared).await;
+    reply.finish(shared, &mut talk).await;
     drop(ring_hold);
     shared.set_alice_state("IDLE");
     spoken
