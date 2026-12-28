@@ -216,6 +216,54 @@ $SSH /etc/init.d/S96stationd restart
   (sha256 `a288d60d…7203`); на другой сборке он выходит с
   `unknown libtflite.so build`, и всё распознаёт облако.
 
+## Второй распознаватель на колонке (`asr-tiny`)
+
+`asr-tiny` распознаёт на CPU колонки моделью
+[tinyasr](https://github.com/dkaraush/tinyasr) (русский, английский,
+украинский; берётся русский). Он медленнее `asr-golos`, но лучше понимает
+свободную речь, поэтому стоит вторым: получает только фразы, которые
+`asr-golos` не разобрал или в которых не уверен.
+
+Замер на 229 фразах, записанных колонкой (эталон — GigaAM-v4). На 109
+фразах, непринятых от `asr-golos`, WER 0,16; там, где есть и ответ облака
+(89 фраз), — 0,16 против 0,20 у `gpt-4o-mini-transcribe`. Первым ставить
+его не стоит: на Golos crowd WER 0,20 против 0,09 у `asr-golos`, а ответ
+занимает около четверти длины фразы — 0,7–0,9 с на команду против 0,1 с.
+Память — около 75 МБ, ядра CPU на секунду звука — около 0,3 с.
+
+Сборка — [development.md](development.md#второй-распознаватель-asr-tiny).
+Установка:
+
+```sh
+SSH="ssh -p 2222 -i КЛЮЧ root@АДРЕС_КОЛОНКИ"
+D=/data/opt/stationd/asr-tiny
+sh asr-tiny/fetch.sh asr-tiny-model
+cp asr-tiny/hotwords.txt asr-tiny/target/aarch64-unknown-linux-musl/release/asr-tiny asr-tiny-model/
+tar cf - -C asr-tiny-model . | $SSH "mkdir -p $D && tar xf - -C $D && chmod 755 $D/asr-tiny"
+$SSH /etc/init.d/S96stationd restart
+```
+
+`S96stationd` запускает `$D/asr-tiny $D 2702`, если файл есть; старый
+`S96stationd` обновляет `install.sh`. Вывод — в `stderr.log` рядом с
+журналом: `asr-tiny: 2.66 s audio, 744 ms`.
+
+```json
+"providers": {"tiny": {"kind": "websocket", "url": "ws://127.0.0.1:2702"}},
+"stt": [
+  {"provider": "golos", "timeout_ms": 5000},
+  {"provider": "tiny", "timeout_ms": 5000},
+  {"provider": "openrouter", "model": "openai/gpt-4o-mini-transcribe", "language": "ru"}
+]
+```
+
+- `hotwords.txt` — подсказки, по фразе в строке: без них «включи свет»
+  часто слышится как «включи сверх». Допишите свои комнаты и устройства
+  («свет в коридоре») и перезапустите `S96stationd`. Файла может не быть.
+- Оценки в ответе нет: непустой текст принимается сразу, пустой (тишина,
+  шум) — ошибка маршрута без паузы, фраза уходит в облако.
+- Только 16 кГц, один запрос за раз, фраза до 60 с. Числа приходят
+  цифрами, текст — со знаками препинания, как из облака.
+
 ## whisper.cpp
 
 Встроенный сервер whisper.cpp (`whisper-server`) принимает файл формой:
