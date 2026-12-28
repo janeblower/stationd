@@ -1,6 +1,7 @@
 //! Yandex Alice through the real Uniproxy: recognition, text answers and
-//! synthesis, with the credentials aliced sends us. Every call opens its own
-//! session on a socket marked for the one firewall exception.
+//! synthesis. With the native runtime on, every call goes through its session.
+//! Otherwise each opens its own, with the credentials aliced sends us, on a
+//! socket marked for the one firewall exception.
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Mutex;
@@ -19,12 +20,13 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use crate::config::AliceProvider;
 use crate::journal::log;
 use crate::proto::{
-    AsrRecognize, ClientEvent, ClientMessage, EventHeader, RequestRef, ServerMessage,
+    AsrRecognize, ClientEvent, ClientMessage, Directive, EventHeader, RequestRef, ServerMessage,
     StreamControl, TtsGenerate, client_event::Event as C, client_message, server_event::Event as S,
     server_message, stream_control,
 };
 use crate::providers::ProviderError;
 use crate::wire::{self, ClientFrame, PREFIX};
+use crate::yandex::runtime;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
@@ -121,8 +123,54 @@ async fn connect_marked(ip: IpAddr, port: u16, mark: u32) -> std::io::Result<Tcp
         .map_err(|_| std::io::ErrorKind::TimedOut)?
 }
 
-/// A session with Uniproxy, past the handshake that presents aliced's
-/// credentials.
+/// A session with Uniproxy, past its handshake: one's own, or the native
+/// runtime's, which others use at the same time.
+enum Session {
+    Own(Box<Ws>),
+    Native(runtime::Link),
+}
+
+impl Session {
+    async fn open(p: &AliceProvider, by: Instant) -> Result<Self, ProviderError> {
+        match &p.native {
+            Some(native) => native.link().await.map(Self::Native),
+            None => tokio::time::timeout_at(by, open(p))
+                .await
+                .map_err(|_| ProviderError::Timeout)?
+                .map(|ws| Self::Own(Box::new(ws))),
+        }
+    }
+
+    fn new_stream(&self) -> u32 {
+        match self {
+            Self::Own(_) => AUDIO_STREAM,
+            Self::Native(link) => link.new_stream(),
+        }
+    }
+
+    async fn send(&mut self, frame: Vec<u8>) -> Result<(), ProviderError> {
+        match self {
+            Self::Own(ws) => send(ws, frame).await,
+            Self::Native(link) => link.send(frame),
+        }
+    }
+
+    async fn next(&mut self, by: Instant) -> Result<Incoming, ProviderError> {
+        match self {
+            Self::Own(ws) => next(ws, by).await,
+            Self::Native(link) => link.next(by).await,
+        }
+    }
+
+    async fn close(self) {
+        if let Self::Own(ws) = self {
+            let mut ws = *ws;
+            let _ = ws.close(None).await;
+        }
+    }
+}
+
+/// One's own session, opened with aliced's credentials.
 async fn open(p: &AliceProvider) -> Result<Ws, ProviderError> {
     let Hello { headers, frame } = hello()?;
     let frame = frame.unwrap_or_default();
@@ -171,7 +219,7 @@ async fn open(p: &AliceProvider) -> Result<Ws, ProviderError> {
     }
 }
 
-fn transport(why: impl Into<String>) -> ProviderError {
+pub(crate) fn transport(why: impl Into<String>) -> ProviderError {
     ProviderError::Transport(format!("alice: {}", why.into()))
 }
 
@@ -206,7 +254,7 @@ fn new_id() -> String {
     uuid::Uuid::new_v4().to_string()
 }
 
-enum Incoming {
+pub(crate) enum Incoming {
     Event(EventHeader, S),
     Audio(u32, Vec<u8>),
     Closed(i64),
@@ -243,12 +291,9 @@ fn incoming(data: &[u8]) -> Incoming {
     }
 }
 
-/// Whether Uniproxy takes aliced's credentials now.
+/// Whether Uniproxy takes the credentials now.
 pub async fn probe(p: &AliceProvider, by: Instant) -> Result<String, ProviderError> {
-    let mut ws = tokio::time::timeout_at(by, open(p))
-        .await
-        .map_err(|_| ProviderError::Timeout)??;
-    let _ = ws.close(None).await;
+    Session::open(p, by).await?.close().await;
     Ok("alice: hearing, text, voice".into())
 }
 
@@ -268,52 +313,44 @@ pub async fn recognize(
     ogg: &[u8],
     by: Instant,
 ) -> Result<String, ProviderError> {
-    let mut ws = tokio::time::timeout_at(by, open(p))
-        .await
-        .map_err(|_| ProviderError::Timeout)??;
+    let mut session = Session::open(p, by).await?;
+    let stream = session.new_stream();
     let message_id = new_id();
     let asr = AsrRecognize {
         lang: lang.unwrap_or(&p.lang).to_owned(),
         topic: p.topic.clone(),
         format: "audio/opus".into(),
     };
-    send(
-        &mut ws,
-        event_frame(
-            &message_id,
-            Some(AUDIO_STREAM.into()),
-            C::AsrRecognize(Box::new(asr)),
-        ),
-    )
-    .await?;
+    let asr = C::AsrRecognize(Box::new(asr));
+    session
+        .send(event_frame(&message_id, Some(stream.into()), asr))
+        .await?;
     for chunk in ogg.chunks(AUDIO_CHUNK) {
-        send(&mut ws, wire::audio_frame(AUDIO_STREAM, chunk)).await?;
+        session.send(wire::audio_frame(stream, chunk)).await?;
     }
     let end = StreamControl {
-        stream_id: AUDIO_STREAM.into(),
+        stream_id: stream.into(),
         message_id: new_id(),
         // A plain close, not SpotterEnd: only then does Uniproxy mark the end of the utterance.
         action: Some(stream_control::Action::Close(crate::proto::Close {
             reason: 0,
         })),
     };
-    send(
-        &mut ws,
-        client_frame(client_message::Message::StreamControl(end)),
-    )
-    .await?;
+    session
+        .send(client_frame(client_message::Message::StreamControl(end)))
+        .await?;
     loop {
-        if let Incoming::Event(h, S::AsrResult(r)) = next(&mut ws, by).await?
+        if let Incoming::Event(h, S::AsrResult(r)) = session.next(by).await?
             && h.ref_message_id == message_id
             && r.end_of_utt == Some(true)
         {
-            let _ = ws.close(None).await;
+            session.close().await;
             return Ok(best_text(&r));
         }
     }
 }
 
-fn best_text(r: &crate::proto::AsrResult) -> String {
+pub(crate) fn best_text(r: &crate::proto::AsrResult) -> String {
     let Some(best) = r.recognition.first() else {
         return String::new();
     };
@@ -336,9 +373,7 @@ pub async fn synthesize(
     speed: f64,
     by: Instant,
 ) -> Result<Vec<u8>, ProviderError> {
-    let mut ws = tokio::time::timeout_at(by, open(p))
-        .await
-        .map_err(|_| ProviderError::Timeout)??;
+    let mut session = Session::open(p, by).await?;
     let message_id = new_id();
     let tts = TtsGenerate {
         lang: p.lang.clone(),
@@ -350,15 +385,12 @@ pub async fn synthesize(
         voice: voice.to_owned(),
         volume: 1.0,
     };
-    send(
-        &mut ws,
-        event_frame(&message_id, None, C::TtsGenerate(Box::new(tts))),
-    )
-    .await?;
+    let tts = C::TtsGenerate(Box::new(tts));
+    session.send(event_frame(&message_id, None, tts)).await?;
     let mut stream = None;
     let mut ogg = Vec::new();
     loop {
-        match next(&mut ws, by).await? {
+        match session.next(by).await? {
             Incoming::Event(h, S::TtsSpeak(_)) if h.ref_message_id == message_id => {
                 stream = h.stream_id;
             }
@@ -367,7 +399,7 @@ pub async fn synthesize(
             _ => {}
         }
     }
-    let _ = ws.close(None).await;
+    session.close().await;
     if ogg.is_empty() {
         return Err(ProviderError::BadResponse("alice: no audio".into()));
     }
@@ -378,36 +410,46 @@ pub async fn synthesize(
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Answer {
     pub text: String,
-    pub directives: Vec<(String, Value)>,
+    pub directives: Vec<Directive>,
 }
 
 /// Asks Alice `phrase` as if typed on the speaker; her directives come
 /// back, none is executed here.
 pub async fn ask(p: &AliceProvider, phrase: &str, by: Instant) -> Result<Answer, ProviderError> {
-    let hello_frame = hello()?.frame.unwrap_or_default();
-    let request_id = new_id();
-    let message_id = new_id();
-    let frame = text_input(&hello_frame, &message_id, &request_id, phrase, p)
-        .ok_or_else(|| transport("aliced's hello has no credentials"))?;
-    let mut ws = tokio::time::timeout_at(by, open(p))
-        .await
-        .map_err(|_| ProviderError::Timeout)??;
-    send(&mut ws, frame).await?;
-    let go = C::ContinueRequest(RequestRef {
-        request_message_id: message_id.clone(),
-    });
-    send(&mut ws, event_frame(&new_id(), None, go)).await?;
+    let (mut session, message_id, request_id) = match &p.native {
+        Some(native) => {
+            let mut link = native.link().await?;
+            let (message_id, request_id) = link.ask(phrase).await?;
+            (Session::Native(link), message_id, request_id)
+        }
+        None => {
+            let hello_frame = hello()?.frame.unwrap_or_default();
+            let (message_id, request_id) = (new_id(), new_id());
+            let frame = text_input(&hello_frame, &message_id, &request_id, phrase, p)
+                .ok_or_else(|| transport("aliced's hello has no credentials"))?;
+            let mut session = Session::open(p, by).await?;
+            session.send(frame).await?;
+            let go = C::ContinueRequest(RequestRef {
+                request_message_id: message_id.clone(),
+            });
+            session.send(event_frame(&new_id(), None, go)).await?;
+            (session, message_id, request_id)
+        }
+    };
     let mut answer = None;
     let mut deferred_by = by;
     loop {
-        let got = match next(&mut ws, deferred_by).await {
+        let got = match session.next(deferred_by).await {
             Err(ProviderError::Timeout) if answer.is_some() => break,
             got => got?,
         };
         match got {
             Incoming::Event(h, S::AliceResponse(r)) if h.ref_message_id == message_id => {
                 let found = answer_of(&r);
-                if !found.text.is_empty() {
+                let speaks = r.voice_response.is_some_and(|v| v.has_voice_response);
+                // An action done in silence: no text is on its way.
+                let silent = p.native.is_some() && !found.directives.is_empty() && !speaks;
+                if !found.text.is_empty() || silent {
                     answer = Some(found);
                     break;
                 }
@@ -425,11 +467,11 @@ pub async fn ask(p: &AliceProvider, phrase: &str, by: Instant) -> Result<Answer,
             _ => {}
         }
     }
-    let _ = ws.close(None).await;
+    session.close().await;
     answer.ok_or_else(|| transport("no answer"))
 }
 
-fn answer_of(r: &crate::proto::AliceResponse) -> Answer {
+pub(crate) fn answer_of(r: &crate::proto::AliceResponse) -> Answer {
     let response = r.response.clone().unwrap_or_default();
     let cards: Vec<String> = response
         .cards
@@ -445,17 +487,9 @@ fn answer_of(r: &crate::proto::AliceResponse) -> Answer {
     } else {
         cards.join(" ")
     };
-    let directives = response
-        .directives
-        .iter()
-        .map(|d| {
-            let payload = d.payload.as_ref().map_or(Value::Null, struct_json);
-            (d.name.clone(), payload)
-        })
-        .collect();
     Answer {
         text: text.trim().to_owned(),
-        directives,
+        directives: response.directives,
     }
 }
 
@@ -661,26 +695,42 @@ fn fresh_application(app: &[u8]) -> Option<Vec<u8>> {
 /// What to do with Alice's answer.
 #[derive(Debug, PartialEq)]
 pub enum Verdict {
-    /// Say her text, after running these tools with these arguments.
-    Say { tools: Vec<(String, Value)> },
+    /// Say her text, after these steps.
+    Say { steps: Vec<Step> },
     /// Give the phrase to the next model, for this reason.
     HandOver(String),
 }
 
-/// Judges an answer by its directives and text: speech only is said,
-/// mapped actions run as our tools, anything else is handed over.
+/// What an action of hers takes.
+#[derive(Debug, PartialEq)]
+pub enum Step {
+    /// One of our tools, with its arguments.
+    Tool(String, Value),
+    /// The native runtime carries the directive out itself.
+    Native(Directive),
+}
+
+/// Judges an answer by its directives and text before anything is done:
+/// speech only is said, mapped actions run as our tools, the native runtime
+/// does what it can, anything else is handed over.
 pub fn judge(p: &AliceProvider, answer: &Answer) -> Verdict {
-    let mut tools = Vec::new();
-    for (name, payload) in &answer.directives {
-        if p.speech_directives.iter().any(|s| s == name) {
+    let mut steps = Vec::new();
+    for d in &answer.directives {
+        if p.speech_directives.contains(&d.name) {
             continue;
         }
-        match p.directives.get(name) {
-            Some(t) => tools.push((t.tool.clone(), fill(&t.args, payload))),
-            None => return Verdict::HandOver(format!("unmapped directive {name}")),
-        }
+        let native = || p.native.as_ref().is_some_and(|n| n.can(d));
+        steps.push(match p.directives.get(&d.name) {
+            Some(t) => {
+                let payload = d.payload.as_ref().map_or(Value::Null, struct_json);
+                Step::Tool(t.tool.clone(), fill(&t.args, &payload))
+            }
+            None if native() => Step::Native(d.clone()),
+            None => return Verdict::HandOver(format!("unmapped directive {}", d.name)),
+        });
     }
-    if answer.text.is_empty() {
+    let acts = steps.iter().any(|s| matches!(s, Step::Native(_)));
+    if answer.text.is_empty() && !acts {
         return Verdict::HandOver("no text".into());
     }
     let lower = answer.text.to_lowercase();
@@ -692,7 +742,7 @@ pub fn judge(p: &AliceProvider, answer: &Answer) -> Verdict {
     }) {
         return Verdict::HandOver(format!("declined ({d})"));
     }
-    Verdict::Say { tools }
+    Verdict::Say { steps }
 }
 
 /// `args` with each whole `{/pointer}` string replaced by that value of

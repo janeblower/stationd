@@ -12,7 +12,7 @@ import { href, route } from "./nav.ts";
 import { CopyPackageDialog, builtinExport, download } from "./packagecopy.tsx";
 import { CodeArea, SkillAbout, SkillTools, cfgBind, toolState } from "./plugedit.tsx";
 import { addDefaultRoute, routeTitle, routesWith } from "./router.tsx";
-import { cfg, edit, getPath, providerNames, prune, savedConfig, setPath } from "./state.ts";
+import { aliceOn, cfg, edit, getPath, providerNames, prune, savedConfig, setPath } from "./state.ts";
 import { NotFound, Seg, ToolDialog, ToolList, ToolPage, hideBuiltin, plural } from "./tools.tsx";
 import type { GuardFn, JsonValue, PluginCheckResponse, PluginSkillView, PluginView, StationConfig } from "./types.ts";
 
@@ -629,7 +629,6 @@ const SOURCES: Record<string, readonly [string, string]> = {
   alice: ["Алиса Яндекса", "нужен включённый провайдер «Алиса»"],
 };
 const DEFAULT_SOURCES: ReadonlyArray<string> = ["tavily", "model"];
-const aliceOn = (): boolean => Object.values(cfg.providers ?? {}).some((p) => p.kind === "alice" && p.enabled);
 
 /** web_search's sources: the checked ones are asked top to bottom. */
 function SearchSources(props: { value?: Array<string>; onValue: (value: Array<string> | undefined) => void }): JSX.Element {

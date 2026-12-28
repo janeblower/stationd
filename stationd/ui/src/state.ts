@@ -55,6 +55,14 @@ export function serves(p: ProviderConfig | undefined, stage: ChainStage): boolea
   return true;
 }
 
+/** The name of the first Alice provider, if any. */
+export const aliceName = (): string | undefined => Object.entries(cfg.providers ?? {}).find(([, p]) => kindOf(p) === "alice")?.[0];
+export const aliceOn = (): boolean => Object.values(cfg.providers ?? {}).some((p) => kindOf(p) === "alice" && p.enabled);
+/** Alice works through the speaker's own account, not through aliced. */
+export const aliceNative = (): boolean => Boolean(cfg.yandex?.enabled);
+/** With no chain to go along, native Alice takes the phrases whole. */
+export const aliceTakesPhrases = (): boolean => aliceNative() && !(cfg.stt?.length && cfg.llm?.length && cfg.tts?.length);
+
 /** Provider names, or only those that can serve `stage`. */
 export const providerNames = (stage?: ChainStage): Array<string> =>
   Object.entries(cfg.providers ?? {}).flatMap(([n, p]) => (!stage || serves(p, stage) ? [n] : []));

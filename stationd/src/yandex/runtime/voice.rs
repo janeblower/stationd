@@ -12,8 +12,10 @@ use super::execute::fire_callback;
 use super::ringing::{remind, start_ring};
 use super::sound::play_pcm;
 use super::state::SharedState;
+use super::talk::Talk;
 use super::turn::{Reply, Request, TURN_TIMEOUT, run_server_action};
 use super::{AbortOnDrop, AnsweringGuard};
+use crate::alice::best_text;
 use crate::audio::OggOpusStream;
 use crate::device::{QUASAR_DATA, played_id, rings_alarm, said_text, volume_now};
 use crate::journal::log;
@@ -124,35 +126,7 @@ pub(super) async fn voice_loop(
                     tokio::spawn(remind(shared.clone(), text.to_owned()));
                 }
                 for ended_id in directives.iter().filter_map(played_id) {
-                    let repeat_one = shared
-                        .repeat_mode
-                        .lock()
-                        .ok()
-                        .is_some_and(|m| m.as_str() == "one");
-                    if repeat_one
-                        && matches!(shared.deps.player.rewind(RewindMode::Absolute, 0), Ok(true))
-                    {
-                        if let Ok(mut g) = shared.current_player.lock()
-                            && let Some(p) = g.as_mut()
-                        {
-                            p.offset_ms = 0;
-                            p.started = Some(Instant::now());
-                        }
-                        log(format_args!("yandex player: repeating track {ended_id}"));
-                        continue;
-                    }
-                    if shared.clear_player_if_matches(Some(ended_id)) {
-                        shared.deps.sounding.playing.store(false, Ordering::Relaxed);
-                        shared.set_alice_state("IDLE");
-                        if let Some(cb) = shared.take_pending_next() {
-                            log(format_args!(
-                                "yandex stack: track {ended_id} finished, requesting {}",
-                                cb.name
-                            ));
-                            let s = shared.clone();
-                            tokio::spawn(run_server_action(s, cb.name, cb.payload));
-                        }
-                    }
+                    stream_ended(&shared, ended_id);
                 }
             }
         }
@@ -160,6 +134,37 @@ pub(super) async fn voice_loop(
     let _ = shared.stop_ring().await;
     if let Some(prev) = active {
         prev.abort();
+    }
+}
+
+/// Repeats the stream that ended or asks the cloud for the one after it.
+pub(super) fn stream_ended(shared: &Arc<SharedState>, ended_id: &str) {
+    let repeat_one = shared
+        .repeat_mode
+        .lock()
+        .ok()
+        .is_some_and(|m| m.as_str() == "one");
+    if repeat_one && matches!(shared.deps.player.rewind(RewindMode::Absolute, 0), Ok(true)) {
+        if let Ok(mut g) = shared.current_player.lock()
+            && let Some(p) = g.as_mut()
+        {
+            p.offset_ms = 0;
+            p.started = Some(Instant::now());
+        }
+        log(format_args!("yandex player: repeating track {ended_id}"));
+        return;
+    }
+    if shared.clear_player_if_matches(Some(ended_id)) {
+        shared.deps.sounding.playing.store(false, Ordering::Relaxed);
+        shared.set_alice_state("IDLE");
+        if let Some(cb) = shared.take_pending_next() {
+            log(format_args!(
+                "yandex stack: track {ended_id} finished, requesting {}",
+                cb.name
+            ));
+            let s = shared.clone();
+            tokio::spawn(run_server_action(s, cb.name, cb.payload));
+        }
     }
 }
 
@@ -188,7 +193,7 @@ pub(super) async fn handle_voice_turn(shared: Arc<SharedState>, mut spot: Spot) 
     }
 
     let Some(handle) = shared.session.read().await.clone() else {
-        log(format_args!("yandex voice: no active UniProxy session"));
+        Talk::new(&uuid::Uuid::new_v4().to_string()).failed("stt", "no session with the cloud");
         shared.deps.ring.flash(Flash::Error);
         if let Some(sound) = playback::stock_sound(playback::BACKEND_UNAVAILABLE)
             .or_else(|| playback::stock_sound(playback::NO_INTERNET))
@@ -220,12 +225,14 @@ pub(super) async fn handle_voice_turn(shared: Arc<SharedState>, mut spot: Spot) 
     };
     let voice_msg_id = voice.message_id.clone();
     let voice_req_id = voice.request_id.clone();
+    let mut talk = Talk::new(&voice_req_id);
 
     // 2. Stream PCM -> Ogg/Opus frames while watching server SpotterValidation & EOU.
     let mut opus = match OggOpusStream::new(voice.stream_id) {
         Ok(s) => s,
         Err(err) => {
             log(format_args!("yandex voice: opus init: {err}"));
+            talk.failed("stt", &err.to_string());
             let _ = voice.cancel();
             drop(ring_hold);
             shared.set_alice_state("IDLE");
@@ -235,6 +242,7 @@ pub(super) async fn handle_voice_turn(shared: Arc<SharedState>, mut spot: Spot) 
 
     let mut reply = Reply::default();
     let mut rejected = false;
+    let mut lost = false;
     let mut sent_audio_bytes = 0usize;
     let deadline = tokio::time::Instant::now() + TURN_TIMEOUT;
 
@@ -293,9 +301,7 @@ pub(super) async fn handle_voice_turn(shared: Arc<SharedState>, mut spot: Spot) 
                     Ok(UniProxyEvent::AsrResult { ref_message_id, result })
                         if ref_message_id == voice_msg_id =>
                     {
-                        if let Some(text) = result.recognition.first().and_then(|r| r.normalized.as_deref()) {
-                            log(format_args!("yandex asr (eou={:?}): {text}", result.end_of_utt));
-                        }
+                        talk.hears(best_text(&result));
                         if result.end_of_utt == Some(true) {
                             if let Ok(tail) = opus.finish()
                                 && !tail.is_empty()
@@ -315,12 +321,14 @@ pub(super) async fn handle_voice_turn(shared: Arc<SharedState>, mut spot: Spot) 
                     Ok(UniProxyEvent::AliceResponse { ref_message_id, response })
                         if ref_message_id == voice_msg_id =>
                     {
+                        talk.answers();
                         reply.take(*response);
                         let _ = voice.close(CloseReason::Ok);
                         break;
                     }
                     Ok(UniProxyEvent::Disconnected { .. }) | Err(broadcast::error::RecvError::Closed) => {
                         rejected = true;
+                        lost = true;
                         break;
                     }
                     _ => {}
@@ -331,6 +339,10 @@ pub(super) async fn handle_voice_turn(shared: Arc<SharedState>, mut spot: Spot) 
     drop(phrase_task);
 
     if rejected {
+        match lost {
+            true => talk.failed("stt", "the link was lost"),
+            false => talk.dropped(),
+        }
         shared.deps.ring.flash(Flash::Cancel);
         if let Some(sound) = playback::stock_sound(playback::CANCEL) {
             let _ = tokio::time::timeout(EARCON_MAX, play_pcm(&shared.deps.ducker, sound)).await;
@@ -354,14 +366,14 @@ pub(super) async fn handle_voice_turn(shared: Arc<SharedState>, mut spot: Spot) 
         message_id: &voice_msg_id,
         deadline,
         ring: Some(&mut ring_hold),
-        log_speech: true,
-        deferred: Some((&voice_req_id, "yandex alice (deferred)")),
+        deferred: Some(&voice_req_id),
+        talk: Some(&mut talk),
     };
     request.receive(&shared, &mut events, &mut reply).await;
 
     let started_audio = reply.directives.iter().any(|d| d.name == "audio_play");
     let should_listen = reply.should_listen;
-    reply.carry_out(&shared).await;
+    reply.finish(&shared, &mut talk).await;
     drop(ring_hold);
     drop(_duck);
     drop(_answering);

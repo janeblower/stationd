@@ -76,6 +76,10 @@ pub struct Route {
     /// The kind of filler said at once, for a route that is slow to answer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filler: Option<Category>,
+    /// Alice is asked before the models; what she declines or cannot do
+    /// goes on along the route.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub alice_first: bool,
 }
 
 /// Matched against the words lowercased, with `ё` as `е` and without
@@ -156,6 +160,7 @@ fn default_routes() -> BTreeMap<String, Route> {
         skills: skills.map(|s| s.iter().map(|s| (*s).to_owned()).collect()),
         call: None,
         filler: None,
+        alice_first: false,
     };
     let mut routes: BTreeMap<String, Route> = [
         (
@@ -512,6 +517,9 @@ impl Router {
             skills,
             call: None,
             filler: None,
+            alice_first: names
+                .iter()
+                .all(|n| self.routes.get(n).is_some_and(|r| r.alice_first)),
         }
     }
 }

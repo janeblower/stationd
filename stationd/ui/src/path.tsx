@@ -1,11 +1,11 @@
 import "./path.css";
 import type { JSX } from "@solidjs/web";
-import { For, Match, Switch } from "solid-js";
+import { For, Match, Show, Switch } from "solid-js";
 import { Hear, Models, Voices } from "./chains.tsx";
 import { Fillers } from "./fillers.tsx";
 import { href, route } from "./nav.ts";
 import { Router } from "./router.tsx";
-import { cfg } from "./state.ts";
+import { aliceTakesPhrases, cfg } from "./state.ts";
 import { UserVoice } from "./uservoice.tsx";
 
 type PathStage = "hear" | "route" | "model" | "voice";
@@ -79,6 +79,12 @@ export function Path(): JSX.Element {
       <div class="head">
         <h1>Путь фразы</h1>
       </div>
+      <Show when={aliceTakesPhrases()}>
+        <p class="alert warn">
+          Включён раздел <code>yandex</code>, а одна из цепочек пуста: Алиса забирает фразу целиком, стадии ниже не работают. Чтобы они
+          работали, заполните «Слух», «Модель» и «Голос» — там можно выбрать и Алису.
+        </p>
+      </Show>
       <nav class="stages" aria-label="Стадии">
         <For each={STAGES}>
           {([id, name, summary]) => (

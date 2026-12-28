@@ -7,6 +7,7 @@ README.md
 docs/                     документация
 asr-golos/                офлайн-распознаватель на колонке (C, aarch64, encoder на NPU)
   asr-golos.c             сервер, fbank, NPU; rnnt.c — subsampler, decoder, joint на CPU
+asr-tiny/                 второй офлайн-распознаватель, на CPU (Rust, библиотека tinyasr)
 wake-verify/wake-verify.c штатный верификатор слова на NPU (C, aarch64 или 32-битный ARM)
 npu/nnsdk.h               объявления libnnsdk.so для обоих помощников NPU
 vqe-capture/vqe-capture.c микрофон с подавлением эха без maind (C, 32-битный ARM)
@@ -151,6 +152,29 @@ CPU) остаётся на колонке для отката; его исход
 `zig cc -target arm-linux-gnueabihf.2.36 -O2 -s -o asr-golos asr-golos.c -ldl -lm`.
 
 Установка и конфиг — [speech-engines.md](speech-engines.md#golos-на-самой-колонке-asr-golos).
+
+### Второй распознаватель asr-tiny
+
+`asr-tiny` — сервер с протоколом Vosk вокруг библиотеки
+[tinyasr](https://github.com/dkaraush/tinyasr) (GPL-3.0). На crates.io она
+отстаёт, а её репозиторий с моделями весит гигабайты, поэтому исходники
+закреплённого коммита кладёт в `asr-tiny/tinyasr` скрипт `fetch.sh`; с
+аргументом он скачивает в указанную папку и модель:
+
+```sh
+sh asr-tiny/fetch.sh asr-tiny-model
+cd asr-tiny
+cargo test
+cargo zigbuild --release --target aarch64-unknown-linux-musl
+```
+
+Проверка на колонке без stationd — WAV 16 кГц, моно, 16 бит:
+
+```sh
+asr-tiny /data/opt/stationd/asr-tiny -f фраза.wav
+```
+
+Установка и конфиг — [speech-engines.md](speech-engines.md#второй-распознаватель-на-колонке-asr-tiny).
 
 ### Микрофон без maind: vqe-capture
 

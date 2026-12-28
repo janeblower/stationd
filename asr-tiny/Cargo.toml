@@ -1,0 +1,17 @@
+[package]
+name = "asr-tiny"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+publish = false
+
+[dependencies]
+anyhow = "1.0.105"
+serde_json = "1.0.154"
+tinyasr = { path = "tinyasr" } # fetch.sh
+tungstenite = "0.30.0"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
