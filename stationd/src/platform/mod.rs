@@ -118,60 +118,104 @@ pub fn start(
     ));
     let muted = mute.clone();
     let mute_schedule = schedule.clone();
-    let stop_on_mute = spec.model == profile::ResolvedModel::YandexMicro;
+    let is_lite = spec.model == profile::ResolvedModel::YandexMicro;
+    let stop_on_mute = is_lite;
     let held = Arc::new(AtomicU64::new(0));
     let action_held = Arc::new(AtomicU64::new(0));
+    let mut limiter = buttons::ClickLimiter::default();
+    let mut gestures = buttons::TouchGestures::default();
     buttons::follow(
         keys_dev,
-        move |press| match press {
-            buttons::Press::VolumeUp | buttons::Press::VolumeDown => {
-                if buttons_blocked() {
-                    log(format_args!("buttons: volume ignored (blocked)"));
+        move |press| {
+            let now = std::time::Instant::now();
+            if matches!(
+                press,
+                buttons::Press::VolumeUp | buttons::Press::VolumeDown | buttons::Press::Action
+            ) {
+                if !limiter.allow_press(now) {
+                    log(format_args!("buttons: dropped burst/bounce {press:?}"));
                     return;
                 }
-                let delta = if press == buttons::Press::VolumeUp {
-                    VOLUME_STEP
-                } else {
-                    -VOLUME_STEP
-                };
-                let volume = volume.clone();
-                let (delay, every) = (buttons::REPEAT_DELAY, buttons::REPEAT_EVERY);
-                buttons::repeat(&held, delay, every, move || step(&volume, delta));
-            }
-            buttons::Press::VolumeReleased => {
-                held.fetch_add(1, Ordering::SeqCst);
-            }
-            buttons::Press::ActionReleased => {
-                action_held.fetch_add(1, Ordering::SeqCst);
-            }
-            buttons::Press::Action => {
-                let wifi = wifi.clone();
-                buttons::after_hold(&action_held, SETUP_HOLD, move || {
-                    log(format_args!("buttons: action held"));
-                    if let Err(err) = wifi.ask(setup::Ask::Toggle) {
-                        log(format_args!("buttons: {err}"));
+                if is_lite && gestures.suppressed(now) {
+                    return;
+                }
+                if is_lite && let Some(gesture) = gestures.observe(press, now) {
+                    held.fetch_add(1, Ordering::SeqCst);
+                    action_held.fetch_add(1, Ordering::SeqCst);
+                    if buttons_blocked() {
+                        return;
                     }
-                });
-                if buttons_blocked() {
-                    log(format_args!("buttons: action ignored (blocked)"));
+                    let directive_name = match gesture {
+                        buttons::Gesture::SwipeRight | buttons::Gesture::ActionDoubleClick => {
+                            "player_next_track"
+                        }
+                        buttons::Gesture::SwipeLeft => "player_previous_track",
+                    };
+                    log(format_args!(
+                        "buttons: gesture {gesture:?} -> {directive_name}"
+                    ));
+                    if sounding.playing.load(Ordering::Relaxed) {
+                        let d = Directive {
+                            name: directive_name.into(),
+                            ..Default::default()
+                        };
+                        let _ = schedule.send(vec![d]);
+                    }
                     return;
-                }
-                // Closed only when stationd is going down.
-                if !muted.muted()
-                    && !sounding.playing.load(Ordering::Relaxed)
-                    && listen.send(()).is_ok()
-                {
-                    return;
-                }
-                let mut stop = vec![stop_directive()];
-                if sounding.playing.load(Ordering::Relaxed) {
-                    stop.push(audio_stop_directive());
-                }
-                if let Err(err) = schedule.send(stop) {
-                    log(format_args!("buttons: stop: {err:#}"));
                 }
             }
-            _ => {}
+            match press {
+                buttons::Press::VolumeUp | buttons::Press::VolumeDown => {
+                    if buttons_blocked() {
+                        log(format_args!("buttons: volume ignored (blocked)"));
+                        return;
+                    }
+                    let delta = if press == buttons::Press::VolumeUp {
+                        VOLUME_STEP
+                    } else {
+                        -VOLUME_STEP
+                    };
+                    let volume = volume.clone();
+                    let (delay, every) = (buttons::REPEAT_DELAY, buttons::REPEAT_EVERY);
+                    buttons::repeat(&held, delay, every, move || step(&volume, delta));
+                }
+                buttons::Press::VolumeReleased => {
+                    held.fetch_add(1, Ordering::SeqCst);
+                    limiter.check_release(now);
+                }
+                buttons::Press::ActionReleased => {
+                    action_held.fetch_add(1, Ordering::SeqCst);
+                    limiter.check_release(now);
+                }
+                buttons::Press::Action => {
+                    let wifi = wifi.clone();
+                    buttons::after_hold(&action_held, SETUP_HOLD, move || {
+                        log(format_args!("buttons: action held"));
+                        if let Err(err) = wifi.ask(setup::Ask::Toggle) {
+                            log(format_args!("buttons: {err}"));
+                        }
+                    });
+                    if buttons_blocked() {
+                        log(format_args!("buttons: action ignored (blocked)"));
+                        return;
+                    }
+                    // Closed only when stationd is going down.
+                    if !muted.muted()
+                        && !sounding.playing.load(Ordering::Relaxed)
+                        && listen.send(()).is_ok()
+                    {
+                        return;
+                    }
+                    let mut stop = vec![stop_directive()];
+                    if sounding.playing.load(Ordering::Relaxed) {
+                        stop.push(audio_stop_directive());
+                    }
+                    if let Err(err) = schedule.send(stop) {
+                        log(format_args!("buttons: stop: {err:#}"));
+                    }
+                }
+                _ => {}
+            }
         },
         None,
     );
