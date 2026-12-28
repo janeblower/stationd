@@ -544,6 +544,7 @@ async fn a_reminder_nobody_can_say_rings() {
 
 #[test]
 fn a_runtime_without_an_identity_is_refused_before_it_takes_the_voice() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
     assert!(prepare(YandexConfig::default()).is_err());
 }
 
