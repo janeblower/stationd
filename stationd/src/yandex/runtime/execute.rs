@@ -4,7 +4,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use jiff::Timestamp;
 use prost_types::value::Kind;
 
@@ -307,40 +307,27 @@ pub(super) async fn execute_one(shared: &Arc<SharedState>, action: DirectiveActi
             }
         }
         DirectiveAction::TimerCancel(id) => {
-            let _ = shared.stop_ring().await;
-            if let Some(local_id) = shared.resolve_schedule_id(&id, ScheduleKind::Timer) {
-                match shared.deps.schedule.cancel(local_id) {
-                    Ok(_) => {
-                        shared.unmap_schedule_id(local_id);
-                        log(format_args!(
-                            "yandex timer cancelled: id={id} local={local_id}"
-                        ));
-                    }
-                    Err(err) => return Err(err),
-                }
-            }
+            cancel_scheduled(shared, &id, ScheduleKind::Timer).await?;
         }
         DirectiveAction::TimerPause(id) => {
-            if let Some(local_id) = shared.resolve_schedule_id(&id, ScheduleKind::Timer) {
-                shared
-                    .deps
-                    .schedule
-                    .pause(Timestamp::now(), local_id, true)?;
-                log(format_args!(
-                    "yandex timer paused: id={id} local={local_id}"
-                ));
-            }
+            let local_id = scheduled(shared, &id, ScheduleKind::Timer)?;
+            shared
+                .deps
+                .schedule
+                .pause(Timestamp::now(), local_id, true)?;
+            log(format_args!(
+                "yandex timer paused: id={id} local={local_id}"
+            ));
         }
         DirectiveAction::TimerResume(id) => {
-            if let Some(local_id) = shared.resolve_schedule_id(&id, ScheduleKind::Timer) {
-                shared
-                    .deps
-                    .schedule
-                    .pause(Timestamp::now(), local_id, false)?;
-                log(format_args!(
-                    "yandex timer resumed: id={id} local={local_id}"
-                ));
-            }
+            let local_id = scheduled(shared, &id, ScheduleKind::Timer)?;
+            shared
+                .deps
+                .schedule
+                .pause(Timestamp::now(), local_id, false)?;
+            log(format_args!(
+                "yandex timer resumed: id={id} local={local_id}"
+            ));
         }
         DirectiveAction::AlarmAdd(add) => {
             let Some(alarm) = add.alarm else {
@@ -382,18 +369,7 @@ pub(super) async fn execute_one(shared: &Arc<SharedState>, action: DirectiveActi
             }
         }
         DirectiveAction::AlarmCancel(id) => {
-            let _ = shared.stop_ring().await;
-            if let Some(local_id) = shared.resolve_schedule_id(&id, ScheduleKind::Alarm) {
-                match shared.deps.schedule.cancel(local_id) {
-                    Ok(_) => {
-                        shared.unmap_schedule_id(local_id);
-                        log(format_args!(
-                            "yandex alarm cancelled: id={id} local={local_id}"
-                        ));
-                    }
-                    Err(err) => return Err(err),
-                }
-            }
+            cancel_scheduled(shared, &id, ScheduleKind::Alarm).await?;
         }
         DirectiveAction::AlarmStop => {
             if shared.stop_ring().await {
@@ -473,11 +449,30 @@ pub(super) async fn execute_one(shared: &Arc<SharedState>, action: DirectiveActi
     Ok(())
 }
 
+fn scheduled(shared: &SharedState, id: &str, kind: ScheduleKind) -> Result<u32> {
+    let local_id = shared.resolve_schedule_id(id, kind);
+    local_id.with_context(|| format!("no {kind:?} with id={id}"))
+}
+
+/// Stops the ring, which may be the one meant, and cancels the entry.
+async fn cancel_scheduled(shared: &SharedState, id: &str, kind: ScheduleKind) -> Result<()> {
+    let rang = shared.stop_ring().await;
+    let local_id = match scheduled(shared, id, kind) {
+        Err(_) if rang => return Ok(()),
+        found => found?,
+    };
+    shared.deps.schedule.cancel(local_id)?;
+    shared.unmap_schedule_id(local_id);
+    log(format_args!(
+        "yandex {kind:?} cancelled: id={id} local={local_id}"
+    ));
+    Ok(())
+}
+
 /// Whether [`execute_one`] would do what the action says with the pipeline
 /// answering: not where it only notes or shows it, nor where what the action
 /// is about is missing.
 pub(super) fn can_execute(shared: &SharedState, action: &DirectiveAction) -> bool {
-    let scheduled = |id: &str, kind| shared.resolve_schedule_id(id, kind).is_some();
     match action {
         DirectiveAction::AudioPlay { directive } => stream_field(directive, "url")
             .is_some_and(|k| matches!(k, Kind::StringValue(url) if url.starts_with("http"))),
@@ -495,11 +490,11 @@ pub(super) fn can_execute(shared: &SharedState, action: &DirectiveAction) -> boo
         DirectiveAction::TimerSet(t) => t.timer.is_some(),
         DirectiveAction::TimerCancel(id)
         | DirectiveAction::TimerPause(id)
-        | DirectiveAction::TimerResume(id) => scheduled(id, ScheduleKind::Timer),
+        | DirectiveAction::TimerResume(id) => scheduled(shared, id, ScheduleKind::Timer).is_ok(),
         DirectiveAction::AlarmAdd(add) => {
             add.alarm.as_ref().is_some_and(|a| a.local_time.is_some())
         }
-        DirectiveAction::AlarmCancel(id) => scheduled(id, ScheduleKind::Alarm),
+        DirectiveAction::AlarmCancel(id) => scheduled(shared, id, ScheduleKind::Alarm).is_ok(),
         DirectiveAction::BluetoothMedia(_) => shared.bt_powered.load(Ordering::Relaxed),
         DirectiveAction::TtsPlaceholder
         | DirectiveAction::LedAnimation(_)

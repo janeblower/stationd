@@ -222,6 +222,32 @@ async fn a_failure_after_something_was_done_is_said_and_not_handed_over() {
     }
 }
 
+#[tokio::test]
+async fn an_unknown_timer_or_alarm_is_never_told_to_be_cancelled() {
+    let (station, p) = pipeline(|_, _, _| vec![]).await;
+    let schedule = &station.shared.deps.schedule;
+    let _aliced = schedule.subscribe();
+    let now = Timestamp::now();
+    schedule.add_timer(now, 300, "").unwrap();
+    schedule.add_alarm(now, "07:00", None, &[1], "").unwrap();
+    let native = p.native.as_ref().unwrap();
+    for (name, key) in [
+        ("cancel_timer", "timer_id"),
+        ("pause_timer", "timer_id"),
+        ("resume_timer", "timer_id"),
+        ("alarm_cancel_directive", "alarm_id"),
+    ] {
+        let mut payload = serde_json::Map::new();
+        payload.insert(key.into(), "unknown".into());
+        let d = directive(name, payload.into());
+        let verdict = judge(&p, &action(vec![d.clone()]));
+        assert!(matches!(verdict, Verdict::HandOver(_)), "{name}");
+        // As when it is gone since it was judged.
+        assert!(native.carry_out(&d).await.is_err(), "{name}");
+    }
+    assert_eq!(schedule.list().len(), 2);
+}
+
 fn cloud_stream(id: &str) -> ActivePlayer {
     ActivePlayer {
         stream_id: id.into(),
