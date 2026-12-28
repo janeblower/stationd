@@ -15,7 +15,7 @@ use super::state::SharedState;
 use super::{AbortOnDrop, AnsweringGuard};
 use crate::journal::log;
 use crate::proto::{AliceResponse, Directive};
-use crate::ring::{Hold, Show};
+use crate::ring::Hold;
 use crate::yandex::uniproxy::UniProxyEvent;
 
 pub(super) const TURN_TIMEOUT: Duration = Duration::from_secs(20);
@@ -104,7 +104,7 @@ impl Request<'_> {
                     speak,
                 } if ref_message_id == self.message_id => {
                     if let Some(ring) = self.ring.as_mut() {
-                        **ring = shared.deps.ring.show(Show::Speaking);
+                        **ring = shared.deps.ring.show(shared.show_speaking());
                         shared.set_alice_state("SPEAKING");
                     }
                     let (audio, played) = mpsc::unbounded_channel();
@@ -112,7 +112,12 @@ impl Request<'_> {
                     reply.tts = Some(AbortOnDrop(tokio::spawn(play_stream(
                         shared.deps.ducker.clone(),
                         played,
-                        tts_level_override(&speak),
+                        tts_level_override(
+                            &speak,
+                            shared
+                                .whisper_mode
+                                .load(std::sync::atomic::Ordering::Relaxed),
+                        ),
                     ))));
                 }
                 UniProxyEvent::TtsAudio { stream_id, data } => {
@@ -198,7 +203,7 @@ pub(super) async fn run_text_turn(shared: &Arc<SharedState>, text: &str) -> bool
             }
         };
     let _duck = shared.deps.ducker.hold();
-    let mut ring_hold = shared.deps.ring.show(Show::Thinking);
+    let mut ring_hold = shared.deps.ring.show(shared.show_thinking());
     shared.set_alice_state("THINKING");
 
     let mut reply = Reply::default();

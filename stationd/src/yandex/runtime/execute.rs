@@ -167,7 +167,29 @@ async fn execute_one(shared: &Arc<SharedState>, action: DirectiveAction) {
             }
         }
         DirectiveAction::PlayerPrevious => {
-            shared.deps.ring.flash(Flash::PlayerPrev);
+            // Stock maind: "Making rewind instead of prev track" when past 5s.
+            if shared
+                .deps
+                .player
+                .position_ms()
+                .is_some_and(|ms| ms >= 5_000)
+                && matches!(shared.deps.player.rewind(RewindMode::Absolute, 0), Ok(true))
+            {
+                if let Ok(mut g) = shared.current_player.lock()
+                    && let Some(p) = g.as_mut()
+                {
+                    p.offset_ms = 0;
+                    p.started = Some(Instant::now());
+                }
+                shared.deps.sounding.playing.store(true, Ordering::Relaxed);
+                shared.deps.ring.flash(Flash::PlayerPrev);
+                shared.set_alice_state("IDLE");
+                log(format_args!(
+                    "yandex player prev: making rewind instead of prev track"
+                ));
+            } else {
+                shared.deps.ring.flash(Flash::PlayerPrev);
+            }
         }
         DirectiveAction::PlayerRewind { mode, amount_ms } => {
             if matches!(shared.deps.player.rewind(mode, amount_ms), Ok(true)) {
@@ -225,7 +247,7 @@ async fn execute_one(shared: &Arc<SharedState>, action: DirectiveAction) {
             }));
         }
         DirectiveAction::ServerAction { name, payload } => {
-            if name == "reminders_on_shoot_semantic_frame" && !shared.dnd.load(Ordering::Relaxed) {
+            if name == "reminders_on_shoot_semantic_frame" && !shared.is_dnd_active() {
                 play_stock_cue(&shared.deps.ducker, playback::NOTIFICATION).await;
             }
             log(format_args!("yandex server_action: {name}"));
@@ -448,14 +470,16 @@ async fn execute_one(shared: &Arc<SharedState>, action: DirectiveAction) {
             log(format_args!("yandex buttons blocked: {blocked}"));
         }
         DirectiveAction::DoNotDisturb(on) => {
-            shared.dnd.store(on, Ordering::Relaxed);
+            if let Ok(mut dnd) = shared.dnd.lock() {
+                dnd.set_force_now(on, &shared.deps.timezone);
+            }
             log(format_args!("yandex dnd: {on}"));
         }
         DirectiveAction::Notify { count, ring } => {
             if count == 0 {
                 *shared.notif_ring_hold.lock().await = None;
                 log(format_args!("yandex notify: cleared"));
-            } else if ring == 1 && !shared.dnd.load(Ordering::Relaxed) {
+            } else if ring == 1 && !shared.is_dnd_active() {
                 *shared.notif_ring_hold.lock().await =
                     Some(shared.deps.ring.show(Show::NotificationAvailable));
                 play_stock_cue(&shared.deps.ducker, playback::NOTIFICATION).await;
@@ -465,6 +489,23 @@ async fn execute_one(shared: &Arc<SharedState>, action: DirectiveAction) {
                     Some(shared.deps.ring.show(Show::NotificationPassive));
                 log(format_args!("yandex notify: {count} unread (passive/dnd)"));
             }
+        }
+        DirectiveAction::SpeechMode { whisper } => {
+            shared.whisper_mode.store(whisper, Ordering::Relaxed);
+            log(format_args!("yandex speech mode: whisper={whisper}"));
+        }
+        DirectiveAction::InvalidateAutoListen => {
+            shared
+                .auto_listen_invalidated
+                .store(true, Ordering::Relaxed);
+            log(format_args!("yandex auto-listen invalidated"));
+        }
+        DirectiveAction::CommandPhrasesEnabled(on) => {
+            log(format_args!("yandex command phrases enabled: {on}"));
+        }
+        DirectiveAction::AliceBlock(blocked) => {
+            shared.alice_blocked.store(blocked, Ordering::Relaxed);
+            log(format_args!("yandex alice blocked: {blocked}"));
         }
         DirectiveAction::LedAnimation(name) => {
             log(format_args!("yandex directive led animation: {name}"));

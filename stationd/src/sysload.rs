@@ -9,7 +9,12 @@ use std::collections::VecDeque;
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
+use crate::journal::log;
+
 const INTERVAL: Duration = Duration::from_secs(2);
+/// Default process RSS warning threshold (kB), matching `quasar.cfg`'s
+/// `maind.selfDestroyer.memoryLimitRssKB` (~69 MB).
+pub const DEFAULT_RSS_LIMIT_KB: u64 = 69_250;
 /// Ten minutes of samples.
 const KEPT: usize = 300;
 /// NPU time of one network run: an encoder pass of speech recognition takes
@@ -135,6 +140,54 @@ pub async fn watch() {
     }
 }
 
+/// Resident set size in kB parsed from `/proc/self/statm` (2nd column is RSS in pages).
+fn parse_statm_rss_kb(text: &str, page_size_bytes: u64) -> Option<u64> {
+    let rss_pages: u64 = text.split_whitespace().nth(1)?.parse().ok()?;
+    Some((rss_pages * page_size_bytes) / 1024)
+}
+
+/// Current process RSS in kB on Linux (returns `None` on non-Linux or unreadable `/proc`).
+pub fn self_rss_kb() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64;
+    #[cfg(not(target_os = "linux"))]
+    let page_size = 4096u64;
+    read("/proc/self/statm")
+        .as_deref()
+        .and_then(|s| parse_statm_rss_kb(s, page_size))
+}
+
+/// Background RSS monitor inspired by `maind`'s `SelfDestroyer`: checks
+/// process RSS every `period`, logging warnings when exceeding `limit_kb`
+/// for `consecutive_limit` checks in a row.
+pub async fn watch_rss(limit_kb: u64, period: Duration, consecutive_limit: usize) {
+    if limit_kb == 0 {
+        return;
+    }
+    let mut tick = tokio::time::interval(period);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut exceeded = 0usize;
+    loop {
+        tick.tick().await;
+        if let Some(rss) = self_rss_kb() {
+            if rss > limit_kb {
+                exceeded += 1;
+                log(format_args!(
+                    "sysload: self RSS {rss} kB exceeds limit {limit_kb} kB ({exceeded}/{consecutive_limit})"
+                ));
+                if exceeded >= consecutive_limit.max(1) {
+                    log(format_args!(
+                        "sysload: RSS threshold sustained ({rss} kB > {limit_kb} kB)"
+                    ));
+                    exceeded = 0;
+                }
+            } else {
+                exceeded = 0;
+            }
+        }
+    }
+}
+
 /// The samples, oldest first, for `GET /api/load`.
 pub fn view() -> serde_json::Value {
     let history = HISTORY.lock().unwrap_or_else(PoisonError::into_inner);
@@ -143,6 +196,7 @@ pub fn view() -> serde_json::Value {
         "interval_s": INTERVAL.as_secs(),
         "kept": KEPT,
         "mem_total_mb": *MEM_TOTAL_MB.lock().unwrap_or_else(PoisonError::into_inner),
+        "self_rss_kb": self_rss_kb(),
         "cpu": column(|s| s.cpu),
         "ram_mb": history.iter().map(|s| s.ram_mb).collect::<Vec<_>>(),
         "npu": column(|s| s.npu.map(npu_percent)),
@@ -212,5 +266,10 @@ mod tests {
         assert_eq!(npu_percent(16.0), 96.0);
         assert_eq!(npu_percent(40.0), 100.0);
         assert_eq!(mb(997788), 974);
+        assert_eq!(
+            parse_statm_rss_kb("12345 4096 1024 10 0 2048 0\n", 4096),
+            Some(16_384)
+        );
+        assert_eq!(parse_statm_rss_kb("bad", 4096), None);
     }
 }
