@@ -20,7 +20,7 @@ const RING_FOR: Duration = Duration::from_secs(10 * 60);
 /// Says a reminder through the cloud, else in stationd's own voice, else
 /// rings: it must not pass unnoticed.
 pub(super) async fn remind(shared: Arc<SharedState>, text: String) {
-    if !shared.dnd.load(Ordering::Relaxed) {
+    if !shared.is_dnd_active() {
         play_stock_cue(&shared.deps.ducker, playback::NOTIFICATION).await;
     }
     if run_text_turn(&shared, &format!("повтори: {text}")).await {
@@ -31,7 +31,7 @@ pub(super) async fn remind(shared: Arc<SharedState>, text: String) {
         Ok(speech) => {
             let _answering = AnsweringGuard::new(shared.deps.sounding.clone());
             let _duck = shared.deps.ducker.hold();
-            let _ring = shared.deps.ring.show(Show::Speaking);
+            let _ring = shared.deps.ring.show(shared.show_speaking());
             let (audio, played) = mpsc::unbounded_channel();
             let _ = audio.send(speech.value);
             drop(audio);

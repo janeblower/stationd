@@ -59,6 +59,16 @@ pub enum DirectiveAction {
     },
     AlarmResetSound,
     ButtonsBlocked(bool),
+    /// `set_speech_mode_options_directive` (whisper / normal reply mode).
+    SpeechMode {
+        whisper: bool,
+    },
+    /// `invalidate_auto_listen_directive`: cancel pending `should_listen` follow-up.
+    InvalidateAutoListen,
+    /// `enable_command_phrases_directive` / `disable_command_phrases_directive`.
+    CommandPhrasesEnabled(bool),
+    /// `alice_block_directive` / `alice_unblock_directive`.
+    AliceBlock(bool),
     BluetoothSet(bool),
     /// BlueZ AVRCP MediaPlayer1 command (`Play`, `Pause`, `Next`, `Previous`).
     BluetoothMedia(&'static str),
@@ -357,6 +367,19 @@ pub fn parse_directive(d: &Directive) -> DirectiveAction {
             let name = payload_str(d, "name").unwrap_or_default();
             DirectiveAction::LedAnimation(name)
         }
+        "set_speech_mode_options_directive" => {
+            let whisper = payload_bool(d, "is_whisper")
+                .or_else(|| payload_bool(d, "whisper"))
+                .unwrap_or_else(|| {
+                    payload_str(d, "mode").is_some_and(|m| m.eq_ignore_ascii_case("whisper"))
+                });
+            DirectiveAction::SpeechMode { whisper }
+        }
+        "invalidate_auto_listen_directive" => DirectiveAction::InvalidateAutoListen,
+        "enable_command_phrases_directive" => DirectiveAction::CommandPhrasesEnabled(true),
+        "disable_command_phrases_directive" => DirectiveAction::CommandPhrasesEnabled(false),
+        "alice_block_directive" => DirectiveAction::AliceBlock(true),
+        "alice_unblock_directive" => DirectiveAction::AliceBlock(false),
         "@@mm_stack_engine_get_next" => DirectiveAction::StackEngineGetNext(d.payload.clone()),
         "reminders_on_shoot_semantic_frame" | "@@mm_semantic_frame" | "@@mm_typed_callback" => {
             DirectiveAction::ServerAction {
@@ -576,5 +599,45 @@ mod tests {
         .await;
 
         assert_eq!(*log.lock().unwrap(), vec!["VOL:6", "TTS_DONE", "PLAY"]);
+    }
+
+    #[test]
+    fn parses_speech_mode_auto_listen_command_phrases_and_block_directives() {
+        assert_eq!(
+            parse_directive(&bare("invalidate_auto_listen_directive")),
+            DirectiveAction::InvalidateAutoListen
+        );
+        assert_eq!(
+            parse_directive(&bare("enable_command_phrases_directive")),
+            DirectiveAction::CommandPhrasesEnabled(true)
+        );
+        assert_eq!(
+            parse_directive(&bare("disable_command_phrases_directive")),
+            DirectiveAction::CommandPhrasesEnabled(false)
+        );
+        assert_eq!(
+            parse_directive(&bare("alice_block_directive")),
+            DirectiveAction::AliceBlock(true)
+        );
+        assert_eq!(
+            parse_directive(&bare("alice_unblock_directive")),
+            DirectiveAction::AliceBlock(false)
+        );
+        let mut fields = std::collections::BTreeMap::new();
+        fields.insert(
+            "mode".into(),
+            prost_types::Value {
+                kind: Some(Kind::StringValue("whisper".into())),
+            },
+        );
+        let whisper_dir = Directive {
+            name: "set_speech_mode_options_directive".into(),
+            payload: Some(prost_types::Struct { fields }),
+            ..Default::default()
+        };
+        assert_eq!(
+            parse_directive(&whisper_dir),
+            DirectiveAction::SpeechMode { whisper: true }
+        );
     }
 }

@@ -133,6 +133,14 @@ impl Player {
         *lock(&self.eq_gains)
     }
 
+    /// Returns the current playback position of the active or paused track in
+    /// milliseconds, if any.
+    pub fn position_ms(&self) -> Option<u64> {
+        lock(&self.last)
+            .as_ref()
+            .map(|t| t.at.ms.load(Ordering::Relaxed))
+    }
+
     /// Resumes the paused stream where it was, a live one at its live edge;
     /// `false` if there is none.
     pub fn resume(&self) -> anyhow::Result<bool> {

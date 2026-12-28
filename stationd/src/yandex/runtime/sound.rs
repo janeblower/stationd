@@ -16,13 +16,13 @@ pub(super) async fn play_stock_cue(ducker: &Arc<Ducker>, path: &str) {
     }
 }
 
-pub(super) fn tts_level_override(speak: &TtsSpeak) -> Option<u8> {
+pub(super) fn tts_level_override(speak: &TtsSpeak, whisper_mode: bool) -> Option<u8> {
     if let Some(lvl) = speak.sound_level
         && (1..=10).contains(&lvl)
     {
         return Some(lvl as u8);
     }
-    if speak.is_whisper {
+    if speak.is_whisper || whisper_mode {
         return Some(1);
     }
     None

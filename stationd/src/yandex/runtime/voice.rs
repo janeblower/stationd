@@ -21,7 +21,7 @@ use crate::maind::{Spot, mic};
 use crate::platform::player::RewindMode;
 use crate::playback;
 use crate::proto::{CloseReason, Directive, SpotterResult};
-use crate::ring::{Flash, Show};
+use crate::ring::Flash;
 use crate::yandex::uniproxy::UniProxyEvent;
 
 const EARCON_MAX: Duration = Duration::from_secs(2);
@@ -151,6 +151,13 @@ pub(super) async fn voice_loop(
 }
 
 pub(super) async fn handle_voice_turn(shared: Arc<SharedState>, mut spot: Spot) {
+    if shared.alice_blocked.load(Ordering::Relaxed) {
+        log(format_args!("yandex voice: ignored (alice blocked)"));
+        return;
+    }
+    shared
+        .auto_listen_invalidated
+        .store(false, Ordering::SeqCst);
     let _answering = AnsweringGuard::new(shared.deps.sounding.clone());
     // `utterance()` feeds PCM into `spot.audio` only while the phrase is polled.
     let phrase_task = AbortOnDrop(tokio::spawn(async move {
@@ -164,7 +171,7 @@ pub(super) async fn handle_voice_turn(shared: Arc<SharedState>, mut spot: Spot) 
         ));
     }
     // 1. Visual + audio feedback + ducking
-    let mut ring_hold = shared.deps.ring.show(Show::Listening);
+    let mut ring_hold = shared.deps.ring.show(shared.show_listening());
     let _duck = shared.deps.ducker.hold();
     shared.set_alice_state("LISTENING");
 
@@ -259,7 +266,7 @@ pub(super) async fn handle_voice_turn(shared: Arc<SharedState>, mut spot: Spot) 
                         }
                         let _ = voice.close(CloseReason::Ok);
                         log(format_args!("yandex voice: local EOU, sent {sent_audio_bytes}B opus"));
-                        ring_hold = shared.deps.ring.show(Show::Thinking);
+                        ring_hold = shared.deps.ring.show(shared.show_thinking());
                         shared.set_alice_state("THINKING");
                         break;
                     }
@@ -294,7 +301,7 @@ pub(super) async fn handle_voice_turn(shared: Arc<SharedState>, mut spot: Spot) 
                             log(format_args!(
                                 "yandex voice: server EOU, sent {sent_audio_bytes}B opus"
                             ));
-                            ring_hold = shared.deps.ring.show(Show::Thinking);
+                            ring_hold = shared.deps.ring.show(shared.show_thinking());
                             shared.set_alice_state("THINKING");
                             break;
                         }
@@ -354,6 +361,7 @@ pub(super) async fn handle_voice_turn(shared: Arc<SharedState>, mut spot: Spot) 
     drop(_answering);
     shared.set_alice_state("IDLE");
     if should_listen
+        && !shared.auto_listen_invalidated.load(Ordering::SeqCst)
         && !started_audio
         && !shared.deps.mute.muted()
         && let Some(ref trigger) = shared.deps.follow_up

@@ -144,15 +144,24 @@ fn apply_sync_settings(shared: &SharedState, info: &crate::yandex::backend::Sync
             shared.smart_volume.set_enabled(sv);
             log(format_args!("yandex sync: smart_volume={sv}"));
         }
-        // Do Not Disturb toggle
-        if let Some(dnd) = cfg
-            .pointer("/doNotDisturb/enabled")
-            .or_else(|| cfg.pointer("/dnd/enabled"))
-            .or_else(|| cfg.get("doNotDisturb"))
+        // Do Not Disturb schedule / toggle (supports overnight HH:MM windows)
+        if let Ok(mut dnd) = shared.dnd.lock()
+            && dnd.apply_device_config(cfg)
+        {
+            log(format_args!(
+                "yandex sync: dnd schedule={:?}",
+                dnd.schedule()
+            ));
+        }
+        // Alice Pro LED skin
+        if let Some(pro) = cfg
+            .pointer("/alicePro/enabled")
+            .or_else(|| cfg.get("alicePro"))
+            .or_else(|| cfg.get("alice_pro_subscription"))
             .and_then(|v| v.as_bool())
         {
-            shared.dnd.store(dnd, Ordering::Relaxed);
-            log(format_args!("yandex sync: dnd={dnd}"));
+            shared.alice_pro.store(pro, Ordering::Relaxed);
+            log(format_args!("yandex sync: alice_pro={pro}"));
         }
         // Child-lock touch buttons toggle
         if let Some(blocked) = cfg
