@@ -1,12 +1,13 @@
 //! The speaker's buttons, read where maind read them: the touch keys on
 //! `event3` (awinic_sar) and the microphone switch on `event2` (gpio-keys).
 
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::journal::log;
 
@@ -294,6 +295,184 @@ pub fn follow(
     }
 }
 
+/// Stock `maind` `ButtonsClickLimiter` (`buttons_click_limiter.cpp`):
+/// suppresses capacitive touch floods (`numEventsThreshold = 10` per
+/// `slidingWindowPeriodMs = 1000`) and bounce clicks (`minDelayBetweenClicksMs`).
+#[derive(Debug, Clone)]
+pub struct ClickLimiter {
+    window: Duration,
+    max_events: usize,
+    min_delay: Duration,
+    recent: VecDeque<Instant>,
+    last_accepted: Option<Instant>,
+}
+
+impl Default for ClickLimiter {
+    fn default() -> Self {
+        Self {
+            window: Duration::from_millis(1000),
+            max_events: 10,
+            min_delay: Duration::from_millis(50),
+            recent: VecDeque::with_capacity(16),
+            last_accepted: None,
+        }
+    }
+}
+
+impl ClickLimiter {
+    pub fn with_limits(window: Duration, max_events: usize, min_delay: Duration) -> Self {
+        Self {
+            window,
+            max_events: max_events.max(1),
+            min_delay,
+            recent: VecDeque::with_capacity(max_events + 2),
+            last_accepted: None,
+        }
+    }
+
+    /// Returns `true` when a press at `now` is allowed; `false` when dropped
+    /// as a burst flood or inter-click bounce.
+    pub fn allow_press(&mut self, now: Instant) -> bool {
+        while let Some(&oldest) = self.recent.front() {
+            if now.saturating_duration_since(oldest) >= self.window {
+                self.recent.pop_front();
+            } else {
+                break;
+            }
+        }
+        self.recent.push_back(now);
+        if self.recent.len() > self.max_events {
+            return false;
+        }
+        if let Some(prev) = self.last_accepted
+            && now.saturating_duration_since(prev) < self.min_delay
+        {
+            return false;
+        }
+        self.last_accepted = Some(now);
+        true
+    }
+}
+
+/// High-level capacitive touch gestures ported from `maind`'s `SwipeManager`
+/// (`quasar.cfg` `maind.buttonsSettings`):
+/// - `buttonNextPressTimeout = 250 ms`
+/// - `ignoreActionsAfterSwipeThreshold = 300 ms`
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Gesture {
+    /// Swipe Vol− → Action → Vol+ across the top panel (next track).
+    SwipeRight,
+    /// Swipe Vol+ → Action → Vol− across the top panel (previous track).
+    SwipeLeft,
+    /// Two taps on Action within `next_press_timeout` (skip / next track).
+    ActionDoubleClick,
+}
+
+/// Recognizes capacitive touch swipes and double-clicks across Station Lite's
+/// 3-button linear pad (`VolumeDown`, `Action`, `VolumeUp`).
+#[derive(Debug, Clone)]
+pub struct TouchGestures {
+    next_press_timeout: Duration,
+    ignore_after_swipe: Duration,
+    history: VecDeque<(Press, Instant)>,
+    last_action: Option<Instant>,
+    suppress_until: Option<Instant>,
+}
+
+impl Default for TouchGestures {
+    fn default() -> Self {
+        Self {
+            next_press_timeout: Duration::from_millis(250),
+            ignore_after_swipe: Duration::from_millis(300),
+            history: VecDeque::with_capacity(4),
+            last_action: None,
+            suppress_until: None,
+        }
+    }
+}
+
+impl TouchGestures {
+    /// Whether normal single-button actions should be suppressed because a
+    /// swipe just completed (`ignoreActionsAfterSwipeThreshold`).
+    pub fn suppressed(&self, now: Instant) -> bool {
+        self.suppress_until.is_some_and(|until| now < until)
+    }
+
+    /// Feeds a button press at `now` and returns a recognized [`Gesture`], if any.
+    pub fn observe(&mut self, press: Press, now: Instant) -> Option<Gesture> {
+        if !matches!(press, Press::VolumeDown | Press::Action | Press::VolumeUp) {
+            return None;
+        }
+        if let Some(&(_, last_t)) = self.history.back()
+            && now.saturating_duration_since(last_t) > self.next_press_timeout
+        {
+            self.history.clear();
+        }
+        if self.history.len() == 3 {
+            self.history.pop_front();
+        }
+        self.history.push_back((press, now));
+
+        if self.history.len() == 3 {
+            let seq = [self.history[0].0, self.history[1].0, self.history[2].0];
+            if seq == [Press::VolumeDown, Press::Action, Press::VolumeUp] {
+                self.history.clear();
+                self.last_action = None;
+                self.suppress_until = Some(now + self.ignore_after_swipe);
+                return Some(Gesture::SwipeRight);
+            }
+            if seq == [Press::VolumeUp, Press::Action, Press::VolumeDown] {
+                self.history.clear();
+                self.last_action = None;
+                self.suppress_until = Some(now + self.ignore_after_swipe);
+                return Some(Gesture::SwipeLeft);
+            }
+        }
+
+        if press == Press::Action {
+            if let Some(prev) = self.last_action
+                && now.saturating_duration_since(prev) <= self.next_press_timeout
+            {
+                self.last_action = None;
+                self.history.clear();
+                return Some(Gesture::ActionDoubleClick);
+            }
+            self.last_action = Some(now);
+        } else {
+            self.last_action = None;
+        }
+        None
+    }
+}
+
+/// Longer than a gesture waits for its next touch.
+const TAP_WAIT: Duration = Duration::from_millis(300);
+
+/// The touch pad while something plays, when a touch may be a part of a
+/// gesture: a tap on Action takes effect only once no gesture came of it.
+#[derive(Default)]
+pub struct Pad {
+    gestures: TouchGestures,
+    tap: Arc<AtomicU64>,
+}
+
+impl Pad {
+    pub fn suppressed(&self, now: Instant) -> bool {
+        self.gestures.suppressed(now)
+    }
+
+    /// The gesture `press` completes, which calls the pending tap off.
+    pub fn observe(&mut self, press: Press, now: Instant) -> Option<Gesture> {
+        let gesture = self.gestures.observe(press, now)?;
+        self.tap.fetch_add(1, Ordering::SeqCst);
+        Some(gesture)
+    }
+
+    pub fn tapped(&self, act: impl FnOnce() + Send + 'static) {
+        after_hold(&self.tap, TAP_WAIT, act);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -433,5 +612,83 @@ mod tests {
             discover_in(&dir, MUTE_DRIVERS, "/dev/input/event0"),
             "/dev/input/event0"
         );
+    }
+
+    #[test]
+    fn click_limiter_drops_floods_and_bounces() {
+        let mut lim =
+            ClickLimiter::with_limits(Duration::from_millis(1000), 3, Duration::from_millis(50));
+        let t0 = Instant::now();
+        assert!(lim.allow_press(t0));
+        assert!(!lim.allow_press(t0 + Duration::from_millis(20)));
+        assert!(lim.allow_press(t0 + Duration::from_millis(100)));
+        assert!(!lim.allow_press(t0 + Duration::from_millis(200)));
+        assert!(lim.allow_press(t0 + Duration::from_millis(1500)));
+    }
+
+    #[test]
+    fn touch_gestures_detect_swipes_double_click_and_post_swipe_guard() {
+        let mut g = TouchGestures::default();
+        let t0 = Instant::now();
+        assert_eq!(g.observe(Press::VolumeDown, t0), None);
+        assert_eq!(
+            g.observe(Press::Action, t0 + Duration::from_millis(80)),
+            None
+        );
+        assert_eq!(
+            g.observe(Press::VolumeUp, t0 + Duration::from_millis(160)),
+            Some(Gesture::SwipeRight)
+        );
+        assert!(g.suppressed(t0 + Duration::from_millis(250)));
+        assert!(!g.suppressed(t0 + Duration::from_millis(500)));
+
+        let t1 = t0 + Duration::from_millis(600);
+        assert_eq!(g.observe(Press::VolumeUp, t1), None);
+        assert_eq!(
+            g.observe(Press::Action, t1 + Duration::from_millis(70)),
+            None
+        );
+        assert_eq!(
+            g.observe(Press::VolumeDown, t1 + Duration::from_millis(140)),
+            Some(Gesture::SwipeLeft)
+        );
+
+        let t2 = t1 + Duration::from_millis(600);
+        assert_eq!(g.observe(Press::Action, t2), None);
+        assert_eq!(
+            g.observe(Press::Action, t2 + Duration::from_millis(180)),
+            Some(Gesture::ActionDoubleClick)
+        );
+    }
+
+    #[test]
+    fn a_tap_waits_for_the_gesture_it_may_begin() {
+        let stops = Arc::new(AtomicU64::new(0));
+        let touch = |pad: &mut Pad, press, at| {
+            let gesture = pad.observe(press, at);
+            if gesture.is_none() && press == Press::Action {
+                let stops = stops.clone();
+                pad.tapped(move || {
+                    stops.fetch_add(1, Ordering::SeqCst);
+                });
+            }
+            gesture
+        };
+        let mut pad = Pad::default();
+        let t = Instant::now();
+        let after = |ms| t + Duration::from_millis(ms);
+        assert_eq!(touch(&mut pad, Press::VolumeDown, t), None);
+        assert_eq!(touch(&mut pad, Press::Action, after(80)), None);
+        let swipe = touch(&mut pad, Press::VolumeUp, after(160));
+        assert_eq!(swipe, Some(Gesture::SwipeRight));
+        assert_eq!(touch(&mut pad, Press::Action, after(900)), None);
+        let twice = touch(&mut pad, Press::Action, after(1000));
+        assert_eq!(twice, Some(Gesture::ActionDoubleClick));
+        std::thread::sleep(TAP_WAIT * 2);
+        assert_eq!(stops.load(Ordering::SeqCst), 0, "a gesture stops nothing");
+
+        assert_eq!(touch(&mut pad, Press::Action, after(5000)), None);
+        std::thread::sleep(TAP_WAIT * 2);
+        assert_eq!(stops.load(Ordering::SeqCst), 1);
     }
 }

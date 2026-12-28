@@ -122,7 +122,7 @@ fn synchronized() -> bool {
 #[cfg(target_os = "linux")]
 fn set_system_clock(epoch_secs: u64) -> std::io::Result<()> {
     let ts = libc::timespec {
-        tv_sec: epoch_secs as libc::time_t,
+        tv_sec: epoch_secs as _,
         tv_nsec: 0,
     };
     // SAFETY: `ts` is a valid initialized `libc::timespec`.
