@@ -12,9 +12,9 @@ use std::time::Duration;
 use crate::journal::log;
 
 const INTERVAL: Duration = Duration::from_secs(2);
-/// Default process RSS warning threshold (kB), matching `quasar.cfg`'s
-/// `maind.selfDestroyer.memoryLimitRssKB` (~69 MB).
-pub const DEFAULT_RSS_LIMIT_KB: u64 = 69_250;
+/// Process RSS worth a warning, in kB: about twice what stationd takes on a
+/// Station Midi with everything on.
+pub const DEFAULT_RSS_LIMIT_KB: u64 = 128 * 1024;
 /// Ten minutes of samples.
 const KEPT: usize = 300;
 /// NPU time of one network run: an encoder pass of speech recognition takes
@@ -149,6 +149,7 @@ fn parse_statm_rss_kb(text: &str, page_size_bytes: u64) -> Option<u64> {
 /// Current process RSS in kB on Linux (returns `None` on non-Linux or unreadable `/proc`).
 pub fn self_rss_kb() -> Option<u64> {
     #[cfg(target_os = "linux")]
+    // SAFETY: `sysconf` only reads a constant of the system.
     let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64;
     #[cfg(not(target_os = "linux"))]
     let page_size = 4096u64;
@@ -157,34 +158,41 @@ pub fn self_rss_kb() -> Option<u64> {
         .and_then(|s| parse_statm_rss_kb(s, page_size))
 }
 
-/// Background RSS monitor inspired by `maind`'s `SelfDestroyer`: checks
-/// process RSS every `period`, logging warnings when exceeding `limit_kb`
-/// for `consecutive_limit` checks in a row.
-pub async fn watch_rss(limit_kb: u64, period: Duration, consecutive_limit: usize) {
-    if limit_kb == 0 {
-        return;
-    }
+/// Says once that the process has kept over `limit_kb` for `checks` checks in
+/// a row, and once that it is back under.
+pub async fn watch_rss(limit_kb: u64, period: Duration, checks: usize) {
     let mut tick = tokio::time::interval(period);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut exceeded = 0usize;
+    let mut over = Over::default();
     loop {
         tick.tick().await;
-        if let Some(rss) = self_rss_kb() {
-            if rss > limit_kb {
-                exceeded += 1;
-                log(format_args!(
-                    "sysload: self RSS {rss} kB exceeds limit {limit_kb} kB ({exceeded}/{consecutive_limit})"
-                ));
-                if exceeded >= consecutive_limit.max(1) {
-                    log(format_args!(
-                        "sysload: RSS threshold sustained ({rss} kB > {limit_kb} kB)"
-                    ));
-                    exceeded = 0;
-                }
-            } else {
-                exceeded = 0;
-            }
+        let Some(rss) = self_rss_kb() else { continue };
+        match over.check(rss > limit_kb, checks) {
+            Some(true) => log(format_args!("sysload: RSS {rss} kB, over {limit_kb} kB")),
+            Some(false) => log(format_args!(
+                "sysload: RSS {rss} kB, back under {limit_kb} kB"
+            )),
+            None => {}
         }
+    }
+}
+
+#[derive(Default)]
+struct Over {
+    streak: usize,
+    said: bool,
+}
+
+impl Over {
+    /// What to say after a check, if anything: over the limit or back under.
+    fn check(&mut self, over: bool, checks: usize) -> Option<bool> {
+        self.streak = if over { self.streak + 1 } else { 0 };
+        let now = if over {
+            self.said || self.streak >= checks
+        } else {
+            false
+        };
+        (std::mem::replace(&mut self.said, now) != now).then_some(now)
     }
 }
 
@@ -271,5 +279,16 @@ mod tests {
             Some(16_384)
         );
         assert_eq!(parse_statm_rss_kb("bad", 4096), None);
+    }
+
+    #[test]
+    fn a_lasting_excess_is_said_once() {
+        let mut over = Over::default();
+        let checks = [true, true, false, true, true, true, true, false, false];
+        let said: Vec<_> = checks.iter().map(|&o| over.check(o, 3)).collect();
+        let mut want = [None; 9];
+        want[5] = Some(true);
+        want[7] = Some(false);
+        assert_eq!(said, want);
     }
 }
