@@ -1,21 +1,141 @@
-//! Turns that start without the microphone: a server action and a text.
+//! What all turns share, and those that start without the microphone: a server
+//! action and a text.
 
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::mpsc;
+use tokio::sync::{broadcast, mpsc};
+use tokio::time::Instant;
 
 use super::execute::execute_directives;
 use super::sound::{play_stream, tts_level_override};
 use super::state::SharedState;
 use super::{AbortOnDrop, AnsweringGuard};
 use crate::journal::log;
-use crate::ring::Show;
+use crate::proto::{AliceResponse, Directive};
+use crate::ring::{Hold, Show};
 use crate::yandex::uniproxy::UniProxyEvent;
 
 pub(super) const TURN_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// The cloud's answer to one request, as far as it has come.
+#[derive(Default)]
+pub(super) struct Reply {
+    pub(super) directives: Vec<Directive>,
+    pub(super) should_listen: bool,
+    /// Whether any speech came.
+    spoken: bool,
+    tts: Option<AbortOnDrop>,
+}
+
+impl Reply {
+    /// Takes in a response and returns whether speech is to follow it.
+    pub(super) fn take(&mut self, response: AliceResponse) -> bool {
+        if let Some(response) = response.response {
+            self.directives = response.directives;
+        }
+        response.voice_response.is_some_and(|voice| {
+            self.should_listen = voice.should_listen;
+            voice.has_voice_response
+        })
+    }
+
+    /// Carries the directives out around the speech and waits for its end.
+    pub(super) async fn carry_out(self, shared: &Arc<SharedState>) {
+        execute_directives(shared, &self.directives, self.tts).await;
+    }
+}
+
+/// The request a turn waits on, and what sets one kind of turn apart.
+pub(super) struct Request<'a> {
+    pub(super) message_id: &'a str,
+    pub(super) deadline: Instant,
+    /// Shows the speech on the ring and to Glagol clients.
+    pub(super) ring: Option<&'a mut Hold>,
+    /// Logs what is said.
+    pub(super) log_speech: bool,
+    /// The request ID whose deferred answer is logged, and under what name.
+    pub(super) deferred: Option<(&'a str, &'a str)>,
+}
+
+impl Request<'_> {
+    /// Receives the answer and plays its speech until the stream closes, the
+    /// link is lost or the deadline comes.
+    pub(super) async fn receive(
+        mut self,
+        shared: &Arc<SharedState>,
+        events: &mut broadcast::Receiver<UniProxyEvent>,
+        reply: &mut Reply,
+    ) {
+        let mut speech: Option<(u32, mpsc::UnboundedSender<Vec<u8>>)> = None;
+        while Instant::now() < self.deadline {
+            let Ok(Ok(event)) = tokio::time::timeout_at(self.deadline, events.recv()).await else {
+                break;
+            };
+            match event {
+                UniProxyEvent::AliceResponse {
+                    ref_message_id,
+                    response,
+                } if ref_message_id == self.message_id => {
+                    if self.log_speech
+                        && let Some(voice) = response.voice_response.as_ref()
+                        && let Some(said) = voice.output_speech.as_ref()
+                        && let Some(text) = said.text.as_deref()
+                    {
+                        log(format_args!("yandex alice: {text}"));
+                    }
+                    if !reply.take(*response) && speech.is_none() {
+                        break;
+                    }
+                }
+                UniProxyEvent::DeferredResponse { response } => {
+                    if let Some((request_id, name)) = self.deferred
+                        && response.request_id == request_id
+                        && let Some(answer) = response.answer
+                    {
+                        log(format_args!("{name}: {}", answer.text));
+                    }
+                }
+                UniProxyEvent::TtsStart {
+                    ref_message_id,
+                    stream_id,
+                    speak,
+                } if ref_message_id == self.message_id => {
+                    if let Some(ring) = self.ring.as_mut() {
+                        **ring = shared.deps.ring.show(Show::Speaking);
+                        shared.set_alice_state("SPEAKING");
+                    }
+                    let (audio, played) = mpsc::unbounded_channel();
+                    speech = Some((stream_id as u32, audio));
+                    reply.tts = Some(AbortOnDrop(tokio::spawn(play_stream(
+                        shared.deps.ducker.clone(),
+                        played,
+                        tts_level_override(&speak),
+                    ))));
+                }
+                UniProxyEvent::TtsAudio { stream_id, data } => {
+                    if let Some((id, audio)) = speech.as_ref()
+                        && *id == stream_id
+                    {
+                        reply.spoken = true;
+                        let _ = audio.send(data);
+                    }
+                }
+                UniProxyEvent::StreamClosed { stream_id }
+                    if speech
+                        .as_ref()
+                        .is_some_and(|(id, _)| *id == stream_id as u32) =>
+                {
+                    break;
+                }
+                UniProxyEvent::Disconnected { .. } => break,
+                _ => {}
+            }
+        }
+    }
+}
 
 pub(super) fn run_server_action(
     shared: Arc<SharedState>,
@@ -45,70 +165,16 @@ pub(super) fn run_server_action(
                 return;
             }
         };
-        let mut directives = Vec::new();
-        let mut tts_stream_id: Option<u32> = None;
-        let mut tts_tx: Option<mpsc::UnboundedSender<Vec<u8>>> = None;
-        let mut tts_task: Option<AbortOnDrop> = None;
-        let deadline = tokio::time::Instant::now() + TURN_TIMEOUT;
-
-        while tokio::time::Instant::now() < deadline {
-            let ev = match tokio::time::timeout_at(deadline, events.recv()).await {
-                Ok(Ok(ev)) => ev,
-                _ => break,
-            };
-            match ev {
-                UniProxyEvent::AliceResponse {
-                    ref_message_id,
-                    response,
-                } if ref_message_id == msg_id => {
-                    let has_voice = response
-                        .voice_response
-                        .as_ref()
-                        .is_some_and(|v| v.has_voice_response);
-                    if let Some(resp) = response.response {
-                        directives = resp.directives;
-                    }
-                    if !has_voice && tts_stream_id.is_none() {
-                        break;
-                    }
-                }
-                UniProxyEvent::TtsStart {
-                    ref_message_id,
-                    stream_id,
-                    speak,
-                } if ref_message_id == msg_id => {
-                    tts_stream_id = Some(stream_id as u32);
-                    let (tx, rx) = mpsc::unbounded_channel();
-                    tts_tx = Some(tx);
-                    let ducker = shared.deps.ducker.clone();
-                    let level_override = tts_level_override(&speak);
-                    tts_task = Some(AbortOnDrop(tokio::spawn(play_stream(
-                        ducker,
-                        rx,
-                        level_override,
-                    ))));
-                }
-                UniProxyEvent::TtsAudio { stream_id, data } if tts_stream_id == Some(stream_id) => {
-                    if let Some(tx) = tts_tx.as_ref() {
-                        let _ = tx.send(data);
-                    }
-                }
-                UniProxyEvent::StreamClosed { stream_id }
-                    if tts_stream_id == Some(stream_id as u32) =>
-                {
-                    drop(tts_tx.take());
-                    break;
-                }
-                UniProxyEvent::Disconnected { .. } => break,
-                _ => {}
-            }
-        }
-        drop(tts_tx.take());
-        if !directives.is_empty() {
-            execute_directives(&shared, &directives, tts_task).await;
-        } else if let Some(task) = tts_task {
-            task.wait().await;
-        }
+        let mut reply = Reply::default();
+        let request = Request {
+            message_id: &msg_id,
+            deadline: Instant::now() + TURN_TIMEOUT,
+            ring: None,
+            log_speech: false,
+            deferred: None,
+        };
+        request.receive(&shared, &mut events, &mut reply).await;
+        reply.carry_out(&shared).await;
     })
 }
 
@@ -132,78 +198,20 @@ pub(super) async fn run_text_turn(shared: &Arc<SharedState>, text: &str) -> bool
             }
         };
     let _duck = shared.deps.ducker.hold();
-    let mut ring_hold = Some(shared.deps.ring.show(Show::Thinking));
+    let mut ring_hold = shared.deps.ring.show(Show::Thinking);
     shared.set_alice_state("THINKING");
 
-    let mut directives = Vec::new();
-    let mut spoken = false;
-    let mut tts_stream_id: Option<u32> = None;
-    let mut tts_tx: Option<mpsc::UnboundedSender<Vec<u8>>> = None;
-    let mut tts_task: Option<AbortOnDrop> = None;
-    let deadline = tokio::time::Instant::now() + TURN_TIMEOUT;
-
-    while tokio::time::Instant::now() < deadline {
-        let ev = match tokio::time::timeout_at(deadline, events.recv()).await {
-            Ok(Ok(ev)) => ev,
-            _ => break,
-        };
-        match ev {
-            UniProxyEvent::AliceResponse {
-                ref_message_id,
-                response,
-            } if ref_message_id == msg_id => {
-                let has_voice = response
-                    .voice_response
-                    .as_ref()
-                    .is_some_and(|v| v.has_voice_response);
-                if let Some(resp) = response.response {
-                    directives = resp.directives;
-                }
-                if !has_voice && tts_stream_id.is_none() {
-                    break;
-                }
-            }
-            UniProxyEvent::DeferredResponse { response } if response.request_id == req_id => {
-                if let Some(ans) = response.answer {
-                    log(format_args!("yandex alice: {}", ans.text));
-                }
-            }
-            UniProxyEvent::TtsStart {
-                ref_message_id,
-                stream_id,
-                speak,
-            } if ref_message_id == msg_id => {
-                tts_stream_id = Some(stream_id as u32);
-                ring_hold = Some(shared.deps.ring.show(Show::Speaking));
-                shared.set_alice_state("SPEAKING");
-                let (tx, rx) = mpsc::unbounded_channel();
-                tts_tx = Some(tx);
-                let ducker = shared.deps.ducker.clone();
-                let level_override = tts_level_override(&speak);
-                tts_task = Some(AbortOnDrop(tokio::spawn(play_stream(
-                    ducker,
-                    rx,
-                    level_override,
-                ))));
-            }
-            UniProxyEvent::TtsAudio { stream_id, data } if tts_stream_id == Some(stream_id) => {
-                spoken = true;
-                if let Some(tx) = tts_tx.as_ref() {
-                    let _ = tx.send(data);
-                }
-            }
-            UniProxyEvent::StreamClosed { stream_id }
-                if tts_stream_id == Some(stream_id as u32) =>
-            {
-                drop(tts_tx.take());
-                break;
-            }
-            UniProxyEvent::Disconnected { .. } => break,
-            _ => {}
-        }
-    }
-    drop(tts_tx.take());
-    execute_directives(shared, &directives, tts_task).await;
+    let mut reply = Reply::default();
+    let request = Request {
+        message_id: &msg_id,
+        deadline: Instant::now() + TURN_TIMEOUT,
+        ring: Some(&mut ring_hold),
+        log_speech: false,
+        deferred: Some((&req_id, "yandex alice")),
+    };
+    request.receive(shared, &mut events, &mut reply).await;
+    let spoken = reply.spoken;
+    reply.carry_out(shared).await;
     drop(ring_hold);
     shared.set_alice_state("IDLE");
     spoken
