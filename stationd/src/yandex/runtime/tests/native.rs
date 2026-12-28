@@ -268,3 +268,65 @@ async fn beside_the_pipeline_the_player_and_the_ring_have_one_owner() {
     assert_eq!(pushed.try_recv().unwrap(), [stop_directive()]);
     assert!(pushed.try_recv().is_err());
 }
+
+/// The journal's lines of the turn whose lines hold `mark`, without the time
+/// and the request ID.
+fn journalled(mark: &str) -> Vec<String> {
+    let lines = crate::journal::recent();
+    let split = |line: &str| {
+        let (_, rest) = line.split_once(' ')?;
+        let (id, what) = rest.split_once(": ")?;
+        Some((id.to_owned(), what.to_owned()))
+    };
+    let lines: Vec<_> = lines.iter().filter_map(|l| split(l)).collect();
+    let (id, _) = lines.iter().find(|(_, what)| what.contains(mark)).unwrap();
+    let ours = lines.iter().filter(|(i, _)| i == id);
+    let ms = regex::Regex::new(r"\d+ ms").unwrap();
+    ours.map(|(_, what)| ms.replace(what, "N ms").into_owned())
+        .collect()
+}
+
+#[tokio::test]
+async fn turns_past_the_pipeline_are_journalled_as_its_own() {
+    let mark = uuid::Uuid::new_v4().to_string();
+    let (phrase_said, said) = (mark.clone(), format!("Ответ {mark}."));
+    let answered = said.clone();
+    let reply = move |id: &str| {
+        let voice = VoiceResponse {
+            output_speech: Some(OutputSpeech { text: Some(said) }),
+            ..Default::default()
+        };
+        vec![
+            server_event(id, None, recognized("не до конца", false)),
+            server_event(id, None, recognized(&phrase_said, true)),
+            answer(id, voice, vec![sound_set_level_directive(8)]),
+        ]
+    };
+    let station = Station::new();
+    station.connect(cloud(reply, false, false).await).await;
+    handle_voice_turn(station.shared.clone(), phrase(false).0).await;
+    assert_eq!(
+        journalled(&mark),
+        [
+            format!("stt N ms via stt alice: {mark}"),
+            "route @alice by yandex in N ms".into(),
+            format!("llm N ms via llm alice: {answered}"),
+            r#"tool sound_set_level N ms (yandex): {"ok":true}"#.into(),
+            "done in N ms".into(),
+        ]
+    );
+
+    let typed = uuid::Uuid::new_v4().to_string();
+    let station = Station::new();
+    station.connect(cloud(|_| vec![], false, false).await).await;
+    let turn = run_text_turn(&station.shared, &typed);
+    let _ = tokio::time::timeout(Duration::from_millis(100), turn).await;
+    assert_eq!(
+        journalled(&typed),
+        [
+            format!("typed: {typed}"),
+            "route @alice by yandex in N ms".into(),
+            "cancelled".into(),
+        ]
+    );
+}

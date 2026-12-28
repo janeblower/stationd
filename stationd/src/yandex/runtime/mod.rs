@@ -22,6 +22,7 @@ mod native;
 mod ringing;
 mod sound;
 mod state;
+mod talk;
 #[cfg(test)]
 mod tests;
 mod turn;
