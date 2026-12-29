@@ -61,7 +61,7 @@ function Group(props: { integration: Integration; only: (s: Skill) => boolean })
                   {i().title}
                 </a>
               </h2>
-              <Show when={i().state !== "ok"}>
+              <Show when={i().state !== "ok" && i().state !== "setup"}>
                 <span class="state hint">
                   <span class={["dot", DOTS[i().state]]} />
                   {stateText(i())}
@@ -290,12 +290,11 @@ function Page(props: { integration: Integration }): JSX.Element {
           </Show>
           <div class="bar end">
             <Show when={draft.dirty()}>
-              <CancelButton onClick={draft.reset} />
-            </Show>
-            <Show when={draft.dirty() && failed()}>
-              <button type="button" disabled={busy()} onClick={() => void check(true)}>
-                Всё равно сохранить
-              </button>
+              <Show when={failed()} fallback={<CancelButton onClick={draft.reset} />}>
+                <button type="button" disabled={busy()} onClick={() => void check(true)}>
+                  Всё равно сохранить
+                </button>
+              </Show>
             </Show>
             <button type="submit" class={{ primary: draft.dirty() }} disabled={busy() || !filled()}>
               {busy() ? "Проверяю…" : draft.dirty() ? "Готово" : "Проверить"}
@@ -346,13 +345,16 @@ export const folderError = (error: unknown): string => {
   return errors && errors.length > 0 ? asText(errors) : errorMessage(error);
 };
 
-const mcpFolder = (id: string, title: string): JsonObject => ({
+// A connection that names a secret does not work without one, so a server that needs none has no such field.
+const mcpFolder = (id: string, title: string, secured: boolean): JsonObject => ({
   title,
   fields: [
     { key: "url", type: "url", title: "Адрес", required: true },
-    { key: "token", type: "secret", title: "Токен" },
+    ...(secured ? [{ key: "token", type: "secret", title: "Токен", required: true }] : []),
   ],
-  connections: { [id]: { type: "mcp", base_url: "{url}", auth: { secret: "token", scheme: "Bearer" }, allow_private: true } },
+  connections: {
+    [id]: { type: "mcp", base_url: "{url}", ...(secured ? { auth: { secret: "token", scheme: "Bearer" } } : null), allow_private: true },
+  },
   skills: { [id]: { title, tools: [`${id}__*`] } },
 });
 
@@ -411,8 +413,8 @@ function SkillAdd(props: { onClose: () => void }): JSX.Element {
         await done("more", "editor", id);
         return;
       }
-      await send(id, { "manifest.json": JSON.stringify(mcpFolder(id, name), null, 2) });
       const secret = token().trim();
+      await send(id, { "manifest.json": JSON.stringify(mcpFolder(id, name, secret !== ""), null, 2) });
       await patch({ integrations: { [id]: { url: url().trim() } } }, { secrets: secret ? { [`integrations/${id}/token`]: secret } : {} });
       const answer = await apiJson<CheckResponse>("/api/integrations/check", { id });
       say({ bad: !answer.ok, text: answer.text });

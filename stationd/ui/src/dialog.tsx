@@ -1,13 +1,9 @@
 import type { JSX } from "@solidjs/web";
-import type { Accessor, Setter } from "solid-js";
+import type { Accessor } from "solid-js";
 import { createSignal, createUniqueId, For, onCleanup, onSettled, Show } from "solid-js";
-import { errorMessage } from "./api.ts";
+import { errorBody, errorMessage } from "./api.ts";
 
-export type ToastMessage = {
-  text: string;
-  bad?: boolean;
-  undo?: () => void;
-};
+export type ToastMessage = { text: string; bad?: boolean; undo?: () => void };
 
 const TOAST_MS = 6000;
 const [message, setMessage] = createSignal<ToastMessage | null>(null);
@@ -22,89 +18,31 @@ export function say(m: ToastMessage | null): void {
   }
 }
 
-const FOCUSABLE = "button, [href], input, select, textarea, summary, [tabindex]:not([tabindex='-1'])";
+type ModalProps = { title: string; class?: string; onClose: () => void; children: JSX.Element };
 
-function isDisabled(el: Element): boolean {
-  return "disabled" in el && Boolean(el.disabled);
-}
-
-type FocusableElement = Element & { focus: () => void };
-
-function isFocusable(el: Element): el is FocusableElement {
-  return "focus" in el && typeof el.focus === "function";
-}
-
-export function focusElement(el: Element | null | undefined): void {
-  if (el && isFocusable(el)) {
-    el.focus();
-  }
-}
-
-const focusable = (root: ParentNode): Array<Element> =>
-  [...root.querySelectorAll(FOCUSABLE)].filter((el) => !isDisabled(el) && !el.closest("[inert]") && el.getClientRects().length > 0);
-
-type ModalProps = {
-  title: string;
-  class?: string;
-  onClose: () => void;
-  children: JSX.Element;
-};
-
-/**
- * A modal dialog in the page style. Esc, the backdrop and × call `onClose`;
- * the parent closes it by unmounting, and focus goes back to the trigger.
- */
+/** A modal dialog. Esc, the backdrop and × call `onClose`; the parent closes it by unmounting. */
 export function Modal(props: ModalProps): JSX.Element {
   let dialog: HTMLDialogElement | undefined;
   let downOnBackdrop = false;
   let closing = false;
   const id = createUniqueId();
-  const opener = document.activeElement;
   onSettled(() => {
-    if (!dialog) {
-      return;
-    }
-    dialog.showModal();
-    const body = dialog.querySelector(".mbody");
-    if (!body) {
-      return;
-    }
-    const first = body.querySelector("[autofocus]") ?? body.querySelector("input, select, textarea") ?? focusable(body)[0];
-    focusElement(first);
+    dialog?.showModal();
+    // Left alone, the focus goes to × in the header.
+    const body = dialog?.querySelector(".mbody");
+    const first = (...from: Array<string>) => from.map((s) => body?.querySelector<HTMLElement>(s)).find(Boolean);
+    first("[autofocus]", "input, select, textarea", "button, a")?.focus();
   });
-  // While the dialog is open the page is inert and refuses focus, so close it first.
   onCleanup(() => {
     closing = true;
-    if (dialog?.open) {
-      dialog.close();
-    }
-    if (opener?.isConnected) {
-      focusElement(opener);
-    }
+    dialog?.close();
   });
-  // showModal makes the page inert, but Tab would still leave for the browser's own controls.
-  const trap = (e: KeyboardEvent): void => {
-    if (e.key !== "Tab" || !dialog) {
-      return;
-    }
-    const items = focusable(dialog);
-    const first = items[0];
-    const last = items.at(-1);
-    if (e.shiftKey && document.activeElement === first) {
-      e.preventDefault();
-      focusElement(last);
-    } else if (!e.shiftKey && document.activeElement === last) {
-      e.preventDefault();
-      focusElement(first);
-    }
-  };
   return (
     <dialog
       ref={dialog}
       class={["modal", props.class]}
       aria-modal="true"
       aria-labelledby={id}
-      onKeyDown={trap}
       onCancel={(e) => {
         e.preventDefault();
         props.onClose();
@@ -134,16 +72,8 @@ export function Modal(props: ModalProps): JSX.Element {
   );
 }
 
-export type AskOptions = {
-  title: string;
-  text?: string;
-  action: string;
-  safe?: boolean;
-};
-
-type AskRequest = AskOptions & {
-  resolve: (yes: boolean) => void;
-};
+export type AskOptions = { title: string; text?: string; action: string };
+type AskRequest = AskOptions & { resolve: (yes: boolean) => void };
 
 const [asking, setAsking] = createSignal<AskRequest | null>(null);
 
@@ -170,7 +100,7 @@ export function AskHost(): JSX.Element {
               <button type="button" autofocus onClick={() => answer(false)}>
                 Отменить
               </button>
-              <button type="button" class={a.safe ? "primary" : "destructive"} onClick={() => answer(true)}>
+              <button type="button" class="destructive" onClick={() => answer(true)}>
                 {a.action}
               </button>
             </div>
@@ -181,29 +111,33 @@ export function AskHost(): JSX.Element {
   );
 }
 
-export type ActionState = {
+type Action = {
   busy: Accessor<boolean>;
   error: Accessor<string>;
-  setError: Setter<string>;
+  /** The field of the form the error is about. */
+  field: Accessor<string>;
   run: (fn: () => Promise<void>) => Promise<void>;
 };
 
 /** Runs a dialog's action; errors stay in the dialog, since the toast is behind it. */
-export function useAction(): ActionState {
+export function useAction(): Action {
   const [busy, setBusy] = createSignal(false);
   const [error, setError] = createSignal("");
+  const [field, setField] = createSignal("");
   const run = async (fn: () => Promise<void>): Promise<void> => {
     setBusy(true);
     setError("");
+    setField("");
     try {
       await fn();
     } catch (error) {
       setError(errorMessage(error));
+      setField(errorBody(error).field ?? "");
     } finally {
       setBusy(false);
     }
   };
-  return { busy, error, setError, run };
+  return { busy, error, field, run };
 }
 
 export function Toast(): JSX.Element {
@@ -250,7 +184,7 @@ export function Menu(props: { label: string; items: ReadonlyArray<MenuItem> }): 
     list.style.right = `${Math.max(8, document.documentElement.clientWidth - r.right)}px`;
     // Fixed to the window, it would be left behind by a scroll.
     addEventListener("scroll", () => list?.hidePopover(), { once: true, capture: true });
-    focusElement(list.querySelector("button"));
+    list.querySelector("button")?.focus();
   };
   return (
     <>

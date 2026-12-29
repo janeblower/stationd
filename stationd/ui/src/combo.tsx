@@ -1,6 +1,7 @@
 import type { JSX } from "@solidjs/web";
 import { createEffect, createSignal, createUniqueId, For, onSettled, Show } from "solid-js";
-import { apiJson, errorBody, errorMessage } from "./api.ts";
+import { apiJson, errorMessage } from "./api.ts";
+import { useAction } from "./dialog.tsx";
 import type { ListStage, Model } from "./types.ts";
 
 export type ComboItem = { value: string; title: string; hint?: string };
@@ -9,8 +10,6 @@ type ComboProps = {
   class?: string;
   label: string;
   value: string;
-  /** What to show for a value that is not in `items` yet. */
-  shown?: string;
   placeholder?: string;
   items?: ReadonlyArray<ComboItem>;
   /** Asked instead of `items`, with what is typed. */
@@ -18,7 +17,6 @@ type ComboProps = {
   loading?: boolean;
   /** The typed text itself may be the value. */
   free?: boolean;
-  help?: JSX.Element;
   error?: string | false;
   onOpen?: () => void;
   onValue: (value: string) => void;
@@ -56,7 +54,7 @@ export function Combo(props: ComboProps): JSX.Element {
     const own = props.free && typed && !all().some((x) => x.value === typed) ? [{ value: typed, title: typed, hint: "как написано" }] : [];
     return [...fits.slice(0, MAX_ROWS), ...own];
   };
-  const title = (): string => (props.value ? (all().find((x) => x.value === props.value)?.title ?? props.shown ?? props.value) : "");
+  const title = (): string => all().find((x) => x.value === props.value)?.title ?? props.value;
 
   const ask = (text: string, pause: number): void => {
     clearTimeout(timer);
@@ -203,7 +201,7 @@ export function Combo(props: ComboProps): JSX.Element {
         onKeyDown={onKeyDown}
         onBlur={onBlur}
       />
-      <Show when={props.error} fallback={props.help && <small class="hint">{props.help}</small>}>
+      <Show when={props.error}>
         <em class="bad">{props.error}</em>
       </Show>
       <div
@@ -256,9 +254,7 @@ export type ModelList = {
 /** The models of a service. `load` asks again only if the source changed since the last answer. */
 export function createModelList(source: () => ModelSource): ModelList {
   const [items, setItems] = createSignal<Array<Model>>([]);
-  const [loading, setLoading] = createSignal(false);
-  const [error, setError] = createSignal("");
-  const [field, setField] = createSignal("");
+  const { busy: loading, error, field, run } = useAction();
   let have = "";
   const load = async (): Promise<void> => {
     const from = source();
@@ -267,31 +263,29 @@ export function createModelList(source: () => ModelSource): ModelList {
       return;
     }
     have = key;
-    setLoading(true);
-    setError("");
-    setField("");
-    try {
-      const { models } = await apiJson<{ models: Array<Model> }>("/api/models/list", from);
-      if (key === have) {
-        setItems(models);
+    await run(async () => {
+      try {
+        const { models } = await apiJson<{ models: Array<Model> }>("/api/models/list", from);
+        if (key === have) {
+          setItems(models);
+        }
+      } catch (error) {
+        // An older answer must not speak for what is typed now.
+        if (key === have) {
+          have = "";
+          setItems([]);
+          throw error;
+        }
       }
-    } catch (error) {
-      if (key === have) {
-        have = "";
-        setItems([]);
-        setError(errorMessage(error));
-        setField(errorBody(error).field ?? "");
-      }
-    } finally {
-      setLoading(false);
-    }
+    });
   };
   return { items, loading, error, field, load };
 }
 
 type ModelComboProps = { class?: string; label?: string; list: ModelList; value: string; onValue: (model: Model) => void };
 
-const bare = (id: string): Model => ({
+/** A model nothing is known of but its name. */
+export const bare = (id: string): Model => ({
   id,
   name: id,
   context: null,

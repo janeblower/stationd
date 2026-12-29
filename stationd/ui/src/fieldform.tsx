@@ -3,7 +3,7 @@ import { For, Match, Show, Switch } from "solid-js";
 import { apiJson } from "./api.ts";
 import type { ComboItem } from "./combo.tsx";
 import { Combo, createModelList, ModelCombo } from "./combo.tsx";
-import { Check, ListEditor, Num, Pairs, Pick, SortableList, Text } from "./fields.tsx";
+import { Check, ListEditor, Num, Pairs, Select, SortableList, Text } from "./fields.tsx";
 import { models } from "./state.ts";
 import type { Choice, Field, JsonObject, JsonValue } from "./types.ts";
 import { isObject, isStringMap, isStrings } from "./util.ts";
@@ -26,8 +26,24 @@ const text = (v: JsonValue | undefined): string => (typeof v === "string" ? v : 
 const keyOf = (v: JsonValue): string => (typeof v === "string" ? v : JSON.stringify(v));
 const asItem = (c: Choice): ComboItem => ({ value: keyOf(c.value), title: c.title, hint: c.hint });
 
-/** The settings form of an integration, drawn from its field list. */
+/** The settings form of an integration, drawn from its field list. What it works without is folded below what it needs. */
 export function FieldForm(props: FieldFormProps): JSX.Element {
+  const later = (f: Field): boolean => props.fields.some((x) => x.required) && !f.required && f.type !== "secret";
+  const rest = (): Array<Field> => props.fields.filter(later);
+  return (
+    <>
+      <Fields {...props} fields={props.fields.filter((f) => !later(f))} />
+      <Show when={rest().length > 0}>
+        <details class="more">
+          <summary>Ещё настройки</summary>
+          <Fields {...props} fields={rest()} />
+        </details>
+      </Show>
+    </>
+  );
+}
+
+function Fields(props: FieldFormProps): JSX.Element {
   return (
     <div class="stack">
       <For each={props.fields} keyed={(f) => f.key}>
@@ -100,13 +116,13 @@ function FieldInput(props: { form: FieldFormProps; field: Field }): JSX.Element 
         />
       </Match>
       <Match when={is("number")}>
-        <Num label={label()} min={f().min} max={f().max} value={Number(value() ?? Number.NaN) || undefined} onValue={set} />
+        <Num label={label()} min={f().min} max={f().max} value={value() === undefined ? undefined : Number(value())} onValue={set} />
       </Match>
       <Match when={is("bool")}>
         <Check label={label()} value={value() === true} onValue={(on) => set(on)} />
       </Match>
       <Match when={is("choice") && !dynamic() && items().length <= SHORT_LIST}>
-        <Pick
+        <Select
           label={label()}
           empty={f().required ? undefined : "Не выбрано"}
           options={items().map((x) => x.value)}
@@ -128,7 +144,7 @@ function FieldInput(props: { form: FieldFormProps; field: Field }): JSX.Element 
       <Match when={is("multi")}>
         <div class="f" role="group" aria-label={label()}>
           <span>{label()}</span>
-          <SortableList items={chosen()} title={titleOf} empty="Пока ничего не выбрано" onChange={(v) => set(v)} />
+          <SortableList items={chosen()} title={titleOf} last={chosen().length === 0 && "Пока ничего не выбрано"} onChange={set} />
           <Show when={dynamic() || items().some((x) => !chosen().includes(x.value))}>
             <Combo
               class="bare"
@@ -143,7 +159,7 @@ function FieldInput(props: { form: FieldFormProps; field: Field }): JSX.Element 
         </div>
       </Match>
       <Match when={is("list")}>
-        <ListEditor label={label()} value={chosen()} onValue={(v) => set(v ?? [])} />
+        <ListEditor label={label()} value={chosen()} onValue={set} />
       </Match>
       <Match when={is("map")}>
         <Pairs label={label()} value={mapOf(value())} onValue={(v) => set(v ?? {})} />

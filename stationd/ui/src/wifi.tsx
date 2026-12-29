@@ -2,12 +2,12 @@ import type { JSX } from "@solidjs/web";
 import { createSignal, For, Show, onCleanup, onSettled } from "solid-js";
 import { api, apiJson, errorMessage } from "./api.ts";
 import { CancelButton, ErrorText, Modal, ask, say, useAction } from "./dialog.tsx";
-import { Check, Ico, More, Num, Text } from "./fields.tsx";
+import { Check, Ico, IconButton, Num, Text } from "./fields.tsx";
 import { guard } from "./state.ts";
-import type { WifiChangeRequest, WifiKnownNetwork, WifiMode, WifiSeenNetwork, WifiView } from "./types.ts";
+import type { WifiChangeRequest, WifiKnownNetwork, WifiSeenNetwork, WifiView } from "./types.ts";
 
 const POLL_MS = 3000;
-const MODES: Record<WifiMode, string> = { client: "Клиент сети", trying: "Переключение…", setup: "Точка настройки" };
+const SWITCHING = "Переключаюсь; если не выйдет за минуту, вернусь.";
 const D = {
   connect: "M10 17l5-5-5-5M15 12H3M14 4h5a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1h-5",
   edit: "M4 20h4L19 9l-4-4L4 16zM13 7l4 4",
@@ -40,70 +40,40 @@ function Lock(props: { secured: boolean }): JSX.Element {
   );
 }
 
-type IconButtonProps = {
-  class?: string;
-  label: string;
-  d: string;
-  disabled?: boolean;
-  onClick: () => void;
-};
+type EditNetwork = { id?: number; ssid: string; priority?: number; connect?: boolean; current?: boolean };
 
-const IconButton = (props: IconButtonProps): JSX.Element => (
-  <button
-    type="button"
-    class={`ghost icon-btn ${props.class ?? ""}`}
-    aria-label={props.label}
-    title={props.label}
-    disabled={props.disabled}
-    onClick={props.onClick}
-  >
-    <Ico d={props.d} />
-  </button>
-);
-
-type EditNetwork = {
-  id?: number;
-  ssid: string;
-  priority?: number;
-  connect?: boolean;
-  current?: boolean;
-};
-
-type WifiState = WifiView | { error: string };
-
-function isWifiError(v: WifiState): v is { error: string } {
-  return typeof v.error === "string" && v.error.length > 0;
+/** What the speaker's Wi-Fi does now, in words. */
+function stateText(w: WifiView): string {
+  if (w.state.mode === "setup") {
+    return "Включена точка настройки";
+  }
+  if (w.state.mode === "trying") {
+    return "Переключается…";
+  }
+  if (!w.status) {
+    return "Wi-Fi колонки не отвечает";
+  }
+  return w.status.state === "COMPLETED" ? "Подключена" : "Ищет сеть";
 }
 
 // A switch cuts the panel off for up to a minute: the page keeps polling and catches up.
 export function Wifi(): JSX.Element {
-  const [view, setView] = createSignal<WifiState | undefined>(undefined);
+  const [view, setView] = createSignal<WifiView | undefined>(undefined);
+  const [failed, setFailed] = createSignal("");
   const [seen, setSeen] = createSignal<Array<WifiSeenNetwork> | undefined>(undefined);
   const [editing, setEditing] = createSignal<EditNetwork | null>(null);
   const [scanning, setScanning] = createSignal(false);
   const load = (): void => {
-    void apiJson<WifiView>("/api/wifi").then(
-      (data) => setView(data),
-      (error: unknown) => setView((v) => v ?? { error: errorMessage(error) }),
-    );
+    void apiJson<WifiView>("/api/wifi").then(setView, (error: unknown) => void setFailed(errorMessage(error)));
   };
   onSettled(load);
   const timer = setInterval(load, POLL_MS);
   onCleanup(() => clearInterval(timer));
-  const currentView = (): WifiView | undefined => {
-    const v = view();
-    return v && !isWifiError(v) ? v : undefined;
-  };
-  const busy = (): boolean => currentView()?.state.mode !== "client";
+  const busy = (): boolean => view()?.state.mode !== "client";
   const change = (body: WifiChangeRequest): Promise<boolean> =>
     guard(async () => {
       await api("/api/wifi/change", body);
-      say({
-        text:
-          (body.action === "save" && body.connect) || body.action === "connect"
-            ? "Переключаюсь; если не выйдет за минуту — вернусь"
-            : "Принято",
-      });
+      say({ text: body.action === "connect" ? SWITCHING : "Принято" });
       load();
     });
   const scan = (): Promise<boolean> =>
@@ -128,13 +98,13 @@ export function Wifi(): JSX.Element {
     void change({ action: "remove", id: n.id });
   };
   const setup = async (): Promise<void> => {
-    const up = currentView()?.state.mode === "setup";
+    const up = view()?.state.mode === "setup";
     if (
       !up &&
       !(await ask({
-        title: "Поднять точку настройки?",
+        title: "Включить точку настройки?",
         text: "Колонка уйдёт из сети, и эта панель станет недоступна, пока точку не выключат или не выберут сеть на её странице.",
-        action: "Поднять",
+        action: "Включить",
       }))
     ) {
       return;
@@ -147,117 +117,111 @@ export function Wifi(): JSX.Element {
 
   return (
     <>
-      <Show when={view()} fallback={<p class="hint">Загрузка…</p>}>
-        {(v) => (
-          <Show when={currentView()} fallback={<p class="alert bad">{isWifiError(v()) ? v().error : ""}</p>}>
-            {(w) => (
-              <>
-                <div class="grid">
-                  <section class="card">
-                    <h2>Подключение</h2>
-                    <p class="wline">
-                      <b>{w().status?.ssid ?? "нет"}</b>
-                      <Show when={w().quality !== null && w().quality !== undefined}>
-                        <Bars quality={w().quality ?? 0} signal={w().signal ?? 0} />
-                      </Show>
-                      <Show when={w().status?.ip}> · {w().status?.ip}</Show>
-                    </p>
-                    <p class="hint">
-                      {MODES[w().state.mode]} · {w().status?.state ?? "wpa_supplicant не отвечает"}
-                    </p>
-                    <Show when={w().state.note}>
-                      <p class="hint">{w().state.note}</p>
-                    </Show>
-                  </section>
-                  <section class="card">
-                    <h2>Точка настройки</h2>
-                    <p>
-                      <b>{w().setup.ssid}</b> · пароль <code>{w().setup.password}</code>
-                    </p>
-                    <div class="bar">
-                      <button type="button" onClick={() => void setup()} disabled={w().state.mode === "trying"}>
-                        {w().state.mode === "setup" ? "Выключить точку" : "Поднять точку"}
-                      </button>
-                    </div>
-                    <More>
-                      Поднимается сама, если известных сетей нет 3 минуты, или по кнопке «действие», зажатой 5 секунд. Пароль виден и на
-                      табло. Страница настройки — http://{w().setup.address}/
-                    </More>
-                  </section>
+      <Show when={view()} fallback={<p class="hint">{failed() || "Загрузка…"}</p>}>
+        {(w) => (
+          <>
+            <div class="grid">
+              <section class="card">
+                <h2>Подключение</h2>
+                <p class="wline">
+                  <b>{w().status?.ssid ?? "нет"}</b>
+                  <Show when={w().quality !== null && w().quality !== undefined}>
+                    <Bars quality={w().quality ?? 0} signal={w().signal ?? 0} />
+                  </Show>
+                  <Show when={w().status?.ip}> · {w().status?.ip}</Show>
+                </p>
+                <p class="hint">{stateText(w())}</p>
+                <Show when={w().state.note}>
+                  <p class="hint">{w().state.note}</p>
+                </Show>
+              </section>
+              <section class="card">
+                <h2>Точка настройки</h2>
+                <p>
+                  <b>{w().setup.ssid}</b> · пароль <code>{w().setup.password}</code>
+                </p>
+                <div class="bar">
+                  <button type="button" onClick={() => void setup()} disabled={w().state.mode === "trying"}>
+                    {w().state.mode === "setup" ? "Выключить точку" : "Включить точку"}
+                  </button>
                 </div>
-                <section class="card">
-                  <h2>Известные сети</h2>
-                  <For each={w().networks} fallback={<p class="hint">Нет ни одной</p>}>
-                    {(n) => (
+                <details class="more">
+                  <summary>Подробнее</summary>
+                  <p class="hint">
+                    Включается сама, если известных сетей нет 3 минуты, или по кнопке «действие», зажатой 5 секунд. Пароль виден и на табло.
+                    Страница настройки — http://{w().setup.address}/
+                  </p>
+                </details>
+              </section>
+            </div>
+            <section class="card">
+              <h2>Известные сети</h2>
+              <For each={w().networks} fallback={<p class="hint">Нет ни одной</p>}>
+                {(n) => (
+                  <div class="bar">
+                    <span class="grow wline">
+                      <Lock secured={n.secured} />
+                      <b>{n.ssid}</b>
+                      <Show when={n.bssid}>
+                        <span class="hint">{n.bssid}</span>
+                      </Show>
+                      <Show when={n.current}>
+                        <span class="badge ok">сейчас</span>
+                      </Show>
+                      <Show when={n.disabled}>
+                        <span class="badge">выключена</span>
+                      </Show>
+                    </span>
+                    <IconButton
+                      label="Подключиться"
+                      d={D.connect}
+                      disabled={busy() || n.current}
+                      onClick={() => void change({ action: "connect", id: n.id })}
+                    />
+                    <IconButton
+                      label="Изменить"
+                      d={D.edit}
+                      disabled={busy()}
+                      onClick={() => setEditing({ id: n.id, ssid: n.ssid, priority: n.priority, current: n.current })}
+                    />
+                    <IconButton label="Удалить" class="danger" d={D.remove} disabled={busy()} onClick={() => void remove(n)} />
+                  </div>
+                )}
+              </For>
+              <div class="bar">
+                <button type="button" disabled={busy()} onClick={() => setEditing({ ssid: "", connect: true })}>
+                  Добавить сеть
+                </button>
+                <button type="button" disabled={busy() || scanning()} onClick={() => void scan()}>
+                  {scanning() ? "Ищу…" : "Найти сети"}
+                </button>
+              </div>
+              <Show when={seen()}>
+                {(list) => (
+                  <For each={list()} fallback={<p class="hint">Ничего не слышно</p>}>
+                    {(s) => (
                       <div class="bar">
                         <span class="grow wline">
-                          <Lock secured={n.secured} />
-                          <b>{n.ssid}</b>
-                          <span class="badge" role="img" title={`Приоритет ${n.priority}`} aria-label={`Приоритет ${n.priority}`}>
-                            {n.priority}
+                          <Bars quality={s.quality} signal={s.signal} />
+                          {s.ssid}
+                          <span class="badge" title={`${s.freq} МГц`}>
+                            {band(s.freq)}
                           </span>
-                          <Show when={n.bssid}>
-                            <span class="hint">{n.bssid}</span>
-                          </Show>
-                          <Show when={n.current}>
-                            <span class="badge ok">сейчас</span>
-                          </Show>
-                          <Show when={n.disabled}>
-                            <span class="badge">выключена</span>
-                          </Show>
+                          <Lock secured={s.secured} />
                         </span>
                         <IconButton
-                          label="Подключиться"
-                          d={D.connect}
-                          disabled={busy() || n.current}
-                          onClick={() => void change({ action: "connect", id: n.id })}
-                        />
-                        <IconButton
-                          label="Изменить"
-                          d={D.edit}
+                          label={`Добавить «${s.ssid}»`}
+                          d={D.add}
                           disabled={busy()}
-                          onClick={() => setEditing({ id: n.id, ssid: n.ssid, priority: n.priority, current: n.current })}
+                          onClick={() => setEditing({ ssid: s.ssid, connect: true })}
                         />
-                        <IconButton label="Удалить" class="danger" d={D.remove} disabled={busy()} onClick={() => void remove(n)} />
                       </div>
                     )}
                   </For>
-                  <div class="bar">
-                    <button type="button" disabled={busy()} onClick={() => setEditing({ ssid: "", connect: true })}>
-                      Добавить сеть
-                    </button>
-                    <button type="button" disabled={busy() || scanning()} onClick={() => void scan()}>
-                      {scanning() ? "Ищу…" : "Найти сети"}
-                    </button>
-                  </div>
-                  <Show when={seen()}>
-                    {(list) => (
-                      <For each={list()} fallback={<p class="hint">Ничего не слышно</p>}>
-                        {(s) => (
-                          <div class="bar">
-                            <span class="grow wline">
-                              <Bars quality={s.quality} signal={s.signal} />
-                              {s.ssid}
-                              <span class="badge" title={`${s.freq} МГц`}>
-                                {band(s.freq)}
-                              </span>
-                              <Lock secured={s.secured} />
-                            </span>
-                            <IconButton
-                              label={`Добавить «${s.ssid}»`}
-                              d={D.add}
-                              disabled={busy()}
-                              onClick={() => setEditing({ ssid: s.ssid, connect: true })}
-                            />
-                          </div>
-                        )}
-                      </For>
-                    )}
-                  </Show>
-                </section>
-              </>
-            )}
-          </Show>
+                )}
+              </Show>
+            </section>
+          </>
         )}
       </Show>
       <Show when={editing()} keyed>
@@ -289,7 +253,7 @@ function Edit(props: { network: EditNetwork; onClose: () => void; onDone: () => 
         body.priority = p;
       }
       await api("/api/wifi/change", body);
-      say({ text: connect() ? "Переключаюсь; если не выйдет за минуту — вернусь" : "Принято" });
+      say({ text: connect() ? SWITCHING : "Принято" });
       props.onDone();
       props.onClose();
     });
@@ -302,7 +266,12 @@ function Edit(props: { network: EditNetwork; onClose: () => void; onDone: () => 
         value={password()}
         onValue={setPassword}
       />
-      <Num label="Приоритет" value={priority()} placeholder={known ? "" : "выше всех"} onValue={setPriority} />
+      <Num
+        label="Приоритет: первой колонка выберет сеть, где он больше"
+        value={priority()}
+        placeholder={known ? "" : "выше всех"}
+        onValue={setPriority}
+      />
       <Show
         when={!props.network.current}
         fallback={<p class="hint">Колонка в этой сети: новое имя или пароль она сразу проверит и вернётся, если не выйдет.</p>}

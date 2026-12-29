@@ -9,6 +9,7 @@ import { ModelAdd } from "../modeladd.tsx";
 import { providerTitle, withModel } from "../models.tsx";
 import { cfg, createDraft, guard, loadModels, models, patch } from "../state.ts";
 import type { HearingRoute, Model, ModelRoute, Route, Stage, VoiceRoute } from "../types.ts";
+import { seconds } from "../util.ts";
 
 const SAMPLE = "Привет! Я ваша колонка. Чем могу помочь?";
 
@@ -34,9 +35,12 @@ function Wait<T extends Route>(props: { route: T; set: (next: T) => void }): JSX
   );
 }
 
-const alice = (): string => {
+const hasAlice = (list: ReadonlyArray<Route>): boolean => list.some((r) => r.provider === "alice");
+
+/** Alice ends every list she has no place of her own in. */
+const last = (list: ReadonlyArray<Route>): string | false => {
   const a = models()?.alice;
-  return a && a.state !== "ok" ? aliceText(a) : "";
+  return !hasAlice(list) && `Алиса${a && a.state !== "ok" ? `: ${aliceText(a)}` : ""}`;
 };
 
 export function Chains(): JSX.Element {
@@ -62,7 +66,7 @@ export function Chains(): JSX.Element {
       <button type="button" onClick={() => setAdding(stage)}>
         Добавить
       </button>
-      <Show when={!list.some((r) => r.provider === "alice")}>
+      <Show when={list.length > 0 && !hasAlice(list)}>
         <button
           type="button"
           class="ghost"
@@ -76,7 +80,7 @@ export function Chains(): JSX.Element {
   );
   return (
     <>
-      <p class="hint">Колонка идёт по списку сверху вниз, пока кто-нибудь не ответит. В конце каждого списка — Алиса. {alice()}</p>
+      <p class="hint">Колонка идёт по списку сверху вниз, пока кто-нибудь не ответит.</p>
       <section class="card">
         <h2>Слух</h2>
         <Show when={models()?.local.golos}>
@@ -84,9 +88,10 @@ export function Chains(): JSX.Element {
         </Show>
         <SortableList
           items={draft.value().hearing}
+          last={last(draft.value().hearing)}
           title={nameOf}
           onChange={(hearing) => set({ hearing })}
-          extra={(r) => <TryHearing route={r()} />}
+          extra={(r) => <Try title="Проверить" run={() => hear(r())} />}
         >
           {(r, save) => (
             <>
@@ -100,7 +105,12 @@ export function Chains(): JSX.Element {
       </section>
       <section class="card">
         <h2>Модели</h2>
-        <SortableList items={draft.value().models} title={nameOf} onChange={(list) => set({ models: list })}>
+        <SortableList
+          items={draft.value().models}
+          last={last(draft.value().models)}
+          title={nameOf}
+          onChange={(list) => set({ models: list })}
+        >
           {(r, save) => (
             <>
               <StageModel stage="models" route={r()} onModel={(m) => save(withModel(r(), m))} />
@@ -115,9 +125,10 @@ export function Chains(): JSX.Element {
         <h2>Голос</h2>
         <SortableList
           items={draft.value().voices}
+          last={last(draft.value().voices)}
           title={(r) => r.name || [r.voice, nameOf(r)].filter(Boolean).join(" · ")}
           onChange={(voices) => set({ voices })}
-          extra={(r) => <Listen route={r()} />}
+          extra={(r) => <Try title="Послушать" run={() => listen(r())} />}
         >
           {(r, save) => <VoiceForm route={r()} set={save} />}
         </SortableList>
@@ -171,48 +182,27 @@ function VoiceForm(props: { route: VoiceRoute; set: (next: VoiceRoute) => void }
   );
 }
 
-function TryHearing(props: { route: HearingRoute }): JSX.Element {
+/** A button that tries a route, with its error beside it. */
+function Try(props: { title: string; run: () => Promise<void> }): JSX.Element {
   const { busy, run, error } = useAction();
   return (
     <>
       <ErrorText error={error()} />
-      <button
-        type="button"
-        class="small"
-        disabled={busy()}
-        onClick={() =>
-          void run(async () => {
-            const r = await apiJson<{ text: string; expected: string; ms: number }>("/api/speech/check", { route: props.route });
-            say({ text: `За ${r.ms} мс услышано «${r.text}». Сказано было «${r.expected}».` });
-          })
-        }
-      >
-        {busy() ? "Слушаю…" : "Проверить"}
+      <button type="button" class="small" disabled={busy()} onClick={() => void run(props.run)}>
+        {busy() ? "Жду…" : props.title}
       </button>
     </>
   );
 }
 
-function Listen(props: { route: VoiceRoute }): JSX.Element {
-  const { busy, run, error } = useAction();
-  return (
-    <>
-      <ErrorText error={error()} />
-      <button
-        type="button"
-        class="small"
-        disabled={busy()}
-        onClick={() =>
-          void run(async () => {
-            const url = URL.createObjectURL(await (await api("/api/speech/preview", { route: props.route, text: SAMPLE })).blob());
-            const audio = new Audio(url);
-            audio.addEventListener("ended", () => URL.revokeObjectURL(url));
-            await audio.play();
-          })
-        }
-      >
-        Послушать
-      </button>
-    </>
-  );
-}
+const hear = async (route: HearingRoute): Promise<void> => {
+  const r = await apiJson<{ text: string; expected: string; ms: number }>("/api/speech/check", { route });
+  say({ text: `Услышано за ${seconds(r.ms)}: «${r.text}». Было сказано: «${r.expected}».` });
+};
+
+const listen = async (route: VoiceRoute): Promise<void> => {
+  const url = URL.createObjectURL(await (await api("/api/speech/preview", { route, text: SAMPLE })).blob());
+  const audio = new Audio(url);
+  audio.addEventListener("ended", () => URL.revokeObjectURL(url));
+  await audio.play();
+};

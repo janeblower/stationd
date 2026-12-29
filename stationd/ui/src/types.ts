@@ -169,6 +169,8 @@ export type Integration = {
   tools: Array<{ name: string; about: string; held?: string }>;
   uses: Array<string>;
 };
+/** Where a phrase may go; `folder` is null for the plain talk with the model. */
+export type RouteInfo = { id: string; about: string; folder: string | null; skills: Array<string>; rules: Array<Rule> };
 export type FilesResponse = { id: string; source: Integration["source"]; files: Record<string, string> };
 export type CheckResponse = { ok: boolean; text: string; tools?: Array<{ name: string; about: string }> };
 export type TryResponse = { result?: JsonValue; error?: string; logs: Array<string>; ms: number; file?: string; line?: number };
@@ -194,7 +196,6 @@ export type WifiKnownNetwork = {
 };
 export type WifiSeenNetwork = { ssid: string; freq: number; quality: number; signal: number; secured: boolean };
 export type WifiView = {
-  error?: string;
   status?: { ssid?: string; ip?: string; state?: string } | null;
   quality?: number | null;
   signal?: number | null;

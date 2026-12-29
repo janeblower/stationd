@@ -1,8 +1,9 @@
 import type { JSX } from "@solidjs/web";
-import { createSignal, Show } from "solid-js";
+import { createSignal, For, Show } from "solid-js";
 import { api, setSignedIn } from "../api.ts";
+import type { ComboItem } from "../combo.tsx";
 import { Combo } from "../combo.tsx";
-import { Check, ListEditor, Pick, SaveBar, Text } from "../fields.tsx";
+import { Check, SaveBar, Select, Text } from "../fields.tsx";
 import { LoadCharts } from "../load.tsx";
 import { applyNow, cfg, createDraft, guard, home, patch } from "../state.ts";
 import { setTheme, theme, THEME_NAMES, THEMES } from "../theme.ts";
@@ -13,33 +14,43 @@ const BROWSER_ZONE = Intl.DateTimeFormat().resolvedOptions().timeZone;
 const COLORS = ["beige", "green", "pink", "purple", "red", "yellow"] as const;
 const COLOR_NAMES = { beige: "Бежевый", green: "Зелёный", pink: "Розовый", purple: "Фиолетовый", red: "Красный", yellow: "Жёлтый" };
 
-const zones = (): Array<{ value: string; title: string }> => [
-  { value: "", title: "Как у Яндекса" },
-  ...Intl.supportedValuesOf("timeZone").map((z) => ({ value: z, title: z.replaceAll("_", " ") })),
-];
+// The words the speaker has models for.
+const WORDS = [
+  ["alisa", "Алиса"],
+  ["yandex", "Яндекс"],
+] as const;
+
+/** Its Russian name and offset, as «Красноярск, GMT+7»: the names of the zones themselves are English. */
+const about = (timeZone: string): string =>
+  (["long", "shortOffset"] as const)
+    .map((timeZoneName) => {
+      const parts = new Intl.DateTimeFormat("ru", { timeZone, timeZoneName }).formatToParts();
+      return parts.find((p) => p.type === "timeZoneName")?.value.replace(/, [^,]*время$/, "");
+    })
+    .join(", ");
+
+const logout = (): Promise<boolean> =>
+  guard(async () => {
+    await api("/api/logout", {});
+    setSignedIn(false);
+  });
 
 export function System(): JSX.Element {
   const draft = createDraft<Config["speaker"]>(() => cfg().speaker);
-  const [busy, setBusy] = createSignal(false);
+  const [zones, setZones] = createSignal<Array<ComboItem>>([]);
+  const all = (): Array<ComboItem> => [{ value: "", title: "Как у Яндекса, без него московский" }, ...zones()];
   const set = (part: Partial<Config["speaker"]>): void => draft.set({ ...draft.value(), ...part });
-  const logout = async (): Promise<void> => {
-    setBusy(true);
-    await guard(async () => {
-      await api("/api/logout", {});
-      setSignedIn(false);
-    });
-    setBusy(false);
-  };
   return (
     <>
-      <LoadCharts />
       <section class="card">
         <h2>Часы</h2>
         <Combo
           label="Часовой пояс"
           value={cfg().timezone ?? ""}
-          shown="Как у Яндекса"
-          items={zones()}
+          items={all()}
+          onOpen={() =>
+            zones().length > 0 || setZones(Intl.supportedValuesOf("timeZone").map((z) => ({ value: z, title: z, hint: about(z) })))
+          }
           onValue={(z) => void applyNow({ timezone: z || null }, z ? `Часовой пояс: ${z}.` : "Часовой пояс берётся у Яндекса.")}
         />
         <Show when={cfg().timezone !== BROWSER_ZONE}>
@@ -50,15 +61,23 @@ export function System(): JSX.Element {
       </section>
       <section class="card">
         <h2>Колонка</h2>
-        <ListEditor
-          label="Слова активации"
-          placeholder="alisa"
-          add="Ещё слово"
-          value={draft.value().wake}
-          onValue={(wake) => set({ wake: wake ?? [] })}
-        />
+        <div class="f" role="group" aria-label="На какие слова откликаться">
+          <span>На какие слова откликаться</span>
+          <For each={WORDS}>
+            {([word, title]) => (
+              <Check
+                label={title}
+                value={draft.value().wake.includes(word)}
+                onValue={(on) => set({ wake: [...draft.value().wake.filter((w) => w !== word), ...(on ? [word] : [])] })}
+              />
+            )}
+          </For>
+          <Show when={draft.value().wake.length === 0}>
+            <small class="hint">Без слов колонка слушает только по кнопке.</small>
+          </Show>
+        </div>
         <div class="grid">
-          <Pick
+          <Select
             label="Цвет корпуса, только для Станции Лайт"
             empty="Не задан"
             options={COLORS}
@@ -82,7 +101,7 @@ export function System(): JSX.Element {
       </section>
       <section class="card">
         <h2>Панель</h2>
-        <Pick label="Тема" options={THEMES} labels={THEME_NAMES} value={theme()} onValue={setTheme} />
+        <Select label="Тема" options={THEMES} labels={THEME_NAMES} value={theme()} onValue={(t) => setTheme(t || "system")} />
         <Show when={home()?.fingerprint}>
           {(print) => (
             <div class="f">
@@ -91,10 +110,11 @@ export function System(): JSX.Element {
             </div>
           )}
         </Show>
-        <button type="button" class="add" disabled={busy()} onClick={() => void logout()}>
+        <button type="button" class="add" onClick={() => void logout()}>
           Выйти
         </button>
       </section>
+      <LoadCharts />
       <SaveBar draft={draft} onSave={() => patch({ speaker: { ...draft.value() } })} />
     </>
   );

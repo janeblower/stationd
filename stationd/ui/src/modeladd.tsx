@@ -1,9 +1,9 @@
 import type { JSX } from "@solidjs/web";
 import { createEffect, createSignal, For, onSettled, Show } from "solid-js";
-import { apiJson, errorBody, errorMessage } from "./api.ts";
+import { apiJson } from "./api.ts";
 import type { ModelSource } from "./combo.tsx";
-import { Combo, createModelList, ModelCombo } from "./combo.tsx";
-import { CancelButton, ErrorText, focusElement, Modal, say } from "./dialog.tsx";
+import { bare, Combo, createModelList, ModelCombo } from "./combo.tsx";
+import { ErrorText, Modal, say, useAction } from "./dialog.tsx";
 import { Check, Text } from "./fields.tsx";
 import { cfg, models, patch, refresh } from "./state.ts";
 import type { Model, Preset, Stage } from "./types.ts";
@@ -18,15 +18,6 @@ const TITLES: Record<Stage, string> = { models: "Добавить модель",
 /** A service to add a model from; `provider` is set when it is already connected. */
 type Pick = { preset: Preset; provider?: string; title: string; hint: string };
 
-function ProviderTile(props: { pick: Pick; onPick: (pick: Pick) => void }): JSX.Element {
-  return (
-    <button type="button" class="tile" autofocus onClick={() => props.onPick(props.pick)}>
-      <b>{props.pick.title}</b>
-      <span class="hint">{props.pick.hint}</span>
-    </button>
-  );
-}
-
 /** Everything a model can come from: own servers already added, then the services. */
 function picks(stage: Stage): Array<Pick> {
   const m = models();
@@ -35,7 +26,7 @@ function picks(stage: Stage): Array<Pick> {
   return [
     ...known.flatMap((p): Array<Pick> => {
       const preset = fits.find((x) => x.id === p.preset && x.needs.includes("url"));
-      return preset ? [{ preset, provider: p.id, title: p.title, hint: p.url }] : [];
+      return preset ? [{ preset, provider: p.id, title: p.title, hint: "Уже подключён" }] : [];
     }),
     ...fits.map((preset): Pick => {
       const have = preset.needs.includes("url")
@@ -45,6 +36,30 @@ function picks(stage: Stage): Array<Pick> {
     }),
   ];
 }
+
+/** A field for the key of a service, with the way to one. */
+export const KeyText = (props: {
+  label: string;
+  preset: Preset | undefined;
+  value: string;
+  error: string | false;
+  onValue: (key: string) => void;
+}): JSX.Element => (
+  <Text
+    label={props.label}
+    type="password"
+    value={props.value}
+    error={props.error}
+    help={
+      props.preset?.key_url && (
+        <a href={props.preset.key_url} target="_blank" rel="noreferrer">
+          Где взять ключ
+        </a>
+      )
+    }
+    onValue={props.onValue}
+  />
+);
 
 type ModelAddProps = {
   stage: Stage;
@@ -56,27 +71,31 @@ type ModelAddProps = {
 /** Service, key, model, all in one window: three clicks and one paste. */
 export function ModelAdd(props: ModelAddProps): JSX.Element {
   const [pick, setPick] = createSignal<Pick | null>(null);
-  const tiles = (): Array<Pick> => {
+  // Own servers stay in sight; of the clouds, the first ones, unless all fit.
+  const split = (): readonly [Array<Pick>, Array<Pick>] => {
     const all = picks(props.stage);
-    if (all.length <= TILES + 2) {
-      return all;
-    }
     const own = all.filter((p) => p.preset.needs.includes("url"));
-    return [...all.filter((p) => !own.includes(p)).slice(0, Math.max(2, TILES - own.length)), ...own];
+    const clouds = all.filter((p) => !own.includes(p));
+    const room = all.length <= TILES + 2 ? all.length : Math.max(2, TILES - own.length);
+    return [[...clouds.slice(0, room), ...own], clouds.slice(room)];
   };
-  const rest = (): Array<Pick> => {
-    const shown = tiles();
-    return picks(props.stage).filter((p) => !shown.some((t) => t.title === p.title));
-  };
+  const rest = (): Array<Pick> => split()[1];
   return (
     <Modal title={pick()?.title ?? TITLES[props.stage]} onClose={props.onClose}>
       <Show
         when={pick()}
         fallback={
           <>
-            <p class="hint">Чьей моделью пользоваться?</p>
+            <p class="hint">Чьей моделью пользоваться? Ключ выдаёт сайт сервиса, у своего сервера он обычно не нужен.</p>
             <div class="tiles">
-              <For each={tiles()}>{(p) => <ProviderTile pick={p} onPick={setPick} />}</For>
+              <For each={split()[0]}>
+                {(p) => (
+                  <button type="button" class="tile" autofocus onClick={() => setPick(p)}>
+                    <b>{p.title}</b>
+                    <span class="hint">{p.hint}</span>
+                  </button>
+                )}
+              </For>
             </div>
             <Show when={rest().length > 0}>
               <Combo
@@ -103,10 +122,7 @@ function Details(props: ModelAddProps & { pick: Pick; onBack: () => void }): JSX
   const [url, setUrl] = createSignal("");
   const [chosen, setChosen] = createSignal<Model | null>(null);
   const [first, setFirst] = createSignal(true);
-  const [busy, setBusy] = createSignal(false);
-  const [error, setError] = createSignal("");
-  const [field, setField] = createSignal("");
-  const [canForce, setCanForce] = createSignal(false);
+  const { busy, error, field, run } = useAction();
 
   const source = (): ModelSource => ({
     ...(props.pick.provider === undefined ? { preset: preset().id } : { provider: props.pick.provider }),
@@ -152,12 +168,9 @@ function Details(props: ModelAddProps & { pick: Pick; onBack: () => void }): JSX
     }
     props.onRoute?.(id, m);
   };
-  const save = async (unchecked: boolean): Promise<void> => {
-    const m = model() ?? { id: "", name: "", context: null, price_in: null, price_out: null, voices: [], hint: "", recommended: false };
-    setBusy(true);
-    setError("");
-    setField("");
-    try {
+  const save = (unchecked: boolean): Promise<void> =>
+    run(async () => {
+      const m = model() ?? bare("");
       if (props.onRoute) {
         await connect(m);
       } else {
@@ -167,16 +180,9 @@ function Details(props: ModelAddProps & { pick: Pick; onBack: () => void }): JSX
         say({ text: unchecked ? `Модель ${m.name} добавлена без проверки.` : `${m.name} ответила за ${seconds(done.ms)}: «${done.said}»` });
       }
       props.onClose();
-    } catch (error) {
-      setError(errorMessage(error));
-      setField(errorBody(error).field ?? "");
-      setCanForce(!errorBody(error).field);
-    } finally {
-      setBusy(false);
-    }
-  };
+    });
   let form: HTMLFormElement | undefined;
-  onSettled(() => focusElement(form?.querySelector("input")));
+  onSettled(() => form?.querySelector("input")?.focus());
   const errorAt = (name: string): string | false => (field() === name ? error() : list.field() === name && list.error());
 
   return (
@@ -192,18 +198,11 @@ function Details(props: ModelAddProps & { pick: Pick; onBack: () => void }): JSX
         <Text label="Адрес сервера" placeholder="192.168.1.10:11434" value={url()} error={errorAt("url")} onValue={setUrl} />
       </Show>
       <Show when={asks("key") || asks("url")}>
-        <Text
+        <KeyText
           label={asks("key") ? "Ключ" : "Ключ, если сервер его просит"}
-          type="password"
+          preset={preset()}
           value={key()}
           error={errorAt("key")}
-          help={
-            preset().key_url && (
-              <a href={preset().key_url} target="_blank" rel="noreferrer">
-                Где взять ключ
-              </a>
-            )
-          }
           onValue={setKey}
         />
       </Show>
@@ -219,7 +218,7 @@ function Details(props: ModelAddProps & { pick: Pick; onBack: () => void }): JSX
           Назад
         </button>
         <span class="grow" />
-        <Show when={canForce() && error() && !props.onRoute} fallback={<CancelButton onClick={props.onClose} />}>
+        <Show when={error() && field() !== "key" && !props.onRoute}>
           <button type="button" disabled={busy()} onClick={() => void save(true)}>
             Всё равно сохранить
           </button>
