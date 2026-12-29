@@ -1,17 +1,13 @@
-// wake-verify: the stock second stage of the «алиса» spotter on the NPU,
-// for stationd without maind.
+// wake-verify: the stock second stage of the «алиса» spotter on the NPU.
 //
-// Loads the spotter's verifier-model/model.nb (VeriSilicon NBG) through
-// libnnsdk.so: the speaker's own when built for 32-bit ARM, as maind does,
-// or the 64-bit one from /data/opt/stationd/lib64 when built for aarch64.
+// Loads the spotter's verifier-model/model.nb (VeriSilicon NBG) through the
+// 64-bit libnnsdk.so from /data/opt/stationd/lib64.
 // Each request on stdin is float32 log-mel fbank [208][40] (the hit
 // -1.94 s .. +0.16 s, 40 mel, 25/10 ms frames, no CMN); each answer on
 // stdout is the float32 logits[1] - logits[0], which maind accepts above
 // the model's threshold.
 //
-// Usage: wake-verify MODEL.nb [LIBNNSDK]
-// The 64-bit build ignores LIBNNSDK: stationd passes the spotter's
-// verifier-lib, the speaker's 32-bit library.
+// Usage: wake-verify MODEL.nb
 #include <dlfcn.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -48,11 +44,9 @@ static int run(void *ctx, float *feats, float *score) {
 }
 
 int main(int argc, char **argv) {
-#ifdef __aarch64__
   lib64_reexec(argv);
-#endif
-  if (argc < 2 || argc > 3) {
-    fprintf(stderr, "usage: %s MODEL.nb [LIBNNSDK]\n", argv[0]);
+  if (argc != 2) {
+    fprintf(stderr, "usage: %s MODEL.nb\n", argv[0]);
     return 2;
   }
   FILE *f = fopen(argv[1], "rb");
@@ -65,20 +59,14 @@ int main(int argc, char **argv) {
   fclose(f);
   // libnnsdk.so calls libm without listing it as needed.
   dlopen("libm.so.6", RTLD_NOW | RTLD_GLOBAL);
-#ifdef __aarch64__
   void *lib = dlopen(LIBNNSDK, RTLD_NOW);
-#else
-  void *lib = dlopen(argc > 2 ? argv[2] : LIBNNSDK, RTLD_NOW);
-#endif
   if (!lib) die(dlerror());
   create = sym(lib, "aml_module_create");
   input_set = sym(lib, "aml_module_input_set");
   output_get = sym(lib, "aml_module_output_get");
   static aml_config cfg;
   cfg.length = (int)n, cfg.pdata = nb, cfg.nbgType = NN_NBG_MEMORY;
-#ifdef __aarch64__
   cfg.typeSize = sizeof cfg;
-#endif
   void *ctx = create(&cfg);
   if (!ctx) die("aml_module_create failed");
   static float feats[FRAMES * MELS];
