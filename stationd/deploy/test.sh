@@ -196,6 +196,7 @@ root() { # a fresh speaker with the stock firmware
 	echo 'network={' >"$R/data/wpa_supplicant.conf"
 	echo account >"$R/data/quasar/account_storage.dat"
 	echo 317 >"$T/pid.wpa_supplicant"
+	echo 321 >"$T/pid.dhcpcd"
 	printf 'server:\n\tusername: "nobody"\nforward-zone:\n\tname: "."\n' >"$R/usr/share/unbound/unbound.conf.head"
 	for s in S40wifi S41dhcpcd S70unbound S97quasar; do script $s "stock $s"; done
 	script S99zdropbear dropbear
@@ -517,6 +518,10 @@ rm "$T/pid.wpa_supplicant"
 service stop
 ok "stop with no wpa_supplicant left brings Wi-Fi back" '[ "$(cat "$T/ran")" = "stock S40wifi restart
 stock S41dhcpcd restart" ]'
+echo 317 >"$T/pid.wpa_supplicant"
+rm "$T/pid.dhcpcd" "$T/ran"
+service stop
+ok "stop with no dhcpcd left brings the address back" '[ "$(cat "$T/ran")" = "stock S41dhcpcd restart" ]'
 
 serve nofirewall
 touch "$T/no_owner_match"
