@@ -80,7 +80,7 @@ function home(): JsonObject {
   const first = list(config.models)[0];
   return {
     boot: "b7",
-    version: "0.5.0",
+    version: "0.5.1",
     device: { model: "cucumber", title: "Станция Миди", name: "Кухня", verified: true },
     answers: first
       ? { title: nameOf(text(first.model)), provider: service(text(first.provider)), own: true }
