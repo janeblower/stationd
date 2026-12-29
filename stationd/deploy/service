@@ -82,7 +82,12 @@ minutely() {
 }
 
 launch() {
-	setsid "$rel/bin/stationd" "$d" </dev/null >>"$d/log/stderr.log" 2>&1 &
+	# Without a log on a flash gone read-only: a deaf boot is not even counted there.
+	(
+		err=$d/log/stderr.log
+		true >>"$err" || err=/dev/null
+		exec setsid "$rel/bin/stationd" "$d" </dev/null >>"$err" 2>&1
+	) &
 	pid=$!
 	echo "$pid" >"$run/stationd.pid"
 	born=$(up)

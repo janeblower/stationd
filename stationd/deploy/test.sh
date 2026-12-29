@@ -523,6 +523,14 @@ rm "$T/pid.dhcpcd" "$T/ran"
 service stop
 ok "stop with no dhcpcd left brings the address back" '[ "$(cat "$T/ran")" = "stock S41dhcpcd restart" ]'
 
+serve readonly
+rm -r "$D/log"
+chmod a-w "$D"
+echo 100 >"$T/until"
+session
+chmod u+w "$D"
+ok "/data gone read-only: stationd runs without a log" 'called "^stationd " && [ ! -e "$D/log" ]'
+
 serve nofirewall
 touch "$T/no_owner_match"
 echo 100 >"$T/until"
