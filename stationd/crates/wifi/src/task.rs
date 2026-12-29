@@ -384,9 +384,9 @@ impl<S: System> Machine<S> {
         self.set(Mode::Trying, None);
         let seen = self.wpa.scan().await.unwrap_or_default();
         self.state.send_modify(|s| s.seen = seen);
-        // wpa_supplicant is not there to ask while the setup network is up.
-        let known = self.wpa.networks().await.map_or(true, |n| !n.is_empty());
         loop {
+            // wpa_supplicant is not there to ask while the setup network is up.
+            let known = self.wpa.networks().await.map_or(true, |n| !n.is_empty());
             if let Err(err) = self.wpa.raise(&self.ap).await {
                 self.ap_works = false;
                 let note = format!("Точка настройки не поднялась: {err:#}");
@@ -433,11 +433,14 @@ impl<S: System> Machine<S> {
 
     /// Joins a network once wlan0 is a client again.
     async fn leave_ap(&self, next: Next) -> Result<Option<String>, String> {
-        match next {
-            Next::Change(change) => self.change(&change).await.map(Some),
-            Next::Known if self.connects(Trial::Any).await => Ok(None),
-            Next::Known => Err("Известные сети недоступны".to_owned()),
+        let note = match next {
+            Next::Change(change) => Some(self.change(&change).await?),
+            Next::Known => None,
+        };
+        if self.connects(Trial::Any).await {
+            return Ok(note);
         }
+        Err(note.unwrap_or_else(|| "Известные сети недоступны".to_owned()))
     }
 }
 

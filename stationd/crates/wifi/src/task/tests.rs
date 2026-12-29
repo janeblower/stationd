@@ -273,6 +273,19 @@ async fn a_lost_network_brings_up_setup_and_a_new_one_ends_it() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_network_only_saved_does_not_end_the_setup_but_is_known_then() {
+    let mut rig = rig(&[], &[]);
+    rig.wait(Mode::Setup).await;
+    rig.change(change::save(OTHER.0, Some(OTHER.1)));
+    rig.wait(Mode::Trying).await;
+    let state = rig.wait(Mode::Setup).await;
+    assert_eq!(state.note.as_deref(), Some("Сохранено"));
+    rig.fake().set_air(&[OTHER]);
+    rig.wait(Mode::Client).await;
+    assert_eq!(rig.fake().here(), Some(OTHER.0));
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_router_that_was_here_is_waited_for_longer() {
     let mut rig = rig(&[HOME], &[HOME]);
     minutes(1).await;
