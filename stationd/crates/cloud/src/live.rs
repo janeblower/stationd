@@ -424,7 +424,6 @@ impl Live {
                     memory.failures = 0;
                 }
                 drop(memory);
-                let started = event.what == What::Started;
                 self.tell(if started { on.started } else { on.stopped });
             }
             What::Stopped => {

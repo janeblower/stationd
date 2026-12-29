@@ -767,6 +767,41 @@ async fn a_typed_question_is_followed_by_the_word_to_go_on() {
 }
 
 #[tokio::test]
+async fn the_microphone_is_let_go_when_the_cloud_has_heard_enough() {
+    let f = alice(|told| {
+        Some(match told {
+            In::Event(header, C::VoiceInput(_)) => {
+                let id = &header.message_id;
+                let mut frames = vec![
+                    recognized(id, "привет", true),
+                    spoken(id, "Привет!", vec![]),
+                ];
+                frames.extend(speech(id));
+                frames
+            }
+            _ => vec![],
+        })
+    })
+    .await;
+    let (still_open, audio) = phrase();
+    let mut events = f.alice.voice_turn(audio);
+    let _speech = loop {
+        if let TurnEvent::Speech { audio, played, .. } = next(&mut events).await {
+            break (audio, played);
+        }
+    };
+    assert!(still_open.is_closed());
+}
+
+#[tokio::test]
+async fn only_words_for_the_ear_are_said() {
+    let f = asked(|_, id| vec![silent(id, "Играет «Песня»", vec![track("song")])]).await;
+    let action = json!({"command": "serverAction", "name": "next"});
+    f.live.command(crate::remote::parse(&action).unwrap());
+    assert_eq!(sent(&f.speaker, 1).await, [Command::Play(stream("song"))]);
+}
+
+#[tokio::test]
 async fn a_dead_track_is_skipped_but_not_for_ever() {
     let (told, mut actions) = mpsc::unbounded_channel();
     let f = asked(move |what, id| {
@@ -796,33 +831,6 @@ async fn a_dead_track_is_skipped_but_not_for_ever() {
     }
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(actions.try_recv().is_err());
-}
-
-#[tokio::test]
-async fn the_microphone_is_let_go_when_the_cloud_has_heard_enough() {
-    let f = alice(|told| {
-        Some(match told {
-            In::Event(header, C::VoiceInput(_)) => {
-                let id = &header.message_id;
-                let mut frames = vec![
-                    recognized(id, "привет", true),
-                    spoken(id, "Привет!", vec![]),
-                ];
-                frames.extend(speech(id));
-                frames
-            }
-            _ => vec![],
-        })
-    })
-    .await;
-    let (still_open, audio) = phrase();
-    let mut events = f.alice.voice_turn(audio);
-    let _speech = loop {
-        if let TurnEvent::Speech { audio, played, .. } = next(&mut events).await {
-            break (audio, played);
-        }
-    };
-    assert!(still_open.is_closed());
 }
 
 fn player(f: &Fixture, id: &str, what: What) {

@@ -45,6 +45,8 @@ type HearTx = mpsc::UnboundedSender<Result<(String, bool), ProviderError>>;
 #[derive(Default)]
 struct Answer {
     text: String,
+    /// The text is meant for the ear, not only for a screen.
+    aloud: bool,
     listen: bool,
     /// By the names of the directives; `None` for one stationd does not know.
     acts: Vec<(String, Option<Act>)>,
@@ -53,12 +55,12 @@ struct Answer {
 impl Answer {
     fn of(response: AliceResponse) -> Self {
         let directives = response.response.iter().flat_map(|r| &r.directives);
+        let voice = response.voice_response.as_ref();
+        let words = voice.and_then(|v| v.output_speech.as_ref());
         Self {
             text: response.text(),
-            listen: response
-                .voice_response
-                .as_ref()
-                .is_some_and(|v| v.should_listen),
+            aloud: has_speech(&response) || words.is_some_and(|w| !w.text.is_empty()),
+            listen: voice.is_some_and(|v| v.should_listen),
             acts: directives.map(|d| (d.name.clone(), parse(d))).collect(),
         }
     }
@@ -442,6 +444,9 @@ impl Live {
             Ok(answer) => answer,
             Err(err) => return log(format_args!("alice: {name}: {err}")),
         };
+        if !answer.aloud {
+            answer.text.clear();
+        }
         for (name, act) in std::mem::take(&mut answer.acts) {
             match act {
                 Some(Act::Speech { .. }) => self.say(&mut answer.text).await,
