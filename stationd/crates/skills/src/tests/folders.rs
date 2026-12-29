@@ -718,6 +718,17 @@ async fn a_folder_with_a_wrong_name_is_shown_and_can_be_deleted() {
     assert!(!bench.dir.join("skills/my-tool").exists());
 }
 
+/// Waits for what happens on another task, however slow the machine is.
+async fn until(happened: impl AsyncFn() -> bool) {
+    let wait = async {
+        while !happened().await {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let waited = tokio::time::timeout(Duration::from_secs(30), wait).await;
+    waited.expect("it never happened");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_timer_of_the_users_runs_follows_an_edit_and_stops() {
     let hook = |n: u8| format!("add({n}); volume_cap({n})");
@@ -745,24 +756,22 @@ async fn a_timer_of_the_users_runs_follows_an_edit_and_stops() {
             .skills
             .reload(bench.values.clone(), bench.deps.clone());
     };
-    let pause = Duration::from_millis(500);
     load(&bench);
-    tokio::time::sleep(pause).await;
-    assert_eq!(bench.run("probe", json!({})).await.unwrap(), 1);
+    until(async || bench.run("probe", json!({})).await == Ok(json!(1))).await;
 
     write_atomic(&folder.join("tick.rhai"), hook(10).as_bytes(), false).unwrap();
     let watching = tokio::spawn(bench.skills.clone().maintain());
     bench.skills.poke();
-    tokio::time::sleep(pause).await;
+    until(async || bench.run("probe", json!({})).await == Ok(json!(11))).await;
     watching.abort();
-    assert_eq!(bench.run("probe", json!({})).await.unwrap(), 11);
     bench.values.skills.insert("ticks".into(), false);
     load(&bench);
-    tokio::time::sleep(pause).await;
-    let caps: Vec<Command> = bench.sent();
-    let mut caps = caps.iter().filter(|c| matches!(c, Command::VolumeCap(_)));
-    let last = caps.next_back().unwrap();
-    assert_eq!(*last, Command::VolumeCap(None), "nothing is left of it");
+    until(async || {
+        let mut caps = bench.sent().into_iter();
+        let last = caps.rfind(|c| matches!(c, Command::VolumeCap(_)));
+        last == Some(Command::VolumeCap(None))
+    })
+    .await;
 }
 
 /// Answers a JSON-RPC request with `result`, under the request's own id.
