@@ -1,0 +1,33 @@
+[package]
+name = "stationd-skills"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+futures-util.workspace = true
+jiff.workspace = true
+reqwest.workspace = true
+rhai.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+stationd-cloud.workspace = true
+stationd-core.workspace = true
+stationd-helpers.workspace = true
+stationd-providers.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+stationd-cloud = { workspace = true, features = ["testing"] }
+stationd-core = { workspace = true, features = ["testing"] }
+tokio = { workspace = true, features = ["test-util"] }
+wiremock.workspace = true
+
+[build-dependencies]
+serde_json.workspace = true

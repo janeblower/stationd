@@ -1719,41 +1719,272 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 name = "stationd"
 version = "0.4.0"
 dependencies = [
- "aes",
+ "anyhow",
+ "dlmalloc",
+ "jiff",
+ "rustls",
+ "stationd-assistant",
+ "stationd-cloud",
+ "stationd-core",
+ "stationd-helpers",
+ "stationd-hw",
+ "stationd-mic",
+ "stationd-panel",
+ "stationd-player",
+ "stationd-providers",
+ "stationd-skills",
+ "stationd-wake",
+ "stationd-wifi",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "stationd-assistant"
+version = "0.4.0"
+dependencies = [
+ "anyhow",
+ "futures-util",
+ "jiff",
+ "ogg",
+ "regex",
+ "reqwest",
+ "ring",
+ "rustls",
+ "serde",
+ "serde_json",
+ "stationd-cloud",
+ "stationd-core",
+ "stationd-helpers",
+ "stationd-hw",
+ "stationd-player",
+ "stationd-providers",
+ "stationd-skills",
+ "thiserror",
+ "tokio",
+ "uuid",
+ "wiremock",
+]
+
+[[package]]
+name = "stationd-cloud"
+version = "0.4.0"
+dependencies = [
  "anyhow",
  "base64 0.23.1",
- "cbc",
- "dlmalloc",
  "futures-util",
  "hex",
- "httparse",
  "jiff",
- "libc",
- "mpeg2ts",
- "nanomp3",
- "num-complex",
- "ogg",
  "prost",
  "prost-types",
- "quick-m3u8",
  "rcgen",
  "regex",
  "reqwest",
- "rhai",
  "ring",
  "rustls",
- "ruzstd",
  "serde",
  "serde_json",
  "socket2",
- "symphonia",
+ "stationd-core",
+ "stationd-helpers",
+ "stationd-hw",
+ "stationd-player",
+ "stationd-providers",
  "thiserror",
  "tokio",
  "tokio-rustls",
  "tokio-tungstenite",
+ "uuid",
+ "wiremock",
+]
+
+[[package]]
+name = "stationd-core"
+version = "0.4.0"
+dependencies = [
+ "anyhow",
+ "futures-util",
+ "jiff",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "stationd-helpers",
+ "thiserror",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "stationd-helpers"
+version = "0.4.0"
+dependencies = [
+ "anyhow",
+ "httparse",
+ "jiff",
+ "libc",
+ "ogg",
+ "reqwest",
+ "ring",
+ "rustls",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
  "unsafe-libopus",
  "uuid",
  "wiremock",
+]
+
+[[package]]
+name = "stationd-hw"
+version = "0.4.0"
+dependencies = [
+ "anyhow",
+ "jiff",
+ "libc",
+ "reqwest",
+ "rustls",
+ "ruzstd",
+ "serde",
+ "serde_json",
+ "stationd-core",
+ "stationd-helpers",
+ "tokio",
+ "uuid",
+ "wiremock",
+]
+
+[[package]]
+name = "stationd-mic"
+version = "0.4.0"
+dependencies = [
+ "anyhow",
+ "libc",
+ "num-complex",
+ "stationd-core",
+ "stationd-helpers",
+]
+
+[[package]]
+name = "stationd-panel"
+version = "0.4.0"
+dependencies = [
+ "anyhow",
+ "base64 0.23.1",
+ "futures-util",
+ "jiff",
+ "rcgen",
+ "reqwest",
+ "ring",
+ "rustls",
+ "serde",
+ "serde_json",
+ "stationd-assistant",
+ "stationd-cloud",
+ "stationd-core",
+ "stationd-helpers",
+ "stationd-providers",
+ "stationd-skills",
+ "stationd-wifi",
+ "tokio",
+ "tokio-rustls",
+ "uuid",
+ "wiremock",
+]
+
+[[package]]
+name = "stationd-player"
+version = "0.4.0"
+dependencies = [
+ "aes",
+ "anyhow",
+ "cbc",
+ "libc",
+ "mpeg2ts",
+ "nanomp3",
+ "ogg",
+ "quick-m3u8",
+ "reqwest",
+ "rustls",
+ "stationd-core",
+ "stationd-helpers",
+ "symphonia",
+ "thiserror",
+ "tokio",
+ "unsafe-libopus",
+ "uuid",
+ "wiremock",
+]
+
+[[package]]
+name = "stationd-providers"
+version = "0.4.0"
+dependencies = [
+ "base64 0.23.1",
+ "futures-util",
+ "regex",
+ "reqwest",
+ "rustls",
+ "serde",
+ "serde_json",
+ "stationd-core",
+ "stationd-helpers",
+ "thiserror",
+ "tokio",
+ "tokio-tungstenite",
+ "uuid",
+ "wiremock",
+]
+
+[[package]]
+name = "stationd-skills"
+version = "0.4.0"
+dependencies = [
+ "anyhow",
+ "base64 0.23.1",
+ "futures-util",
+ "jiff",
+ "reqwest",
+ "rhai",
+ "rustls",
+ "serde",
+ "serde_json",
+ "stationd-cloud",
+ "stationd-core",
+ "stationd-helpers",
+ "stationd-providers",
+ "tokio",
+ "tokio-tungstenite",
+ "uuid",
+ "wiremock",
+]
+
+[[package]]
+name = "stationd-wake"
+version = "0.4.0"
+dependencies = [
+ "anyhow",
+ "futures-util",
+ "jiff",
+ "serde",
+ "serde_json",
+ "stationd-core",
+ "stationd-helpers",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "stationd-wifi"
+version = "0.4.0"
+dependencies = [
+ "anyhow",
+ "ring",
+ "serde",
+ "serde_json",
+ "socket2",
+ "stationd-helpers",
+ "tokio",
 ]
 
 [[package]]

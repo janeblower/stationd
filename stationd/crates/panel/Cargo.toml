@@ -1,0 +1,34 @@
+[package]
+name = "stationd-panel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+futures-util.workspace = true
+jiff.workspace = true
+rcgen.workspace = true
+ring.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+stationd-assistant.workspace = true
+stationd-cloud.workspace = true
+stationd-core.workspace = true
+stationd-helpers.workspace = true
+stationd-providers.workspace = true
+stationd-skills.workspace = true
+stationd-wifi.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+
+[dev-dependencies]
+reqwest.workspace = true
+stationd-core = { workspace = true, features = ["testing"] }
+stationd-providers = { workspace = true, features = ["testing"] }
+tokio = { workspace = true, features = ["test-util"] }
+uuid.workspace = true
+wiremock.workspace = true

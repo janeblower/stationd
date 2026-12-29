@@ -1,0 +1,37 @@
+[package]
+name = "stationd-assistant"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+futures-util.workspace = true
+jiff.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+ring.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+stationd-cloud.workspace = true
+stationd-core.workspace = true
+stationd-helpers.workspace = true
+stationd-hw.workspace = true
+stationd-player.workspace = true
+stationd-providers.workspace = true
+stationd-skills.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+ogg.workspace = true
+rustls.workspace = true
+stationd-cloud = { workspace = true, features = ["testing"] }
+stationd-core = { workspace = true, features = ["testing"] }
+stationd-hw = { workspace = true, features = ["testing"] }
+stationd-player = { workspace = true, features = ["testing"] }
+stationd-providers = { workspace = true, features = ["testing"] }
+tokio = { workspace = true, features = ["test-util"] }
+wiremock.workspace = true
