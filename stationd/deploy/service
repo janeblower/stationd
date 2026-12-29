@@ -52,7 +52,7 @@ dns() {
 		chattr -i "$head"
 		cp "$run/unbound.head" "$head.new" && mv "$head.new" "$head"
 	fi
-	grep -q forward-addr "$conf" || return 0
+	[ -e "$conf" ] || return 0
 	{
 		cat "$run/unbound.head"
 		grep forward-addr "$conf" | grep -v -e '"77\.88\.8\.' -e '"2a02:6b8:' ||

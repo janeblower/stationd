@@ -541,6 +541,10 @@ session
 ok "DNS: no reload without a change" '[ ! -s "$T/ran" ] && grep -q 77.88.8.8 "$R/data/unbound.conf.head.yandex"'
 dns 2 '77.88.8.1'
 ok "DNS: a router that gives only Yandex: public servers" '[ "$servers" = "1.1.1.1 8.8.8.8 " ]'
+cp "$R/usr/share/unbound/unbound.conf.head" "$conf"
+session
+servers=$(grep -c -e '"1.1.1.1"' -e '"8.8.8.8"' "$conf")
+ok "DNS: a router that gives none: public servers" '[ "$servers" = 2 ]'
 rm "$conf"
 session
 ok "DNS: before the first lease nothing is made up" '[ ! -e "$conf" ]'
