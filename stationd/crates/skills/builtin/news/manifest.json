@@ -19,7 +19,7 @@
     "get_news": {
       "description": "Latest news headlines with short descriptions from Russian news agencies. Retell the few most important ones briefly.",
       "parameters": {"type": "object", "properties": {}},
-      "uses": ["rss"],
+      "may_use": ["rss"],
       "filler": "none"
     }
   },

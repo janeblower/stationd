@@ -14,7 +14,8 @@ use super::{New, entries, list, places, set, unless};
 /// Of the helpers on the speaker itself, which are asked without a config.
 const LOCAL_PORTS: std::ops::RangeInclusive<u16> = 2700..=2702;
 
-/// Decision models that are asked when none are named.
+/// The decision models the panel of 0.4 put in: unchanged, they are nobody's
+/// choice and give way to today's.
 const DECIDING: [(&str, &str); 3] = [
     ("openrouter", "perplexity/pplx-decider-flash-v1.3:free"),
     ("commandcode", "typesafe/jev"),

@@ -97,7 +97,9 @@ impl ToolSet {
     }
 
     fn add_connections(&mut self, old: &Self, typed: Option<&Typed<'_>>) {
-        let domains: BTreeSet<&String> = self.skills.iter().flat_map(|s| &s.ha_domains).collect();
+        // The exposure to Assist is about devices, not about lists or phones.
+        let devices = self.skills.iter().filter(|s| s.lists("ha_call"));
+        let domains: BTreeSet<&String> = devices.flat_map(|s| &s.ha_domains).collect();
         let domains: Vec<String> = domains.into_iter().cloned().collect();
         for folder in &self.catalog.folders {
             let settings = &self.settings[&folder.id];

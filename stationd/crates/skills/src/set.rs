@@ -21,7 +21,7 @@ use crate::connection::{Connection, Link};
 use crate::dry::Dry;
 use crate::folder::{CAPABILITIES, Folder};
 use crate::manifest::{FieldKind, ToolSpec};
-use crate::script::{self, Call, DEFINITION, Failure, Job, Outcome, defined, shown};
+use crate::script::{self, Call, DEFINITION, Job, Outcome, defined, shown};
 use crate::values::Values;
 
 mod build;
@@ -227,22 +227,15 @@ impl ToolSet {
         args: Value,
         dry: bool,
     ) -> Outcome {
-        let fitted = match self
-            .tools
-            .get(tool)
-            .and_then(|t| Some((t.folder()?.tool(tool)?, t)))
-        {
-            Some((spec, own)) => {
-                fit(&spec.parameters, args).and_then(|args| Ok((args, self.job(tool, own, dry)?)))
-            }
-            None => Err(format!("no tool {tool}")),
+        let own = self.tools.get(tool);
+        let own = own.and_then(|t| Some((t.folder()?.tool(tool)?, t)));
+        let Some((spec, own)) = own else {
+            return format!("no tool {tool}").into();
         };
-        match fitted {
+        let fitted = fit(&spec.parameters, args);
+        match fitted.and_then(|args| Ok((args, self.job(tool, own, dry)?))) {
             Ok((args, job)) => script::run(job, Call::Tool(args)).await,
-            Err(error) => Outcome {
-                result: Err(Failure::from(error)),
-                logs: Vec::new(),
-            },
+            Err(error) => error.into(),
         }
     }
 
@@ -288,11 +281,13 @@ impl ToolSet {
         };
         job.limit = OWN_LIMIT;
         let call = Call::Function(DEFINITION.into(), Vec::new());
-        let own = script::run(job, call).await.result;
-        let own = own.map_err(|f| f.error);
+        let out = script::run(job, call).await;
+        let own = out.result.map_err(|f| f.error);
         let made = own.and_then(|own| defined(tool.definition.clone(), &own));
-        // What it needs is down: the tool stays on offer as it was.
-        if made.is_err() && self.trouble_of(name).is_some() {
+        // Something it may reach did not answer, so the script had no say: the
+        // tool stays as it was.
+        let down = |id: &String| matches!(self.state(folder, id), State::Down(_));
+        if made.is_err() && (out.cut_off || tool.may.iter().any(down)) {
             return;
         }
         let mut definitions = lock(&self.definitions);

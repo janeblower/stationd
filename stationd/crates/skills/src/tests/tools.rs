@@ -185,6 +185,7 @@ async fn sounds_are_found_by_name_and_own_ones_win() {
         ("шум", "белый шум", Noise::White),
         ("Розовый шум", "розовый шум", Noise::Pink),
         ("звуки моря", "море", Noise::Sea),
+        ("rain", "дождь", Noise::Rain),
     ] {
         let out = bench.run("play_sound", json!({ "sound": asked })).await;
         assert_eq!(
@@ -503,6 +504,20 @@ async fn news_merge_feeds_skip_failures_and_are_kept() {
     let err = bench.run("get_news", json!({})).await.unwrap_err();
     assert!(err.starts_with("no feed answered: "), "{err}");
     assert_eq!(err.matches("HTTP 404").count(), 2, "{err}");
+
+    let bench = news(&server, &["/gone", "/late"]).await;
+    let late = ResponseTemplate::new(200).set_body_string(feed("Поздняя", 1));
+    Mock::given(path("/late"))
+        .respond_with(late)
+        .mount(&server)
+        .await;
+    bench.refresh().await;
+    assert_eq!(bench.view("news")["state"], "down", "the first feed is");
+    let got = bench.run("get_news", json!({})).await.unwrap();
+    assert_eq!(
+        got["feeds"][0]["source"], "Поздняя",
+        "the others still tell"
+    );
 }
 
 /// Weather with Open-Meteo played by `server`.

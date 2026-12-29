@@ -1,3 +1,10 @@
+fn definition() {
+    if settings().feeds.is_empty() {
+        throw "в настройках нет лент";
+    }
+    #{}
+}
+
 // Headlines change every few minutes, but a follow-up question should not
 // cost another round of downloads.
 let cached = store_get("news");

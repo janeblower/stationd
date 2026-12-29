@@ -123,6 +123,10 @@ impl Turns {
             kept.turns.pop_front();
         }
         let result = kept.write(&self.path);
+        if result.is_err() {
+            // Half a line may be there: the next turn writes the file anew.
+            kept.size = MAX_BYTES;
+        }
         self.written.note(&result.map_err(|e| e.to_string()));
     }
 

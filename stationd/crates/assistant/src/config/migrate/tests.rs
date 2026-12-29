@@ -368,7 +368,7 @@ fn a_package_becomes_a_folder() {
     assert_eq!(s.text("keys/integrations/my_timers/token"), "rates-k3y");
     assert_eq!(
         new["integrations"]["home_assistant"]["wait_for"],
-        json!(["morning"])
+        json!(["script.morning"])
     );
     assert_eq!(
         new["skills"],
@@ -424,13 +424,44 @@ r.body
 }
 
 #[test]
+fn a_value_that_does_not_fit_costs_only_itself() {
+    let s = Speaker::new("migrate-odd");
+    let (new, said) = s.migrated(&old(json!({
+        "platform": {"led_color": "black", "wake": ["/data/My Model"], "wifi_country": "KZ"},
+        "ui": {"listen": "localhost:8081"},
+        "router": {"rules": [{"pattern": "(", "route": "news"}, {"pattern": "^а$", "route": "news"}]},
+        "plugins": {"search": {"skills": {"search": {"settings": {"fallback_model": ""}}}}}
+    })));
+    assert_eq!(new["speaker"], json!({"wifi_country": "KZ"}));
+    assert_eq!(new["models"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        new["router"]["rules"],
+        json!([{"match": "^а$", "route": "news"}])
+    );
+    assert_eq!(
+        new["integrations"]["search"],
+        json!({"sources": ["tavily", "alice"]})
+    );
+    assert!(new.get("panel").is_none());
+    for lost in [
+        "speaker.led_color",
+        "speaker.wake[0]",
+        "panel.listen",
+        "router.rules[0].match",
+    ] {
+        assert!(said.contains(lost), "{lost}: {said}");
+    }
+}
+
+#[test]
 fn a_config_that_does_not_migrate_leaves_the_defaults_and_the_old_file() {
     let s = Speaker::new("migrate-fails");
-    let bad = old(json!({"timezone": "Mars/Olympus"})).to_string();
-    s.put(FILE, &bad);
+    let old = example().to_string();
+    s.put(FILE, &old);
+    s.put("nomaind/config.json", "{oops");
     let (config, problems) = Config::load(&s.0);
     assert_eq!(config, Config::default());
     assert_eq!((problems.len(), problems[0].id.as_str()), (1, "config"));
-    assert_eq!(s.text(FILE), bad);
-    assert_eq!(s.text("config.json.v1"), bad);
+    assert_eq!(s.text(FILE), old);
+    assert_eq!(s.text("config.json.v1"), "{oops");
 }

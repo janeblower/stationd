@@ -39,7 +39,7 @@ const CLOCK_EVERY_OPS: u64 = 256;
 pub const DEFINITION: &str = "definition";
 
 /// Scripts at work at once.
-static RUNS: Semaphore = Semaphore::const_new(8);
+static RUNS: Semaphore = Semaphore::const_new(if cfg!(test) { 64 } else { 8 });
 
 static ENGINE: LazyLock<Engine> = LazyLock::new(|| {
     let mut engine = Engine::new();
@@ -76,9 +76,8 @@ impl Script {
 
     pub fn compile(file: &str, text: &str, lib: Option<&Self>) -> Result<Self, FileError> {
         let own = ENGINE.compile(text).map_err(|e| FileError {
-            file: file.to_owned(),
             line: e.position().line(),
-            error: e.err_type().to_string(),
+            ..FileError::new(file, e.err_type().to_string())
         })?;
         let Some(lib) = lib else {
             return Ok(Self {
@@ -178,6 +177,18 @@ impl From<String> for Failure {
 pub struct Outcome {
     pub result: Result<Value, Failure>,
     pub logs: Vec<String>,
+    /// A call to the outside failed on the way.
+    pub cut_off: bool,
+}
+
+impl From<String> for Outcome {
+    fn from(error: String) -> Self {
+        Self {
+            result: Err(error.into()),
+            logs: Vec::new(),
+            cut_off: false,
+        }
+    }
 }
 
 /// Tells the script to stop when nobody waits for it any more.
@@ -190,13 +201,12 @@ impl Drop for Waiting {
 }
 
 pub async fn run(job: Job, call: Call) -> Outcome {
-    let failed = |error: &str| Outcome {
-        result: Err(error.to_owned().into()),
-        logs: Vec::new(),
-    };
     let deadline = Instant::now() + job.limit;
     let Ok(Ok(permit)) = tokio::time::timeout(job.limit, RUNS.acquire()).await else {
-        return failed("timed out");
+        return Outcome {
+            cut_off: true,
+            ..Outcome::from("timed out".to_owned())
+        };
     };
     let waiting = Waiting(Arc::default());
     let left = waiting.0.clone();
@@ -207,18 +217,14 @@ pub async fn run(job: Job, call: Call) -> Outcome {
     });
     let out = done.await;
     drop(waiting);
-    out.unwrap_or_else(|e| failed(&format!("the script failed: {e}")))
+    out.unwrap_or_else(|e| format!("the script failed: {e}").into())
 }
 
 fn execute(ctx: Ctx, call: Call) -> Outcome {
     let ctx = Rc::new(ctx);
     let folder = ctx.job.folder.clone();
     let Some(script) = folder.scripts.get(&ctx.job.script) else {
-        let error = format!("no script {}.rhai", ctx.job.script);
-        return Outcome {
-            result: Err(error.into()),
-            logs: Vec::new(),
-        };
+        return format!("no script {}.rhai", ctx.job.script).into();
     };
     CTX.with(|c| *c.borrow_mut() = Some(ctx.clone()));
     let result = evaluate(script, call);
@@ -226,6 +232,7 @@ fn execute(ctx: Ctx, call: Call) -> Outcome {
     Outcome {
         result: result.map_err(|e| script.failure(&e)),
         logs: ctx.logs.take(),
+        cut_off: ctx.cut_off.get(),
     }
 }
 
@@ -270,6 +277,7 @@ pub struct Ctx {
     handle: Handle,
     logs: RefCell<Vec<String>>,
     calls: Cell<u32>,
+    cut_off: Cell<bool>,
 }
 
 /// Calls `f` with the run on this thread.
@@ -298,6 +306,7 @@ impl Ctx {
             handle,
             logs: RefCell::default(),
             calls: Cell::default(),
+            cut_off: Cell::default(),
         }
     }
 
@@ -317,10 +326,12 @@ impl Ctx {
             return Err(format!("more than {MAX_HOST_CALLS} host calls").into());
         }
         let waited = async { tokio::time::timeout(self.time_left(), call).await };
-        match self.handle.block_on(waited) {
+        let done = match self.handle.block_on(waited) {
             Ok(done) => done.map_err(Fail::from),
             Err(_) => Err(EvalAltResult::ErrorTerminated(Dynamic::UNIT, Position::NONE).into()),
-        }
+        };
+        self.cut_off.set(self.cut_off.get() || done.is_err());
+        done
     }
 }
 

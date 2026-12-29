@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use stationd_core::{Category, Command};
+use stationd_helpers::fs::write_atomic;
 use wiremock::matchers::{body_partial_json, header, method, path};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
@@ -72,6 +73,7 @@ async fn every_builtin_loads_by_the_users_path() {
             (&json!("override"), &json!([])),
             "{id}"
         );
+        assert_eq!(copy["newer_builtin"], false, "nobody knows of what");
     }
     assert_eq!(bench.names(), shipped.names());
     assert_eq!(
@@ -614,7 +616,6 @@ async fn files_edited_on_the_disk_are_loaded() {
     let bench = Bench::new(one("probe", folder("probe", "1", &[]))).await;
     let watching = tokio::spawn(bench.skills.clone().maintain());
     std::fs::write(bench.dir.join("skills/probe/probe.rhai"), "1234").unwrap();
-    // The first round of checks shares its places with the scripts of every test.
     for _ in 0..1500 {
         // What a reload or the minute's check would do.
         bench.skills.poke();
@@ -673,6 +674,65 @@ async fn night_caps_the_volume_and_a_switch_undoes_it() {
         .reload(bench.values.clone(), bench.deps.clone());
     tokio::time::sleep(pause).await;
     assert_eq!(bench.sent()[..2], usual, "always the reset first");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_with_a_wrong_name_is_shown_and_can_be_deleted() {
+    let bench = Bench::new(one("my-tool", folder("probe", "1", &[]))).await;
+    let view = bench.view("my-tool");
+    assert_eq!(view["state"], "error");
+    assert!(view["text"].as_str().unwrap().contains("имя папки"));
+    let new = files(&[("probe.rhai", Some("2"))]);
+    assert!(bench.skills.write("my-tool", new).is_err());
+    bench.skills.write("my-tool", None).unwrap();
+    assert!(!bench.dir.join("skills/my-tool").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_timer_of_the_users_runs_follows_an_edit_and_stops() {
+    let hook = |n: u8| format!("add({n}); volume_cap({n})");
+    let mut texts = folder_with(
+        "probe",
+        "store_get(\"n\")",
+        json!({}),
+        json!({"skills": {
+            "probe": {"title": "p", "tools": ["probe"]},
+            "ticks": {"title": "t", "tools": [], "timer": {"every_s": 5, "script": "tick.rhai"}}
+        }}),
+    );
+    let lib = "fn add(n) { store_set(\"n\", (store_get(\"n\") ?? 0) + n) }";
+    texts.insert("lib.rhai".into(), lib.into());
+    texts.insert("tick.rhai".into(), hook(1));
+    let mut bench = Bench::plain().await;
+    // Not beside the config.
+    bench.deps.skills_dir = bench.dir.join("elsewhere/mine");
+    let folder = bench.deps.skills_dir.join("probe");
+    for (name, text) in &texts {
+        write_atomic(&folder.join(name), text.as_bytes(), false).unwrap();
+    }
+    let load = |bench: &Bench| {
+        bench
+            .skills
+            .reload(bench.values.clone(), bench.deps.clone());
+    };
+    let pause = Duration::from_millis(500);
+    load(&bench);
+    tokio::time::sleep(pause).await;
+    assert_eq!(bench.run("probe", json!({})).await.unwrap(), 1);
+
+    write_atomic(&folder.join("tick.rhai"), hook(10).as_bytes(), false).unwrap();
+    let watching = tokio::spawn(bench.skills.clone().maintain());
+    bench.skills.poke();
+    tokio::time::sleep(pause).await;
+    watching.abort();
+    assert_eq!(bench.run("probe", json!({})).await.unwrap(), 11);
+    bench.values.skills.insert("ticks".into(), false);
+    load(&bench);
+    tokio::time::sleep(pause).await;
+    let caps: Vec<Command> = bench.sent();
+    let mut caps = caps.iter().filter(|c| matches!(c, Command::VolumeCap(_)));
+    let last = caps.next_back().unwrap();
+    assert_eq!(*last, Command::VolumeCap(None), "nothing is left of it");
 }
 
 /// Answers a JSON-RPC request with `result`, under the request's own id.

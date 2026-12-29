@@ -137,7 +137,8 @@ impl Folder {
         if how["response"] == true {
             let waited = &mut new.config["integrations"]["home_assistant"]["wait_for"];
             let mut ids: Vec<Value> = list(waited).cloned().collect();
-            ids.push(how["script"].clone());
+            let id = how["script"].as_str().unwrap_or_default();
+            ids.push(format!("script.{id}").into());
             *waited = ids.into();
         }
     }
@@ -200,7 +201,10 @@ impl Folder {
 
     /// The tool `name` with the arguments the skill fixes, as one of its own.
     fn pinned(&mut self, skill: &str, name: &str, pinned: &Map<String, Value>) -> String {
-        let copy = format!("{skill}_{name}");
+        let mut copy = format!("{skill}_{name}");
+        if copy.len() > MAX_ID {
+            copy = format!("{skill:.24}_{}", self.tools.len());
+        }
         let mut tool = self.tools[name].clone();
         if let Some(Value::Object(properties)) = tool["parameters"].get_mut("properties") {
             properties.retain(|k, _| !pinned.contains_key(k));

@@ -4,6 +4,7 @@ mod args;
 mod catalog;
 mod connection;
 mod dry;
+mod fits;
 mod folder;
 mod home;
 mod host;
@@ -21,6 +22,7 @@ mod tests;
 mod values;
 mod view;
 
+pub use fits::Folders;
 pub use rules::{Hit, Rule, RuleSpec};
 pub use set::{Deps, Route, ToolSet};
 pub use skills::{CheckAsk, Choice, FileError, Files, OptionsAsk, Origin, Skills, TryAsk};

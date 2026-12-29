@@ -76,7 +76,14 @@ async fn greedy_scripts_are_stopped() {
         ),
         ("fn f(n) { f(n + 1) } f(0)", "overflow"),
     ] {
-        let err = run(script, json!({})).await.unwrap_err();
+        // The most there is: a busy machine must not get to the time limit first.
+        let texts = folder_with("probe", script, json!({"timeout_s": 30}), json!({}));
+        let bench = Bench::new(Setup {
+            folders: vec![("probe", texts)],
+            ..Setup::default()
+        })
+        .await;
+        let err = bench.run("probe", json!({})).await.unwrap_err();
         assert!(err.to_lowercase().contains(limit), "{script}: {err}");
     }
 }

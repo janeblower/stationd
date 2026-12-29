@@ -1,6 +1,7 @@
 //! The tool folders in use: loaded, kept fresh, shown and edited.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
@@ -16,7 +17,7 @@ use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
 use crate::catalog::{Catalog, Stamp, stamp};
-use crate::folder::{Folder, MANIFEST, Texts, builtin_files, builtin_revision, is_id};
+use crate::folder::{Folder, MANIFEST, Texts, builtin_revision, is_id};
 use crate::script::{Failure, shown};
 use crate::set::{Deps, ToolSet, Typed};
 use crate::values::{Values, secret_file};
@@ -45,26 +46,32 @@ impl Skills {
         // The guarded clients expect TLS to be set up.
         let _ = stationd_helpers::http::client();
         let skills = Self::with(ToolSet::default());
-        skills.replace(v, d);
+        skills.replace(Some((v, d)));
         skills
     }
 
     pub fn reload(&self, v: Values, d: Deps) {
         // Fakes stay as they are.
         if self.set().deps.is_some() {
-            self.replace(v, d);
+            self.replace(Some((v, d)));
         }
     }
 
-    fn replace(&self, v: Values, d: Deps) {
+    /// Loads the folders with new settings, or with those in use by then.
+    fn replace(&self, given: Option<(Values, Deps)>) {
         let mut loaded = lock(&self.loaded);
+        let old = self.set();
+        let in_use = || Some((old.values.clone(), old.deps.clone()?));
+        let Some((v, d)) = given.or_else(in_use) else {
+            return;
+        };
         loaded.files = stamp(&d.skills_dir);
         let catalog = Arc::new(Catalog::load(&d.skills_dir));
         for (id, errors) in catalog.left_out() {
             log(format_args!("skills: {id} is left out: {errors:?}"));
         }
         let speaker = d.speaker.clone();
-        let set = Arc::new(ToolSet::build(catalog, v, d, &self.set(), None));
+        let set = Arc::new(ToolSet::build(catalog, v, d, &old, None));
         *self.set.write().unwrap_or_else(PoisonError::into_inner) = set.clone();
         let before = loaded.timers.take();
         if let Some(before) = &before {
@@ -94,7 +101,7 @@ impl Skills {
         let set = self.set();
         let Some(deps) = &set.deps else { return };
         if lock(&self.loaded).files != stamp(&deps.skills_dir) {
-            self.reload(set.values.clone(), deps.clone());
+            self.replace(None);
         }
     }
 
@@ -136,12 +143,10 @@ impl Skills {
     pub fn files(&self, id: &str) -> Option<Files> {
         let set = self.set();
         let files = set.catalog.texts(id)?.clone();
-        let source = match (set.catalog.is_users(id), builtin_files(id)) {
-            (false, _) => Origin::Builtin,
-            (true, None) => Origin::User,
-            (true, Some(_)) => Origin::Override,
-        };
-        Some(Files { source, files })
+        Some(Files {
+            source: set.catalog.source(id),
+            files,
+        })
     }
 
     /// Writes files of a folder, `None` removes one; the first write to a
@@ -153,9 +158,11 @@ impl Skills {
         files: Option<BTreeMap<String, Option<String>>>,
     ) -> Result<(), Vec<FileError>> {
         let set = self.set();
-        let of_folder = |error: String| vec![whole(error)];
+        let of_folder = |error: String| vec![FileError::new("", error)];
         let deps = set.deps().map_err(of_folder)?;
-        if !is_id(id) {
+        // One that is there already has a plain name, if a wrong one.
+        let removed = files.is_none() && set.catalog.is_users(id);
+        if !is_id(id) && !removed {
             return Err(of_folder(format!("имя папки {id:?} не подходит")));
         }
         let texts = files.map(|files| edited(&set, id, &files));
@@ -164,7 +171,7 @@ impl Skills {
         let dir = deps.skills_dir.join(id);
         save(&dir, texts.as_ref()).map_err(|e| of_folder(format!("{}: {e}", dir.display())))?;
         forget_moved_secrets(&set, &trial, id, deps);
-        self.reload(set.values.clone(), deps.clone());
+        self.replace(None);
         Ok(())
     }
 
@@ -174,15 +181,15 @@ impl Skills {
         let set = match self.trial(&a.id, Some(&a.files), &Map::new(), &BTreeMap::new()) {
             Ok(set) => set,
             Err(errors) => {
-                let first = errors
-                    .into_iter()
-                    .next()
-                    .unwrap_or_else(|| whole(String::new()));
-                let failure = Failure {
-                    error: first.error,
-                    file: Some(first.file),
-                    line: first.line,
-                };
+                let first = errors.into_iter().next();
+                let failure = first.map_or_else(
+                    || String::new().into(),
+                    |e| Failure {
+                        error: e.error,
+                        file: Some(e.file),
+                        line: e.line,
+                    },
+                );
                 return tried(Err(failure), &[], 0);
             }
         };
@@ -208,7 +215,9 @@ impl Skills {
         secrets: &BTreeMap<String, Secret>,
     ) -> Result<Arc<ToolSet>, Vec<FileError>> {
         let set = self.set();
-        let deps = set.deps().map_err(|error| vec![whole(error)])?;
+        let deps = set
+            .deps()
+            .map_err(|error| vec![FileError::new("", error)])?;
         let catalog = match files.filter(|files| !files.is_empty()) {
             Some(files) => Arc::new(set.catalog.with(id, Some(edited(&set, id, files)))?),
             None => set.catalog.clone(),
@@ -271,20 +280,9 @@ fn found(set: &ToolSet, id: &str) -> Result<Arc<Folder>, String> {
     folder.ok_or_else(|| format!("нет папки {id}"))
 }
 
-fn whole(error: String) -> FileError {
-    FileError {
-        file: String::new(),
-        line: None,
-        error,
-    }
-}
-
 fn told(errors: &[FileError]) -> String {
-    let texts = errors.iter().map(|e| match e.file.as_str() {
-        "" => e.error.clone(),
-        file => format!("{file}: {}", e.error),
-    });
-    texts.collect::<Vec<_>>().join("; ")
+    let texts: Vec<String> = errors.iter().map(FileError::to_string).collect();
+    texts.join("; ")
 }
 
 fn tried(result: Result<Value, Failure>, logs: &[String], ms: u128) -> Value {
@@ -433,4 +431,23 @@ pub struct FileError {
     pub file: String,
     pub line: Option<usize>,
     pub error: String,
+}
+
+impl fmt::Display for FileError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.file.as_str() {
+            "" => f.write_str(&self.error),
+            file => write!(f, "{file}: {}", self.error),
+        }
+    }
+}
+
+impl FileError {
+    pub(crate) fn new(file: &str, error: impl Into<String>) -> Self {
+        Self {
+            file: file.to_owned(),
+            line: None,
+            error: error.into(),
+        }
+    }
 }
