@@ -62,7 +62,12 @@ pub fn client() -> Client {
     static CLIENT: OnceLock<Client> = OnceLock::new();
     CLIENT
         .get_or_init(|| {
-            builder()
+            let builder = builder();
+            // An idle connection dies with the runtime of its test, and wiremock
+            // gives the port to the next one.
+            #[cfg(any(test, feature = "testing"))]
+            let builder = builder.pool_max_idle_per_host(0);
+            builder
                 .build()
                 .expect("a client with the built-in TLS settings")
         })
