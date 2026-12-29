@@ -14,9 +14,9 @@ use tokio::task::JoinHandle;
 use crate::legacy::brain::Brain;
 use crate::legacy::capture::Capture;
 use crate::legacy::request::{self, Speech, VoiceRequest};
-use stationd_core::Sounding;
-use stationd_core::device::Player;
-use stationd_core::{Command, End, Event, SAMPLE_RATE, Spot};
+use stationd_core::legacy::Sounding;
+use stationd_core::legacy::device::Player;
+use stationd_core::legacy::{Command, End, Event, SAMPLE_RATE, Spot};
 use stationd_helpers::audio::encode_ogg_opus;
 use stationd_helpers::journal::log;
 use stationd_hw::legacy::ring::{self, Flash, Ring, Show};
@@ -440,8 +440,8 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use stationd_core::Heeding;
-    use stationd_core::{By, Phrase, Stream};
+    use stationd_core::legacy::Heeding;
+    use stationd_core::legacy::{By, Phrase, Stream};
 
     fn done(command: Command) -> Event {
         Event::Done(command, By::Skill)
@@ -472,7 +472,7 @@ mod tests {
 
     impl Default for Fake {
         fn default() -> Self {
-            let (ducker, master, _) = stationd_player::testing::ducker(82);
+            let (ducker, master, _) = stationd_player::legacy::testing::ducker(82);
             let (ring, shown) = Ring::idle();
             Self {
                 ring,

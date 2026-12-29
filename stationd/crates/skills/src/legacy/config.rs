@@ -12,8 +12,10 @@ use std::sync::LazyLock;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use stationd_core::Category;
-pub use stationd_helpers::web::{HTTP_METHODS, HttpAuth, HttpConnection, fill, whole_placeholder};
+use stationd_core::legacy::Category;
+pub use stationd_helpers::legacy::web::{
+    HTTP_METHODS, HttpAuth, HttpConnection, fill, whole_placeholder,
+};
 pub use stationd_providers::legacy::config::{HA, HomeAssistantConnection};
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

@@ -10,7 +10,7 @@ use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use stationd_core::profile::SmartVolumeSpec;
+use stationd_core::legacy::profile::SmartVolumeSpec;
 
 const SPL_CALIB_SILENCE: f64 = -150.0;
 const SPL_QUANTILE: f64 = 0.15;
@@ -130,7 +130,7 @@ pub fn recommend_from_table(spec: &SmartVolumeSpec, current_level: u8, spl_db: f
 #[cfg(test)]
 mod tests {
     use super::*;
-    use stationd_core::profile::{CUCUMBER, YANDEXMICRO};
+    use stationd_core::legacy::profile::{CUCUMBER, YANDEXMICRO};
 
     #[test]
     fn percent_threshold_table_matches_quasar_cfg() {

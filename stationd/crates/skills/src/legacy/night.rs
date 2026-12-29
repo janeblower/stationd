@@ -8,8 +8,8 @@ use std::path::Path;
 use jiff::civil::Time;
 
 use crate::legacy::config::Settings;
-use stationd_core::schedule::Schedule;
-use stationd_core::{By, Command, Speaker};
+use stationd_core::legacy::schedule::Schedule;
+use stationd_core::legacy::{By, Command, Speaker};
 
 const DEFAULT_START: Time = Time::constant(23, 0, 0, 0);
 const DEFAULT_END: Time = Time::constant(7, 0, 0, 0);
@@ -67,7 +67,7 @@ impl Night {
         if !self.active(local) || schedule.alarm_rang_within(now, ALARM_GRACE_S) {
             return Ok(None);
         }
-        let (level, _) = stationd_core::device::volume_now(data)?;
+        let (level, _) = stationd_core::legacy::device::volume_now(data)?;
         if level <= self.max_level {
             return Ok(None);
         }
@@ -129,7 +129,7 @@ mod tests {
     fn the_cap_lowers_the_volume_at_night_but_never_raises_it() {
         let tz = jiff::tz::TimeZone::get("Asia/Bangkok").unwrap();
         let schedule = Schedule::load(None, tz).unwrap();
-        let speaker = stationd_core::testing::Recorder::new();
+        let speaker = stationd_core::legacy::testing::Recorder::new();
         let enforce =
             |night: &Night, data: &Path, at| night.enforce(&*speaker, &schedule, data, at).unwrap();
         let night = Night::new(&Settings::default());

@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 
 use crate::legacy::web::RESULT_MAX_CHARS;
 use stationd_helpers::journal::log;
-use stationd_helpers::web::{self, Api};
+use stationd_helpers::legacy::web::{self, Api};
 
 pub const MODERN: &str = "2026-07-28";
 const LEGACY: &str = "2025-11-25";

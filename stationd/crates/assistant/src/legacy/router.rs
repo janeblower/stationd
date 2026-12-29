@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::legacy::config::{OpenAiProvider, Provider};
-use stationd_core::Category;
+use stationd_core::legacy::Category;
 use stationd_helpers::text::normalize;
 
 pub mod sleep;

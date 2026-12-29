@@ -17,10 +17,10 @@ use serde_json::{Map, Value, json};
 use crate::legacy::config::{
     BUILTIN, Connection, HaScriptTool, HttpTool, Implementation, Offer, Plan, Plugin, RhaiTool,
 };
-use stationd_core::schedule::Schedule;
-use stationd_core::{Category, Speaker};
+use stationd_core::legacy::schedule::Schedule;
+use stationd_core::legacy::{Category, Speaker};
 use stationd_helpers::journal::log;
-use stationd_helpers::web::Api;
+use stationd_helpers::legacy::web::Api;
 use stationd_providers::legacy::providers::ToolCall;
 
 #[cfg(test)]
@@ -100,7 +100,7 @@ pub struct Local {
     /// Each package's values kept between calls, in memory only.
     pub store: Mutex<BTreeMap<String, BTreeMap<String, Value>>>,
     /// The speaker's player as the request being answered reported it.
-    pub player: Mutex<Option<stationd_core::device::Player>>,
+    pub player: Mutex<Option<stationd_core::legacy::device::Player>>,
 }
 
 struct UserTool {
@@ -458,7 +458,7 @@ impl Skills {
             }
             _ => match self.mcp.get(id) {
                 Some(client) => client.refresh().await.map(drop),
-                None => stationd_helpers::web::probe(self.apis.get(id)?).await,
+                None => stationd_helpers::legacy::web::probe(self.apis.get(id)?).await,
             },
         };
         Some(match (checked, self.checks.get(id)) {
@@ -819,8 +819,8 @@ fn slow_kind(tool: &config::Tool) -> Option<Category> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use stationd_core::Command;
-    use stationd_core::testing::Recorder;
+    use stationd_core::legacy::Command;
+    use stationd_core::legacy::testing::Recorder;
     use stationd_providers::legacy::providers::FunctionCall;
     use wiremock::matchers::{header, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};

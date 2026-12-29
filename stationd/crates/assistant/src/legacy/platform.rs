@@ -4,7 +4,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use stationd_core::{By, Command, Heeding, Sounding, Speaker};
+use stationd_core::legacy::{By, Command, Heeding, Sounding, Speaker};
 use stationd_helpers::journal::log;
 use stationd_hw::legacy::ring::{Flash, Ring};
 use stationd_player::legacy::{playback, volume};

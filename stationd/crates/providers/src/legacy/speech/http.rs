@@ -13,12 +13,12 @@ use super::{Ctx, MAX_AUDIO_BYTES, MAX_TEXT_BYTES};
 use crate::legacy::config::{
     HttpSpeech, HttpStt, HttpTts, SttAudio, SttRoute, TtsResponse, TtsRoute, Upload,
 };
-use stationd_core::ProviderError;
-use stationd_helpers::audio::convert::Speech;
-use stationd_helpers::audio::convert::{STT_RATE, decode, ogg_to_pcm, wav};
+use stationd_core::legacy::ProviderError;
 use stationd_helpers::http::USER_AGENT;
-use stationd_helpers::web;
-use stationd_helpers::web::{Api, HttpConnection, fill, private};
+use stationd_helpers::legacy::convert::Speech;
+use stationd_helpers::legacy::convert::{STT_RATE, decode, ogg_to_pcm, wav};
+use stationd_helpers::legacy::web;
+use stationd_helpers::legacy::web::{Api, HttpConnection, fill, private};
 
 const ERROR_BODY_CHARS: usize = 300;
 

@@ -10,7 +10,7 @@ use ring::digest::{SHA256, digest};
 
 use crate::legacy::YandexConfig;
 use crate::legacy::uniproxy_proto::{YANDEXMICRO_EXPERIMENTS, YANDEXMICRO_SUPPORTED_FEATURES};
-use stationd_core::profile::{self, HardwareSpec, ResolvedModel};
+use stationd_core::legacy::profile::{self, HardwareSpec, ResolvedModel};
 
 pub const CMDLINE_PATH: &str = "/proc/cmdline";
 pub const UNIFYKEYS_DIR: &str = "/sys/class/unifykeys";

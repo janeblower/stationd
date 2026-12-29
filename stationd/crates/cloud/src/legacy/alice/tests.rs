@@ -1,7 +1,7 @@
 use serde_json::json;
 
 use super::*;
-use crate::testing::directive;
+use crate::legacy::testing::directive;
 
 #[test]
 fn speech_is_said_mapped_actions_run_and_the_rest_is_handed_over() {

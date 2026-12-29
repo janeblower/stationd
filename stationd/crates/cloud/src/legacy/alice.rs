@@ -16,7 +16,7 @@ use crate::proto::{
     AsrRecognize, ClientEvent, ClientMessage, Directive, EventHeader, StreamControl, TtsGenerate,
     client_message, stream_control, struct_json,
 };
-use stationd_core::ProviderError;
+use stationd_core::legacy::ProviderError;
 use stationd_providers::legacy::config::AliceProvider;
 
 /// Alice as a provider: her settings and the session they are used with.

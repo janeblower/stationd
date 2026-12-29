@@ -1,18 +1,18 @@
 use super::*;
 use crate::legacy::{Health, Local, lock};
-use stationd_core::Stream;
-use stationd_core::device::Player;
-use stationd_helpers::web::HttpConnection;
+use stationd_core::legacy::Stream;
+use stationd_core::legacy::device::Player;
+use stationd_helpers::legacy::web::HttpConnection;
 use wiremock::matchers::{header, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-fn api(base_url: &str) -> stationd_helpers::web::Api {
+fn api(base_url: &str) -> stationd_helpers::legacy::web::Api {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let conn: HttpConnection = serde_json::from_value(json!({
         "base_url": base_url, "allow_private": true,
         "auth": {"scheme": "Bearer"}, "health_path": "/healthz"}))
     .unwrap();
-    let mut api = stationd_helpers::web::Api::new(conn, "/nonexistent".into());
+    let mut api = stationd_helpers::legacy::web::Api::new(conn, "/nonexistent".into());
     api.key = Some("secret-token".into());
     api
 }

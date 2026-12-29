@@ -10,6 +10,11 @@ anyhow.workspace = true
 num-complex.workspace = true
 stationd-core.workspace = true
 stationd-helpers.workspace = true
+tokio.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc.workspace = true
+
+[dev-dependencies]
+stationd-core = { workspace = true, features = ["testing"] }
+stationd-helpers = { workspace = true, features = ["testing"] }

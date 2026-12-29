@@ -6,7 +6,7 @@ license.workspace = true
 publish.workspace = true
 
 [features]
-testing = []
+testing = ["stationd-core/testing"]
 
 [dependencies]
 anyhow.workspace = true
@@ -24,6 +24,8 @@ tokio.workspace = true
 libc.workspace = true
 
 [dev-dependencies]
+stationd-core = { workspace = true, features = ["testing"] }
+stationd-helpers = { workspace = true, features = ["testing"] }
 tokio = { workspace = true, features = ["test-util"] }
 uuid.workspace = true
 wiremock.workspace = true

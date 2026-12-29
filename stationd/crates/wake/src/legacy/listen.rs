@@ -8,7 +8,7 @@ use std::time::Duration;
 use tokio::sync::{broadcast, mpsc};
 
 use crate::eou;
-use stationd_core::{Cut, Heeding, Mic, Phrase, Sounding, Spot};
+use stationd_core::legacy::{Cut, Heeding, Mic, Phrase, Sounding, Spot};
 use stationd_helpers::journal::log;
 
 /// Audio before the wake event that goes into the phrase: the command
@@ -56,7 +56,7 @@ pub struct Ears {
 
 /// What started a spot.
 enum Cause {
-    Word(crate::Heard),
+    Word(crate::Caught),
     Button,
 }
 
@@ -201,10 +201,10 @@ async fn utterance(
 
 #[cfg(test)]
 mod tests {
-    use stationd_core::{End, KEEP, SAMPLE_RATE};
+    use stationd_core::legacy::{End, KEEP, SAMPLE_RATE};
 
     use super::*;
-    use stationd_helpers::audio::convert::ogg_to_pcm;
+    use stationd_helpers::legacy::convert::ogg_to_pcm;
 
     #[tokio::test]
     async fn takes_the_phrase_from_the_stream() {
@@ -238,7 +238,7 @@ mod tests {
     fn spot(sounding: &Sounding) -> Unchecked {
         let mic = Mic::default();
         mic.push(&[0; 512]);
-        let word = crate::Heard {
+        let word = crate::Caught {
             word: "алиса".into(),
             confirm: false,
             verifier: None,

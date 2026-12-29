@@ -12,9 +12,9 @@ use super::{Brain, rand_serial};
 use crate::legacy::config::TtsRoute;
 use crate::legacy::voice_features::Style;
 use crate::legacy::voices;
-use stationd_core::ProviderError;
-use stationd_helpers::audio::convert::Speech;
-use stationd_helpers::audio::{AudioError, OggOpusStream};
+use stationd_core::legacy::ProviderError;
+use stationd_helpers::audio::{AudioError, OggWriter};
+use stationd_helpers::legacy::convert::Speech;
 use stationd_providers::legacy::fallback::{self, Attempt, ChainError, Success};
 
 /// Synthesis requests in flight at once; free models are rate-limited.
@@ -55,7 +55,7 @@ impl Brain {
             true => voices::whispered(&self.config.tts, policy, self.moment()),
             false => voices::ordered(&self.config.tts, policy, self.moment()),
         };
-        let ogg = OggOpusStream::new(rand_serial()).map_err(encode_failed)?;
+        let ogg = OggWriter::new(rand_serial()).map_err(encode_failed)?;
         let same_voice_first = |chosen: &'a TtsRoute| -> Vec<&'a TtsRoute> {
             std::iter::once(chosen)
                 .chain(
@@ -144,10 +144,10 @@ impl Brain {
         &self,
         routes: &[&'a TtsRoute],
         text: &str,
-        ogg: OggOpusStream,
+        ogg: OggWriter,
         (gain, speed): (f32, Option<f32>),
         emit: &mut impl FnMut(Piece),
-    ) -> Result<(OggOpusStream, Result<&'a TtsRoute, ChainError>), ChainError> {
+    ) -> Result<(OggWriter, Result<&'a TtsRoute, ChainError>), ChainError> {
         let started = Instant::now();
         let (pcm_tx, mut pcm_rx) = mpsc::unbounded_channel::<Speech>();
         let synthesis = async move {
@@ -262,10 +262,10 @@ fn at_speed(route: &TtsRoute, speed: Option<f32>) -> Cow<'_, TtsRoute> {
 }
 
 async fn encode(
-    mut ogg: OggOpusStream,
+    mut ogg: OggWriter,
     mut speech: Speech,
     gain: f32,
-) -> Result<(OggOpusStream, Vec<u8>), ChainError> {
+) -> Result<(OggWriter, Vec<u8>), ChainError> {
     tokio::task::spawn_blocking(move || {
         stationd_skills::legacy::night::quieter(&mut speech.pcm, gain);
         let audio = ogg.push(&speech.pcm, speech.rate)?;

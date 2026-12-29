@@ -1,110 +1,10 @@
-//! Ordered fallback over provider routes.
-//!
-//! Routes are tried in configured order. A route that hits a rate limit or
-//! fails in a way likely to repeat is put on cooldown and moved behind the
-//! healthy ones until the cooldown expires, so a limited free model does not
-//! cost a round trip on every request.
-
-use std::collections::HashMap;
-use std::fmt;
-use std::sync::{Mutex, PoisonError};
-use std::time::Duration;
+//! The chain as the engines not rewritten yet walk it.
 
 use tokio::time::Instant;
 
 use stationd_core::ProviderError;
 
-const DEFAULT_RATE_LIMIT_COOLDOWN: Duration = Duration::from_secs(60);
-const MAX_COOLDOWN: Duration = Duration::from_secs(600);
-const TRANSIENT_COOLDOWN: Duration = Duration::from_secs(20);
-const MISCONFIGURED_COOLDOWN: Duration = Duration::from_secs(300);
-
-/// How long a route should rest after `err`, if at all.
-pub fn cooldown_for(err: &ProviderError) -> Option<Duration> {
-    match err {
-        ProviderError::RateLimited { retry_after } => Some(
-            retry_after
-                .unwrap_or(DEFAULT_RATE_LIMIT_COOLDOWN)
-                .min(MAX_COOLDOWN),
-        ),
-        ProviderError::Status { status, .. } => match status {
-            401..=404 => Some(MISCONFIGURED_COOLDOWN),
-            500.. => Some(TRANSIENT_COOLDOWN),
-            _ => None,
-        },
-        ProviderError::NoCredits => Some(MISCONFIGURED_COOLDOWN),
-        ProviderError::Timeout | ProviderError::Transport(_) => Some(TRANSIENT_COOLDOWN),
-        ProviderError::BadResponse(_) => None,
-    }
-}
-
-/// Cooldown deadlines per route label, shared between requests.
-#[derive(Default)]
-pub struct Cooldowns {
-    until: Mutex<HashMap<String, Instant>>,
-}
-
-impl Cooldowns {
-    pub fn is_cooling(&self, route: &str, now: Instant) -> bool {
-        self.lock().get(route).is_some_and(|until| *until > now)
-    }
-
-    /// Remaining cooldown per route, for status reporting.
-    pub fn snapshot(&self, now: Instant) -> Vec<(String, Duration)> {
-        let mut out: Vec<_> = self
-            .lock()
-            .iter()
-            .filter(|(_, until)| **until > now)
-            .map(|(route, until)| (route.clone(), *until - now))
-            .collect();
-        out.sort();
-        out
-    }
-
-    pub fn record(&self, route: &str, outcome: Result<(), &ProviderError>, now: Instant) {
-        let mut until = self.lock();
-        match outcome.err().and_then(cooldown_for) {
-            Some(rest) => {
-                until.insert(route.to_owned(), now + rest);
-            }
-            None => {
-                until.remove(route);
-            }
-        }
-    }
-
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Instant>> {
-        self.until.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct Attempt {
-    pub route: String,
-    pub error: ProviderError,
-}
-
-/// Every route failed.
-#[derive(Debug, Clone, PartialEq, thiserror::Error)]
-pub struct ChainError(pub Vec<Attempt>);
-
-impl fmt::Display for ChainError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("all routes failed")?;
-        for a in &self.0 {
-            write!(f, "; {}: {}", a.route, a.error)?;
-        }
-        Ok(())
-    }
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct Success<T> {
-    pub value: T,
-    pub route: String,
-    /// Routes that failed before `route` succeeded.
-    pub failures: Vec<Attempt>,
-}
+pub use crate::fallback::{Attempt, ChainError, Cooldowns, Success, cooldown_for};
 
 /// Healthy routes first in configured order, then cooling ones as a last resort.
 fn attempt_order(cooling: &[bool]) -> Vec<usize> {
@@ -155,6 +55,7 @@ where
 mod tests {
     use super::*;
     use std::cell::RefCell;
+    use std::time::Duration;
 
     fn limited() -> ProviderError {
         ProviderError::RateLimited {
@@ -167,29 +68,6 @@ mod tests {
             status: code,
             body: String::new(),
         }
-    }
-
-    #[test]
-    fn cooldown_policy() {
-        assert_eq!(cooldown_for(&limited()), Some(Duration::from_secs(30)));
-        let unbounded = ProviderError::RateLimited {
-            retry_after: Some(Duration::from_secs(86_400)),
-        };
-        assert_eq!(cooldown_for(&unbounded), Some(MAX_COOLDOWN));
-        let unknown = ProviderError::RateLimited { retry_after: None };
-        assert_eq!(cooldown_for(&unknown), Some(DEFAULT_RATE_LIMIT_COOLDOWN));
-        assert_eq!(cooldown_for(&status(401)), Some(MISCONFIGURED_COOLDOWN));
-        assert_eq!(
-            cooldown_for(&ProviderError::NoCredits),
-            Some(MISCONFIGURED_COOLDOWN)
-        );
-        assert_eq!(cooldown_for(&status(503)), Some(TRANSIENT_COOLDOWN));
-        assert_eq!(
-            cooldown_for(&ProviderError::Timeout),
-            Some(TRANSIENT_COOLDOWN)
-        );
-        assert_eq!(cooldown_for(&status(400)), None);
-        assert_eq!(cooldown_for(&ProviderError::BadResponse("x".into())), None);
     }
 
     #[test]

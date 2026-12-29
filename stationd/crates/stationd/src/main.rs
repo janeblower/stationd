@@ -24,14 +24,14 @@ use stationd_assistant::legacy::voice::Speaker;
 use stationd_assistant::legacy::voice_features::Style;
 use stationd_cloud::legacy::YandexConfig;
 use stationd_cloud::legacy::runtime::{self, Native, YandexDeps};
-use stationd_core::schedule::Schedule;
-use stationd_core::{Mic, Sounding, profile};
-use stationd_helpers::http::http_client;
+use stationd_core::legacy::schedule::Schedule;
+use stationd_core::legacy::{Mic, Sounding, profile};
 use stationd_helpers::journal::log;
+use stationd_helpers::legacy::http::http_client;
 use stationd_hw::legacy::buttons::MicMute;
 use stationd_hw::legacy::clock;
 use stationd_hw::legacy::ring::Ring;
-use stationd_panel as ui;
+use stationd_panel::legacy as ui;
 use stationd_player::legacy::bluetooth::BluetoothController;
 use stationd_player::legacy::duck::Ducker;
 use stationd_player::legacy::volume::Volume;
@@ -110,7 +110,7 @@ async fn main() -> anyhow::Result<()> {
 
 /// Runs the speaker until the panel saves another config.
 async fn run(config_path: &Path) -> anyhow::Result<()> {
-    stationd_helpers::journal::to_file_from_env().context("STATIOND_LOG")?;
+    stationd_helpers::legacy::journal::to_file_from_env().context("STATIOND_LOG")?;
     let config = Config::load(config_path)?;
     let native = Native::default();
     let alice_takes_phrases = config.alice_takes_phrases();
@@ -169,7 +169,7 @@ async fn run(config_path: &Path) -> anyhow::Result<()> {
     tokio::spawn(stationd_wifi::wifi::set_country(
         platform_cfg.wifi_country.clone(),
     ));
-    let wifi = Wifi::start(&keys_dir, lost);
+    let wifi = Wifi::start_with(&keys_dir, lost);
     let password = wifi.ap.password.clone();
     platform::start(
         volume.clone(),
@@ -314,7 +314,7 @@ async fn yandex_probe(config_path: Option<&Path>) -> anyhow::Result<()> {
         "hardware: {} (led={:?}, clock={})",
         hw.device_type, hw.led_kind, hw.has_clock
     );
-    let id = DeviceIdentity::load(&cfg, Path::new(stationd_core::device::QUASAR_DATA))?;
+    let id = DeviceIdentity::load(&cfg, Path::new(stationd_core::legacy::device::QUASAR_DATA))?;
     println!(
         "identity: device_id={} type={} uuid={}",
         id.device_id, id.device_type, id.uuid
@@ -565,7 +565,7 @@ async fn keep_night(brain: Arc<Brain>, station: Arc<Station>) {
         let Some(night) = brain.night() else {
             continue;
         };
-        let data = Path::new(stationd_core::device::QUASAR_DATA);
+        let data = Path::new(stationd_core::legacy::device::QUASAR_DATA);
         match night.enforce(&*station, &station.schedule, data, jiff::Timestamp::now()) {
             Ok(Some(level)) => log(format_args!(
                 "night mode: volume {level} lowered to {}",
@@ -724,7 +724,7 @@ fn command_model(platform: &config::Platform) -> Option<wake::Model> {
 fn spot(model: &Path, files: &[String]) -> anyhow::Result<()> {
     for file in files {
         let wav = std::fs::read(file).with_context(|| format!("read {file}"))?;
-        let speech = stationd_helpers::audio::convert::parse_wav(&wav)?;
+        let speech = stationd_helpers::legacy::convert::parse_wav(&wav)?;
         anyhow::ensure!(speech.rate == 16_000, "{file}: {} Hz", speech.rate);
         let mut detector = wake::Detector::new(wake::Model::load(model)?);
         let started = Instant::now();

@@ -223,6 +223,7 @@ mod tests {
         State {
             mode: Mode::Setup,
             note: None,
+            password: None,
             seen: vec![Seen {
                 ssid: "<Дом>".into(),
                 signal: -40,

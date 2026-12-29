@@ -63,13 +63,13 @@ pub fn gain(value: u8) -> f32 {
     if value == 0 {
         return 0.0;
     }
-    let min_db = stationd_core::profile::active().softvol_min_db;
+    let min_db = stationd_core::legacy::profile::active().softvol_min_db;
     let db = min_db - min_db * f32::from(value) / MAX_VALUE;
     10f32.powf(db / 20.0)
 }
 
 fn lowered(value: u8) -> u8 {
-    let min_db = stationd_core::profile::active().softvol_min_db;
+    let min_db = stationd_core::legacy::profile::active().softvol_min_db;
     let steps = (DUCK_DB / (-min_db / MAX_VALUE)).round() as u8;
     value.saturating_sub(steps).max(1)
 }
@@ -215,7 +215,7 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     use super::*;
-    use crate::testing::{Fake, ducker};
+    use crate::legacy::testing::{Fake, ducker};
 
     #[test]
     fn reads_amixer_values() {

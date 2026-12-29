@@ -8,7 +8,7 @@ use tokio::sync::broadcast;
 use super::execute::fire_callback;
 use super::state::{SharedState, StackCallback};
 use super::voice::{stream_ended, switch_track};
-use stationd_core::{By, Command, Event};
+use stationd_core::legacy::{By, Command, Event};
 use stationd_helpers::journal::log;
 
 pub(super) async fn follow(shared: Arc<SharedState>, mut events: broadcast::Receiver<Event>) {

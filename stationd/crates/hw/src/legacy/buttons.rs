@@ -96,7 +96,10 @@ pub enum Press {
 
 /// The press in one `input_event`, if it is one of ours.
 pub fn press(event: &[u8; EVENT_SIZE]) -> Option<Press> {
-    press_with_mute_mode(event, stationd_core::profile::active().mute_key_is_state)
+    press_with_mute_mode(
+        event,
+        stationd_core::legacy::profile::active().mute_key_is_state,
+    )
 }
 
 /// Like [`press`], with explicit `mute_key_is_state` for testing both hardware modes:
@@ -151,7 +154,7 @@ impl MicMute {
     /// The switch's state at start, read from the device. It does not stop
     /// the key from toggling: a switch that never moves reads off too.
     pub fn read_switch(&self, device: &File) {
-        if stationd_core::profile::active().mute_key_is_state {
+        if stationd_core::legacy::profile::active().mute_key_is_state {
             match key_mute_on(device) {
                 Ok(on) => {
                     self.muted.store(on, Ordering::Relaxed);

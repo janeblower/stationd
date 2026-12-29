@@ -1,8 +1,8 @@
 use super::*;
 use stationd_assistant::legacy::config::Secret;
-use stationd_core::ProviderError;
-use stationd_helpers::audio::convert::wav;
-use stationd_helpers::http::http_client;
+use stationd_core::legacy::ProviderError;
+use stationd_helpers::legacy::convert::wav;
+use stationd_helpers::legacy::http::http_client;
 
 const PASSWORD: &str = "correct horse";
 const OLD_KEY: &str = "sk-old-0123456789";
@@ -30,7 +30,7 @@ impl Fixture {
         std::fs::write(&config_path, config.to_string()).unwrap();
         let config = Config::load(&config_path).unwrap();
         let keys = [("openrouter".to_owned(), Secret::new(OLD_KEY))].into();
-        let speaker = stationd_core::testing::Recorder::new();
+        let speaker = stationd_core::legacy::testing::Recorder::new();
         let brain = Brain::new(config, keys, http_client().unwrap())
             .with_speaker(speaker.clone(), speaker.schedule.clone());
         let brain = Arc::new(brain);
@@ -577,7 +577,7 @@ fn wav_header_describes_the_pcm() {
     assert_eq!(u32::from_le_bytes(out[40..44].try_into().unwrap()), 6);
 }
 
-const CURRENCY: &str = include_str!("../../../../docs/examples/plugins/currency.json");
+const CURRENCY: &str = include_str!("../../../../../docs/examples/plugins/currency.json");
 
 fn with_api(f: &Fixture, base: &str) -> serde_json::Value {
     let mut config = current_config(f);
@@ -899,7 +899,7 @@ async fn the_mcp_example_plugin_imports() {
     let f = Fixture::new();
     let cookie = f.session().await;
     let manifest: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../../docs/examples/plugins/ha-mcp.json"
+        "../../../../../docs/examples/plugins/ha-mcp.json"
     ))
     .unwrap();
     let resp = f
@@ -1194,7 +1194,7 @@ let b = ;",
     assert_eq!(out, json!({}));
 }
 
-const RAIN: &str = include_str!("../../../../docs/examples/plugins/rain-watering.rhai.json");
+const RAIN: &str = include_str!("../../../../../docs/examples/plugins/rain-watering.rhai.json");
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_rhai_example_imports_and_advises_from_the_forecast() {

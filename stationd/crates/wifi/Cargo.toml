@@ -15,4 +15,5 @@ stationd-helpers.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
+stationd-helpers = { workspace = true, features = ["testing"] }
 tokio = { workspace = true, features = ["test-util"] }

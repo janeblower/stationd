@@ -12,6 +12,8 @@ pub mod runtime;
 pub mod smart_volume;
 #[cfg(any(test, feature = "testing"))]
 pub mod test_directives;
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;
 pub mod uniproxy;
 pub mod uniproxy_proto;
 pub mod wire;

@@ -1,5 +1,5 @@
 use super::*;
-use stationd_helpers::web::{HttpAuth, HttpConnection};
+use stationd_helpers::legacy::web::{HttpAuth, HttpConnection};
 use wiremock::matchers::{body_partial_json, header, method};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 

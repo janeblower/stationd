@@ -1,6 +1,6 @@
 use super::*;
 use crate::legacy::config::{Connection, OpenMeteoConnection};
-use stationd_helpers::web::HttpConnection;
+use stationd_helpers::legacy::web::HttpConnection;
 use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -24,7 +24,7 @@ fn host(server: &MockServer) -> Host {
     Host {
         apis: [(
             "open_meteo".to_owned(),
-            stationd_helpers::web::Api::new(conn, "".into()),
+            stationd_helpers::legacy::web::Api::new(conn, "".into()),
         )]
         .into(),
         connections: [("open_meteo".to_owned(), view)].into(),

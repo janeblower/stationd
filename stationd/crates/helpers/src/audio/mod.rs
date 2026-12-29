@@ -1,5 +1,4 @@
-//! Speech audio conversion: PCM → Ogg/Opus, the only format aliced plays from
-//! a TTS stream.
+//! Ogg/Opus both ways, resampling and WAV. Everything is 16-bit mono.
 
 use std::ptr::NonNull;
 
@@ -11,7 +10,14 @@ use unsafe_libopus::{
     opus_encoder_destroy,
 };
 
-pub mod convert;
+use crate::dsp::bessel_i0;
+
+pub mod wav;
+
+mod reader;
+
+pub use reader::OggReader;
+pub use wav::{Sample, pcm_bytes, to_mono};
 
 /// Opus works on 48 kHz internally; Ogg granule positions are always in 48 kHz samples.
 pub const OPUS_RATE: u32 = 48_000;
@@ -281,19 +287,6 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
     lanes.iter().sum()
 }
 
-fn bessel_i0(x: f64) -> f64 {
-    let q = x * x / 4.0;
-    let (mut term, mut sum) = (1.0, 1.0);
-    for k in 1..50 {
-        term *= q / f64::from(k * k);
-        sum += term;
-        if term < sum * 1e-12 {
-            break;
-        }
-    }
-    sum
-}
-
 fn gcd(a: u64, b: u64) -> u64 {
     if b == 0 { a } else { gcd(b, a % b) }
 }
@@ -310,7 +303,7 @@ pub fn pcm_from_le_bytes(bytes: &[u8]) -> Vec<i16> {
 
 /// Encodes mono PCM at `rate` into a complete Ogg/Opus stream.
 pub fn encode_ogg_opus(pcm: &[i16], rate: u32, serial: u32) -> Result<Vec<u8>, AudioError> {
-    let mut stream = OggOpusStream::new(serial)?;
+    let mut stream = OggWriter::new(serial)?;
     let mut ogg = stream.push(pcm, rate)?;
     ogg.extend(stream.finish()?);
     Ok(ogg)
@@ -318,7 +311,7 @@ pub fn encode_ogg_opus(pcm: &[i16], rate: u32, serial: u32) -> Result<Vec<u8>, A
 
 /// One Ogg/Opus logical stream built from PCM that arrives in pieces; the
 /// concatenated output of every call is a single valid stream.
-pub struct OggOpusStream {
+pub struct OggWriter {
     encoder: Encoder,
     writer: PacketWriter<'static, Vec<u8>>,
     serial: u32,
@@ -332,7 +325,7 @@ pub struct OggOpusStream {
     encoded_frames: u64,
 }
 
-impl OggOpusStream {
+impl OggWriter {
     pub fn new(serial: u32) -> Result<Self, AudioError> {
         let encoder = Encoder::new()?;
         let pre_skip = encoder.lookahead()?;
@@ -619,7 +612,7 @@ mod tests {
 
     #[test]
     fn streamed_pieces_form_one_valid_stream() {
-        let mut stream = OggOpusStream::new(42).unwrap();
+        let mut stream = OggWriter::new(42).unwrap();
         let mut ogg = Vec::new();
         let parts = [
             sine(24_000, 300.0, 0.73),
@@ -683,7 +676,7 @@ mod tests {
 
     #[test]
     fn finish_right_after_new_is_a_valid_stream() {
-        let pkts = packets(&OggOpusStream::new(5).unwrap().finish().unwrap());
+        let pkts = packets(&OggWriter::new(5).unwrap().finish().unwrap());
         assert_eq!(pkts.len(), 3);
         assert!(pkts[2].last_in_stream());
     }

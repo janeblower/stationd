@@ -11,6 +11,7 @@ use tokio::sync::{broadcast, mpsc};
 
 use stationd_helpers::journal::log;
 
+mod contract;
 pub mod eou;
 mod fbank;
 pub mod legacy;
@@ -18,6 +19,7 @@ mod nnet;
 pub mod vad;
 mod verify;
 
+pub use contract::*;
 pub use verify::Verifier;
 
 pub const ACTIVATION: &str = "/system/vendor/quasar/spotter_models/activation";
@@ -306,7 +308,7 @@ impl Detector {
 }
 
 /// A word heard by [`listen`]; `confirm` says asr-golos must hear it too.
-pub struct Heard {
+pub struct Caught {
     pub word: String,
     pub confirm: bool,
     /// The stock second stage, tried before asr-golos.
@@ -319,7 +321,7 @@ pub fn listen(
     models: Vec<(Model, bool)>,
     mut live: broadcast::Receiver<Arc<[i16]>>,
     muted: impl Fn() -> bool + Send + 'static,
-) -> mpsc::UnboundedReceiver<Heard> {
+) -> mpsc::UnboundedReceiver<Caught> {
     let (tx, rx) = mpsc::unbounded_channel();
     let mut detectors: Vec<(Detector, bool)> = models
         .into_iter()
@@ -351,7 +353,7 @@ pub fn listen(
                 for hit in d.push(&block) {
                     let word = d.name(hit.word);
                     log(format_args!("wake: «{word}» heard, score {:.2}", hit.score));
-                    let heard = Heard {
+                    let heard = Caught {
                         word: word.to_owned(),
                         confirm: *confirm,
                         verifier: d.verifier.clone(),
@@ -438,7 +440,7 @@ mod tests {
         assert!(!confirms("харис харис", "алиса"));
     }
 
-    fn heard(muted: impl Fn() -> bool + Send + 'static) -> Vec<Heard> {
+    fn heard(muted: impl Fn() -> bool + Send + 'static) -> Vec<Caught> {
         let (tx, rx) = broadcast::channel(64);
         let mut heard = listen(vec![(Model::hears_all(), true)], rx, muted);
         for _ in 0..20 {

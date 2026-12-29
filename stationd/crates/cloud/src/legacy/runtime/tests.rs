@@ -30,8 +30,8 @@ use crate::proto::{
     ServerEvent, ServerMessage, SynchronizeStateResponse, TtsSpeak, VoiceResponse, client_message,
     server_message, stream_control,
 };
-use stationd_core::schedule::Kind as ScheduleKind;
-use stationd_core::{Event, Spot};
+use stationd_core::legacy::schedule::Kind as ScheduleKind;
+use stationd_core::legacy::{Event, Spot};
 
 mod native;
 

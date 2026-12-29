@@ -24,7 +24,7 @@ use std::time::Duration;
 
 use tokio::sync::watch;
 
-use stationd_core::profile::{self, HardwareSpec, LedKind};
+use stationd_core::legacy::profile::{self, HardwareSpec, LedKind};
 use stationd_helpers::journal::log;
 
 pub const FB: &str = "/dev/fb0";

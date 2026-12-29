@@ -1,6 +1,6 @@
 use super::*;
 use serde_json::json;
-use stationd_helpers::web::private;
+use stationd_helpers::legacy::web::private;
 use wiremock::matchers::{body_json, header as has_header, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 

@@ -11,8 +11,8 @@ use super::{Brain, lock, random_u64, say, unrepeated, words};
 use crate::legacy::config::TtsRoute;
 use crate::legacy::fillers::{self, Entry};
 use crate::legacy::voices;
-use stationd_core::Category;
-use stationd_helpers::audio::convert::Speech;
+use stationd_core::legacy::Category;
+use stationd_helpers::legacy::convert::Speech;
 
 /// Between two phrases made ahead of time: the free voices are rate-limited
 /// and answers need them more.

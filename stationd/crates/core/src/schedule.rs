@@ -1,10 +1,10 @@
 //! Timers, alarms, reminders and sleep timers, kept in a file so they
-//! outlive a restart. What is due is only returned; the assistant rings
-//! and says it.
+//! outlive a restart. What is due is only told; the assistant rings and
+//! says it.
 
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use anyhow::{Context, bail};
 use jiff::Timestamp;
@@ -12,14 +12,20 @@ use jiff::civil::{Date, DateTime, Time};
 use jiff::tz::TimeZone;
 use serde::{Deserialize, Serialize};
 
-use crate::Command;
-use crate::device::Player;
+use stationd_helpers::fs::write_atomic;
 use stationd_helpers::journal::log;
+use stationd_helpers::lock;
+use tokio::sync::mpsc;
+
+use crate::{Command, Done};
 
 const MAX_TIMER_S: i64 = 24 * 3600;
 /// The model adds entries, so a loop of tool calls must not fill the flash.
 const MAX_ENTRIES: usize = 50;
 const MAX_TEXT_CHARS: usize = 200;
+/// Seconds after which it is too late to ring, as after a night unplugged.
+const LATE_S: i64 = 10 * 60;
+const TICK: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -44,45 +50,111 @@ pub struct Entry {
     /// Seconds a paused timer had left.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paused_left: Option<i64>,
-    /// The stream a sleep timer stops; it is dropped once that stream stops.
+    /// The stream a sleep timer stops.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub stream: String,
 }
 
 pub struct Schedule {
     path: Option<PathBuf>,
-    tz: TimeZone,
+    tz: Mutex<TimeZone>,
     entries: Mutex<Vec<Entry>>,
-    /// Unix seconds of the last alarm that came due.
-    last_alarm: AtomicI64,
-    /// The stream the player plays.
-    playing: Mutex<Option<String>>,
 }
 
 impl Schedule {
-    /// Reads `path` if it is there; without a path nothing is kept on disk.
-    pub fn load(path: Option<PathBuf>, tz: TimeZone) -> anyhow::Result<Self> {
-        let entries = match &path {
-            Some(p) if p.exists() => {
-                let text =
-                    std::fs::read_to_string(p).with_context(|| format!("read {}", p.display()))?;
-                serde_json::from_str(&text).with_context(|| format!("parse {}", p.display()))?
-            }
-            _ => Vec::new(),
-        };
-        Ok(Self {
+    /// Reads `path` if it is there; without a path nothing is kept on disk. A
+    /// file that cannot be read is put aside, so that nothing overwrites it.
+    pub fn load(path: Option<PathBuf>, tz: TimeZone) -> Self {
+        let entries = path.as_deref().map_or_else(Vec::new, |p| {
+            read(p).unwrap_or_else(|err| {
+                log(format_args!("schedule: {err:#}; starting empty"));
+                let _ = std::fs::rename(p, p.with_extension("json.bad"));
+                Vec::new()
+            })
+        });
+        Self {
             path,
-            tz,
+            tz: Mutex::new(tz),
             entries: Mutex::new(entries),
-            last_alarm: AtomicI64::new(0),
-            playing: Mutex::default(),
-        })
+        }
+    }
+
+    /// Alarms and reminders keep their time on the clock.
+    pub fn set_tz(&self, tz: TimeZone) {
+        let old = std::mem::replace(&mut *lock(&self.tz), tz.clone());
+        if old == tz {
+            return;
+        }
+        let mut entries = self.entries();
+        for e in entries
+            .iter_mut()
+            .filter(|e| matches!(e.kind, Kind::Alarm | Kind::Reminder))
+        {
+            let moved = Timestamp::from_second(e.at)
+                .map(|at| at.to_zoned_datetime(old.clone()).datetime())
+                .and_then(|local| local.to_zoned_datetime(tz.clone()));
+            if let Ok(at) = moved {
+                e.at = at.timestamp().as_second();
+            }
+        }
+        if let Err(err) = self.save(&entries) {
+            log(format_args!("schedule: {err:#}"));
+        }
+    }
+
+    /// Sends what comes due. An entry late by more than [`LATE_S`] no longer
+    /// rings; a reminder is still said.
+    pub async fn run(self: Arc<Self>, due: mpsc::UnboundedSender<Entry>) {
+        loop {
+            tokio::time::sleep(TICK).await;
+            let now = Timestamp::now();
+            for entry in self
+                .fire_due(now)
+                .into_iter()
+                .filter_map(|e| timely(e, now))
+            {
+                if due.send(entry).is_err() {
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Carries out the commands about entries; `None` for any other command.
+    /// `playing` is the stream a sleep timer would stop.
+    pub fn act(&self, command: &Command, playing: Option<&str>) -> Option<Result<Done, String>> {
+        let now = Timestamp::now();
+        let entry = match command {
+            Command::AddTimer { seconds, title } => self.add_timer(now, *seconds, title),
+            Command::AddReminder { at, text } => self.add_reminder(now, at, text),
+            Command::AddAlarm {
+                time,
+                date,
+                days,
+                title,
+            } => self.add_alarm(now, time, date.as_deref(), days, title),
+            Command::AddStop { seconds, title } => playing
+                .context("сейчас ничего не играет")
+                .and_then(|stream| self.add_stop(now, *seconds, title, stream)),
+            Command::Cancel(id) => self.cancel(*id),
+            Command::PauseEntry(id, pause) => self.pause(now, *id, *pause),
+            Command::ClearStop => {
+                let cleared = self.clear_stop();
+                return Some(
+                    cleared
+                        .map(|()| Done::Nothing)
+                        .map_err(|e| format!("{e:#}")),
+                );
+            }
+            _ => return None,
+        };
+        Some(entry.map(Done::Entry).map_err(|e| format!("{e:#}")))
     }
 
     /// Starts a timer of `seconds`.
     pub fn add_timer(&self, now: Timestamp, seconds: i64, title: &str) -> anyhow::Result<Entry> {
         if !(1..=MAX_TIMER_S).contains(&seconds) {
-            bail!("a timer runs from 1 s to {MAX_TIMER_S} s");
+            bail!("таймер бывает от одной секунды до суток");
         }
         let mut entries = self.entries();
         check_room(&entries, title)?;
@@ -103,15 +175,15 @@ impl Schedule {
     /// Remembers `text` to be said at the local time `at`, `YYYY-MM-DDTHH:MM`.
     pub fn add_reminder(&self, now: Timestamp, at: &str, text: &str) -> anyhow::Result<Entry> {
         if text.trim().is_empty() {
-            bail!("the reminder has no text");
+            bail!("у напоминания нет текста");
         }
         let local: DateTime = at
             .trim()
             .parse()
-            .with_context(|| format!("{at:?} is not YYYY-MM-DDTHH:MM"))?;
-        let when = local.to_zoned_datetime(self.tz.clone())?.timestamp();
+            .with_context(|| format!("{at:?} не похоже на YYYY-MM-DDTHH:MM"))?;
+        let when = local.to_zoned_datetime(self.tz())?.timestamp();
         if when <= now {
-            bail!("{at} has already passed");
+            bail!("{at} уже прошло");
         }
         let mut entries = self.entries();
         check_room(&entries, text)?;
@@ -142,30 +214,30 @@ impl Schedule {
         let time: Time = time
             .trim()
             .parse()
-            .with_context(|| format!("{time:?} is not HH:MM"))?;
+            .with_context(|| format!("{time:?} не похоже на HH:MM"))?;
         if days.iter().any(|d| !(1..=7).contains(d)) {
-            bail!("days go from 1 (Monday) to 7 (Sunday)");
+            bail!("дни недели — числа от 1 (понедельник) до 7 (воскресенье)");
         }
         let mut days = days.to_vec();
         days.sort_unstable();
         days.dedup();
         let date: Option<Date> = match date.map(str::trim).filter(|d| !d.is_empty()) {
-            Some(_) if !days.is_empty() => bail!("give either days or a date, not both"),
+            Some(_) if !days.is_empty() => bail!("нужны либо дни недели, либо дата"),
             Some(d) => Some(
                 d.parse()
-                    .with_context(|| format!("{d:?} is not YYYY-MM-DD"))?,
+                    .with_context(|| format!("{d:?} не похоже на YYYY-MM-DD"))?,
             ),
             None => None,
         };
         let at = match date {
             Some(d) => d
                 .to_datetime(time)
-                .to_zoned_datetime(self.tz.clone())?
+                .to_zoned_datetime(self.tz())?
                 .timestamp(),
-            None => next_ring(now, time, &days, &self.tz)?,
+            None => next_ring(now, time, &days, &self.tz())?,
         };
         if at <= now {
-            bail!("{} has already passed", self.local_time(at.as_second()));
+            bail!("{} уже прошло", self.local_time(at.as_second()));
         }
         let mut entries = self.entries();
         check_room(&entries, title)?;
@@ -183,15 +255,18 @@ impl Schedule {
         Ok(entry)
     }
 
-    /// Stops the stream playing now after `minutes`. A newer sleep timer
-    /// replaces the older one.
-    pub fn add_stop(&self, now: Timestamp, seconds: i64, text: &str) -> anyhow::Result<Entry> {
+    /// Stops `stream` after `seconds`. A newer sleep timer replaces the older
+    /// one.
+    pub fn add_stop(
+        &self,
+        now: Timestamp,
+        seconds: i64,
+        text: &str,
+        stream: &str,
+    ) -> anyhow::Result<Entry> {
         if !(1..=MAX_TIMER_S).contains(&seconds) {
-            bail!("a sleep timer runs from 1 s to {MAX_TIMER_S} s");
+            bail!("таймер сна бывает от одной секунды до суток");
         }
-        let Some(stream) = self.playing() else {
-            bail!("nothing is playing");
-        };
         let mut entries = self.entries();
         entries.retain(|e| e.kind != Kind::Stop);
         check_room(&entries, text)?;
@@ -202,52 +277,11 @@ impl Schedule {
             text: text.to_owned(),
             days: Vec::new(),
             paused_left: None,
-            stream,
+            stream: stream.to_owned(),
         };
         entries.push(entry.clone());
         self.save(&entries)?;
         Ok(entry)
-    }
-
-    /// The player as a request saw it.
-    pub fn observe(&self, player: &Player) {
-        let playing = player.state == "playing";
-        self.now_playing(playing.then(|| player.stream_id.clone()));
-    }
-
-    pub fn playing(&self) -> Option<String> {
-        lock(&self.playing).clone()
-    }
-
-    /// Follows the player through what it is told: a pause, a stop or another
-    /// stream ends the sleep timer.
-    pub fn follow(&self, command: &Command) {
-        match command {
-            Command::Play(stream) => self.now_playing(Some(stream.id.clone())),
-            Command::Pause | Command::StopPlayer => self.now_playing(None),
-            _ => {}
-        }
-    }
-
-    /// The stream `id` came to its end; so does its sleep timer.
-    pub fn ended(&self, id: &str) {
-        if self.playing().as_deref() == Some(id) {
-            self.now_playing(None);
-        }
-    }
-
-    fn now_playing(&self, stream: Option<String>) {
-        lock(&self.playing).clone_from(&stream);
-        let mut entries = self.entries();
-        let stale = |e: &Entry| e.kind == Kind::Stop && stream.as_ref() != Some(&e.stream);
-        if !entries.iter().any(stale) {
-            return;
-        }
-        entries.retain(|e| !stale(e));
-        log(format_args!("sleep timer: the player stopped, dropped"));
-        if let Err(err) = self.save(&entries) {
-            log(format_args!("schedule: {err:#}"));
-        }
     }
 
     /// Drops the sleep timer, if there is one.
@@ -267,11 +301,11 @@ impl Schedule {
             .iter_mut()
             .find(|e| e.id == id && e.kind == Kind::Timer)
         else {
-            bail!("no timer {id}");
+            bail!("таймера {id} нет");
         };
         match (pause, e.paused_left) {
-            (true, Some(_)) => bail!("timer {id} is already paused"),
-            (false, None) => bail!("timer {id} is not paused"),
+            (true, Some(_)) => bail!("таймер {id} уже на паузе"),
+            (false, None) => bail!("таймер {id} не на паузе"),
             (true, None) => {
                 e.paused_left = Some((e.at - now.as_second()).max(0));
             }
@@ -285,12 +319,6 @@ impl Schedule {
         Ok(entry)
     }
 
-    /// Whether an alarm came due within `window_s` before `now`.
-    pub fn alarm_rang_within(&self, now: Timestamp, window_s: i64) -> bool {
-        let last = self.last_alarm.load(Ordering::Relaxed);
-        last > 0 && now.as_second() - last <= window_s
-    }
-
     pub fn list(&self) -> Vec<Entry> {
         let mut entries = self.entries().clone();
         entries.sort_by_key(|e| e.at);
@@ -300,7 +328,7 @@ impl Schedule {
     pub fn cancel(&self, id: u32) -> anyhow::Result<Entry> {
         let mut entries = self.entries();
         let Some(pos) = entries.iter().position(|e| e.id == id) else {
-            bail!("no timer or reminder {id}");
+            bail!("записи {id} нет");
         };
         let entry = entries.remove(pos);
         self.save(&entries)?;
@@ -309,7 +337,7 @@ impl Schedule {
 
     /// Takes out and returns what is due at `now`; a repeating alarm moves to
     /// its next day.
-    pub fn fire_due(&self, now: Timestamp) -> Vec<Entry> {
+    fn fire_due(&self, now: Timestamp) -> Vec<Entry> {
         let mut entries = self.entries();
         let (due, mut kept): (Vec<Entry>, Vec<Entry>) = entries
             .iter()
@@ -319,12 +347,11 @@ impl Schedule {
             return due;
         }
         for e in due.iter().filter(|e| e.kind == Kind::Alarm) {
-            self.last_alarm.store(e.at, Ordering::Relaxed);
             let next = Timestamp::from_second(e.at)
                 .ok()
                 .filter(|_| !e.days.is_empty())
-                .map(|at| at.to_zoned_datetime(self.tz.clone()).time())
-                .and_then(|time| next_ring(now, time, &e.days, &self.tz).ok());
+                .map(|at| at.to_zoned_datetime(self.tz()).time())
+                .and_then(|time| next_ring(now, time, &e.days, &self.tz()).ok());
             if let Some(next) = next {
                 kept.push(Entry {
                     at: next.as_second(),
@@ -343,25 +370,20 @@ impl Schedule {
     /// `at` as the local wall time, for the model.
     pub fn local_time(&self, at: i64) -> String {
         Timestamp::from_second(at)
-            .map(|t| {
-                t.to_zoned_datetime(self.tz.clone())
-                    .strftime("%Y-%m-%dT%H:%M:%S")
-            })
+            .map(|t| t.to_zoned_datetime(self.tz()).strftime("%Y-%m-%dT%H:%M:%S"))
             .map_or_else(|_| at.to_string(), |s| s.to_string())
     }
 
-    pub fn tz(&self) -> &TimeZone {
-        &self.tz
+    pub fn tz(&self) -> TimeZone {
+        lock(&self.tz).clone()
     }
 
     fn save(&self, entries: &[Entry]) -> anyhow::Result<()> {
         let Some(path) = &self.path else {
             return Ok(());
         };
-        let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(entries)?)
-            .with_context(|| format!("write {}", tmp.display()))?;
-        std::fs::rename(&tmp, path).with_context(|| format!("replace {}", path.display()))
+        write_atomic(path, &serde_json::to_vec_pretty(entries)?, false)
+            .with_context(|| format!("write {}", path.display()))
     }
 
     fn entries(&self) -> MutexGuard<'_, Vec<Entry>> {
@@ -369,16 +391,38 @@ impl Schedule {
     }
 }
 
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(PoisonError::into_inner)
+fn read(path: &Path) -> anyhow::Result<Vec<Entry>> {
+    match std::fs::read(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        read => {
+            let text = read.with_context(|| format!("read {}", path.display()))?;
+            serde_json::from_slice(&text).with_context(|| format!("parse {}", path.display()))
+        }
+    }
+}
+
+/// `entry` as it is to be told at `now`, or nothing when it is too late.
+fn timely(entry: Entry, now: Timestamp) -> Option<Entry> {
+    if now.as_second() - entry.at <= LATE_S {
+        return Some(entry);
+    }
+    if entry.kind == Kind::Reminder {
+        let text = format!("Пропущено напоминание: {}", entry.text);
+        return Some(Entry { text, ..entry });
+    }
+    log(format_args!(
+        "schedule: {:?} {} came due while the speaker was off, dropped",
+        entry.kind, entry.id
+    ));
+    None
 }
 
 fn check_room(entries: &[Entry], text: &str) -> anyhow::Result<()> {
     if entries.len() >= MAX_ENTRIES {
-        bail!("there are already {MAX_ENTRIES} timers and reminders");
+        bail!("уже есть {MAX_ENTRIES} таймеров и напоминаний, больше не поместится");
     }
     if text.chars().count() > MAX_TEXT_CHARS {
-        bail!("the text is longer than {MAX_TEXT_CHARS} characters");
+        bail!("текст длиннее {MAX_TEXT_CHARS} знаков");
     }
     Ok(())
 }
@@ -401,7 +445,7 @@ fn next_ring(now: Timestamp, time: Time, days: &[u8], tz: &TimeZone) -> anyhow::
             return Ok(at);
         }
     }
-    bail!("no day to ring on")
+    bail!("не нашлось дня для будильника")
 }
 
 fn next_id(entries: &[Entry]) -> u32 {
@@ -411,23 +455,19 @@ fn next_id(entries: &[Entry]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Stream;
+    use stationd_helpers::testing::temp_dir;
 
     fn utc_plus_7() -> TimeZone {
         TimeZone::get("Asia/Bangkok").unwrap()
     }
 
     fn schedule(path: Option<PathBuf>) -> Schedule {
-        Schedule::load(path, utc_plus_7()).unwrap()
+        Schedule::load(path, utc_plus_7())
     }
 
     /// 2026-12-02 23:00:00 in Bangkok (UTC+7).
     fn now() -> Timestamp {
         "2026-12-02T16:00:00Z".parse().unwrap()
-    }
-
-    fn temp_path() -> PathBuf {
-        std::env::temp_dir().join(format!("stationd-schedule-{}.json", uuid::Uuid::new_v4()))
     }
 
     #[test]
@@ -471,11 +511,12 @@ mod tests {
 
     #[test]
     fn an_entry_of_a_speaker_with_maind_still_loads() {
-        let path = temp_path();
+        let dir = temp_dir("schedule");
+        let path = dir.join("schedule.json");
         let old = r#"[{"id": 3, "kind": "timer", "at": 1, "text": "чай", "local": true}]"#;
         std::fs::write(&path, old).unwrap();
         let s = schedule(Some(path.clone()));
-        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
         assert_eq!(s.fire_due(now())[0].id, 3);
     }
 
@@ -491,7 +532,8 @@ mod tests {
 
     #[test]
     fn entries_survive_a_restart() {
-        let path = temp_path();
+        let dir = temp_dir("schedule");
+        let path = dir.join("schedule.json");
         let s = schedule(Some(path.clone()));
         s.add_reminder(now(), "2026-12-03T08:00", "зарядка")
             .unwrap();
@@ -501,7 +543,70 @@ mod tests {
         let list = again.list();
         assert_eq!(list.len(), 1);
         assert_eq!((list[0].id, list[0].text.as_str()), (2, "работа"));
-        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_broken_file_is_put_aside() {
+        let dir = temp_dir("schedule");
+        let path = dir.join("schedule.json");
+        std::fs::write(&path, "[{").unwrap();
+        let s = schedule(Some(path.clone()));
+        assert!(s.list().is_empty());
+        s.add_timer(now(), 60, "").unwrap();
+        let kept = std::fs::read_to_string(dir.join("schedule.json.bad")).unwrap();
+        assert_eq!(kept, "[{");
+        assert_eq!(schedule(Some(path)).list().len(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn another_zone_keeps_the_time_on_the_clock() {
+        let s = schedule(None);
+        s.add_alarm(now(), "07:00", None, &[], "").unwrap();
+        s.add_timer(now(), 60, "").unwrap();
+        s.set_tz(TimeZone::get("Europe/Moscow").unwrap());
+        let list = s.list();
+        assert_eq!(list[0].at, now().as_second() + 60);
+        assert_eq!(s.local_time(list[1].at), "2026-12-03T07:00:00");
+    }
+
+    #[test]
+    fn what_came_due_long_ago_does_not_ring() {
+        let s = schedule(None);
+        s.add_timer(now(), 60, "чай").unwrap();
+        s.add_reminder(now(), "2026-12-02T23:01", "плита").unwrap();
+        let due = s.fire_due(now() + jiff::SignedDuration::from_secs(3600));
+        let hour_later = now() + jiff::SignedDuration::from_secs(3600);
+        let told: Vec<Entry> = due
+            .iter()
+            .cloned()
+            .filter_map(|e| timely(e, hour_later))
+            .collect();
+        assert_eq!(told.len(), 1);
+        assert_eq!(told[0].text, "Пропущено напоминание: плита");
+        let soon = now() + jiff::SignedDuration::from_secs(90);
+        assert!(due.into_iter().all(|e| timely(e, soon).is_some()));
+    }
+
+    #[test]
+    fn commands_about_entries_are_carried_out_here() {
+        let s = schedule(None);
+        let timer = Command::AddTimer {
+            seconds: 60,
+            title: String::new(),
+        };
+        assert!(matches!(s.act(&timer, None), Some(Ok(Done::Entry(e))) if e.id == 1));
+        let sleep = Command::AddStop {
+            seconds: 60,
+            title: String::new(),
+        };
+        assert!(s.act(&sleep, None).unwrap().is_err(), "nothing is playing");
+        s.act(&sleep, Some("s1")).unwrap().unwrap();
+        assert_eq!(s.act(&Command::ClearStop, None), Some(Ok(Done::Nothing)));
+        assert_eq!(s.list().len(), 1);
+        assert!(s.act(&Command::Cancel(9), None).unwrap().is_err());
+        assert_eq!(s.act(&Command::Pause, None), None);
     }
 
     #[test]
@@ -552,10 +657,8 @@ mod tests {
             .unwrap();
         let once = s.add_alarm(now(), "07:00", None, &[], "").unwrap();
         let ring = Timestamp::from_second(daily.at).unwrap();
-        assert!(!s.alarm_rang_within(ring, 1800));
         let fired = s.fire_due(ring);
         assert_eq!(fired.len(), 2);
-        assert!(s.alarm_rang_within(ring + jiff::SignedDuration::from_secs(60), 1800));
         let left = s.list();
         assert_eq!(left.len(), 1);
         assert_eq!(
@@ -586,46 +689,17 @@ mod tests {
     }
 
     #[test]
-    fn a_sleep_timer_stops_the_player_and_replaces_the_last_one() {
+    fn a_sleep_timer_replaces_the_last_one() {
         let s = schedule(None);
-        assert!(
-            s.add_stop(now(), 1800, "дождь").is_err(),
-            "nothing is playing"
-        );
-        s.now_playing(Some("s1".into()));
-        s.add_stop(now(), 1800, "дождь").unwrap();
-        let last = s.add_stop(now(), 600, "море").unwrap();
+        s.add_stop(now(), 1800, "дождь", "s1").unwrap();
+        let last = s.add_stop(now(), 600, "море", "s1").unwrap();
         assert_eq!(s.list().len(), 1);
-        assert!(s.add_stop(now(), 0, "").is_err());
+        assert!(s.add_stop(now(), 0, "", "s1").is_err());
         let fired = s.fire_due(Timestamp::from_second(last.at).unwrap());
-        assert_eq!(fired[0].kind, Kind::Stop);
-        s.now_playing(Some("s1".into()));
-        s.add_stop(now(), 600, "").unwrap();
-        s.clear_stop().unwrap();
-        assert!(s.list().is_empty());
-    }
-
-    #[test]
-    fn a_sleep_timer_goes_when_its_stream_stops_pauses_or_changes() {
-        let play = |id: &str| Command::Play(Stream::new(id, "http://x/a.mp3", "", 0));
-        let s = schedule(None);
-        let set = |s: &Schedule| {
-            s.follow(&play("s1"));
-            s.add_stop(now(), 1800, "").unwrap();
-        };
-        for command in [Command::StopPlayer, Command::Pause, play("s2")] {
-            set(&s);
-            s.follow(&command);
-            assert!(s.list().is_empty(), "{command:?}");
-        }
-        set(&s);
-        s.ended("s1");
-        assert!(s.list().is_empty());
-        set(&s);
-        s.ended("s0");
-        s.follow(&play("s1"));
-        s.follow(&Command::Volume(3));
-        assert_eq!(s.list().len(), 1, "the same stream plays on");
+        assert_eq!(
+            (fired[0].kind, fired[0].stream.as_str()),
+            (Kind::Stop, "s1")
+        );
     }
 
     #[test]

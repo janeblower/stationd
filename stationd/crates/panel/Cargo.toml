@@ -27,8 +27,15 @@ tokio-rustls.workspace = true
 
 [dev-dependencies]
 reqwest.workspace = true
+stationd-assistant = { workspace = true, features = ["testing"] }
+stationd-cloud = { workspace = true, features = ["testing"] }
 stationd-core = { workspace = true, features = ["testing"] }
+stationd-helpers = { workspace = true, features = ["testing"] }
 stationd-providers = { workspace = true, features = ["testing"] }
+stationd-skills = { workspace = true, features = ["testing"] }
 tokio = { workspace = true, features = ["test-util"] }
 uuid.workspace = true
 wiremock.workspace = true
+
+[build-dependencies]
+flate2.workspace = true

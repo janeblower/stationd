@@ -73,6 +73,9 @@ pub struct State {
     pub note: Option<String>,
     /// Heard just before the setup network came up, for its page.
     pub seen: Vec<Seen>,
+    /// Of the setup network, while it is up: for the clock and the voice.
+    #[serde(skip)]
+    pub password: Option<String>,
 }
 
 #[derive(Debug)]
@@ -81,6 +84,9 @@ pub enum Ask {
     /// The setup network up, or down to try the known networks.
     Toggle,
 }
+
+/// Without a known network this long, the setup network comes up.
+const LOST: Duration = Duration::from_secs(3 * 60);
 
 /// When the setup network was last used: its page or its DHCP.
 #[derive(Default)]
@@ -112,6 +118,7 @@ impl<S: System> Machine<S> {
     fn set(&self, mode: Mode, note: Option<String>) {
         self.state.send_modify(|s| {
             s.mode = mode;
+            s.password = (mode == Mode::Setup).then(|| self.ap.password.clone());
             if note.is_some() {
                 s.note = note;
             }
@@ -319,9 +326,41 @@ pub struct Wifi {
 }
 
 impl Wifi {
+    /// Starts everything that keeps wlan0 connected. `dir` is stationd's own,
+    /// with the setup network's password under `keys/`.
+    pub fn start(dir: &Path, country: &str) -> Arc<Self> {
+        let wifi = Self::start_with(&dir.join("keys"), LOST);
+        wifi.set_country(country);
+        tokio::spawn(crate::wifi::watch(wifi.state()));
+        wifi
+    }
+
+    pub fn state(&self) -> watch::Receiver<State> {
+        self.state.clone()
+    }
+
+    /// Networks heard now; only a client can scan.
+    pub async fn scan(&self) -> anyhow::Result<Vec<Seen>> {
+        if self.mode() != Mode::Client {
+            anyhow::bail!("Wi-Fi сейчас занят");
+        }
+        self.wpa.scan().await
+    }
+
+    pub fn set_country(&self, country: &str) {
+        tokio::spawn(crate::wifi::set_country(country.to_owned()));
+    }
+
+    /// Takes the setup network down before the process ends.
+    pub async fn shutdown(&self) {
+        if self.mode() == Mode::Setup {
+            self.wpa.ap_down().await;
+        }
+    }
+
     /// Starts the task on the speaker's wpa_supplicant; the setup
     /// network's password is kept in `keys_dir`.
-    pub fn start(keys_dir: &Path, lost: Duration) -> Arc<Self> {
+    pub fn start_with(keys_dir: &Path, lost: Duration) -> Arc<Self> {
         let ap = Ap {
             ssid: format!("{AP_PREFIX_SSID}{}", mac_tail()),
             password: password(&keys_dir.join(PASSWORD_FILE)),

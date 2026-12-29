@@ -106,7 +106,7 @@ impl Noise {
 
 #[cfg(test)]
 mod tests {
-    use stationd_core::NOISES;
+    use stationd_core::legacy::NOISES;
 
     use super::*;
 

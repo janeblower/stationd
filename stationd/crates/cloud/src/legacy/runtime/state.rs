@@ -24,9 +24,9 @@ use crate::legacy::uniproxy_proto::{
     DeviceStateFull, ReminderItem, TimersState,
 };
 use crate::proto::{AudioPlayer, CurrentlyPlaying};
-use stationd_core::device::{QUASAR_DATA, volume_now};
-use stationd_core::schedule::{Kind as ScheduleKind, Schedule};
-use stationd_core::{By, Command, profile};
+use stationd_core::legacy::device::{QUASAR_DATA, volume_now};
+use stationd_core::legacy::schedule::{Kind as ScheduleKind, Schedule};
+use stationd_core::legacy::{By, Command, profile};
 use stationd_helpers::fs::write_atomic;
 use stationd_helpers::journal::log;
 use stationd_hw::legacy::ring::{Hold, Show};

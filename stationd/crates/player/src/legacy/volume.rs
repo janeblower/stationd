@@ -8,7 +8,7 @@ use std::sync::{Mutex, PoisonError};
 use anyhow::Context;
 
 use crate::legacy::duck::{Amixer, Mixer};
-use stationd_core::device::{QUASAR_DATA, volume_now};
+use stationd_core::legacy::device::{QUASAR_DATA, volume_now};
 
 const MAX_LEVEL: u8 = 10;
 /// maind's `platformToAlsaMap` on Station Midi (`cucumber`): 0 → 0, 1 → 49, 20 → 255.
@@ -106,7 +106,7 @@ impl Volume {
 
 /// Master's value for maind's volume 0–20 using the active hardware profile.
 fn alsa(platform: u32) -> u8 {
-    alsa_with_min(platform, stationd_core::profile::active().alsa_at_1)
+    alsa_with_min(platform, stationd_core::legacy::profile::active().alsa_at_1)
 }
 
 fn alsa_with_min(platform: u32, alsa_at_1: u32) -> u8 {

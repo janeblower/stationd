@@ -15,6 +15,8 @@ pub const NAMES: [&str; 11] = [
     "десять",
 ];
 
+/// Lowercase words with single spaces and `е` for `ё`, without punctuation
+/// around them: what the rules match against.
 pub fn normalize(text: &str) -> String {
     text.to_lowercase()
         .replace('ё', "е")
@@ -26,8 +28,9 @@ pub fn normalize(text: &str) -> String {
 }
 
 /// A whole number in digits or in words up to «сто девяносто девять».
-pub fn number(words: &[&str]) -> Option<i64> {
-    if let [w] = words
+pub fn number(words: &str) -> Option<i64> {
+    let words: Vec<&str> = words.split_whitespace().collect();
+    if let [w] = words[..]
         && let Ok(n) = w.parse()
     {
         return Some(n);
@@ -91,8 +94,10 @@ fn word(w: &str) -> Option<(i64, Class)> {
 }
 
 /// Seconds in «тридцать секунд», «полчаса», «2 часа».
-pub fn duration(words: &[&str]) -> Option<i64> {
-    match words {
+pub fn duration(words: &str) -> Option<i64> {
+    let words: Vec<&str> = words.split_whitespace().collect();
+    let number = |words: &[&str]| number(&words.join(" "));
+    match &words[..] {
         ["минуту"] => Some(60),
         ["полминуты"] => Some(30),
         ["полчаса" | "полчасика"] => Some(1800),
@@ -107,17 +112,47 @@ pub fn duration(words: &[&str]) -> Option<i64> {
     }
 }
 
+/// The first `max` characters, the last of them `…` when more are left out.
+pub fn cut(text: &str, max: usize) -> String {
+    if text.char_indices().nth(max).is_none() {
+        return text.to_owned();
+    }
+    let head = text.char_indices().nth(max.saturating_sub(1));
+    let mut out = head.map_or_else(String::new, |(at, _)| text[..at].to_owned());
+    if max > 0 {
+        out.push('…');
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn compound_numbers() {
-        assert_eq!(number(&["двадцать", "пять"]), Some(25));
-        assert_eq!(number(&["сто", "девятнадцать"]), Some(119));
-        assert_eq!(number(&["сто", "двадцать", "три"]), Some(123));
-        assert_eq!(number(&["пять", "двадцать"]), None);
-        assert_eq!(number(&["десять", "пять"]), None);
-        assert_eq!(number(&[]), None);
+        assert_eq!(number("двадцать пять"), Some(25));
+        assert_eq!(number("сто девятнадцать"), Some(119));
+        assert_eq!(number("сто двадцать три"), Some(123));
+        assert_eq!(number("42"), Some(42));
+        assert_eq!(number("пять двадцать"), None);
+        assert_eq!(number("десять пять"), None);
+        assert_eq!(number(""), None);
+    }
+
+    #[test]
+    fn durations_in_words_and_digits() {
+        assert_eq!(duration("полчаса"), Some(1800));
+        assert_eq!(duration("двадцать пять минут"), Some(1500));
+        assert_eq!(duration("2 часа"), Some(7200));
+        assert_eq!(duration("минут"), None);
+        assert_eq!(duration("пять"), None);
+    }
+
+    #[test]
+    fn a_long_text_is_cut_on_a_character() {
+        assert_eq!(cut("привет", 6), "привет");
+        assert_eq!(cut("привет", 4), "при…");
+        assert_eq!(cut("привет", 0), "");
     }
 }

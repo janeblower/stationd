@@ -11,9 +11,9 @@ use crate::legacy::runtime::state::{ActivePlayer, StackCallback};
 use crate::legacy::test_directives::{
     audio_play_directive, audio_stop_directive, player_pause_directive,
 };
+use crate::legacy::testing::{directive, pipeline, response, server_event, soon};
 use crate::proto::{AsrRecognition, AsrResult, DeferredAliceResponse, DeferredAnswer};
-use crate::testing::{directive, pipeline, response, server_event, soon};
-use stationd_core::{By, Command, ProviderError, Stream};
+use stationd_core::legacy::{By, Command, ProviderError, Stream};
 
 fn recognized(text: &str, end: bool) -> S {
     S::AsrResult(AsrResult {

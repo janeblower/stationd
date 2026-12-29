@@ -5,7 +5,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 use super::*;
 use crate::legacy::config::Connections;
 use crate::legacy::speech::{Fixed, test_client, test_connections};
-use stationd_helpers::audio::convert::AudioFormat;
+use stationd_helpers::legacy::convert::AudioFormat;
 
 const TEST_CLIP: &[u8] = include_bytes!("../../../../../assistant/src/check.ogg");
 

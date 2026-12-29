@@ -10,9 +10,9 @@ use tokio::time::Instant;
 
 use super::{MAX_AUDIO_BYTES, MAX_TEXT_BYTES};
 use crate::legacy::config::{SttRoute, TtsRoute};
-use stationd_core::ProviderError;
-use stationd_helpers::audio::convert::{STT_RATE, Sample, pcm_bytes, to_mono};
-use stationd_helpers::http::{Deadlines, timeout_at};
+use stationd_core::legacy::ProviderError;
+use stationd_helpers::legacy::convert::{STT_RATE, Sample, pcm_bytes, to_mono};
+use stationd_helpers::legacy::http::{Deadlines, timeout_at};
 
 const MAX_HEADER_BYTES: u64 = 64 << 10;
 /// 100 ms of 16 kHz audio per chunk, as Wyoming clients send it.

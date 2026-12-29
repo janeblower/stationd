@@ -8,7 +8,7 @@ use anyhow::{Context, anyhow, bail};
 use reqwest::{Method, Url};
 use serde::Serialize;
 use serde_json::{Map, Value};
-use stationd_helpers::web::{
+use stationd_helpers::legacy::web::{
     Api, HIDDEN, HttpConnection, Prepared, fill, send, under, whole_placeholder,
 };
 

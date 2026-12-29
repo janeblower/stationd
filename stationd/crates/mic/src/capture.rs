@@ -13,8 +13,8 @@ use super::aec::BLOCK;
 use super::pcm::Pcm;
 use super::{Chain, OUT_RATE, OutputChannel, Preset};
 use stationd_core::Mic;
-use stationd_helpers::audio::convert::wav;
 use stationd_helpers::journal::log;
+use stationd_helpers::legacy::convert::wav;
 
 /// Blocks of 32 ms.
 const FRAME: usize = 2 * BLOCK;

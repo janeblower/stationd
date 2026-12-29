@@ -14,7 +14,7 @@ use crate::legacy::directives::parse_directive;
 use crate::legacy::uniproxy::{UniProxyEvent, UniProxyHandle};
 use crate::proto::server_event::Event as S;
 use crate::proto::{Directive, EventHeader};
-use stationd_core::ProviderError;
+use stationd_core::legacy::ProviderError;
 
 /// The native runtime; empty until it starts, and for good if it cannot.
 #[derive(Clone, Default)]

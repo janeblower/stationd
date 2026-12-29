@@ -16,7 +16,16 @@ pub use presets::{
     YANDEXMICRO_PRESET,
 };
 
+use stationd_core::{Mic, Profile};
 use stationd_helpers::journal::log;
+
+/// Feeds the stream it returns from the microphones for good, on a thread of
+/// its own, also while they are switched off.
+pub fn start(_p: &'static Profile) -> Mic {
+    let mic = Mic::new();
+    capture::start(mic.clone());
+    mic
+}
 
 pub const CHANNELS: usize = 8;
 pub const IN_RATE: u32 = 96_000;

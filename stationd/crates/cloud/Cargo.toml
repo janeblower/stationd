@@ -6,7 +6,7 @@ license.workspace = true
 publish.workspace = true
 
 [features]
-testing = []
+testing = ["stationd-core/testing"]
 
 [dependencies]
 anyhow.workspace = true
@@ -37,6 +37,7 @@ uuid.workspace = true
 hex.workspace = true
 rcgen.workspace = true
 stationd-core = { workspace = true, features = ["testing"] }
+stationd-helpers = { workspace = true, features = ["testing"] }
 stationd-hw = { workspace = true, features = ["testing"] }
 stationd-player = { workspace = true, features = ["testing"] }
 stationd-providers = { workspace = true, features = ["testing"] }

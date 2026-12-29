@@ -12,8 +12,10 @@ use crate::legacy::voices::VoicePolicy;
 
 mod legacy;
 
-pub use stationd_helpers::audio::convert::AudioFormat;
-pub use stationd_helpers::web::{HTTP_METHODS, HttpAuth, HttpConnection, fill, whole_placeholder};
+pub use stationd_helpers::legacy::convert::AudioFormat;
+pub use stationd_helpers::legacy::web::{
+    HTTP_METHODS, HttpAuth, HttpConnection, fill, whole_placeholder,
+};
 pub use stationd_providers::legacy::config::{
     ALICE_MODEL, AliceProvider, Connections, DirectiveTool, HA, HaSpeech, HomeAssistantConnection,
     HttpSpeech, HttpStt, HttpTts, LlmApi, LlmRoute, OpenAiProvider, Provider, Secret, Stage,
@@ -106,9 +108,9 @@ pub struct Platform {
     /// Speaker hardware profile (`auto`, `cucumber`, `yandexmicro`).
     #[serde(
         default,
-        skip_serializing_if = "stationd_core::profile::HardwareModel::is_auto"
+        skip_serializing_if = "stationd_core::legacy::profile::HardwareModel::is_auto"
     )]
-    pub model: stationd_core::profile::HardwareModel,
+    pub model: stationd_core::legacy::profile::HardwareModel,
     /// Station Lite enclosure color for LED 3x3 calibration (`beige`, `green`,
     /// `pink`, `purple`, `red`, `yellow`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -146,7 +148,7 @@ pub struct Platform {
 impl Default for Platform {
     fn default() -> Self {
         Self {
-            model: stationd_core::profile::HardwareModel::Auto,
+            model: stationd_core::legacy::profile::HardwareModel::Auto,
             led_color: None,
             wake: default_wake(),
             wake_confirm: default_wake_confirm(),

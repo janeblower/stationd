@@ -27,4 +27,8 @@ tokio.workspace = true
 dlmalloc.workspace = true
 
 [dev-dependencies]
+stationd-helpers = { workspace = true, features = ["testing"] }
 uuid.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true

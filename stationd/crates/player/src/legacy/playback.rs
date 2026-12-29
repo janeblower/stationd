@@ -11,9 +11,9 @@ use std::sync::OnceLock;
 use tokio::io::AsyncWriteExt;
 use tokio::process::{Child, ChildStdin, Command};
 
-use stationd_core::profile;
-use stationd_helpers::audio::convert::pcm_bytes;
+use stationd_core::legacy::profile;
 use stationd_helpers::audio::{Decoder, OPUS_RATE, Resampler, resample};
+use stationd_helpers::legacy::convert::pcm_bytes;
 
 /// The speaker's own 32-bit `aplay`: stationd is static aarch64-musl and
 /// cannot share alsa-lib's dmix with maind itself.
@@ -332,7 +332,7 @@ pub fn decode_stock_audio(data: &[u8]) -> Option<Vec<i16>> {
         return ogg_opus_mono(data);
     }
     if data.starts_with(b"RIFF")
-        && let Ok(wav) = stationd_helpers::audio::convert::parse_wav(data)
+        && let Ok(wav) = stationd_helpers::legacy::convert::parse_wav(data)
     {
         return Some(resample(&wav.pcm, wav.rate, OPUS_RATE));
     }

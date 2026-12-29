@@ -8,9 +8,9 @@ use serde_json::{Value, json};
 
 use super::{Ctx, MAX_AUDIO_BYTES, MAX_TEXT_BYTES};
 use crate::legacy::config::{HaSpeech, HomeAssistantConnection, SttRoute, TtsRoute};
-use stationd_core::ProviderError;
-use stationd_helpers::audio::convert::Speech;
-use stationd_helpers::audio::convert::{STT_RATE, parse_wav, pcm_bytes};
+use stationd_core::legacy::ProviderError;
+use stationd_helpers::legacy::convert::Speech;
+use stationd_helpers::legacy::convert::{STT_RATE, parse_wav, pcm_bytes};
 
 const ERROR_BODY_CHARS: usize = 300;
 

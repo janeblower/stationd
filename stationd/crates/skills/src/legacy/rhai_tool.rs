@@ -29,9 +29,9 @@ use super::home::Home;
 use super::web;
 use crate::legacy::config::RHAI_MAX_SCRIPT_BYTES;
 use crate::rss::Rss;
-use stationd_core::Speaker;
-use stationd_core::schedule::Schedule;
-use stationd_helpers::web::Api;
+use stationd_core::legacy::Speaker;
+use stationd_core::legacy::schedule::Schedule;
+use stationd_helpers::legacy::web::Api;
 
 mod host;
 
@@ -109,7 +109,7 @@ impl Default for Host {
             settings: BTreeMap::new(),
             local: Arc::default(),
             sound_port: None,
-            volume_data: PathBuf::from(stationd_core::device::QUASAR_DATA),
+            volume_data: PathBuf::from(stationd_core::legacy::device::QUASAR_DATA),
             package: String::new(),
             builtin: false,
         }

@@ -1,5 +1,5 @@
 use super::*;
-use stationd_helpers::web::{HttpAuth, HttpConnection};
+use stationd_helpers::legacy::web::{HttpAuth, HttpConnection};
 use stationd_providers::legacy::config::HomeAssistantConnection;
 use wiremock::matchers::{body_json, header, method, path};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
@@ -19,7 +19,7 @@ async fn error_of(host: Host, script: &str) -> String {
     format!("{:#}", out.result.expect_err("the script should fail"))
 }
 
-fn api(server: &MockServer, secret: Option<&str>) -> stationd_helpers::web::Api {
+fn api(server: &MockServer, secret: Option<&str>) -> stationd_helpers::legacy::web::Api {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let conn = HttpConnection {
         base_url: server.uri(),
@@ -31,7 +31,7 @@ fn api(server: &MockServer, secret: Option<&str>) -> stationd_helpers::web::Api 
         health_path: None,
         allow_private: true,
     };
-    let mut api = stationd_helpers::web::Api::new(conn, "missing-key-file".into());
+    let mut api = stationd_helpers::legacy::web::Api::new(conn, "missing-key-file".into());
     api.key = secret.map(str::to_owned);
     api
 }
@@ -272,7 +272,7 @@ async fn home_assistant_keeps_its_safety_rules() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn device_actions_use_the_builtin_checks_and_a_test_does_none() {
-    let speaker = stationd_core::testing::Recorder::new();
+    let speaker = stationd_core::legacy::testing::Recorder::new();
     let host = || Host {
         schedule: Some(speaker.schedule.clone()),
         speaker: Some(speaker.clone()),
@@ -281,7 +281,7 @@ async fn device_actions_use_the_builtin_checks_and_a_test_does_none() {
     let h = host();
     let out = run_ok(h, "set_volume(4)", json!({})).await;
     assert_eq!(out.result.unwrap(), json!({"level": 4}));
-    assert_eq!(speaker.sent(), [stationd_core::Command::Volume(4)]);
+    assert_eq!(speaker.sent(), [stationd_core::legacy::Command::Volume(4)]);
     let h = host();
     let err = error_of(h, "set_volume(15)").await;
     assert!(err.contains("ask the user again"), "{err}");

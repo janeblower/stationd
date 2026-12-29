@@ -9,7 +9,7 @@ use reqwest::Client;
 use serde_json::{Value, json};
 
 use stationd_cloud::legacy::alice::Alice;
-use stationd_helpers::web::{Api, script_request};
+use stationd_helpers::legacy::web::{Api, script_request};
 use stationd_providers::legacy::config::{LlmRoute, Secret};
 use stationd_providers::legacy::providers::{self, ChatMessage, Endpoint, Role};
 
@@ -179,7 +179,7 @@ async fn ask_model(http: &Client, online: &Online, query: &str) -> anyhow::Resul
 #[cfg(test)]
 mod tests {
     use super::*;
-    use stationd_helpers::web::{HttpAuth, HttpConnection};
+    use stationd_helpers::legacy::web::{HttpAuth, HttpConnection};
     use wiremock::matchers::{body_partial_json, header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -210,7 +210,7 @@ mod tests {
 
     fn client() -> Client {
         let _ = rustls::crypto::ring::default_provider().install_default();
-        stationd_helpers::http::http_client().unwrap()
+        stationd_helpers::legacy::http::http_client().unwrap()
     }
 
     fn temp_dir() -> std::path::PathBuf {
@@ -304,17 +304,18 @@ mod tests {
 
     #[tokio::test]
     async fn alice_answers_when_she_comes_first_and_is_skipped_when_off() {
+        use stationd_cloud::legacy::testing::{response, server_event};
         use stationd_cloud::proto::client_event::Event as C;
-        use stationd_cloud::testing::{response, server_event};
-        let (_station, alice) = stationd_cloud::testing::pipeline(|id, _, event| match event {
-            C::TextInput(_) => vec![server_event(
-                id,
-                None,
-                response(Some("Около 90 тысяч."), Vec::new()),
-            )],
-            _ => Vec::new(),
-        })
-        .await;
+        let (_station, alice) =
+            stationd_cloud::legacy::testing::pipeline(|id, _, event| match event {
+                C::TextInput(_) => vec![server_event(
+                    id,
+                    None,
+                    response(Some("Около 90 тысяч."), Vec::new()),
+                )],
+                _ => Vec::new(),
+            })
+            .await;
         let order = ["alice".to_owned(), "tavily".to_owned()];
         let args = json!({"query": "курс биткоина"});
         let on = Sources {

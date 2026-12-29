@@ -18,8 +18,8 @@ use crate::legacy::directives::{
 };
 use crate::proto::Directive;
 use crate::proto::activation_day::Day;
-use stationd_core::Command;
-use stationd_core::schedule::Kind as ScheduleKind;
+use stationd_core::legacy::Command;
+use stationd_core::legacy::schedule::Kind as ScheduleKind;
 use stationd_helpers::journal::log;
 use stationd_hw::legacy::ring::{Flash, Show};
 use stationd_player::legacy::playback;

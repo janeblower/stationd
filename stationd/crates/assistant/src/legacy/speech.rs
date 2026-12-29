@@ -5,9 +5,9 @@ use std::time::Duration;
 
 use stationd_cloud::legacy::alice::{self, Alice};
 use stationd_cloud::legacy::runtime::Native;
-use stationd_core::ProviderError;
-use stationd_helpers::audio::convert::ogg_to_pcm;
-use stationd_helpers::http::Deadlines;
+use stationd_core::legacy::ProviderError;
+use stationd_helpers::legacy::convert::ogg_to_pcm;
+use stationd_helpers::legacy::http::Deadlines;
 use stationd_providers::legacy::config::{AliceProvider, Provider, SttRoute, TtsRoute};
 use stationd_providers::legacy::speech::{self, Ctx};
 use tokio::time::Instant;

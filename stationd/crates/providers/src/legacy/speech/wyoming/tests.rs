@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use super::*;
-use stationd_helpers::http::Deadlines;
+use stationd_helpers::legacy::http::Deadlines;
 
 fn stt() -> SttRoute {
     SttRoute {

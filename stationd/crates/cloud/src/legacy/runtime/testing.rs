@@ -7,8 +7,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use anyhow::Result;
-use stationd_core::schedule::Schedule;
-use stationd_core::{Event, Sounding};
+use stationd_core::legacy::schedule::Schedule;
+use stationd_core::legacy::{Event, Sounding};
 use stationd_hw::legacy::buttons::MicMute;
 use stationd_hw::legacy::ring::Ring;
 use stationd_player::legacy::bluetooth::{BluetoothController, BluezBus};
@@ -26,9 +26,9 @@ use crate::legacy::alice::Alice;
 use crate::legacy::auth::{AccountInfo, AccountStorage, AccountType, AuthEndpoints, AuthManager};
 use crate::legacy::backend::BackendClient;
 use crate::legacy::identity::DeviceIdentity;
+use crate::legacy::testing::uniproxy;
 use crate::legacy::uniproxy::{UniProxyHandle, UniProxySettings};
 use crate::proto::client_event::Event as C;
-use crate::testing::uniproxy;
 
 // The assistant's own: a crate cannot depend on one above it.
 #[allow(dead_code)]

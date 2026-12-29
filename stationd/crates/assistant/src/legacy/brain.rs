@@ -24,10 +24,10 @@ use crate::sentences::Splitter;
 use stationd_cloud::legacy::alice::{self, Alice, Step, Verdict};
 use stationd_cloud::legacy::runtime::Native;
 use stationd_cloud::proto::Directive;
-use stationd_core::schedule::Schedule;
-use stationd_core::{Category, ProviderError, Speaker};
-use stationd_helpers::audio::convert::Speech;
+use stationd_core::legacy::schedule::Schedule;
+use stationd_core::legacy::{Category, ProviderError, Speaker};
 use stationd_helpers::audio::encode_ogg_opus;
+use stationd_helpers::legacy::convert::Speech;
 use stationd_providers::legacy::fallback::{self, ChainError, Cooldowns, Success};
 use stationd_providers::legacy::local_asr::{self, Heard};
 use stationd_providers::legacy::providers::{
@@ -217,7 +217,7 @@ impl Brain {
         let Some(Provider::Websocket(p)) = self.config.providers.get(&route.provider) else {
             return Err("the first stt route is no websocket".into());
         };
-        if !speech::websocket::streams(p, stationd_core::SAMPLE_RATE) {
+        if !speech::websocket::streams(p, stationd_core::legacy::SAMPLE_RATE) {
             return Err("the first stt route does not stream".into());
         }
         speech::websocket::transcribe_check(p, audio, WAKE_CHECK_WITHIN)
@@ -375,7 +375,7 @@ impl Brain {
     }
 
     /// The speaker's player for the tools answering the next request.
-    pub fn set_player(&self, player: Option<stationd_core::device::Player>) {
+    pub fn set_player(&self, player: Option<stationd_core::legacy::device::Player>) {
         if let (Some(schedule), Some(p)) = (&self.skills.schedule, &player) {
             schedule.observe(p);
         }
@@ -402,7 +402,7 @@ impl Brain {
         &self,
         package: &str,
         uses: &[String],
-        apis: &BTreeMap<String, stationd_helpers::web::Api>,
+        apis: &BTreeMap<String, stationd_helpers::legacy::web::Api>,
     ) -> stationd_skills::legacy::rhai_tool::Host {
         self.skills.rhai_host(package, uses, apis, true)
     }
@@ -1619,7 +1619,11 @@ mod tests {
         let keys = [("free", "k1"), ("paid", "k2")]
             .map(|(p, k)| (p.to_owned(), Secret::new(k)))
             .into();
-        Brain::new(config, keys, stationd_helpers::http::http_client().unwrap())
+        Brain::new(
+            config,
+            keys,
+            stationd_helpers::legacy::http::http_client().unwrap(),
+        )
     }
 
     fn brain(server: &MockServer) -> Brain {
@@ -1907,13 +1911,14 @@ mod tests {
 
     /// A brain whose first model is Alice at a local Uniproxy, then `free`.
     async fn alice_brain(server: &MockServer, says: &'static str) -> Brain {
+        use stationd_cloud::legacy::testing::{response, server_event};
         use stationd_cloud::proto::client_event::Event as C;
-        use stationd_cloud::testing::{response, server_event};
-        let (_, alice) = stationd_cloud::testing::pipeline(move |id, _, event| match event {
-            C::TextInput(_) => vec![server_event(id, None, response(Some(says), Vec::new()))],
-            _ => Vec::new(),
-        })
-        .await;
+        let (_, alice) =
+            stationd_cloud::legacy::testing::pipeline(move |id, _, event| match event {
+                C::TextInput(_) => vec![server_event(id, None, response(Some(says), Vec::new()))],
+                _ => Vec::new(),
+            })
+            .await;
         let mut cfg = config(server);
         cfg.providers
             .insert("alice".into(), Provider::Alice(Box::new(alice.settings)));
@@ -1963,10 +1968,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_failure_after_something_was_done_is_said_and_not_handed_over() {
-        use stationd_cloud::proto::client_event::Event as C;
-        use stationd_cloud::testing::{
+        use stationd_cloud::legacy::testing::{
             directive, pipeline, response, server_event, sound_set_level_directive,
         };
+        use stationd_cloud::proto::client_event::Event as C;
         let _ = rustls::crypto::ring::default_provider().install_default();
         let too_long = || directive("timer_set_directive", json!({"duration": 1e9}));
         for (directives, said) in [

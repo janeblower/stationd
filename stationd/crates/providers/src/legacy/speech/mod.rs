@@ -14,11 +14,11 @@ use tokio::time::Instant;
 use crate::legacy::config::HomeAssistantConnection;
 use crate::legacy::config::{Connections, Provider, SttRoute, TtsRoute};
 use crate::legacy::providers::Transcript;
-use stationd_core::ProviderError;
-use stationd_helpers::audio::convert::{self, Speech};
-use stationd_helpers::http::{Deadlines, timeout_at};
+use stationd_core::legacy::ProviderError;
+use stationd_helpers::legacy::convert::{self, Speech};
+use stationd_helpers::legacy::http::{Deadlines, timeout_at};
 #[cfg(test)]
-use stationd_helpers::web::HttpConnection;
+use stationd_helpers::legacy::web::HttpConnection;
 
 pub mod home_assistant;
 pub mod http;
@@ -209,7 +209,7 @@ pub(crate) fn test_connections(home: serde_json::Value, http: serde_json::Value)
 #[cfg(test)]
 pub(crate) fn test_client() -> Client {
     let _ = rustls::crypto::ring::default_provider().install_default();
-    stationd_helpers::http::http_client().unwrap()
+    stationd_helpers::legacy::http::http_client().unwrap()
 }
 
 #[cfg(test)]

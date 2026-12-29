@@ -3,10 +3,10 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use stationd_core::{SAMPLE_RATE, Spot};
-use stationd_helpers::audio::convert::wav;
+use stationd_core::legacy::{SAMPLE_RATE, Spot};
 use stationd_helpers::fs::dir_size;
 use stationd_helpers::journal::log;
+use stationd_helpers::legacy::convert::wav;
 use tokio::sync::mpsc;
 
 use super::listen::{CONFIRM_BEFORE, Confirm, Mute, Unchecked};

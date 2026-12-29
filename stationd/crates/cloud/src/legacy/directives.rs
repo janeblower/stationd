@@ -15,7 +15,7 @@ use crate::legacy::uniproxy_proto::{
     SetDoNotDisturbStateDirective, SetFixedEqualizerBandsDirective,
 };
 use crate::proto::{AlarmAddDirective, Directive, TimerIdDirective, TimerSetDirective};
-use stationd_core::Stream;
+use stationd_core::legacy::Stream;
 use stationd_player::dsp::DspChain;
 use stationd_player::legacy::player::RewindMode;
 

@@ -9,9 +9,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use serde::{Deserialize, Serialize};
 
-use stationd_helpers::audio::convert::{ogg_to_pcm, wav};
 use stationd_helpers::fs::dir_size;
 use stationd_helpers::journal::log;
+use stationd_helpers::legacy::convert::{ogg_to_pcm, wav};
 
 /// The rate the offline recognizer listens at.
 pub const RATE: u32 = 16_000;

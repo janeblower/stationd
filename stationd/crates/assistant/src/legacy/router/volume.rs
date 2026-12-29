@@ -94,9 +94,14 @@ fn absolute(words: &[&str]) -> Option<Call> {
         _ => {}
     }
     if let [n @ .., "процент" | "процента" | "процентов"] = rest {
-        return Some(call("set_volume", "percent", number(n)?, "Готово."));
+        return Some(call(
+            "set_volume",
+            "percent",
+            number(&n.join(" "))?,
+            "Готово.",
+        ));
     }
-    let level = number(rest)?;
+    let level = number(&rest.join(" "))?;
     // Past 10 the tool refuses and the model asks again.
     let say = usize::try_from(level)
         .ok()
@@ -122,7 +127,7 @@ fn relative(words: &[&str]) -> Option<Call> {
     };
     let step = match rest {
         [] => 1,
-        ["на", n @ ..] => number(n).filter(|n| (1..=MAX_LEVEL).contains(n))?,
+        ["на", n @ ..] => number(&n.join(" ")).filter(|n| (1..=MAX_LEVEL).contains(n))?,
         _ => return None,
     };
     Some(call("set_volume", "change", sign * step, say))

@@ -5,8 +5,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use stationd_core::device::{QUASAR_DATA, volume_now};
-use stationd_core::{By, Command, Sounding, Speaker, profile};
+use stationd_core::legacy::device::{QUASAR_DATA, volume_now};
+use stationd_core::legacy::{By, Command, Sounding, Speaker, profile};
 use stationd_helpers::journal::log;
 use tokio::sync::mpsc;
 

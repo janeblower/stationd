@@ -4,7 +4,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use super::*;
 use crate::legacy::speech::{Fixed, test_client, test_connections};
-use stationd_helpers::audio::convert::wav;
+use stationd_helpers::legacy::convert::wav;
 
 fn config(server: &MockServer, token: &str) -> Fixed {
     let dir = std::env::temp_dir().join(format!("stationd-ha-{}", uuid::Uuid::new_v4()));

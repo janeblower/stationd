@@ -23,7 +23,7 @@ fn host(speaker: &Arc<Recorder>, radio: &RadioConnection) -> Host {
 }
 
 /// The one stream the speaker was told to play.
-fn stream(speaker: &Recorder) -> stationd_core::Stream {
+fn stream(speaker: &Recorder) -> stationd_core::legacy::Stream {
     match &speaker.sent()[..] {
         [Command::Play(stream)] => stream.clone(),
         other => panic!("{other:?}"),
@@ -100,7 +100,7 @@ async fn stop_stops_the_player() {
 #[tokio::test(flavor = "multi_thread")]
 async fn pause_and_resume_the_station_live() {
     use crate::legacy::{Local, lock};
-    use stationd_core::device::Player;
+    use stationd_core::legacy::device::Player;
     let (speaker, local) = (Recorder::new(), Arc::new(Local::default()));
     let s = stations(None);
     let run = |name: &'static str, args: Value| {

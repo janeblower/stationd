@@ -7,11 +7,11 @@ use serde_json::{Value, json};
 
 use super::{Ctx, Fail, MAX_LOG_CHARS, with_ctx};
 use crate::legacy::{Health, lock};
-use stationd_core::NOISES;
-use stationd_core::schedule::{Entry, Schedule};
-use stationd_core::{By, Command, Speaker, Stream};
+use stationd_core::legacy::NOISES;
+use stationd_core::legacy::schedule::{Entry, Schedule};
+use stationd_core::legacy::{By, Command, Speaker, Stream};
 use stationd_helpers::journal::log;
-use stationd_helpers::web::script_request;
+use stationd_helpers::legacy::web::script_request;
 
 const MAX_HTTP_BYTES: u64 = 256 << 10;
 const MAX_VOLUME: i64 = 10;
@@ -414,7 +414,7 @@ fn device(engine: &mut Engine) {
     engine.register_fn("volume_get", || {
         with_ctx(|c| {
             c.schedule()?;
-            let (level, muted) = stationd_core::device::volume_now(&c.host.volume_data)
+            let (level, muted) = stationd_core::legacy::device::volume_now(&c.host.volume_data)
                 .map_err(|e| Fail::from(format!("{e:#}")))?;
             to_dynamic(json!({ "level": level, "muted": muted }))
         })

@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use serde_json::{Value, json};
 
 use super::{ChatMessage, Role, StreamEvent, Usage, reported_error};
-use stationd_core::ProviderError;
+use stationd_core::legacy::ProviderError;
 
 /// The system prompt and the turns after it. Neighbours of one role share a
 /// turn: all results of a round have to come in one.
@@ -127,7 +127,7 @@ mod tests {
     use super::*;
     use crate::legacy::config::{LlmRoute, Secret};
     use crate::legacy::providers::{Completion, Endpoint, ToolCall, chat_with_tools};
-    use stationd_helpers::http::http_client;
+    use stationd_helpers::legacy::http::http_client;
     use wiremock::matchers::{body_partial_json, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 

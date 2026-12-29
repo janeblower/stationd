@@ -1,24 +1,27 @@
-use std::sync::Arc;
 use std::time::Duration;
 
-use futures_util::future::BoxFuture;
-use tokio::sync::mpsc;
+use tokio::sync::oneshot;
+
+use crate::Blocks;
 
 /// The phrase after a wake word, still being said.
+#[derive(Debug)]
 pub struct Spot {
-    pub phrase: BoxFuture<'static, Result<Phrase, String>>,
-    /// The audio of [`Phrase::pcm`] as it comes.
-    pub audio: mpsc::UnboundedReceiver<Arc<[i16]>>,
-    /// Whether the word was found around the hit, told while the phrase is heard: a
-    /// false one is dropped before anything is answered.
-    pub verdict: Option<BoxFuture<'static, bool>>,
-    /// Started by the action button: while busy, it stops instead.
-    pub button: bool,
+    /// The wake word; `None` after the button or a follow-up question.
+    pub word: Option<String>,
+    /// The phrase as it comes, the 300 ms before it first; it closes with the
+    /// phrase.
+    pub audio: Blocks,
+    pub phrase: oneshot::Receiver<Result<Phrase, String>>,
+    /// Whether the word was really said, told while the phrase is heard. A
+    /// sender gone without a word is a yes.
+    pub verdict: oneshot::Receiver<bool>,
 }
 
 /// What was said after the wake word.
+#[derive(Debug, Clone, PartialEq)]
 pub struct Phrase {
-    /// 16 kHz mono, from a little before the wake event.
+    /// 16 kHz mono, what [`Spot::audio`] gave.
     pub pcm: Vec<i16>,
     pub end: End,
     /// Audio taken after the wake event.
@@ -29,9 +32,19 @@ pub struct Phrase {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum End {
     /// Speech, then silence.
-    Spoken,
+    Silence,
     /// No speech in time.
-    Silent,
+    NoSpeech,
     /// Still loud at the longest a phrase may be: talk around, or the radio.
-    Cut,
+    TooLong,
+}
+
+/// A command word heard without the wake word.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Word {
+    Stop,
+    Pause,
+    Quieter,
+    Louder,
+    Next,
 }

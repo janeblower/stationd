@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use serde::{Deserialize, Serialize};
 
 use crate::legacy::config::TtsRoute;
-use stationd_core::Category;
-use stationd_helpers::audio::convert::Speech;
+use stationd_core::legacy::Category;
+use stationd_helpers::legacy::convert::Speech;
 
 pub const CATEGORIES: [&str; 4] = ["search", "music", "action", "generic"];
 pub const DEFAULT_WATCHDOG_MS: u64 = 1_200;

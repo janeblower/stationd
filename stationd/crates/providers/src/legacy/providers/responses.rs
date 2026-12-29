@@ -3,7 +3,7 @@
 use serde_json::{Value, json};
 
 use super::{ChatMessage, Role, StreamEvent, reported_error, transcription_usage};
-use stationd_core::ProviderError;
+use stationd_core::legacy::ProviderError;
 
 /// The conversation as `input` items.
 pub(super) fn input(messages: &[ChatMessage]) -> Value {
@@ -91,7 +91,7 @@ mod tests {
     use super::*;
     use crate::legacy::config::{LlmRoute, Secret};
     use crate::legacy::providers::{Completion, Endpoint, ToolCall, Usage, chat_with_tools};
-    use stationd_helpers::http::http_client;
+    use stationd_helpers::legacy::http::http_client;
     use wiremock::matchers::{body_partial_json, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 

@@ -2,14 +2,16 @@
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tokio::sync::broadcast;
 
 use stationd_helpers::journal::log;
+use stationd_helpers::lock;
 
-pub const SAMPLE_RATE: u32 = 16_000;
+use crate::{Block, MIC_RATE};
+
 /// Blocks come every 32 ms; a longer pause means the kept audio no longer
 /// ends now.
 const MAX_GAP: Duration = Duration::from_millis(200);
@@ -20,19 +22,21 @@ const LIVE_BLOCKS: usize = 64;
 /// microphone: the service restarts a stationd whose pulse stops.
 const PULSE_EVERY: Duration = Duration::from_secs(30);
 const PULSE_WRITE: Duration = Duration::from_secs(5);
+/// A block this old still says that the capture works.
+const PULSE_FRESH: Duration = Duration::from_secs(2);
 
 /// The speaker's microphone, 16 kHz mono without echo.
 #[derive(Clone)]
 pub struct Mic {
     ring: Arc<Mutex<Ring>>,
-    live: broadcast::Sender<Arc<[i16]>>,
+    live: broadcast::Sender<Block>,
 }
 
 /// The microphone at one moment: the live blocks go on where `tail` ends.
 pub struct Cut {
     pub available: Duration,
     pub tail: Vec<i16>,
-    pub live: [broadcast::Receiver<Arc<[i16]>>; 2],
+    pub live: [broadcast::Receiver<Block>; 2],
 }
 
 impl Default for Mic {
@@ -45,9 +49,14 @@ impl Default for Mic {
 }
 
 impl Mic {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Only the capture thread calls it.
     pub fn push(&self, block: &[i16]) {
         let gap = {
-            let mut ring = self.lock();
+            let mut ring = lock(&self.ring);
             // No phrase being taken is no receiver; that is not an error.
             let _ = self.live.send(block.into());
             ring.push(block, Instant::now())
@@ -57,12 +66,29 @@ impl Mic {
         }
     }
 
-    pub fn live(&self) -> broadcast::Receiver<Arc<[i16]>> {
+    pub fn live(&self) -> broadcast::Receiver<Block> {
         self.live.subscribe()
     }
 
+    /// Drops the kept audio, as before the device is opened again.
+    pub fn reset(&self) {
+        *lock(&self.ring) = Ring::default();
+    }
+
+    /// The last `span` of kept audio, or all of it if less is kept.
+    pub fn tail(&self, span: Duration) -> Vec<i16> {
+        lock(&self.ring).tail(span)
+    }
+
+    /// How much audio up to now is kept; none after a pause of the stream.
+    pub fn available(&self) -> Duration {
+        lock(&self.ring).available(Instant::now())
+    }
+
+    /// The kept audio and the stream after it, no block lost or twice, as a
+    /// separate `tail` and `live` could give.
     pub fn cut(&self) -> Cut {
-        let ring = self.lock();
+        let ring = lock(&self.ring);
         Cut {
             available: ring.available(Instant::now()),
             tail: ring.tail(KEEP),
@@ -70,35 +96,22 @@ impl Mic {
         }
     }
 
-    /// Touches `path` every [`PULSE_EVERY`] in which blocks came. It runs
-    /// beside the other tasks: a stalled runtime stops it.
-    pub async fn pulse(self, path: PathBuf) {
-        let mut live = self.live();
+    /// Touches `file` every [`PULSE_EVERY`] while blocks come. It runs beside
+    /// the other tasks: a stalled runtime stops it.
+    pub async fn pulse(self, file: PathBuf) {
+        if let Some(dir) = file.parent() {
+            let _ = tokio::fs::create_dir_all(dir).await;
+        }
         loop {
             tokio::time::sleep(PULSE_EVERY).await;
-            if !heard_since(&mut live) {
+            if !lock(&self.ring).fresh(Instant::now()) {
                 continue;
             }
-            match tokio::time::timeout(PULSE_WRITE, tokio::fs::write(&path, b"")).await {
+            match tokio::time::timeout(PULSE_WRITE, tokio::fs::write(&file, b"")).await {
                 Ok(Ok(())) => {}
-                Ok(Err(err)) => log(format_args!("pulse {}: {err}", path.display())),
-                Err(_) => log(format_args!("pulse {}: timed out", path.display())),
+                Ok(Err(err)) => log(format_args!("pulse {}: {err}", file.display())),
+                Err(_) => log(format_args!("pulse {}: timed out", file.display())),
             }
-        }
-    }
-
-    fn lock(&self) -> MutexGuard<'_, Ring> {
-        self.ring.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-}
-
-/// Whether any block came since the last call, all of them taken.
-fn heard_since(live: &mut broadcast::Receiver<Arc<[i16]>>) -> bool {
-    let mut heard = false;
-    loop {
-        match live.try_recv() {
-            Ok(_) | Err(broadcast::error::TryRecvError::Lagged(_)) => heard = true,
-            Err(_) => return heard,
         }
     }
 }
@@ -127,11 +140,16 @@ impl Ring {
         gap
     }
 
+    fn fresh(&self, now: Instant) -> bool {
+        self.last
+            .is_some_and(|t| now.saturating_duration_since(t) < PULSE_FRESH)
+    }
+
     /// How much audio up to `now` is kept; none if the stream has stalled.
     fn available(&self, now: Instant) -> Duration {
         match self.last {
             Some(t) if now.saturating_duration_since(t) <= MAX_GAP => {
-                Duration::from_secs_f64(self.samples.len() as f64 / SAMPLE_RATE as f64)
+                Duration::from_secs_f64(self.samples.len() as f64 / MIC_RATE as f64)
             }
             _ => Duration::ZERO,
         }
@@ -148,7 +166,7 @@ impl Ring {
 }
 
 fn samples_in(span: Duration) -> usize {
-    (span.as_millis() as usize) * SAMPLE_RATE as usize / 1000
+    (span.as_millis() as usize) * MIC_RATE as usize / 1000
 }
 
 #[cfg(test)]
@@ -156,14 +174,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_pulse_needs_blocks_since_the_last_beat() {
-        let (tx, mut live) = broadcast::channel::<Arc<[i16]>>(2);
-        assert!(!heard_since(&mut live));
-        for _ in 0..5 {
-            tx.send(Arc::from(&[0i16; 4][..])).unwrap();
-        }
-        assert!(heard_since(&mut live), "lagging is hearing too");
-        assert!(!heard_since(&mut live));
+    fn the_pulse_needs_a_fresh_block() {
+        let mut ring = Ring::default();
+        let t = Instant::now();
+        assert!(!ring.fresh(t));
+        ring.push(&[0; 4], t);
+        assert!(ring.fresh(t + Duration::from_secs(1)));
+        assert!(!ring.fresh(t + Duration::from_secs(3)));
+    }
+
+    #[test]
+    fn a_reset_forgets_the_kept_audio() {
+        let mic = Mic::new();
+        mic.push(&[1; 4]);
+        assert_eq!(mic.tail(KEEP), [1; 4]);
+        assert!(!mic.available().is_zero());
+        mic.reset();
+        assert!(mic.tail(KEEP).is_empty() && mic.available().is_zero());
     }
 
     #[test]

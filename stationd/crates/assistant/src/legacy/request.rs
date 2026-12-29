@@ -10,7 +10,7 @@ use tokio::sync::mpsc;
 use crate::legacy::brain::{Brain, Phrase, RULE_ROUTE};
 use crate::legacy::capture::{Capture, Utterance};
 use crate::legacy::voice_features::{self, Style};
-use stationd_core::device::Player;
+use stationd_core::legacy::device::Player;
 use stationd_helpers::journal::log;
 use stationd_providers::legacy::fallback::{Attempt, ChainError, Success};
 use stationd_providers::legacy::local_asr;
@@ -133,10 +133,12 @@ fn nothing_plays(player: Option<&Player>) -> bool {
 /// room, as after the wake word cut a ring. Nothing to answer or apologize for.
 fn heard_nothing(err: &stationd_providers::legacy::fallback::ChainError) -> bool {
     !err.0.is_empty()
-        && err
-            .0
-            .iter()
-            .all(|a| matches!(a.error, stationd_core::ProviderError::BadResponse(_)))
+        && err.0.iter().all(|a| {
+            matches!(
+                a.error,
+                stationd_core::legacy::ProviderError::BadResponse(_)
+            )
+        })
 }
 
 /// Asks the user to repeat a phrase that noise may have garbled.
@@ -358,7 +360,7 @@ mod tests {
 
     #[test]
     fn nothing_heard_by_every_recognizer_is_no_failure() {
-        use stationd_core::ProviderError;
+        use stationd_core::legacy::ProviderError;
         use stationd_providers::legacy::fallback::{Attempt, ChainError};
         let attempt = |error| Attempt {
             route: "stt".into(),

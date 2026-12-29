@@ -1,50 +1,62 @@
-use std::sync::atomic::{AtomicBool, Ordering};
-
-use tokio::sync::Mutex;
-
-/// What stationd itself makes heard: its wake word may come back from
-/// the speaker.
-#[derive(Default)]
-pub struct Sounding {
-    pub playing: AtomicBool,
-    /// Held while an answer, a reminder or a ring is heard; a reminder
-    /// waits for the answer before it, and the other way round.
-    pub speaking: Mutex<()>,
-    pub ringing: AtomicBool,
-    /// From the wake word to the end of its answer.
-    pub answering: AtomicBool,
+/// What the speaker is busy with, told by the conductor.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Phase {
+    #[default]
+    Idle,
+    Listening,
+    Thinking,
+    Speaking,
+    Ringing {
+        alarm: bool,
+    },
 }
 
-/// What the words of `platform.commands` act on.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// Travels in one `watch` channel.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Sounding {
+    pub phase: Phase,
+    /// The player plays.
+    pub playing: bool,
+}
+
+/// What a command word acts on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Heeding {
     Ring,
     Player,
 }
 
 impl Sounding {
-    pub fn now(&self) -> bool {
-        self.playing.load(Ordering::Relaxed) || self.speaking.try_lock().is_err()
-    }
-
-    /// Sounding, or a phrase is still being heard or answered.
+    /// Sounding, or a phrase is being heard or answered: the wake word may be
+    /// the speaker's own voice.
     pub fn busy(&self) -> bool {
-        self.now() || self.answering.load(Ordering::Relaxed)
+        self.playing || self.phase != Phase::Idle
     }
 
-    /// A ring, or the player with nothing said over it: a phrase after the
-    /// wake word holds its own commands, and stationd's answer would have
-    /// to be heard through.
+    /// What command words work on without the wake word: a ring, or the player
+    /// with nothing said over it.
     pub fn heeding(&self) -> Option<Heeding> {
-        if self.ringing.load(Ordering::Relaxed) {
-            Some(Heeding::Ring)
-        } else if self.playing.load(Ordering::Relaxed)
-            && !self.answering.load(Ordering::Relaxed)
-            && self.speaking.try_lock().is_ok()
-        {
-            Some(Heeding::Player)
-        } else {
-            None
+        match self.phase {
+            Phase::Ringing { .. } => Some(Heeding::Ring),
+            Phase::Idle if self.playing => Some(Heeding::Player),
+            _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn command_words_work_on_a_ring_and_on_music_nobody_talks_over() {
+        let at = |phase, playing| Sounding { phase, playing };
+        let ring = Phase::Ringing { alarm: false };
+        assert_eq!(at(ring, true).heeding(), Some(Heeding::Ring));
+        assert_eq!(at(Phase::Idle, true).heeding(), Some(Heeding::Player));
+        assert_eq!(at(Phase::Speaking, true).heeding(), None);
+        assert_eq!(at(Phase::Idle, false).heeding(), None);
+        assert!(!at(Phase::Idle, false).busy());
+        assert!(at(Phase::Idle, true).busy() && at(Phase::Listening, false).busy());
     }
 }

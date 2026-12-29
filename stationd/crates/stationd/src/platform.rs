@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use stationd_core::{Sounding, Speaker};
+use stationd_core::legacy::{Sounding, Speaker};
 use stationd_helpers::journal::log;
 use stationd_hw::legacy::buttons::MicMute;
 use stationd_hw::legacy::platform::{Keys, follow_buttons, keep_monotonic_time};

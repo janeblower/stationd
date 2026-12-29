@@ -21,7 +21,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use crate::dsp::DspChain;
-use stationd_core::Stream;
+use stationd_core::legacy::Stream;
 use stationd_helpers::audio::Resampler;
 use stationd_helpers::journal::log;
 

@@ -344,11 +344,13 @@ async fn a_sleep_timer_stops_the_stream_playing_unless_it_stopped_first() {
     let speaker = Recorder::new();
     let host = || device(&speaker);
     let radio = || {
-        speaker.schedule.observe(&stationd_core::device::Player {
-            state: "playing",
-            stream_id: "stationd-radio-1".into(),
-            offset_ms: 0,
-        });
+        speaker
+            .schedule
+            .observe(&stationd_core::legacy::device::Player {
+                state: "playing",
+                stream_id: "stationd-radio-1".into(),
+                offset_ms: 0,
+            });
     };
     let err = call("sleep_timer", host(), json!({"minutes": 30})).await;
     assert_eq!(err.unwrap_err(), "nothing is playing");

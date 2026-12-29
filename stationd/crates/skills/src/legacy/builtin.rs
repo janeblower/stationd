@@ -12,8 +12,8 @@ use serde_json::{Value, json};
 use super::rhai_tool::{self, Host};
 use super::view;
 use crate::legacy::config::{self, BUILTIN, Implementation, Plugin, Tool};
-use stationd_core::Command;
-use stationd_core::testing::Recorder;
+use stationd_core::legacy::Command;
+use stationd_core::legacy::testing::Recorder;
 
 mod device;
 mod lists;

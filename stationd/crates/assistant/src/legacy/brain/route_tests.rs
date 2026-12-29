@@ -8,7 +8,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 use super::tests::{FEED, brain_with, completion, config, event_stream, llm_bodies, tool_call};
 use super::*;
 use crate::legacy::router::CHAT;
-use stationd_helpers::audio::convert::Speech;
+use stationd_helpers::legacy::convert::Speech;
 
 /// News and weather plugins, and a router that asks `server`'s `/decide`
 /// through provider `free`.
@@ -242,7 +242,7 @@ async fn the_model_does_not_repeat_the_music_filler() {
     cfg.plugins = serde_json::from_value(json!({"music": {"connections": {"yt_resolver":
         {"type": "http", "base_url": format!("{}/yt", server.uri()), "allow_private": true}}}}))
     .unwrap();
-    let speaker = stationd_core::testing::Recorder::new();
+    let speaker = stationd_core::legacy::testing::Recorder::new();
     let b = brain_with(cfg).with_speaker(speaker.clone(), speaker.schedule.clone());
     ready(&b, &["Включаю."]);
     let (said, _) = super::tests::think(&b, "Включи Кино Группа крови").await;
@@ -581,9 +581,9 @@ async fn stop_pauses_the_radio_whatever_rules_the_config_saved() {
         {"type": "radio", "stations": {"Рекорд": "https://r/p.m3u8"}}}}}))
     .unwrap();
     cfg.validate().unwrap();
-    let speaker = stationd_core::testing::Recorder::new();
+    let speaker = stationd_core::legacy::testing::Recorder::new();
     let b = brain_with(cfg).with_speaker(speaker.clone(), speaker.schedule.clone());
-    b.set_player(Some(stationd_core::device::Player {
+    b.set_player(Some(stationd_core::legacy::device::Player {
         state: "playing",
         stream_id: "stationd-radio-1796732783708".into(),
         offset_ms: 163_581,
@@ -597,7 +597,7 @@ async fn stop_pauses_the_radio_whatever_rules_the_config_saved() {
         "{:?}",
         thought.tools
     );
-    assert_eq!(speaker.sent(), [stationd_core::Command::Pause]);
+    assert_eq!(speaker.sent(), [stationd_core::legacy::Command::Pause]);
     assert!(llm_bodies(&server).await.is_empty());
 }
 
@@ -628,10 +628,10 @@ async fn a_sleep_timer_is_set_without_the_model() {
         .mount(&server)
         .await;
     let cfg = routed_config(&server, routes());
-    let speaker = stationd_core::testing::Recorder::new();
+    let speaker = stationd_core::legacy::testing::Recorder::new();
     let schedule = &speaker.schedule;
     let b = brain_with(cfg).with_speaker(speaker.clone(), schedule.clone());
-    b.set_player(Some(stationd_core::device::Player {
+    b.set_player(Some(stationd_core::legacy::device::Player {
         state: "playing",
         stream_id: "stationd-radio-1".into(),
         offset_ms: 0,
@@ -640,7 +640,7 @@ async fn a_sleep_timer_is_set_without_the_model() {
     assert_eq!(d.unwrap().by, "sleep");
     assert_eq!(said, ["Хорошо, выключу радио через полчаса."]);
     let [stop] = schedule.list().try_into().unwrap();
-    assert_eq!(stop.kind, stationd_core::schedule::Kind::Stop);
+    assert_eq!(stop.kind, stationd_core::legacy::schedule::Kind::Stop);
     assert!(llm_bodies(&server).await.is_empty());
 }
 

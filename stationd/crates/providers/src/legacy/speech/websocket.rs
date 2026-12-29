@@ -14,8 +14,8 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async_with_conf
 use super::MAX_TEXT_BYTES;
 use crate::legacy::config::{WebsocketProvider, WsProtocol};
 use crate::legacy::providers;
-use stationd_core::ProviderError;
-use stationd_helpers::audio::convert::{float_bytes, pcm_bytes};
+use stationd_core::legacy::ProviderError;
+use stationd_helpers::legacy::convert::{float_bytes, pcm_bytes};
 
 /// 0.2 s of audio per frame at 16 kHz.
 const FRAME_SAMPLES: usize = 3_200;

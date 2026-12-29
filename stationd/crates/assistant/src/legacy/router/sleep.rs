@@ -31,7 +31,7 @@ pub fn rule(text: &str) -> Option<Rule> {
             time @ ..,
         ]
         | ["таймер", "сна", "на", time @ ..] => (
-            duration(time)?,
+            duration(&time.join(" "))?,
             format!("Таймер сна на {}.", time.join(" ")),
         ),
         ["через", rest @ ..] => stop_before(rest)?,
@@ -93,7 +93,7 @@ fn stop_after(words: &[&str]) -> Option<(i64, String)> {
         return None;
     };
     let (time, after) = object(time);
-    Some((duration(time)?, answer(before.or(after), time)))
+    Some((duration(&time.join(" "))?, answer(before.or(after), time)))
 }
 
 /// The stop after «через <время>»: «через полчаса выключи радио».
@@ -104,7 +104,7 @@ fn stop_before(words: &[&str]) -> Option<(i64, String)> {
         return None;
     }
     let time = &words[..at];
-    Some((duration(time)?, answer(what, time)))
+    Some((duration(&time.join(" "))?, answer(what, time)))
 }
 
 #[cfg(test)]

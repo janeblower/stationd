@@ -8,7 +8,7 @@
 use std::collections::VecDeque;
 use std::time::Duration;
 
-use stationd_core::End;
+use stationd_core::legacy::End;
 use stationd_helpers::dsp::{db, percentile};
 
 const RATE: usize = 16_000;
@@ -189,7 +189,7 @@ fn level(frame: &[i16]) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use stationd_helpers::audio::convert::ogg_to_pcm;
+    use stationd_helpers::legacy::convert::ogg_to_pcm;
 
     /// Runs a recording whose first 2 s precede the wake word.
     fn run(ogg: &[u8]) -> (Option<End>, Detector) {

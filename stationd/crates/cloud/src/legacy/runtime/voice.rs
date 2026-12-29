@@ -20,9 +20,9 @@ use crate::legacy::alice::best_text;
 use crate::legacy::directives::DirectiveAction;
 use crate::legacy::uniproxy::UniProxyEvent;
 use crate::proto::{CloseReason, SpotterResult};
-use stationd_core::device::{QUASAR_DATA, volume_now};
-use stationd_core::{By, Command, Event, SAMPLE_RATE, Spot};
-use stationd_helpers::audio::OggOpusStream;
+use stationd_core::legacy::device::{QUASAR_DATA, volume_now};
+use stationd_core::legacy::{By, Command, Event, SAMPLE_RATE, Spot};
+use stationd_helpers::audio::OggWriter;
 use stationd_helpers::journal::log;
 use stationd_hw::legacy::ring::Flash;
 use stationd_player::legacy::playback;
@@ -221,7 +221,7 @@ pub(super) async fn handle_voice_turn(shared: Arc<SharedState>, mut spot: Spot) 
     let mut talk = Talk::new(&voice_req_id);
 
     // 2. Stream PCM -> Ogg/Opus frames while watching server SpotterValidation & EOU.
-    let mut opus = match OggOpusStream::new(voice.stream_id) {
+    let mut opus = match OggWriter::new(voice.stream_id) {
         Ok(s) => s,
         Err(err) => {
             log(format_args!("yandex voice: opus init: {err}"));

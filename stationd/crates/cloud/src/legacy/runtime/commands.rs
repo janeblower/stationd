@@ -10,7 +10,7 @@ use super::AbortOnDrop;
 use super::state::SharedState;
 use super::turn::{run_server_action, run_text_turn};
 use crate::glagol::GlagolCommand;
-use stationd_core::Command;
+use stationd_core::legacy::Command;
 use stationd_helpers::journal::log;
 use stationd_hw::legacy::ring::Flash;
 use stationd_player::legacy::player::RewindMode;

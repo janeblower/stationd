@@ -8,8 +8,8 @@ use std::path::PathBuf;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
-use stationd_helpers::audio::convert::AudioFormat;
-use stationd_helpers::web::{HTTP_METHODS, HttpConnection};
+use stationd_helpers::legacy::convert::AudioFormat;
+use stationd_helpers::legacy::web::{HTTP_METHODS, HttpConnection};
 
 pub const HA: &str = "home_assistant";
 

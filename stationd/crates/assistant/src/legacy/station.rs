@@ -6,8 +6,8 @@ use std::sync::Arc;
 use jiff::Timestamp;
 use tokio::sync::broadcast;
 
-use stationd_core::schedule::{Entry, Kind, Schedule};
-use stationd_core::{By, Command, Event, Speaker};
+use stationd_core::legacy::schedule::{Entry, Kind, Schedule};
+use stationd_core::legacy::{By, Command, Event, Speaker};
 use stationd_helpers::journal::log;
 use stationd_player::legacy::player::Player;
 use stationd_player::legacy::volume::Volume;
@@ -103,7 +103,7 @@ mod tests {
     use std::path::Path;
 
     use super::*;
-    use stationd_core::Stream;
+    use stationd_core::legacy::Stream;
     use stationd_player::legacy::duck::Mixer;
 
     struct NoMixer;

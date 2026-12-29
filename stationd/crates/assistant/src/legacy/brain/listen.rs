@@ -13,8 +13,8 @@ use crate::legacy::config::Provider;
 use crate::legacy::voice_features::{
     self, Features, Heard, Settings, Style, Verdict, analyze, judge,
 };
-use stationd_helpers::audio::convert::ogg_to_pcm;
 use stationd_helpers::journal::log;
+use stationd_helpers::legacy::convert::ogg_to_pcm;
 use stationd_providers::legacy::speech::{Live, websocket};
 
 const DEBUG_DIR: &str = "debug";
