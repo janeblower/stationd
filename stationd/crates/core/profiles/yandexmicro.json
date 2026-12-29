@@ -1,0 +1,39 @@
+{
+  "id": "yandexmicro",
+  "title": "Станция Лайт",
+  "name": "Яндекс.Станция Лайт",
+  "firmware": "0.369.1.46.4778262442.20261013.297",
+  "verified": true,
+  "speaker": { "play": "default", "direct": { "pcm": "dmix_spk_plug", "rate": 48000, "channels": 2 }, "softvol_min_db": -51.0 },
+  "mic": {
+    "preset": "yandexmicro",
+    "streams": [
+      { "node": "pcmC0D1c", "channels": 8, "take": [0, 2, 4, 6] },
+      { "node": "pcmC0D0c", "channels": 2, "take": [0, 1] }
+    ]
+  },
+  "leds": [{ "sysfs": "micro:{color}:ring{n}", "count": 3, "patterns": "", "muted": "ff0000", "colors": "ledconfigs" }],
+  "buttons": { "mute_is_state": true, "mute_stops_answer": true, "gestures": true },
+  "smart_volume": {
+    "spl_shift": 125.3,
+    "thresholds": [
+      [0, [[null, 10]]],
+      [14.9999, [[27.85, null], [null, 30]]],
+      [24.9999, [[31.35, null], [null, 40]]],
+      [34.9999, [[36.35, null], [null, 50]]],
+      [44.9999, [[40.85, null], [null, 60]]],
+      [54.9999, [[45.85, null], [null, 70]]],
+      [64.9999, [[52.85, null], [null, 80]]],
+      [74.9999, [[null, null]]],
+      [84.9999, [[null, null]]],
+      [94.9999, [[55.85, 70], [null, null]]],
+      [100, [[62.85, 80], [null, null]]]
+    ]
+  },
+  "stock": {
+    "experiments": [
+      "general_conversation", "quasar", "enable_reminders_todos", "enable_partials", "ambient_sound",
+      "change_alarm_sound", "change_alarm_sound_radio", "mm_use_directive_payload_raw"
+    ]
+  }
+}

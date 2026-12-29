@@ -1,0 +1,41 @@
+{
+  "id": "cucumber",
+  "title": "Станция Миди",
+  "name": "Яндекс.Станция Миди",
+  "verified": true,
+  "speaker": { "play": "speakers", "direct": { "pcm": "plug:mixer", "rate": 96000, "channels": 4 }, "softvol_min_db": -60.0 },
+  "mic": { "preset": "cucumber", "period": 4096, "buffer": 16384 },
+  "leds": [
+    {
+      "fb": "/dev/fb0", "count": 24, "patterns": "ring",
+      "skip": [
+        "bluetooth_pairing", "bluetooth_connected", "bluetooth_playing", "notification_available", "notification_passive",
+        "player_continue", "player_pause", "player_next_track", "player_previous_track"
+      ]
+    },
+    { "fb": "/dev/fb1", "count": 6, "patterns": "oknix", "muted": "ff0000", "skip": ["volume"] }
+  ],
+  "clock": {
+    "segments": "/sys/class/leds/cucumber:white:clock-{loc}/brightness",
+    "currents": ["/sys/bus/i2c/devices/3-0037/current", "/sys/bus/i2c/devices/3-0021/current"],
+    "backlights": ["fb0", "fb1"],
+    "sensor": "ltr308als01"
+  },
+  "volume_map": [[0, 0], [1, 49], [20, 255]],
+  "smart_volume": {
+    "spl_shift": 121.8,
+    "thresholds": [
+      [0, [[null, 10]]],
+      [14.9999, [[36.65, null], [null, 30]]],
+      [24.9999, [[40.65, null], [null, 40]]],
+      [34.9999, [[45.15, null], [null, 50]]],
+      [44.9999, [[50.15, null], [null, 60]]],
+      [54.9999, [[55.15, null], [null, 70]]],
+      [64.9999, [[59.65, null], [null, 80]]],
+      [74.9999, [[55.15, 50], [null, null]]],
+      [84.9999, [[59.65, 60], [null, null]]],
+      [94.9999, [[64.65, 70], [null, null]]],
+      [100, [[69.65, 80], [null, null]]]
+    ]
+  }
+}

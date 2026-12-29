@@ -1,0 +1,19 @@
+{
+  "id": "generic",
+  "title": "Яндекс.Станция",
+  "name": "Яндекс.Станция",
+  "firmware": "",
+  "verified": false,
+  "speaker": { "play": "default", "softvol_min_db": -51.0 },
+  "mic": {
+    "preset": "generic", "period": 512, "buffer": 2048,
+    "streams": [{ "node": "pcmC0D2c", "channels": 8, "take": [0, 1, 2, 3, 4, 5, 6, 7] }]
+  },
+  "leds": [],
+  "buttons": { "mute_is_state": false, "mute_stops_answer": false, "gestures": false },
+  "volume_map": [[0, 0], [20, 255]],
+  "stock": {
+    "app_id": "aliced", "app_version": "1.0", "manufacturer": "Yandex", "os": "Linux", "os_version": "1.0",
+    "experiments": [], "api_key": "", "x_client": ["", ""], "auth_client": ["", ""]
+  }
+}
