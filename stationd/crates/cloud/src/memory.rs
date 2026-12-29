@@ -38,6 +38,8 @@ pub struct Memory {
     pub current: Option<Current>,
     /// What to ask for when the track is over.
     pub next: Option<Callback>,
+    /// Streams that did not play since the last one that did.
+    pub failures: u32,
     /// The cloud forbade Alice to answer.
     pub blocked: bool,
     pub no_follow_up: bool,
@@ -55,6 +57,7 @@ impl Memory {
             alarm_level: None,
             current: None,
             next: None,
+            failures: 0,
             blocked: false,
             no_follow_up: false,
             quiet: Quiet::load(dir.join("quiet.json")),

@@ -766,6 +766,38 @@ async fn a_typed_question_is_followed_by_the_word_to_go_on() {
     assert_eq!(reply.text, "Привет!");
 }
 
+#[tokio::test]
+async fn a_dead_track_is_skipped_but_not_for_ever() {
+    let (told, mut actions) = mpsc::unbounded_channel();
+    let f = asked(move |what, id| {
+        told.send(what.to_owned()).unwrap();
+        let next = json!({
+            "stream": {"id": "dead", "url": "https://music/dead"},
+            "callbacks": {
+                "on_finished": {"name": "next", "payload": {}},
+                "on_failed": {"name": "failed", "payload": {}},
+            },
+        });
+        match what {
+            "failed" => vec![],
+            _ => vec![silent(id, "", vec![directive("audio_play", next)])],
+        }
+    })
+    .await;
+    f.live.command(Remote::Text("музыка".into()));
+    assert_eq!(next(&mut actions).await, "музыка");
+    for skipped in [true, true, false] {
+        sent(&f.speaker, 1).await;
+        player(&f, "dead", What::Failed("404".into()));
+        assert_eq!(next(&mut actions).await, "failed");
+        if skipped {
+            assert_eq!(next(&mut actions).await, "next");
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(actions.try_recv().is_err());
+}
+
 fn player(f: &Fixture, id: &str, what: What) {
     f.speaker.emit(PlayerEvent {
         id: id.into(),

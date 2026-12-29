@@ -31,6 +31,8 @@ const RECONNECT_MAX: Duration = Duration::from_secs(30);
 const SETTLED: Duration = Duration::from_secs(60);
 /// Further in than this, «previous» starts the track over.
 const RESTART_AFTER_MS: u64 = 5_000;
+/// One dead track is skipped; so many in a row are a dead network.
+const MAX_FAILURES: u32 = 3;
 
 /// What the cloud is asked beside the phrases.
 pub enum Asked {
@@ -417,6 +419,10 @@ impl Live {
         match event.what {
             What::Started | What::Paused => {
                 memory.current = Some(current);
+                let started = event.what == What::Started;
+                if started {
+                    memory.failures = 0;
+                }
                 drop(memory);
                 let started = event.what == What::Started;
                 self.tell(if started { on.started } else { on.stopped });
@@ -445,9 +451,14 @@ impl Live {
                 }
             }
             What::Failed(why) => {
+                memory.failures = (memory.failures + 1) % MAX_FAILURES;
+                let next = memory.next.take().filter(|_| memory.failures != 0);
                 drop(memory);
                 log(format_args!("alice: the stream failed: {why}"));
                 self.tell(on.failed);
+                if let Some(next) = next {
+                    self.ask_later(Asked::Action(next));
+                }
             }
             What::NextAsked | What::PreviousAsked => {}
         }
