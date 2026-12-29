@@ -55,6 +55,20 @@ pub struct Entry {
     pub stream: String,
 }
 
+impl Entry {
+    fn new(kind: Kind, at: i64, text: &str) -> Self {
+        Self {
+            id: 0,
+            kind,
+            at,
+            text: text.trim().to_owned(),
+            days: Vec::new(),
+            paused_left: None,
+            stream: String::new(),
+        }
+    }
+}
+
 pub struct Schedule {
     path: Option<PathBuf>,
     tz: Mutex<TimeZone>,
@@ -156,20 +170,7 @@ impl Schedule {
         if !(1..=MAX_TIMER_S).contains(&seconds) {
             bail!("таймер бывает от одной секунды до суток");
         }
-        let mut entries = self.entries();
-        check_room(&entries, title)?;
-        let entry = Entry {
-            id: next_id(&entries),
-            kind: Kind::Timer,
-            at: now.as_second() + seconds,
-            text: title.to_owned(),
-            days: Vec::new(),
-            paused_left: None,
-            stream: String::new(),
-        };
-        entries.push(entry.clone());
-        self.save(&entries)?;
-        Ok(entry)
+        self.add(Entry::new(Kind::Timer, now.as_second() + seconds, title))
     }
 
     /// Remembers `text` to be said at the local time `at`, `YYYY-MM-DDTHH:MM`.
@@ -185,20 +186,7 @@ impl Schedule {
         if when <= now {
             bail!("{at} уже прошло");
         }
-        let mut entries = self.entries();
-        check_room(&entries, text)?;
-        let entry = Entry {
-            id: next_id(&entries),
-            kind: Kind::Reminder,
-            at: when.as_second(),
-            text: text.trim().to_owned(),
-            days: Vec::new(),
-            paused_left: None,
-            stream: String::new(),
-        };
-        entries.push(entry.clone());
-        self.save(&entries)?;
-        Ok(entry)
+        self.add(Entry::new(Kind::Reminder, when.as_second(), text))
     }
 
     /// Sets an alarm at the local `time`, `HH:MM`: on `days`
@@ -239,20 +227,10 @@ impl Schedule {
         if at <= now {
             bail!("{} уже прошло", self.local_time(at.as_second()));
         }
-        let mut entries = self.entries();
-        check_room(&entries, title)?;
-        let entry = Entry {
-            id: next_id(&entries),
-            kind: Kind::Alarm,
-            at: at.as_second(),
-            text: title.trim().to_owned(),
+        self.add(Entry {
             days,
-            paused_left: None,
-            stream: String::new(),
-        };
-        entries.push(entry.clone());
-        self.save(&entries)?;
-        Ok(entry)
+            ..Entry::new(Kind::Alarm, at.as_second(), title)
+        })
     }
 
     /// Stops `stream` after `seconds`. A newer sleep timer replaces the older
@@ -267,20 +245,27 @@ impl Schedule {
         if !(1..=MAX_TIMER_S).contains(&seconds) {
             bail!("таймер сна бывает от одной секунды до суток");
         }
-        let mut entries = self.entries();
-        entries.retain(|e| e.kind != Kind::Stop);
-        check_room(&entries, text)?;
-        let entry = Entry {
-            id: next_id(&entries),
-            kind: Kind::Stop,
-            at: now.as_second() + seconds,
-            text: text.to_owned(),
-            days: Vec::new(),
-            paused_left: None,
+        self.add(Entry {
             stream: stream.to_owned(),
-        };
+            ..Entry::new(Kind::Stop, now.as_second() + seconds, text)
+        })
+    }
+
+    /// Gives `entry` its id. One that could not be kept is not there: what the
+    /// user is told failed must not ring.
+    fn add(&self, entry: Entry) -> anyhow::Result<Entry> {
+        let mut entries = self.entries();
+        if entry.kind == Kind::Stop {
+            entries.retain(|e| e.kind != Kind::Stop);
+        }
+        check_room(&entries, &entry.text)?;
+        let id = entries.iter().map(|e| e.id).max().unwrap_or(0) + 1;
+        let entry = Entry { id, ..entry };
         entries.push(entry.clone());
-        self.save(&entries)?;
+        if let Err(err) = self.save(&entries) {
+            entries.pop();
+            return Err(err);
+        }
         Ok(entry)
     }
 
@@ -448,10 +433,6 @@ fn next_ring(now: Timestamp, time: Time, days: &[u8], tz: &TimeZone) -> anyhow::
     bail!("не нашлось дня для будильника")
 }
 
-fn next_id(entries: &[Entry]) -> u32 {
-    entries.iter().map(|e| e.id).max().unwrap_or(0) + 1
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -557,6 +538,16 @@ mod tests {
         let kept = std::fs::read_to_string(dir.join("schedule.json.bad")).unwrap();
         assert_eq!(kept, "[{");
         assert_eq!(schedule(Some(path)).list().len(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn what_could_not_be_kept_does_not_ring() {
+        let dir = temp_dir("schedule");
+        std::fs::write(dir.join("full"), "").unwrap();
+        let s = schedule(Some(dir.join("full/schedule.json")));
+        assert!(s.add_timer(now(), 60, "").is_err());
+        assert!(s.list().is_empty());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
