@@ -614,7 +614,8 @@ async fn files_edited_on_the_disk_are_loaded() {
     let bench = Bench::new(one("probe", folder("probe", "1", &[]))).await;
     let watching = tokio::spawn(bench.skills.clone().maintain());
     std::fs::write(bench.dir.join("skills/probe/probe.rhai"), "1234").unwrap();
-    for _ in 0..200 {
+    // The first round of checks shares its places with the scripts of every test.
+    for _ in 0..1500 {
         // What a reload or the minute's check would do.
         bench.skills.poke();
         tokio::time::sleep(Duration::from_millis(20)).await;

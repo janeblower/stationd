@@ -141,7 +141,6 @@ impl Rule {
 /// The words without the punctuation around each and without «пожалуйста».
 fn plain(words: &str) -> String {
     words
-        .replace('%', " процентов")
         .split_whitespace()
         .map(|w| w.trim_matches(|c: char| c.is_ascii_punctuation()))
         .filter(|w| !w.is_empty() && *w != "пожалуйста")

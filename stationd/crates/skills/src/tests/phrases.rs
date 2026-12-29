@@ -6,9 +6,8 @@ use stationd_helpers::text::normalize;
 use super::Bench;
 use crate::Hit;
 
-/// `normalize` drops a `%` at the end, so the word for it goes in before.
 fn hits(bench: &Bench, phrase: &str) -> Vec<Hit> {
-    let words = normalize(&phrase.replace('%', " процентов"));
+    let words = normalize(phrase);
     let set = bench.skills.set();
     set.rules().iter().filter_map(|r| r.hit(&words)).collect()
 }

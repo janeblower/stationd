@@ -322,6 +322,8 @@ async fn a_station_goes_on_live() {
     let err = bench.run("resume_radio", paused()).await.unwrap_err();
     assert_eq!(err, "the radio is not paused");
     bench.room.now(&id, false, 5_000);
+    // The id holds the millisecond it was made in.
+    tokio::time::sleep(Duration::from_millis(2)).await;
     bench.run("resume_radio", paused()).await.unwrap();
     let again = played(&bench);
     assert_eq!((url(&again), again.offset_ms), ("d", 0));

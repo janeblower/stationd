@@ -15,11 +15,12 @@ pub const NAMES: [&str; 11] = [
     "десять",
 ];
 
-/// Lowercase words with single spaces and `е` for `ё`, without punctuation
-/// around them: what the rules match against.
+/// Lowercase words with single spaces, `е` for `ё` and a word for `%`, without
+/// punctuation around them: what the rules match against.
 pub fn normalize(text: &str) -> String {
     text.to_lowercase()
         .replace('ё', "е")
+        .replace('%', " процентов")
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
