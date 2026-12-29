@@ -9,7 +9,8 @@
     "lint": "oxlint",
     "format": "oxfmt --write .",
     "format:check": "oxfmt --check .",
-    "check": "tsrs --noEmit && oxlint && oxfmt --check ."
+    "test": "node --test src/util.test.ts",
+    "check": "tsrs --noEmit && oxlint && oxfmt --check . && node --test src/util.test.ts"
   },
   "dependencies": {
     "@solidjs/web": "^2.0.4",
