@@ -20,6 +20,7 @@ use stationd_helpers::journal::log;
 use stationd_helpers::lock;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::server::TlsStream;
 use tokio_tungstenite::WebSocketStream;
@@ -122,6 +123,8 @@ impl Server {
     pub async fn serve(self: Arc<Self>, listener: TcpListener, tls: TlsAcceptor) -> Result<()> {
         log(format_args!("glagol: on {}", listener.local_addr()?));
         let slots = Arc::new(Semaphore::new(MAX_CLIENTS));
+        // They go with the server when Alice is switched off.
+        let mut clients = JoinSet::new();
         loop {
             let (tcp, peer) = match listener.accept().await {
                 Ok(accepted) => accepted,
@@ -136,7 +139,8 @@ impl Server {
                 continue;
             };
             let (server, tls) = (self.clone(), tls.clone());
-            tokio::spawn(async move {
+            while clients.try_join_next().is_some() {}
+            clients.spawn(async move {
                 let _slot = slot;
                 if let Err(err) = server.client(tls, tcp).await {
                     log(format_args!("glagol {peer}: {err:#}"));
@@ -384,6 +388,16 @@ mod tests {
         let started = tokio::time::Instant::now();
         while let Some(Ok(_)) = ws.next().await {}
         assert!(started.elapsed() < HANDSHAKE_TIMEOUT * 2);
+    }
+
+    #[tokio::test]
+    async fn clients_go_with_the_server() {
+        let f = Fixture::new().await;
+        let mut ws = f.client().await;
+        ask(&mut ws, "good", json!({"command": "ping"})).await;
+        f.task.abort();
+        let left = tokio::time::timeout(Duration::from_secs(5), ws.next()).await;
+        assert!(!matches!(left.unwrap(), Some(Ok(_))));
     }
 
     #[tokio::test]
