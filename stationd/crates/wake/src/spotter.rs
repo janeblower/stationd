@@ -6,7 +6,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
 
-use crate::fbank::Fbank;
+use crate::fbank::{BINS, Fbank};
 use crate::model::{Flags, NET, read};
 use crate::nnet::Nnet;
 
@@ -46,9 +46,11 @@ impl Detector {
                 scorer: Scorer::new(threshold, smooth),
             })
             .collect();
+        let net = Nnet::parse(&read(dir, NET)?)?;
+        ensure!(net.input == BINS, "{NET} takes {} bands", net.input);
         Ok(Self {
             words,
-            net: Nnet::parse(&read(dir, NET)?)?,
+            net,
             fbank: Fbank::new(flags.get("dither").unwrap_or(0.0)),
             zero_after_hit: flags
                 .get("zeroing-confidence-buffer-after-hit")
@@ -101,7 +103,7 @@ impl Detector {
                 output: 1,
                 scorer: Scorer::new(f32::MIN, 1),
             }],
-            net: Nnet::identity(crate::fbank::BINS),
+            net: Nnet::identity(BINS),
             fbank: Fbank::new(0.0),
             zero_after_hit: false,
         }
@@ -204,6 +206,17 @@ mod tests {
         );
         assert!(read(names, "commands 7\nthresholds 0.5\n").is_err());
         assert!(read(names, "commands 3,4\nthresholds 0.5\n").is_err());
+    }
+
+    /// It would panic on the first sound, and the thread that hears be gone.
+    #[test]
+    fn a_net_for_other_features_does_not_load() {
+        let dir = stationd_helpers::testing::temp_dir("spotter-net");
+        std::fs::write(dir.join("flags.txt"), "thresholds 0.5\n").unwrap();
+        std::fs::write(dir.join("words.txt"), "алиса 1\n").unwrap();
+        std::fs::write(dir.join(NET), include_bytes!("fixtures/tiny.nnet")).unwrap();
+        assert!(Detector::load(&dir).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
