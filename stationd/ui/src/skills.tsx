@@ -5,7 +5,7 @@ import { ask, CancelButton, ErrorText, Modal, say, useAction } from "./dialog.ts
 import { Check, Text } from "./fields.tsx";
 import { FieldForm, isFilled } from "./fieldform.tsx";
 import { go, href, route } from "./nav.ts";
-import { applyNow, createDraft, guard, loadModels, loadSkills, models, patch, refresh, saved, skills } from "./state.ts";
+import { applyNow, cfg, createDraft, guard, loadModels, loadSkills, models, patch, refresh, saved, skills } from "./state.ts";
 import type { CheckResponse, FileError, Integration, JsonObject, Skill } from "./types.ts";
 import { freeId, isObject, replacing, slug } from "./util.ts";
 
@@ -128,6 +128,11 @@ export function SkillsPage(): JSX.Element {
                 Добавить
               </button>
             </div>
+            <Show when={cfg().models.length === 0}>
+              <p class="hint">
+                Сейчас отвечает Алиса, у неё свои навыки. Голосом эти заработают, когда вы <a href="#models/add">подключите свою модель</a>.
+              </p>
+            </Show>
             <input
               type="search"
               placeholder="Найти навык"

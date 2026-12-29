@@ -25,7 +25,7 @@ export function VoicePage(): JSX.Element {
       <section class="card">
         <h2>Подстраиваться под говорящего</h2>
         <Check label="Шёпотом отвечать на шёпот" value={v().user_voice.whisper} onValue={(whisper) => own({ whisper })} />
-        <Check label="Говорить громче, когда шумно" value={v().user_voice.noise} onValue={(noise) => own({ noise })} />
+        <Check label="В шуме отвечать короче и переспрашивать" value={v().user_voice.noise} onValue={(noise) => own({ noise })} />
         <Check label="Говорить в том же темпе" value={v().user_voice.tempo} onValue={(tempo) => own({ tempo })} />
       </section>
       <section class="card">
