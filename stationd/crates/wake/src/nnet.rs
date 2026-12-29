@@ -33,7 +33,8 @@ pub struct Nnet {
     layers: Vec<Layer>,
     /// Run on the output of `layers`, their outputs appended in order.
     heads: Vec<Vec<Layer>>,
-    input: usize,
+    /// Values of a frame.
+    pub input: usize,
 }
 
 impl Nnet {
@@ -93,7 +94,6 @@ impl Nnet {
     /// The outputs for the next frames; convolutions remember the frames
     /// before them.
     pub fn run(&mut self, frames: Vec<Vec<f32>>) -> Vec<Vec<f32>> {
-        debug_assert!(frames.iter().all(|f| f.len() == self.input));
         let xs = run(&mut self.layers, frames);
         if self.heads.is_empty() {
             return xs;
@@ -121,34 +121,23 @@ impl Nnet {
     }
 }
 
-/// Each weight is read once for all `frames`: the weights do not fit the
-/// speaker's cache, so this is most of the cost.
 fn run(layers: &mut [Layer], frames: Vec<Vec<f32>>) -> Vec<Vec<f32>> {
-    let mut xs = frames;
-    for layer in layers {
-        xs = match layer {
-            Layer::Affine { w, b } => {
-                let Some(n) = xs.first().map(Vec::len) else {
-                    return xs;
-                };
-                let mut ys = vec![b.clone(); xs.len()];
-                for (o, row) in w.chunks_exact(n).enumerate() {
-                    for (y, x) in ys.iter_mut().zip(&xs) {
-                        y[o] += dot(row, x);
-                    }
-                }
-                ys
-            }
-            Layer::Conv {
+    layers.iter_mut().fold(frames, |xs, layer| layer.run(xs))
+}
+
+impl Layer {
+    fn run(&mut self, xs: Vec<Vec<f32>>) -> Vec<Vec<f32>> {
+        match self {
+            Self::Affine { w, b } => affine(w, b, &xs),
+            Self::Conv {
                 w,
                 b,
                 k,
                 history,
                 head,
-            } => xs
-                .iter()
-                .map(|x| {
-                    let c = b.len();
+            } => {
+                let c = b.len();
+                let convolve = |x: &Vec<f32>| {
                     history[*head * c..][..c].copy_from_slice(x);
                     *head = (*head + 1) % *k;
                     let mut y = b.clone();
@@ -159,28 +148,37 @@ fn run(layers: &mut [Layer], frames: Vec<Vec<f32>>) -> Vec<Vec<f32>> {
                         }
                     }
                     y
-                })
-                .collect(),
-            Layer::Bias(b) => each(xs, |x| {
-                x.iter_mut().zip(b.iter()).for_each(|(x, b)| *x += b)
-            }),
-            Layer::Scale(s) => each(xs, |x| {
-                x.iter_mut().zip(s.iter()).for_each(|(x, s)| *x *= s)
-            }),
-            Layer::Relu => each(xs, |x| x.iter_mut().for_each(|v| *v = v.max(0.0))),
-            Layer::HardSwish => each(xs, |x| {
+                };
+                xs.iter().map(convolve).collect()
+            }
+            Self::Bias(b) => each(xs, |x| x.iter_mut().zip(&*b).for_each(|(x, b)| *x += b)),
+            Self::Scale(s) => each(xs, |x| x.iter_mut().zip(&*s).for_each(|(x, s)| *x *= s)),
+            Self::Relu => each(xs, |x| x.iter_mut().for_each(|v| *v = v.max(0.0))),
+            Self::HardSwish => each(xs, |x| {
                 x.iter_mut()
                     .for_each(|v| *v *= (*v + 3.0).clamp(0.0, 6.0) / 6.0);
             }),
-            Layer::Softmax => each(xs, |x| {
+            Self::Softmax => each(xs, |x| {
                 let max = x.iter().copied().fold(f32::MIN, f32::max);
                 x.iter_mut().for_each(|v| *v = (*v - max).exp());
                 let sum: f32 = x.iter().sum();
                 x.iter_mut().for_each(|v| *v /= sum);
             }),
-        };
+        }
     }
-    xs
+}
+
+/// Each weight is read once for all frames: the weights do not fit the
+/// speaker's cache, so this is most of the cost.
+fn affine(w: &[f32], b: &[f32], xs: &[Vec<f32>]) -> Vec<Vec<f32>> {
+    let mut ys = vec![b.to_vec(); xs.len()];
+    let inputs = w.len() / b.len();
+    for (o, row) in w.chunks_exact(inputs).enumerate() {
+        for (y, x) in ys.iter_mut().zip(xs) {
+            y[o] += dot(row, x);
+        }
+    }
+    ys
 }
 
 fn each(mut xs: Vec<Vec<f32>>, f: impl Fn(&mut Vec<f32>)) -> Vec<Vec<f32>> {
@@ -201,62 +199,68 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
     acc.iter().sum::<f32>() + ar.iter().zip(br).map(|(x, y)| x * y).sum::<f32>()
 }
 
+/// The lines of a config: its nodes with their component and source.
+#[derive(Default)]
+struct Graph<'a> {
+    nodes: HashMap<&'a str, (Option<&'a str>, &'a str)>,
+    /// Its name and dimension.
+    input: Option<(&'a str, &'a str)>,
+    output: Option<&'a str>,
+}
+
+impl<'a> Graph<'a> {
+    fn parse(config: &'a str) -> Result<Self> {
+        let mut graph = Self::default();
+        for line in config.lines() {
+            let mut words = line.split_whitespace();
+            let Some(kind) = words.next() else { continue };
+            let attrs: HashMap<&str, &str> = words.filter_map(|w| w.split_once('=')).collect();
+            let attr = |key: &str| attrs.get(key).copied();
+            // `input=` may hold spaces: take the rest of the line after it.
+            let source = line.split_once(" input=").map(|(_, rest)| {
+                let end = rest.find(" objective=").unwrap_or(rest.len());
+                rest[..end].trim()
+            });
+            match kind {
+                "input-node" => graph.input = attr("name").zip(attr("dim")),
+                "output-node" => graph.output = source,
+                "component-node" => {
+                    let name = attr("name").context("node without name")?;
+                    let source = source.context("node without input")?;
+                    graph.nodes.insert(name, (attr("component"), source));
+                }
+                _ => bail!("unsupported config line: {line}"),
+            }
+        }
+        Ok(graph)
+    }
+}
+
 /// The components from the input to the output, in order: the trunk, then
 /// the heads of an `Append` output, which share all of the trunk. A
 /// `MultichannelAttention(scores, values)` over one channel passes the
 /// values on unchanged.
 fn graph(config: &str) -> Result<(Vec<String>, Vec<Vec<String>>, usize)> {
-    let mut nodes: HashMap<&str, (Option<&str>, &str)> = HashMap::new();
-    let (mut output, mut input) = (None, None);
-    for line in config.lines() {
-        let mut words = line.split_whitespace();
-        let Some(kind) = words.next() else { continue };
-        let attrs: HashMap<&str, &str> = words.filter_map(|w| w.split_once('=')).collect();
-        // `input=` may hold spaces: take the rest of the line after it.
-        let source = line.find(" input=").map(|i| {
-            line[i + 7..]
-                .split(" objective=")
-                .next()
-                .unwrap_or("")
-                .trim()
-        });
-        match kind {
-            "input-node" => {
-                input = Some((attrs.get("name").copied(), attrs.get("dim").copied()));
-            }
-            "output-node" => output = source,
-            "component-node" => {
-                let name = attrs.get("name").context("node without name")?;
-                let source = source.context("node without input")?;
-                nodes.insert(name, (attrs.get("component").copied(), source));
-            }
-            _ => bail!("unsupported config line: {line}"),
-        }
-    }
-    let (Some(name), Some(dim)) = input.context("no input node")? else {
-        bail!("bad input node");
-    };
-    let output = output.context("no output node")?;
-    let ends: Vec<&str> = match output
-        .strip_prefix("Append(")
-        .and_then(|a| a.strip_suffix(')'))
-    {
+    let graph = Graph::parse(config)?;
+    let (name, dim) = graph.input.context("no input node")?;
+    let output = graph.output.context("no output node")?;
+    let appended = output.strip_prefix("Append(");
+    let ends: Vec<&str> = match appended.and_then(|a| a.strip_suffix(')')) {
         Some(args) => args.split(',').map(str::trim).collect(),
         None => vec![output],
     };
     let mut branches = ends
         .into_iter()
-        .map(|end| branch(&nodes, name, end))
+        .map(|end| branch(&graph.nodes, name, end))
         .collect::<Result<Vec<_>>>()?;
+    if branches.len() == 1 {
+        return Ok((branches.remove(0), Vec::new(), dim.parse()?));
+    }
     let shared = (0..branches[0].len())
         .take_while(|&i| branches.iter().all(|b| b.get(i) == branches[0].get(i)))
         .count();
     let trunk = branches[0][..shared].to_vec();
-    let heads = if branches.len() == 1 {
-        Vec::new()
-    } else {
-        branches.iter_mut().map(|b| b.split_off(shared)).collect()
-    };
+    let heads = branches.iter_mut().map(|b| b.split_off(shared)).collect();
     Ok((trunk, heads, dim.parse()?))
 }
 

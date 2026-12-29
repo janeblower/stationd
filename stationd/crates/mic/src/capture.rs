@@ -19,6 +19,15 @@ const RETRY: Duration = Duration::from_secs(1);
 /// The device opens with a click at full scale on every microphone: this many
 /// seconds are neither heard nor learned from.
 const SKIPPED_SECONDS: usize = 2;
+/// Where a speaker nobody described is taken to record from.
+const USUAL_NODE: &str = "pcmC0D2c";
+/// Station Lite and its kin have the microphones and what is played on two
+/// devices: a node, its channels, those to take.
+const LITE: [(&str, usize, &[usize]); 2] =
+    [("pcmC0D1c", 8, &[0, 2, 4, 6]), ("pcmC0D0c", 2, &[0, 1])];
+/// Frames, the least at 96 kHz: less is over in 21 ms.
+const FAST_PERIOD: u32 = 4096;
+const FAST_BUFFER: u32 = 16_384;
 
 pub fn run(hw: &MicHw, mic: &Mic) {
     #[cfg(target_os = "linux")]
@@ -27,10 +36,7 @@ pub fn run(hw: &MicHw, mic: &Mic) {
         log(format_args!("capture: no preset {:?}", hw.preset));
         Preset::fallback()
     });
-    let hw = MicHw {
-        streams: streams(hw, preset),
-        ..hw.clone()
-    };
+    let hw = fitted(hw, preset);
     // The chain outlives the device: the microphones and the references share
     // the frames, so what it learned of the echo stays true.
     let mut chain = Chain::new(preset);
@@ -68,6 +74,26 @@ fn listen(
     }
 }
 
+/// The profile, with what it only guessed taken from the preset.
+fn fitted(hw: &MicHw, preset: &Preset) -> MicHw {
+    let mut hw = hw.clone();
+    if preset.rate == 96_000 {
+        hw.period = hw.period.max(FAST_PERIOD);
+        hw.buffer = hw.buffer.max(FAST_BUFFER);
+    }
+    let usual = matches!(&hw.streams[..], [only] if only.node == USUAL_NODE);
+    if usual && preset.names.contains(&"yandexmicro") {
+        let stream = |(node, channels, take): (&str, usize, &[usize])| MicStream {
+            node: node.into(),
+            channels,
+            take: take.into(),
+        };
+        hw.streams = LITE.map(stream).into();
+    }
+    hw.streams = streams(&hw, preset);
+    hw
+}
+
 /// The streams of the profile if they give the channels the preset is for,
 /// else its first device opened with exactly those.
 fn streams(hw: &MicHw, preset: &Preset) -> Vec<MicStream> {
@@ -76,7 +102,7 @@ fn streams(hw: &MicHw, preset: &Preset) -> Vec<MicStream> {
     if taken == preset.channels() && hw.streams.iter().all(exist) {
         return hw.streams.clone();
     }
-    let node = hw.streams.first().map_or("pcmC0D2c", |s| s.node.as_str());
+    let node = hw.streams.first().map_or(USUAL_NODE, |s| s.node.as_str());
     let channels = preset.channels();
     log(format_args!(
         "capture: trying {node} with {channels} channels"
@@ -108,6 +134,8 @@ fn realtime() {
 
 #[cfg(test)]
 mod tests {
+    use stationd_core::testing::profile;
+
     use super::*;
 
     fn stream(node: &str, channels: usize, take: &[usize]) -> MicStream {
@@ -116,6 +144,26 @@ mod tests {
             channels,
             take: take.into(),
         }
+    }
+
+    #[test]
+    fn a_guessed_profile_is_wired_as_its_preset_needs() {
+        let fitted = |hw: &MicHw| fitted(hw, Preset::named(&hw.preset).unwrap());
+        let lite = &profile("yandexmicro").mic;
+        assert_eq!(fitted(lite), *lite);
+        let midi = &profile("cucumber").mic;
+        assert_eq!(fitted(midi), *midi);
+
+        let mut kin = profile("blackthorn").mic.clone();
+        assert_eq!(fitted(&kin).streams, lite.streams);
+        // As `quasar.cfg` counts them.
+        kin.streams = vec![stream(USUAL_NODE, 6, &[0, 1, 2, 3, 4, 5])];
+        assert_eq!(fitted(&kin).streams, lite.streams);
+        kin.streams[0].node = "pcmC1D0c".into();
+        assert_eq!(fitted(&kin), kin, "the owner has said it");
+
+        let orion = fitted(&profile("orion").mic);
+        assert_eq!((orion.period, orion.buffer), (4096, 16_384));
     }
 
     #[test]

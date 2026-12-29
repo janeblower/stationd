@@ -5,15 +5,15 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Instant;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use stationd_core::{Pcm, PcmRx, Profile};
 use stationd_helpers::audio::Resampler;
 use stationd_helpers::journal::log;
 #[cfg(any(test, feature = "testing"))]
 use stationd_helpers::lock;
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, spawn_blocking};
 
-use crate::aplay::{Aplay, Device};
+use crate::aplay::{Device, Feed};
 use crate::cue::{self, Cue, Sounds};
 use crate::volume::{Level, Volume};
 
@@ -61,7 +61,7 @@ impl Output {
     /// inside a tokio runtime, as [`Output::cue`].
     pub fn play(&self, pcm: PcmRx, l: Level) -> Playing {
         match &self.0 {
-            To::Speaker(speaker) => Playing::of("speech", speaker.clone().speech(pcm, l)),
+            To::Speaker(speaker) => speaker.voice("speech", l, false, |voice| voice.speech(pcm)),
             #[cfg(any(test, feature = "testing"))]
             To::Recorder(played) => record_speech(played.clone(), pcm, l),
         }
@@ -71,7 +71,7 @@ impl Output {
     /// is heard on a speaker turned down, too.
     pub fn cue(&self, c: Cue, l: Level) -> Playing {
         match &self.0 {
-            To::Speaker(speaker) => Playing::of("cue", speaker.clone().cue(c, l)),
+            To::Speaker(speaker) => speaker.voice("cue", l, c.repeats(), move |voice| voice.cue(c)),
             #[cfg(any(test, feature = "testing"))]
             To::Recorder(played) => record_cue(played.clone(), c, l),
         }
@@ -92,14 +92,6 @@ impl Output {
 pub struct Playing(JoinHandle<()>);
 
 impl Playing {
-    fn of(what: &'static str, sound: impl Future<Output = Result<()>> + Send + 'static) -> Self {
-        Self(tokio::spawn(async move {
-            if let Err(err) = sound.await {
-                log(format_args!("{what}: {err:#}"));
-            }
-        }))
-    }
-
     /// Until the last sample is heard.
     pub async fn wait(mut self) {
         let _ = (&mut self.0).await;
@@ -113,95 +105,96 @@ impl Drop for Playing {
 }
 
 impl Speaker {
-    async fn speech(self: Arc<Self>, mut pcm: PcmRx, level: Level) -> Result<()> {
-        let Some(first) = pcm.recv().await else {
-            return Ok(());
+    /// Plays what `say` says, which has a thread of its own.
+    fn voice(
+        self: &Arc<Self>,
+        what: &'static str,
+        level: Level,
+        rings: bool,
+        say: impl FnOnce(Voice) -> Result<()> + Send + 'static,
+    ) -> Playing {
+        let (feed, fed) = self.device.sound();
+        let voice = Voice {
+            speaker: self.clone(),
+            level,
+            rings,
+            since: Instant::now(),
+            feed,
+            resampler: None,
         };
-        let mut voice = Voice::open(&self, level, false)?;
-        let mut next = Some(first);
-        while let Some(Pcm { rate, samples }) = next {
-            voice.say(rate, &samples).await?;
-            next = pcm.recv().await;
-        }
-        voice.finish().await
-    }
-
-    async fn cue(self: Arc<Self>, cue: Cue, level: Level) -> Result<()> {
-        let speaker = self.clone();
-        let sound = tokio::task::spawn_blocking(move || speaker.sounds.get(cue));
-        let Some(sound) = sound.await.context("reading the sound")? else {
-            return Ok(());
-        };
-        let mut voice = Voice::open(&self, level, cue.repeats())?;
-        voice.say(cue::RATE, &LEAD_IN).await?;
-        loop {
-            voice.say(cue::RATE, &sound).await?;
-            if !cue.repeats() {
-                return voice.finish().await;
+        Playing(tokio::spawn(async move {
+            let said = spawn_blocking(move || say(voice)).await;
+            let heard = fed.finish().await.unwrap_or(Ok(()));
+            if let Err(err) = heard.and(said.unwrap_or_else(|err| Err(err.into()))) {
+                log(format_args!("{what}: {err:#}"));
             }
-        }
+        }))
     }
 }
 
 /// One sound on its way to `aplay`.
-struct Voice<'a> {
-    speaker: &'a Speaker,
+struct Voice {
+    speaker: Arc<Speaker>,
     level: Level,
     /// Never quieter than level 1: a timer must be heard.
     rings: bool,
     since: Instant,
-    aplay: Aplay,
+    feed: Feed,
     resampler: Option<(u32, Resampler)>,
 }
 
-impl<'a> Voice<'a> {
-    fn open(speaker: &'a Speaker, level: Level, rings: bool) -> Result<Self> {
-        Ok(Self {
-            aplay: speaker.device.open()?,
-            speaker,
-            level,
-            rings,
-            since: Instant::now(),
-            resampler: None,
-        })
+impl Voice {
+    fn speech(mut self, mut pcm: PcmRx) -> Result<()> {
+        while let Some(Pcm { rate, samples }) = pcm.blocking_recv() {
+            self.say(rate, &samples)?;
+        }
+        self.flush()
     }
 
-    async fn say(&mut self, rate: u32, pcm: &[i16]) -> Result<()> {
+    fn cue(mut self, cue: Cue) -> Result<()> {
+        let Some(sound) = self.speaker.sounds.get(cue) else {
+            return Ok(());
+        };
+        self.say(cue::RATE, &LEAD_IN)?;
+        loop {
+            self.say(cue::RATE, &sound)?;
+            if !cue.repeats() {
+                return self.flush();
+            }
+        }
+    }
+
+    fn say(&mut self, rate: u32, pcm: &[i16]) -> Result<()> {
         if self.resampler.as_ref().is_none_or(|(r, _)| *r != rate) {
-            self.flush().await?;
-            self.resampler = Some((rate, Resampler::new(rate, self.speaker.device.rate)));
+            self.flush()?;
+            self.resampler = Some((rate, Resampler::new(rate, self.feed.device.rate)));
         }
         for part in pcm.chunks((rate / GAINS_A_SECOND).max(1) as usize) {
             let Some((_, resampler)) = &mut self.resampler else {
                 break;
             };
             let part = resampler.push(part);
-            self.write(&part).await?;
+            self.write(&part)?;
         }
         Ok(())
     }
 
-    async fn finish(mut self) -> Result<()> {
-        self.flush().await?;
-        self.aplay.finish().await
-    }
-
     /// Plays what the resampler holds back.
-    async fn flush(&mut self) -> Result<()> {
+    fn flush(&mut self) -> Result<()> {
         match self.resampler.take() {
-            Some((_, resampler)) => self.write(&resampler.finish()).await,
+            Some((_, resampler)) => self.write(&resampler.finish()),
             None => Ok(()),
         }
     }
 
-    async fn write(&mut self, pcm: &[i16]) -> Result<()> {
+    fn write(&mut self, pcm: &[i16]) -> Result<()> {
         let gain = self.gain();
-        let channels = self.speaker.device.channels;
+        let channels = self.feed.device.channels;
         let frames: Vec<i16> = pcm
             .iter()
             .flat_map(|&s| std::iter::repeat_n((f32::from(s) * gain) as i16, channels))
             .collect();
-        self.aplay.write(&frames).await
+        self.feed.write(&frames)
     }
 
     fn gain(&self) -> f32 {

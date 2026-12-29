@@ -13,16 +13,14 @@ use tokio::runtime::Handle;
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::{AbortHandle, spawn_blocking};
 
-use crate::aplay::Device;
-use crate::decode::Decoder;
+use crate::aplay::{Device, Fed, Feed};
+use crate::decode::{Decoder, Piece};
 use crate::fetch::Pipe;
 use crate::shape::{CHANNELS, RATE, Settings, Shaper};
 use crate::{fetch, hls, noise};
 
 /// Pieces of a file fetched ahead of the decoder: a few HLS segments.
 const FETCHED_AHEAD: usize = 4;
-/// Decoded packets ahead of `aplay`, 20–40 ms each.
-const DECODED_AHEAD: usize = 4;
 const NOISE_PIECE_MS: u64 = 100;
 
 const NOTHING_PLAYS: &str = "Сейчас ничего не играет";
@@ -204,13 +202,17 @@ impl Player {
             By::Cloud => self.gate.media().clone(),
             _ => self.client.clone(),
         };
+        let (feed, fed) = self.device.sound();
         let take = Take {
-            shared: self.shared.clone(),
-            device: self.device.clone(),
             client,
             source: stream.source.clone(),
-            shaper: Shaper::new(stream.gain_db, self.settings.subscribe()),
-            at: at.clone(),
+            out: Out {
+                shared: self.shared.clone(),
+                shaper: Shaper::new(stream.gain_db, self.settings.subscribe()),
+                at: at.clone(),
+                feed,
+            },
+            fed,
         };
         let running = Running(self.rt.spawn(take.run()).abort_handle());
         Track {
@@ -264,22 +266,17 @@ impl Shared {
     }
 }
 
-/// Stereo at [`RATE`] and where it is in the stream, if the stream tells.
-type Shaped = (Vec<i16>, Option<u64>);
-
 /// A stream from one place in it to its end.
 struct Take {
-    shared: Arc<Shared>,
-    device: Device,
     client: Client,
     source: Source,
-    shaper: Shaper,
-    at: Arc<Position>,
+    out: Out,
+    fed: Fed,
 }
 
 impl Take {
     async fn run(self) {
-        let (shared, at) = (self.shared.clone(), self.at.clone());
+        let (shared, at) = (self.out.shared.clone(), self.out.at.clone());
         let what = match self.play().await {
             Ok(()) => What::Ended,
             Err(err) => What::Failed(format!("{err:#}")),
@@ -288,41 +285,30 @@ impl Take {
     }
 
     async fn play(self) -> Result<()> {
-        let (tx, pieces) = mpsc::channel(DECODED_AHEAD);
-        let sounded = sound(&self.shared, &self.device, &self.at, pieces);
-        let made = make(self.client, self.source, self.shaper, &self.at, tx);
-        let (sounded, made) = tokio::join!(sounded, made);
-        match (sounded?, made) {
-            (true, Ok(())) => Ok(()),
-            // A stream lost on the way has played.
-            (true, Err(err)) => {
-                log(format_args!("player: {err:#}"));
-                Ok(())
-            }
-            (false, made) => Err(made.err().unwrap_or_else(|| anyhow!("no sound in it"))),
+        let made = make(self.client, self.source, self.out).await;
+        let Some(sounded) = self.fed.finish().await else {
+            return Err(made.err().unwrap_or_else(|| anyhow!("no sound in it")));
+        };
+        // A stream lost on the way has played.
+        if let Err(err) = made {
+            log(format_args!("player: {err:#}"));
         }
+        sounded
     }
 }
 
-/// Sends the shaped sound of the source to `tx` until it ends or nobody
-/// listens.
-async fn make(
-    client: Client,
-    source: Source,
-    shaper: Shaper,
-    at: &Position,
-    tx: mpsc::Sender<Shaped>,
-) -> Result<()> {
+/// Has the sound of the source made and written until either ends.
+async fn make(client: Client, source: Source, out: Out) -> Result<()> {
     let (url, hls) = match source {
         Source::Url { url, hls } => (url.parse()?, hls),
         Source::Noise(kind) => {
-            let made = spawn_blocking(move || make_noise(kind, shaper, &tx));
-            return made.await.context("noise");
+            let made = spawn_blocking(move || out.make_noise(kind));
+            return made.await.context("noise")?;
         }
     };
-    let start = at.ms.load(Ordering::Relaxed);
+    let at = out.at.clone();
     let (bytes, rx) = mpsc::channel(FETCHED_AHEAD);
-    let decoded = spawn_blocking(move || decode(Pipe::new(rx), start, shaper, &tx));
+    let decoded = spawn_blocking(move || out.decode(Pipe::new(rx)));
     let fetched = if hls {
         hls::audio(client, url, bytes, &at.endless).await
     } else {
@@ -333,52 +319,51 @@ async fn make(
     fetched.and(decoded)
 }
 
-/// Plays the pieces; false if there was none.
-async fn sound(
-    shared: &Shared,
-    device: &Device,
-    at: &Arc<Position>,
-    mut pieces: mpsc::Receiver<Shaped>,
-) -> Result<bool> {
-    let Some(first) = pieces.recv().await else {
-        return Ok(false);
-    };
-    let mut aplay = device.open()?;
-    let mut next = Some(first);
-    while let Some((stereo, ms)) = next {
-        aplay.write(&stereo).await?;
-        if !at.started.swap(true, Ordering::Relaxed) {
-            shared.tell_of(at, What::Started);
-        }
-        if let Some(ms) = ms {
-            at.ms.store(ms, Ordering::Relaxed);
-        }
-        next = pieces.recv().await;
-    }
-    aplay.finish().await?;
-    Ok(true)
+/// The way of the sound to the speaker, on the decoder's thread.
+struct Out {
+    shared: Arc<Shared>,
+    shaper: Shaper,
+    at: Arc<Position>,
+    feed: Feed,
 }
 
-/// Decodes `source` from `start` on until it ends or nobody listens.
-fn decode(source: Pipe, start: u64, mut shaper: Shaper, tx: &mpsc::Sender<Shaped>) -> Result<()> {
-    let mut decoder = Decoder::new(source)?;
-    while let Some(piece) = decoder.next(start)? {
-        let stereo = shaper.run(&piece.pcm, piece.rate, piece.channels);
-        if !stereo.is_empty() && tx.blocking_send((stereo, piece.at_ms)).is_err() {
-            break;
+impl Out {
+    fn decode(mut self, source: Pipe) -> Result<()> {
+        let start = self.at.ms.load(Ordering::Relaxed);
+        let mut decoder = Decoder::new(source)?;
+        while let Some(piece) = decoder.next(start)? {
+            self.write(&piece)?;
         }
+        Ok(())
     }
-    Ok(())
-}
 
-fn make_noise(kind: Noise, mut shaper: Shaper, tx: &mpsc::Sender<Shaped>) {
-    let mut noise = noise::Generator::new(kind);
-    let piece = (u64::from(noise::RATE) * NOISE_PIECE_MS / 1000) as usize;
-    for ms in (0..).step_by(NOISE_PIECE_MS as usize) {
-        let stereo = shaper.run(&noise.chunk(piece), noise::RATE, 1);
-        if tx.blocking_send((stereo, Some(ms))).is_err() {
-            return;
+    fn make_noise(mut self, kind: Noise) -> Result<()> {
+        let mut noise = noise::Generator::new(kind);
+        let samples = (u64::from(noise::RATE) * NOISE_PIECE_MS / 1000) as usize;
+        for ms in (0..).step_by(NOISE_PIECE_MS as usize) {
+            self.write(&Piece {
+                pcm: noise.chunk(samples),
+                rate: noise::RATE,
+                channels: 1,
+                at_ms: Some(ms),
+            })?;
         }
+        Ok(())
+    }
+
+    fn write(&mut self, piece: &Piece) -> Result<()> {
+        let stereo = self.shaper.run(&piece.pcm, piece.rate, piece.channels);
+        if stereo.is_empty() {
+            return Ok(());
+        }
+        self.feed.write(&stereo)?;
+        if !self.at.started.swap(true, Ordering::Relaxed) {
+            self.shared.tell_of(&self.at, What::Started);
+        }
+        if let Some(ms) = piece.at_ms {
+            self.at.ms.store(ms, Ordering::Relaxed);
+        }
+        Ok(())
     }
 }
 
@@ -446,6 +431,19 @@ mod tests {
         assert!(heard.len() > 2 * 43_000, "{}", heard.len());
         let loud = heard.iter().map(|s| s.unsigned_abs()).max().unwrap();
         assert!((500..20_000).contains(&loud), "{loud}");
+    }
+
+    /// The pipe to `aplay` does not last for long.
+    #[tokio::test]
+    async fn a_blocked_runtime_makes_no_gap() {
+        let (player, mut events, heard) = player();
+        player.play(noise("rain"), By::Skill).unwrap();
+        assert_eq!(next(&mut events).await.1, What::Started);
+        let (before, began) = (lock(&heard).len(), std::time::Instant::now());
+        while lock(&heard).len() == before {
+            assert!(began.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     #[tokio::test]

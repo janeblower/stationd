@@ -199,13 +199,18 @@ impl<'a> Turn<'a> {
         match phrase.clone().await {
             Ok(phrase) if phrase.end == End::NoSpeech => "silence".into(),
             Ok(_) => {
-                // The answer may be quicker than the end of the phrase.
-                if self.st.sounding().borrow().phase == Phase::Listening {
-                    self.enter(Phase::Thinking);
-                }
+                self.said();
                 std::future::pending().await
             }
             Err(err) => err,
+        }
+    }
+
+    /// The phrase is over, by whoever tells it first; the answer may be quicker
+    /// than that.
+    fn said(&self) {
+        if self.st.sounding().borrow().phase == Phase::Listening {
+            self.enter(Phase::Thinking);
         }
     }
 
@@ -397,17 +402,18 @@ impl<'a> Turn<'a> {
     async fn happened(&self, event: TurnEvent, phrase: &Whole, heard: &mut String) -> Option<bool> {
         let trace = self.c.trace;
         match event {
-            TurnEvent::Heard { text, .. } => {
+            TurnEvent::Heard { text, last } => {
                 trace.heard(&text);
                 *heard = text;
+                if last {
+                    self.said();
+                }
             }
             TurnEvent::Rejected => {
                 self.cancel("the cloud did not hear the wake word").await;
                 return Some(false);
             }
-            TurnEvent::Text(text) => {
-                trace.answered(Answerer::Alice, &text);
-            }
+            TurnEvent::Text(text) => trace.answered(Answerer::Alice, &text),
             TurnEvent::Speech {
                 audio,
                 level,
@@ -417,16 +423,19 @@ impl<'a> Turn<'a> {
                     self.st.adapt(&phrase.pcm);
                 }
                 self.enter(Phase::Speaking);
-                let level = match level {
-                    Some(level) => Level::Fixed(level),
-                    None => self.c.b.manner.level(false),
-                };
+                let usual = || self.c.b.manner.level(false);
+                let level = level.map_or_else(usual, Level::Fixed);
                 self.st.output.play(audio, level).wait().await;
                 let _ = played.send(());
             }
             TurnEvent::Done { listen_again } => {
                 trace.over(Outcome::Ok, "");
                 return Some(listen_again);
+            }
+            // Noise, or she is told to be silent: as if nothing was said.
+            TurnEvent::Failed(err @ (ProviderError::NoSpeech | ProviderError::Declined(_))) => {
+                trace.over(Outcome::Dropped, &err.to_string());
+                return Some(false);
             }
             TurnEvent::Failed(err) => {
                 self.unavailable(&err.to_string()).await;
@@ -610,6 +619,40 @@ mod tests {
         let (played, turned, _) = turn(&mut fakes, spot(End::Silence, true)).await;
         assert_eq!(cues(&played), [Cue::Unavailable]);
         assert_eq!(turned.unwrap().error, "нет сети");
+    }
+
+    /// In a noisy room she tells the end of the phrase before the speaker does.
+    #[tokio::test]
+    async fn the_cloud_may_end_the_phrase_first() {
+        let mut fakes = Fakes::new("turn-ended", json!({}));
+        let done = Said::Done {
+            listen_again: false,
+        };
+        fakes.cloud.turns = [vec![Said::Heard("который час".into()), done]].into();
+        let b = fakes.brain().await;
+        let (st, ..) = station(&fakes.dir);
+        let st = Arc::new(st);
+        let (_going_on, phrase) = oneshot::channel();
+        let spot = Spot {
+            phrase,
+            ..spot(End::Silence, true)
+        };
+        run(b, st.clone(), spot).await;
+        assert_eq!(st.state().phase, Phase::Thinking);
+    }
+
+    #[tokio::test]
+    async fn noise_the_cloud_hears_no_words_in_is_no_failure() {
+        for err in [
+            ProviderError::NoSpeech,
+            ProviderError::Declined("Alice is blocked".into()),
+        ] {
+            let mut fakes = Fakes::new("turn-noise", json!({}));
+            fakes.cloud.turns = [vec![Said::Failed(err)]].into();
+            let (played, turned, _) = turn(&mut fakes, spot(End::Silence, true)).await;
+            assert_eq!(cues(&played), [Cue::Listening]);
+            assert_eq!(turned.unwrap().outcome, Outcome::Dropped);
+        }
     }
 
     #[tokio::test]

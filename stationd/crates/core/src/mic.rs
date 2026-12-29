@@ -76,18 +76,12 @@ impl Mic {
         *lock(&self.ring) = Ring::default();
     }
 
-    /// The last `span` of kept audio, or all of it if less is kept.
-    pub fn tail(&self, span: Duration) -> Vec<i16> {
-        lock(&self.ring).tail(span)
-    }
-
-    /// The kept audio and the stream after it, no block lost or twice, as a
-    /// separate `tail` and `live` could give.
+    /// The kept audio and the stream after it, no block lost or twice.
     pub fn cut(&self) -> Cut {
         let ring = lock(&self.ring);
         Cut {
             available: ring.available(Instant::now()),
-            tail: ring.tail(KEEP),
+            tail: ring.samples.iter().copied().collect(),
             live: [self.live(), self.live()],
         }
     }
@@ -150,15 +144,6 @@ impl Ring {
             _ => Duration::ZERO,
         }
     }
-
-    /// The last `span` of kept audio, or all of it if less is kept.
-    fn tail(&self, span: Duration) -> Vec<i16> {
-        let n = samples_in(span).min(self.samples.len());
-        self.samples
-            .range(self.samples.len() - n..)
-            .copied()
-            .collect()
-    }
 }
 
 fn samples_in(span: Duration) -> usize {
@@ -183,10 +168,11 @@ mod tests {
     fn a_reset_forgets_the_kept_audio() {
         let mic = Mic::new();
         mic.push(&[1; 4]);
-        assert_eq!(mic.tail(KEEP), [1; 4]);
-        assert!(!mic.cut().available.is_zero());
+        let cut = mic.cut();
+        assert!(cut.tail == [1; 4] && !cut.available.is_zero());
         mic.reset();
-        assert!(mic.tail(KEEP).is_empty() && mic.cut().available.is_zero());
+        let cut = mic.cut();
+        assert!(cut.tail.is_empty() && cut.available.is_zero());
     }
 
     #[test]
@@ -213,10 +199,8 @@ mod tests {
         }
         let now = t + Duration::from_millis(32 * 99);
         assert_eq!(ring.available(now), KEEP);
-        let tail = ring.tail(Duration::from_millis(64));
-        assert_eq!(tail.len(), 1024);
-        assert!(tail[..512].iter().all(|&s| s == 98) && tail[512..].iter().all(|&s| s == 99));
-        assert_eq!(ring.tail(Duration::from_secs(5)).len(), 32_000);
+        assert_eq!(ring.samples.len(), 32_000);
+        assert!(ring.samples.range(31_488..).all(|&s| s == 99));
         assert_eq!(ring.available(now + Duration::from_secs(1)), Duration::ZERO);
     }
 
@@ -226,6 +210,6 @@ mod tests {
         let t = Instant::now();
         ring.push(&[1; 512], t);
         assert!(ring.push(&[2; 512], t + Duration::from_millis(500)));
-        assert_eq!(ring.tail(Duration::from_secs(2)), vec![2; 512]);
+        assert_eq!(ring.samples, [2; 512]);
     }
 }

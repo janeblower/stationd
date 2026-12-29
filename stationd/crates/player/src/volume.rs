@@ -8,7 +8,6 @@ use std::time::Duration;
 use stationd_core::Profile;
 use stationd_helpers::journal::{Edge, log};
 use stationd_helpers::{child, lock};
-use tokio::sync::watch;
 
 /// Where the stock firmware keeps the volume, 0–20, two steps a level; it
 /// reads the files again after a rollback.
@@ -53,7 +52,6 @@ pub struct Volume {
     data: PathBuf,
     kept: Edge,
     levels: Mutex<Levels>,
-    told: watch::Sender<(u8, bool)>,
     master: Sender<u8>,
 }
 
@@ -86,7 +84,6 @@ impl Volume {
                 cap: None,
                 ducks: 0,
             }),
-            told: watch::channel((level, muted)).0,
             master,
         };
         volume.change(|_| {});
@@ -116,11 +113,7 @@ impl Volume {
 
     /// The level 0–10 and whether muted.
     pub fn now(&self) -> (u8, bool) {
-        *self.told.borrow()
-    }
-
-    pub fn watch(&self) -> watch::Receiver<(u8, bool)> {
-        self.told.subscribe()
+        lock(&self.levels).heard()
     }
 
     /// Lowers what plays, Bluetooth too, until every guard is dropped.
@@ -141,13 +134,10 @@ impl Volume {
 
     fn change(&self, change: impl FnOnce(&mut Levels)) -> u8 {
         let mut levels = lock(&self.levels);
+        let before = levels.heard();
         change(&mut levels);
-        let now = (levels.level, levels.muted);
-        let changed = self
-            .told
-            .send_if_modified(|told| std::mem::replace(told, now) != now);
-        if changed {
-            self.kept.note(&write(&self.data, now));
+        if levels.heard() != before {
+            self.kept.note(&write(&self.data, levels.heard()));
         }
         let _ = self.master.send(master(self.profile, &levels));
         levels.level
@@ -155,6 +145,10 @@ impl Volume {
 }
 
 impl Levels {
+    fn heard(&self) -> (u8, bool) {
+        (self.level, self.muted)
+    }
+
     fn set(&mut self, level: u8) {
         self.level = level.min(MAX_LEVEL);
         self.muted = false;
@@ -230,7 +224,8 @@ fn master(p: &Profile, l: &Levels) -> u8 {
         return 0;
     }
     let value = alsa(&p.volume_map, l.level);
-    if l.ducks == 0 || value == 0 {
+    // With no way past the softvol the answer would be lowered, too.
+    if l.ducks == 0 || value == 0 || p.speaker.direct.is_none() {
         return value;
     }
     let steps = (DUCK_DB * ALSA_MAX / -p.speaker.softvol_min_db).round() as u8;
@@ -374,6 +369,18 @@ mod tests {
         assert_eq!(next(&set), 60);
         let _duck = volume.duck();
         assert_eq!(next(&set), 1, "never to silence");
+    }
+
+    #[test]
+    fn a_duck_leaves_a_speaker_with_one_way_out_alone() {
+        let ducked = Levels {
+            level: 5,
+            muted: false,
+            cap: None,
+            ducks: 1,
+        };
+        assert_eq!(master(profile("plum"), &ducked), 128);
+        assert_eq!(master(profile(LITE), &ducked), 53);
     }
 
     #[test]

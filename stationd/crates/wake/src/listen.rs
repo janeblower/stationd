@@ -105,6 +105,13 @@ impl Listener {
         let mic_off = self.mic_off.clone();
         let task = tokio::spawn(async move {
             let said = utterance(before, eou, live, audio_tx, mic_off).await;
+            if let Ok(said) = &said {
+                let (listened, speech) = (said.listened.as_millis(), said.speech.as_millis());
+                log(format_args!(
+                    "phrase of {listened} ms, speech {speech} ms: {:?}",
+                    said.end
+                ));
+            }
             let _ = phrase_tx.send(said);
         });
         let spot = Spot {
@@ -505,7 +512,7 @@ mod tests {
         room.sounding.send_replace(Sounding::default());
         room.ears.models.clear();
         room.sound(5, 1).await;
-        assert!(room.mic.tail(KEEP).is_empty(), "nor kept for a phrase");
+        assert!(room.mic.cut().tail.is_empty(), "nor kept for a phrase");
     }
 
     #[tokio::test]

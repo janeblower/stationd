@@ -228,6 +228,7 @@ impl Voicing<'_> {
         // Another voice is better than none.
         if let Some(pcm) = self.c.b.clips.any(text) {
             let _ = out.send(pcm);
+            self.chose("");
             return Ok(());
         }
         let err = chain.give_up();
@@ -249,20 +250,17 @@ impl Voicing<'_> {
         };
         let Some(pcm) = pcm else { return false };
         let _ = out.send(pcm);
-        if let Some((key, _)) = who.or(order.first()) {
-            self.chose(key);
-        }
+        self.chose(who.or(order.first()).map_or("", |(key, _)| key));
         let (trace, stage) = (self.c.trace, StepStage::Voice);
         trace.step(stage, "clip", Instant::now(), text);
         true
     }
 
-    fn chose(&self, voice: &Key) {
+    /// The next sentences wait for it, "" for no voice of the config.
+    fn chose(&self, voice: &str) {
         self.chosen.send_if_modified(|chosen| {
             let first = chosen.is_none();
-            if first {
-                *chosen = Some(voice.clone());
-            }
+            chosen.get_or_insert_with(|| voice.to_owned());
             first
         });
     }
@@ -448,6 +446,21 @@ mod tests {
         let (heard, level, ok) = say(&mut fakes, &Style::default(), &["А."]).await;
         assert_eq!((heard, level, ok), (vec![], None, false));
         assert!(say(&mut two_voices(), &Style::default(), &[]).await.2);
+    }
+
+    /// Alone, the voices failing, a clip of an old voice begins the answer.
+    #[tokio::test]
+    async fn an_answer_goes_on_after_a_clip_in_no_voice_of_it() {
+        let mut fakes = two_voices();
+        let clips = crate::clips::Clips::new(fakes.dir.join("clips"));
+        clips.keep("an old voice", "А.", &pcm(7)).unwrap();
+        let failed = || Err(ProviderError::Timeout);
+        fakes.engines.speak = [failed(), failed(), failed(), Ok(pcm(2))].into();
+        let style = Style::default();
+        let said = say(&mut fakes, &style, &["А.", "Б."]);
+        let said = tokio::time::timeout(std::time::Duration::from_secs(5), said).await;
+        let (heard, _, ok) = said.expect("it waits for a voice for ever");
+        assert_eq!((heard, ok), (vec![7, 2], true));
     }
 
     #[tokio::test]

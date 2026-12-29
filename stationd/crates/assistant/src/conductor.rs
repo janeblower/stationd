@@ -214,6 +214,10 @@ async fn over(job: &mut Option<Job>) -> bool {
 }
 
 async fn tell(b: Arc<Brain>, st: Arc<Station>, notice: Notice) -> bool {
+    if !matches!(notice, Notice::Ring { .. }) {
+        // Before its first sound, too, a wake word is checked before it cuts.
+        st.phase(Phase::Speaking);
+    }
     match notice {
         Notice::Say(text) => {
             turn::say(&b, &st, &text).await;
@@ -242,7 +246,8 @@ async fn ring(b: &Brain, st: &Station, alarm: bool) {
     st.phase(Phase::Ringing { alarm });
     let _light = st.leds.show(stationd_hw::Show::Ringing);
     let ringing = async {
-        if !alarm || !melody(b, st).await {
+        // The melody plays at the user's volume.
+        if !alarm || silent(st) || !melody(b, st).await {
             sound(st, alarm).await;
         }
     };
@@ -251,21 +256,20 @@ async fn ring(b: &Brain, st: &Station, alarm: bool) {
     }
 }
 
+fn silent(st: &Station) -> bool {
+    matches!(st.volume.now(), (0, _) | (_, true))
+}
+
 async fn sound(st: &Station, alarm: bool) {
     let _duck = st.volume.duck();
-    let level = match (alarm, st.volume.now()) {
-        (true, _) => Level::Rising {
+    let level = match alarm {
+        true => Level::Rising {
             max: st.alarm_level(),
         },
-        // It has to be heard on a speaker turned down, too.
-        (false, (0, _) | (_, true)) => Level::Fixed(1),
-        (false, _) => Level::User { percent: 100 },
+        // Of a speaker turned down, too, a ring makes itself heard.
+        false => Level::User { percent: 100 },
     };
-    let cue = match alarm && st.output.has(Cue::Alarm) {
-        true => Cue::Alarm,
-        false => Cue::Ring,
-    };
-    st.output.cue(cue, level).wait().await;
+    st.output.cue(Cue::Ring, level).wait().await;
 }
 
 /// Stops the melody, however the ring ends.
@@ -333,6 +337,7 @@ mod tests {
     use super::*;
     use crate::testing::{Fakes, phrase, station};
     use crate::turns::Outcome;
+    use futures_util::FutureExt;
     use serde_json::json;
     use stationd_core::{Block, End, Phrase, PlayerEvent, Spot};
     use stationd_helpers::lock;
@@ -440,9 +445,8 @@ mod tests {
         }
 
         fn rings(&self) -> Vec<Played> {
-            let rings = [Sound::Cue(Cue::Ring), Sound::Cue(Cue::Alarm)];
             let mut played = lock(&self.played).clone();
-            played.retain(|p| rings.contains(&p.sound));
+            played.retain(|p| p.sound == Sound::Cue(Cue::Ring));
             played
         }
     }
@@ -512,6 +516,33 @@ mod tests {
         rig.until(Phase::Ringing { alarm: false }).await;
         let first = lock(&rig.played)[0].sound.clone();
         assert_eq!(first, Sound::Cue(Cue::Notification));
+    }
+
+    /// Else a false wake word cuts it before its first sound.
+    #[tokio::test]
+    async fn a_reminder_is_busy_from_its_beginning() {
+        let rig = Rig::new(whole()).await;
+        let notice = Notice::Remind("Напоминаю: плита".into());
+        let told = tell(rig.brain.clone(), rig.station.clone(), notice);
+        assert_eq!(told.now_or_never(), None);
+        assert_eq!(rig.station.state().phase, Phase::Speaking);
+    }
+
+    #[tokio::test]
+    async fn an_alarm_with_a_melody_is_heard_on_a_muted_speaker() {
+        let mut fakes = whole();
+        let source = stationd_core::Source::Noise(stationd_core::Noise::Rain);
+        fakes.cloud.melody = Some(Stream::new("melody", source, ""));
+        let rig = Rig::new(fakes).await;
+        rig.station.volume.mute(true);
+        rig.station
+            .order(Order::Notice(Notice::Ring { alarm: true }));
+        rig.until(ALARM).await;
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(rig.rings()[0].level, Level::Rising { max: 7 });
+        assert!(rig.station.player.now().is_none());
     }
 
     #[tokio::test]
