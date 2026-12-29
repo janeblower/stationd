@@ -1319,6 +1319,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "sysfs names hold colons")]
     fn aw9110_screen_writes_calibrated_rgb_brightness_and_clears_on_release() {
         let dir = temp();
         for ring in 1..=3 {

@@ -201,6 +201,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg_attr(windows, ignore = "sysfs names hold colons")]
     fn detects_yandexmicro_from_compatible_or_sysfs_or_env() {
         let dir = std::env::temp_dir().join(format!("stationd-prof-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
