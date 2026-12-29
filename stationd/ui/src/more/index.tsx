@@ -24,7 +24,7 @@ const PAGES: Record<string, Page> = {
   voice: { title: "Голос и фразы", about: "Шёпот, громкость, темп и слова, пока ответ готовится", view: VoicePage },
   limits: { title: "Лимиты и балансы", about: "Сервисы с ключами: деньги, запросы, удаление", view: LimitsPage },
   wifi: { title: "Wi-Fi", about: "Сети колонки и точка настройки", view: Wifi },
-  system: { title: "Система", about: "Часовой пояс, слово активации, подсветка, тема, нагрузка, выход", view: System },
+  system: { title: "Система", about: "Часовой пояс, слово активации, подсветка, тема, выход", view: System },
   raw: { title: "config.json", about: "Все настройки одним текстом", view: Raw },
 };
 

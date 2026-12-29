@@ -840,6 +840,21 @@ dialog > header h2 {
 .step:last-child .rail::after {
   background: var(--stage);
 }
+.home-cols {
+  display: grid;
+  gap: 18px;
+  align-items: start;
+}
+.home-cols > * {
+  min-width: 0;
+}
+.home-cols:has(.balances) {
+  grid-template-columns: minmax(0, 1fr) 300px;
+}
+.balances > .stack + .stack {
+  border-top: 1px solid var(--rule-soft);
+  padding-top: 12px;
+}
 .load-row {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -981,7 +996,9 @@ dialog > header h2 {
 /* Shell: a coloured rail beside the page; on a phone the same four tabs at the bottom. */
 .app {
   display: flex;
+  max-width: 1232px;
   min-height: 100vh;
+  margin: 0 auto;
   background: var(--bg);
 }
 .side {
@@ -1548,7 +1565,8 @@ details.more > summary {
     grid-template-columns: 58px 22px minmax(0, 1fr);
     column-gap: 8px;
   }
-  .load-row {
+  .load-row,
+  .home-cols:has(.balances) {
     grid-template-columns: minmax(0, 1fr);
   }
   /* Smaller text makes iOS zoom into a focused field. */

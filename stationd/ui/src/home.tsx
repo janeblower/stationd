@@ -1,5 +1,7 @@
 import type { JSX } from "@solidjs/web";
 import { For, Show } from "solid-js";
+import { Balances } from "./balances.tsx";
+import { LoadCharts } from "./load.tsx";
 import { href } from "./nav.ts";
 import { cfg, home } from "./state.ts";
 import type { AliceState, Home, Turn } from "./types.ts";
@@ -83,17 +85,21 @@ export function HomePage(): JSX.Element {
               </a>
             </Show>
           </section>
-          <section class="card flush">
-            <header>
-              <h2>Последние фразы</h2>
-              <Show when={h().talks.length > 0}>
-                <a href="#more/talks">Все</a>
-              </Show>
-            </header>
-            <For each={h().talks} keyed={(t) => t.id} fallback={<p class="empty">Скажите «Алиса» и спросите что-нибудь.</p>}>
-              {(t) => <TurnRow turn={t()} />}
-            </For>
-          </section>
+          <LoadCharts />
+          <div class="home-cols">
+            <section class="card flush">
+              <header>
+                <h2>Последние фразы</h2>
+                <Show when={h().talks.length > 0}>
+                  <a href="#more/talks">Все</a>
+                </Show>
+              </header>
+              <For each={h().talks} keyed={(t) => t.id} fallback={<p class="empty">Скажите «Алиса» и спросите что-нибудь.</p>}>
+                {(t) => <TurnRow turn={t()} />}
+              </For>
+            </section>
+            <Balances />
+          </div>
           <footer class="hint about">
             <span>
               {h().device.name || h().device.title}

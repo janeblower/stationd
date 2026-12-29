@@ -4,7 +4,6 @@ import { api, setSignedIn } from "../api.ts";
 import type { ComboItem } from "../combo.tsx";
 import { Combo } from "../combo.tsx";
 import { Check, SaveBar, Select, Text } from "../fields.tsx";
-import { LoadCharts } from "../load.tsx";
 import { applyNow, cfg, createDraft, guard, home, patch } from "../state.ts";
 import { setTheme, theme, THEME_NAMES, THEMES } from "../theme.ts";
 import type { Config } from "../types.ts";
@@ -114,7 +113,6 @@ export function System(): JSX.Element {
           Выйти
         </button>
       </section>
-      <LoadCharts />
       <SaveBar draft={draft} onSave={() => patch({ speaker: { ...draft.value() } })} />
     </>
   );
