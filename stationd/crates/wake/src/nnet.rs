@@ -288,24 +288,19 @@ fn branch(
 
 fn layer(kind: &str, mut f: HashMap<String, Value>) -> Result<Layer> {
     let mut take = |k: &str| f.remove(k).with_context(|| format!("no <{k}>"));
+    let scale = if kind.starts_with("Q16") {
+        take("S")?.float()?
+    } else {
+        1.0
+    };
     Ok(match kind {
         "FixedAffineComponent" | "Q16FixedAffineComponent" => {
-            let scale = if kind.starts_with("Q16") {
-                take("S")?.float()?
-            } else {
-                1.0
-            };
             let (_, cols, w) = take("LinearParams")?.matrix(scale)?;
             let b = take("BiasParams")?.vector()?;
             ensure!(w.len() == b.len() * cols, "weights and bias differ");
             Layer::Affine { w, b }
         }
         "GroupConvCorouComponent" | "Q16GroupConvCorouComponent" => {
-            let scale = if kind.starts_with("Q16") {
-                take("S")?.float()?
-            } else {
-                1.0
-            };
             let (rows, k, w) = take("LinearParams")?.matrix(scale)?;
             let b = take("BiasParams")?.vector()?;
             ensure!(rows == b.len() && k > 0, "weights and bias differ");

@@ -43,6 +43,10 @@ impl Fbank {
         }
     }
 
+    pub fn reset(&mut self) {
+        self.pending.clear();
+    }
+
     /// Appends samples and hands each complete frame's features to `out`.
     pub fn push(&mut self, pcm: &[i16], mut out: impl FnMut(&[f32; BINS])) {
         self.pending.extend(pcm.iter().map(|&s| f32::from(s)));
