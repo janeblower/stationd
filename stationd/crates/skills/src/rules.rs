@@ -59,6 +59,9 @@ static FILLED: LazyLock<Regex> =
 impl Rule {
     /// `route` is the one a manifest has the rule in.
     pub fn compile(r: &RuleSpec, route: Option<&str>) -> Result<Self, String> {
+        if r.pattern.trim().is_empty() {
+            return Err("пустое выражение подходит к любой фразе".into());
+        }
         let slots: Vec<(String, Parse)> = SLOT
             .captures_iter(&r.pattern)
             .map(|c| {
@@ -205,6 +208,13 @@ mod tests {
         for words in ["таймер на пять минут", "таймер на час и чай"]
         {
             assert!(open.hit(words).is_some(), "{words}");
+        }
+    }
+
+    #[test]
+    fn an_empty_pattern_is_refused() {
+        for empty in ["", " "] {
+            assert!(rule(json!({"match": empty, "route": "chat"})).is_err());
         }
     }
 
