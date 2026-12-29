@@ -6,8 +6,10 @@
 //! a network open.
 
 use std::collections::VecDeque;
-use std::sync::{Mutex, PoisonError};
+use std::sync::Mutex;
 use std::time::Duration;
+
+use crate::lock;
 
 const INTERVAL: Duration = Duration::from_secs(2);
 /// Ten minutes of samples.
@@ -124,8 +126,8 @@ pub async fn watch() {
         let now = tokio::time::Instant::now();
         let meminfo = read("/proc/meminfo").as_deref().and_then(parse_meminfo);
         let s = sample(&before, &after, meminfo, (now - at).as_secs_f64());
-        *MEM_TOTAL_MB.lock().unwrap_or_else(PoisonError::into_inner) = meminfo.map(|m| mb(m.0));
-        let mut history = HISTORY.lock().unwrap_or_else(PoisonError::into_inner);
+        *lock(&MEM_TOTAL_MB) = meminfo.map(|m| mb(m.0));
+        let mut history = lock(&HISTORY);
         if history.len() == KEPT {
             history.pop_front();
         }
@@ -155,12 +157,12 @@ fn self_rss_kb() -> Option<u64> {
 
 /// The samples, oldest first, for `GET /api/load`.
 pub fn view() -> serde_json::Value {
-    let history = HISTORY.lock().unwrap_or_else(PoisonError::into_inner);
+    let history = lock(&HISTORY);
     let column = |f: fn(&Sample) -> Option<f64>| history.iter().map(f).collect::<Vec<_>>();
     serde_json::json!({
         "interval_s": INTERVAL.as_secs(),
         "kept": KEPT,
-        "mem_total_mb": *MEM_TOTAL_MB.lock().unwrap_or_else(PoisonError::into_inner),
+        "mem_total_mb": *lock(&MEM_TOTAL_MB),
         "self_rss_kb": self_rss_kb(),
         "cpu": column(|s| s.cpu),
         "ram_mb": history.iter().map(|s| s.ram_mb).collect::<Vec<_>>(),
