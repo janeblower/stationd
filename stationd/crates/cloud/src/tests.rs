@@ -1012,7 +1012,7 @@ async fn without_the_stock_config_only_the_cloud_is_missing() {
     let speaker = Recorder::new();
     let p = profile("cucumber");
     let alice = Cloud::start(&dir, p, Gate::new(), speaker, "UTC", true);
-    let why = Status::Offline("нет stock-конфига".into());
+    let why = Status::Offline("не нашлись настройки прошивки Яндекса".into());
     assert_eq!(*alice.status().borrow(), why);
     assert!(alice.ask("привет", true, SOON).await.is_err());
     std::fs::remove_dir_all(dir).unwrap();

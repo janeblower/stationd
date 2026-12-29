@@ -58,7 +58,7 @@ impl Identity {
             &stock.auth_client.1,
         ];
         if known.iter().any(|value| value.is_empty()) {
-            bail!("нет stock-конфига");
+            bail!("не нашлись настройки прошивки Яндекса");
         }
         Ok(Self::new(profile, profile.device_id()?))
     }
@@ -133,7 +133,7 @@ mod tests {
     #[test]
     fn without_the_stock_config_there_is_no_identity() {
         let err = Identity::of(profile("cucumber")).unwrap_err();
-        assert_eq!(err.to_string(), "нет stock-конфига");
+        assert_eq!(err.to_string(), "не нашлись настройки прошивки Яндекса");
     }
 
     #[test]

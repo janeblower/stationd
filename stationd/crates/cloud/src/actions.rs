@@ -379,7 +379,8 @@ fn bluetooth(media: BtMedia) -> Act {
 pub fn settings(config: &Value) -> Vec<Command> {
     let switch = |key: &str| {
         let value = &config[key];
-        value.as_bool().or_else(|| value["enabled"].as_bool())
+        let own = || value["enabled"].as_bool().or(value["active"].as_bool());
+        value.as_bool().or_else(own)
     };
     let equalizer = match switch("equalizer") {
         Some(false) => Some(Command::Equalizer([0.0; 5])),
@@ -718,8 +719,10 @@ pub mod tests {
                 Command::TimeZone("Asia/Krasnoyarsk".into()),
             ]
         );
-        let off = json!({"equalizer": {"enabled": false, "bands": [{"gain": 3}]}});
-        assert_eq!(settings(&off), [Command::Equalizer([0.0; 5])]);
+        for switch in ["enabled", "active"] {
+            let off = json!({"equalizer": {switch: false, "bands": [{"gain": 3}]}});
+            assert_eq!(settings(&off), [Command::Equalizer([0.0; 5])]);
+        }
         assert!(settings(&json!({"timezone": "Mars/Base", "name": "Лайт"})).is_empty());
     }
 }
