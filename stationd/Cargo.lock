@@ -1754,7 +1754,7 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
 name = "stationd"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "dlmalloc",
@@ -1771,7 +1771,7 @@ dependencies = [
 
 [[package]]
 name = "stationd-assistant"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "futures-util",
@@ -1796,7 +1796,7 @@ dependencies = [
 
 [[package]]
 name = "stationd-cloud"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -1824,7 +1824,7 @@ dependencies = [
 
 [[package]]
 name = "stationd-core"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "jiff",
@@ -1838,7 +1838,7 @@ dependencies = [
 
 [[package]]
 name = "stationd-helpers"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "httparse",
@@ -1858,7 +1858,7 @@ dependencies = [
 
 [[package]]
 name = "stationd-hw"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "jiff",
  "libc",
@@ -1874,7 +1874,7 @@ dependencies = [
 
 [[package]]
 name = "stationd-mic"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "libc",
@@ -1885,7 +1885,7 @@ dependencies = [
 
 [[package]]
 name = "stationd-panel"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -1910,7 +1910,7 @@ dependencies = [
 
 [[package]]
 name = "stationd-player"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "aes",
  "anyhow",
@@ -1927,7 +1927,7 @@ dependencies = [
 
 [[package]]
 name = "stationd-providers"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "futures-util",
  "reqwest",
@@ -1943,7 +1943,7 @@ dependencies = [
 
 [[package]]
 name = "stationd-skills"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -1965,7 +1965,7 @@ dependencies = [
 
 [[package]]
 name = "stationd-wake"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "futures-util",
@@ -1978,7 +1978,7 @@ dependencies = [
 
 [[package]]
 name = "stationd-wifi"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "ring",
