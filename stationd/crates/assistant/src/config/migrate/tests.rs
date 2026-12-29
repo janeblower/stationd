@@ -197,7 +197,7 @@ fn only_the_users_own_rules_are_kept() {
     assert_eq!(
         new["router"],
         json!({
-            "alice_first": ["timers", "volume", "whisper", "news"],
+            "alice_first": ["device", "news"],
             "rules": [{"match": "^курс", "route": "search"},
                       {"match": "^кофе$", "tool": "coffee", "args": {"on": true}, "say": "Варю."}]
         })
@@ -236,7 +236,7 @@ fn settings_of_skills_and_of_the_speaker_are_kept() {
         }
     }));
     s.put("nomaind/config.json", &source.to_string());
-    let (new, said) = s.migrated(&example());
+    let (new, _) = s.migrated(&example());
     assert_eq!(new["alice"], json!({"enabled": false}));
     assert_eq!(new["prompt"], "Короче.");
     assert_eq!(new["record_phrases"], true);
@@ -251,6 +251,7 @@ fn settings_of_skills_and_of_the_speaker_are_kept() {
     assert_eq!(set["night"], json!({"max_level": 3, "whisper": true}));
     assert_eq!(set["sounds"]["sounds"]["кот"], "https://h/cat.mp3");
     assert_eq!(set["home_assistant"]["domains"], json!(["fan"]));
+    assert_eq!(set["home_assistant"]["todo_entity"], "todo.x");
     assert_eq!(
         set["radio"],
         json!({"stations": {"А": "https://h/a"}, "default": "А"})
@@ -264,7 +265,6 @@ fn settings_of_skills_and_of_the_speaker_are_kept() {
     assert_eq!(s.text("keys/ui-password"), "s3cret");
     assert_eq!(s.json("profile.json"), json!({"id": "yandexmicro"}));
     assert_eq!(s.json("config.json.v1"), source, "the one in use");
-    assert!(said.contains("todo.x"), "{said}");
 }
 
 #[test]

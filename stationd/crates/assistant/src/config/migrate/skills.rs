@@ -110,9 +110,9 @@ fn home_assistant(plugin: &Value, dir: &Path, new: &mut New) {
         let id = format!("integrations/{folder}/token");
         new.keys.push((id, places(dir, &connection["token_file"])));
     }
-    if let Some(todo) = plugin["skills"]["lists"]["settings"]["todo_entity"].as_str() {
-        new.lost.push(format!("список дел по умолчанию ({todo})"));
-    }
+    let todo = &plugin["skills"]["lists"]["settings"]["todo_entity"];
+    let default = json!("todo.shopping_list");
+    new.integration(folder, "todo_entity", unless(todo, default));
 }
 
 fn media(plugins: &Value, new: &mut New) {

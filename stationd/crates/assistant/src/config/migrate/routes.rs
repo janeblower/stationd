@@ -36,12 +36,9 @@ const OLD_RULES: [&str; 10] = [
 ];
 
 /// The routes of 0.4 that go on under their names.
-const ROUTES: [&str; 9] = [
-    "home", "lists", "phone", "music", "search", "alice", "weather", "news", "chat",
+const ROUTES: [&str; 10] = [
+    "device", "home", "lists", "phone", "music", "search", "alice", "weather", "news", "chat",
 ];
-
-/// What the route `device` of 0.4 is now.
-const DEVICE: [&str; 3] = ["timers", "volume", "whisper"];
 
 /// The provider of today by its old name; `None` for one that is gone.
 type Names = BTreeMap<String, Option<String>>;
@@ -250,18 +247,16 @@ fn router(old: &Value, names: &Names, new: &mut New) {
     let mut lost = Vec::new();
     let mut alice_first = Vec::new();
     for (name, route) in entries(&old["routes"]) {
-        let now = routes_now(name);
-        if now.is_empty() {
+        if !ROUTES.contains(&name.as_str()) {
             lost.push(format!("маршрут «{name}»"));
         } else if route["alice_first"] == true {
-            alice_first.extend(now);
+            alice_first.push(name);
         }
     }
     let rules: Vec<Value> = list(&old["rules"])
         .filter(|r| !is_builtin(r))
         .filter_map(|r| {
-            let route = routes_now(r["route"].as_str().unwrap_or_default());
-            let route = <[String; 1]>::try_from(route).ok().map(|[route]| route);
+            let route = r["route"].as_str().filter(|route| ROUTES.contains(route));
             if route.is_none() && r["tool"].is_null() {
                 lost.push(format!("правило «{}»", r["pattern"].as_str().unwrap_or("")));
                 return None;
@@ -282,14 +277,6 @@ fn router(old: &Value, names: &Names, new: &mut New) {
     });
     new.config.insert("router".into(), router);
     new.lost.append(&mut lost);
-}
-
-fn routes_now(name: &str) -> Vec<String> {
-    match name {
-        "device" => DEVICE.map(str::to_owned).into(),
-        name if ROUTES.contains(&name) => vec![name.to_owned()],
-        _ => Vec::new(),
-    }
 }
 
 /// Whether today's folders have the rule already.
