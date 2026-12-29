@@ -37,3 +37,7 @@ stationd-player = { workspace = true, features = ["testing"] }
 stationd-providers = { workspace = true, features = ["testing"] }
 stationd-skills = { workspace = true, features = ["testing"] }
 tokio = { workspace = true, features = ["test-util"] }
+
+[[example]]
+name = "ask"
+required-features = ["testing"]
