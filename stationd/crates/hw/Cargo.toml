@@ -9,10 +9,8 @@ publish.workspace = true
 testing = ["stationd-core/testing"]
 
 [dependencies]
-anyhow.workspace = true
 jiff.workspace = true
 reqwest.workspace = true
-rustls.workspace = true
 ruzstd.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -27,5 +25,4 @@ libc.workspace = true
 stationd-core = { workspace = true, features = ["testing"] }
 stationd-helpers = { workspace = true, features = ["testing"] }
 tokio = { workspace = true, features = ["test-util"] }
-uuid.workspace = true
 wiremock.workspace = true
