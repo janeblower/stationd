@@ -1,6 +1,9 @@
 //! The panel: its page and its HTTP API.
 
-mod contract;
-pub mod legacy;
+mod api;
+mod auth;
+mod models;
+mod server;
+mod tls;
 
-pub use contract::*;
+pub use server::start;
