@@ -302,22 +302,18 @@ mod tests {
 
     #[tokio::test]
     async fn alice_answers_when_she_comes_first_and_is_skipped_when_off() {
-        use crate::alice::tests::{provider, response, server_event, test_hello, uniproxy};
+        use crate::alice::tests::{response, server_event};
         use crate::proto::client_event::Event as C;
-        let url = uniproxy(|id, _, event| match event {
-            C::TextInput(_) => vec![server_event(
-                id,
-                None,
-                response(Some("Около 90 тысяч."), Vec::new()),
-            )],
-            _ => Vec::new(),
-        })
-        .await;
-        crate::alice::set_hello(
-            vec![("x-uprx-oauth-token".into(), "y0_test".into())],
-            test_hello(),
-        );
-        let alice = provider(&url);
+        let (_station, alice) =
+            crate::yandex::runtime::tests::pipeline(|id, _, event| match event {
+                C::TextInput(_) => vec![server_event(
+                    id,
+                    None,
+                    response(Some("Около 90 тысяч."), Vec::new()),
+                )],
+                _ => Vec::new(),
+            })
+            .await;
         let order = ["alice".to_owned(), "tavily".to_owned()];
         let args = json!({"query": "курс биткоина"});
         let on = Sources {

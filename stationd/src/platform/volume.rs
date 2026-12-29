@@ -6,11 +6,9 @@ use std::path::PathBuf;
 use std::sync::{Mutex, PoisonError};
 
 use anyhow::Context;
-use prost_types::value::Kind;
 
 use crate::device::{QUASAR_DATA, volume_now};
 use crate::duck::{Amixer, Mixer};
-use crate::proto::Directive;
 
 const MAX_LEVEL: u8 = 10;
 /// maind's `platformToAlsaMap` on Station Midi (`cucumber`): 0 → 0, 1 → 49, 20 → 255.
@@ -25,7 +23,7 @@ pub type Cue = Box<dyn Fn(u8) + Send + Sync>;
 pub struct Volume {
     data: PathBuf,
     mixer: Box<dyn Mixer>,
-    /// A button and a directive must not both read the old level.
+    /// A button and a command must not both read the old level.
     lock: Mutex<()>,
     cue: Option<Cue>,
 }
@@ -81,16 +79,6 @@ impl Volume {
         self.keep(level, muted)
     }
 
-    /// Carries out a volume directive; `None` for any other.
-    pub fn carry_out(&self, d: &Directive) -> Option<anyhow::Result<()>> {
-        match d.name.as_str() {
-            "sound_set_level" => Some(new_level(d).and_then(|level| self.set(level))),
-            "sound_mute" => Some(self.mute(true)),
-            "sound_unmute" => Some(self.mute(false)),
-            _ => None,
-        }
-    }
-
     fn keep(&self, level: u8, muted: bool) -> anyhow::Result<()> {
         let write = |file: &str, value: u32| {
             let path = self.data.join(file);
@@ -135,17 +123,6 @@ fn alsa_with_min(platform: u32, alsa_at_1: u32) -> u8 {
     u8::try_from(value).unwrap_or(u8::MAX)
 }
 
-fn new_level(d: &Directive) -> anyhow::Result<u8> {
-    match d
-        .payload
-        .as_ref()
-        .and_then(|p| p.fields.get("new_level")?.kind.as_ref())
-    {
-        Some(Kind::NumberValue(n)) if *n >= 0.0 => Ok(n.round().min(f64::from(MAX_LEVEL)) as u8),
-        other => anyhow::bail!("sound_set_level: no new_level in {other:?}"),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::io;
@@ -153,7 +130,6 @@ mod tests {
     use std::sync::atomic::{AtomicU8, Ordering};
 
     use super::*;
-    use crate::device::{audio_stop_directive, sound_mute_directive, sound_set_level_directive};
 
     struct Fake(Arc<AtomicU8>);
 
@@ -220,19 +196,16 @@ mod tests {
     }
 
     #[test]
-    fn directives_set_master_and_are_kept() {
+    fn a_change_sets_master_and_is_kept() {
         let (v, master, dir) = volume("6", "0");
-        v.carry_out(&sound_set_level_directive(10))
-            .unwrap()
-            .unwrap();
+        v.set(10).unwrap();
         assert_eq!(master.load(Ordering::SeqCst), 255);
         assert_eq!(read(&dir, "last_vendor_volume"), "20");
-        v.carry_out(&sound_mute_directive(true)).unwrap().unwrap();
+        v.mute(true).unwrap();
         assert_eq!(master.load(Ordering::SeqCst), 0);
         assert_eq!(read(&dir, "is_speaker_muted"), "1");
-        v.carry_out(&sound_mute_directive(false)).unwrap().unwrap();
+        v.mute(false).unwrap();
         assert_eq!(master.load(Ordering::SeqCst), 255);
-        assert!(v.carry_out(&audio_stop_directive()).is_none());
     }
 
     #[test]
@@ -243,9 +216,9 @@ mod tests {
         let v = v.with_cue(Box::new(move |level| seen.lock().unwrap().push(level)));
         v.restore().unwrap();
         v.step(1).unwrap();
-        v.carry_out(&sound_set_level_directive(7)).unwrap().unwrap();
-        v.carry_out(&sound_mute_directive(true)).unwrap().unwrap();
-        v.carry_out(&sound_mute_directive(false)).unwrap().unwrap();
+        v.set(7).unwrap();
+        v.mute(true).unwrap();
+        v.mute(false).unwrap();
         assert_eq!(*cued.lock().unwrap(), [4, 7, 7]);
     }
 

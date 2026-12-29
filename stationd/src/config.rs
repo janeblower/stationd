@@ -45,7 +45,6 @@ pub enum ConfigError {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
-    pub listen: String,
     /// IANA zone used for the time the assistant reports; the device clock is UTC.
     pub timezone: String,
     #[serde(default)]
@@ -59,7 +58,7 @@ pub struct Config {
     /// Picks the preferred voice; without it the `tts` order is used as is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub voice_policy: Option<VoicePolicy>,
-    /// Use the speaker's offline recognizer before cloud speech recognition.
+    /// How sure a phrase with a score must be.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_asr: Option<LocalAsr>,
     /// Keeps every utterance and its transcripts for training the offline
@@ -87,11 +86,7 @@ pub struct Config {
     /// without it, the defaults.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_voice: Option<crate::voice_features::Settings>,
-    /// Who listens for the activation phrase; by default aliced alone.
-    #[serde(default, skip_serializing_if = "Voice::is_default")]
-    pub voice: Voice,
-    /// What stationd does in place of `maind --platformd`; by default
-    /// nothing, maind does it.
+    /// The speaker's own hardware and what it listens for.
     #[serde(default, skip_serializing_if = "Platform::is_default")]
     pub platform: Platform,
     /// Native Yandex cloud integration (Keymaster, OAuth2, Quasar backend,
@@ -107,34 +102,12 @@ pub struct Config {
     pub dir: PathBuf,
     /// The `yandex` session, for the Alice providers; see [`Self::use_native`].
     #[serde(skip)]
-    pub native: Option<Native>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Voice {
-    #[serde(default)]
-    pub mode: VoiceMode,
-    /// Stock activation models (a name under `spotter_models/activation`
-    /// or a directory) run beside maind's spotter in `shadow` and `own`,
-    /// only to log how they agree with it.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub wake_shadow: Vec<PathBuf>,
-}
-
-impl Voice {
-    fn is_default(&self) -> bool {
-        *self == Self::default()
-    }
+    pub native: Native,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Platform {
-    /// stationd keeps Wi-Fi up, sets and keeps the volume, reads the
-    /// buttons and the clock file itself: the speaker runs without maind.
-    #[serde(default)]
-    pub own: bool,
     /// Speaker hardware profile (`auto`, `cucumber`, `yandexmicro`).
     #[serde(
         default,
@@ -145,8 +118,7 @@ pub struct Platform {
     /// `pink`, `purple`, `red`, `yellow`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub led_color: Option<String>,
-    /// The stock activation models stationd hears the wake word with when
-    /// `own`, in place of maind's spotter.
+    /// The stock activation models that hear the wake word.
     #[serde(default = "default_wake")]
     pub wake: Vec<PathBuf>,
     /// The models of `wake` whose word asr-golos must hear too: «яндекс»
@@ -154,7 +126,7 @@ pub struct Platform {
     #[serde(default = "default_wake_confirm")]
     pub wake_confirm: Vec<PathBuf>,
     /// The words of the stock command model heard without the wake word
-    /// while the player plays or an alarm rings, when `own`.
+    /// while the player plays or an alarm rings.
     #[serde(default = "default_commands")]
     pub commands: Vec<String>,
     /// Keep the sound of every wake word check in `wake-samples/` beside
@@ -166,16 +138,15 @@ pub struct Platform {
     #[serde(default)]
     pub wake_verify: Option<PathBuf>,
     /// Keep the raw microphones around every wake word in tmpfs, up to
-    /// this many MB: for comparing microphone chains, with `stationd
-    /// --capture` only. 0 keeps none.
+    /// this many MB: for comparing microphone chains. 0 keeps none.
     #[serde(default)]
     pub mic_clips_mb: u64,
     /// With no known Wi-Fi network for this many minutes the speaker
-    /// becomes the setup network, when `own`; 0 leaves that to the action
-    /// button held for 5 s.
+    /// becomes the setup network; 0 leaves that to the action button held
+    /// for 5 s.
     #[serde(default = "default_wifi_setup_after_min")]
     pub wifi_setup_after_min: u64,
-    /// The Wi-Fi region set at start when `own`: the driver comes up in
+    /// The Wi-Fi region set at start: the driver comes up in
     /// the world one, which only listens on most 5 GHz channels.
     #[serde(default = "default_wifi_country")]
     pub wifi_country: String,
@@ -184,7 +155,6 @@ pub struct Platform {
 impl Default for Platform {
     fn default() -> Self {
         Self {
-            own: false,
             model: crate::platform::profile::HardwareModel::Auto,
             led_color: None,
             wake: default_wake(),
@@ -233,20 +203,6 @@ impl Platform {
     fn is_default(&self) -> bool {
         *self == Self::default()
     }
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum VoiceMode {
-    /// aliced listens and asks stationd over Uniproxy.
-    #[default]
-    Uniproxy,
-    /// As `uniproxy`, and stationd also follows maind's spotter and
-    /// microphone and logs what it would have heard.
-    Shadow,
-    /// stationd hears and answers on the speaker itself; aliced is blocked
-    /// from voice requests and only carries out pushes.
-    Own,
 }
 
 /// Home Assistant domains that must never be callable by voice, whatever
@@ -308,26 +264,14 @@ impl Default for UiTls {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LocalAsr {
-    /// maind's log, where the offline recognizer's phrases appear.
-    #[serde(default = "default_maind_log")]
-    pub log: String,
-    /// Phrases with a lower `acoustic_score` go to cloud recognition instead.
-    #[serde(default = "default_min_score")]
-    pub min_score: f64,
     /// The offline recognizer's command vocabulary, one `word id` per line.
     #[serde(default = "default_command_words")]
     pub command_words: String,
-    /// Phrases made only of command words are trusted down to this score:
-    /// they are short, and short phrases score low even when right.
-    #[serde(default = "default_command_min_score")]
-    pub command_min_score: f64,
-    /// How long to wait for the phrase once aliced asks for the answer.
-    #[serde(default = "default_local_wait")]
-    pub wait_ms: u64,
-    /// `min_score` for a streamed route that scores its phrase, as
-    /// asr-golos does: its scores run lower than maind's.
+    /// A phrase with a lower score goes to the next route.
     #[serde(default = "default_golos_min_score")]
     pub golos_min_score: f64,
+    /// Phrases made only of command words are trusted down to this score:
+    /// they are short, and short phrases score low even when right.
     #[serde(default = "default_command_min_score")]
     pub golos_command_min_score: f64,
 }
@@ -335,11 +279,7 @@ pub struct LocalAsr {
 impl Default for LocalAsr {
     fn default() -> Self {
         Self {
-            log: default_maind_log(),
-            min_score: default_min_score(),
             command_words: default_command_words(),
-            command_min_score: default_command_min_score(),
-            wait_ms: default_local_wait(),
             golos_min_score: default_golos_min_score(),
             golos_command_min_score: default_command_min_score(),
         }
@@ -486,14 +426,6 @@ fn default_tts_timeout() -> u64 {
     4_000
 }
 
-fn default_maind_log() -> String {
-    "/data/quasar/daemons_logs/maind.log".into()
-}
-
-fn default_min_score() -> f64 {
-    -0.8
-}
-
 fn default_golos_min_score() -> f64 {
     -1.8
 }
@@ -504,10 +436,6 @@ fn default_command_words() -> String {
 
 fn default_command_min_score() -> f64 {
     -3.5
-}
-
-fn default_local_wait() -> u64 {
-    150
 }
 
 fn default_phrases_dir() -> String {
@@ -563,12 +491,9 @@ impl Config {
         self.providers.values().find_map(Provider::alice)
     }
 
-    /// Whether the native Yandex runtime runs: it needs stationd's own
-    /// voice, volume and player.
+    /// Whether the native Yandex runtime runs.
     pub fn yandex_runs(&self) -> bool {
         self.yandex.as_ref().is_some_and(|y| y.enabled)
-            && self.voice.mode == VoiceMode::Own
-            && self.platform.own
     }
 
     /// Whether native Alice takes the phrases whole. Only for want of a
@@ -578,9 +503,8 @@ impl Config {
         self.yandex_runs() && (self.stt.is_empty() || self.llm.is_empty() || self.tts.is_empty())
     }
 
-    /// Gives the Alice providers the native session; without one they use
-    /// aliced's credentials.
-    pub fn use_native(&mut self, native: Option<Native>) {
+    /// Gives the Alice providers the native session.
+    pub fn use_native(&mut self, native: Native) {
         for p in self.providers.values_mut() {
             if let Provider::Alice(p) = p {
                 p.native.clone_from(&native);
@@ -600,20 +524,12 @@ impl Config {
         Ok(config)
     }
 
-    /// Parses a config, moving an old `skills` section into plugins.
+    /// Parses a config, an old one too.
     pub fn from_json(text: &str) -> Result<Self, ConfigError> {
         let mut value: serde_json::Value = serde_json::from_str(text)?;
+        legacy::forget_maind(&mut value);
         legacy::migrate(&mut value).map_err(ConfigError::Invalid)?;
         Ok(serde_json::from_value(value)?)
-    }
-
-    /// The config for the speaker without maind: as it is, but with
-    /// `platform.own` and `voice.mode = own`. Only in memory: the file, which
-    /// the panel edits, stays as it was.
-    pub fn with_own_platform(mut self) -> Self {
-        self.voice.mode = VoiceMode::Own;
-        self.platform.own = true;
-        self
     }
 
     /// The config with plugin `manifest` added, or replacing the user
@@ -658,10 +574,9 @@ impl Config {
                 self.tts.iter().map(|r| &r.provider).collect(),
             ),
         ];
-        let yandex_native = self.yandex.as_ref().is_some_and(|y| y.enabled);
         for (name, stage, providers) in chains {
             if providers.is_empty() {
-                if yandex_native {
+                if self.yandex_runs() {
                     continue;
                 }
                 return invalid(format!("{name}: at least one route is required"));
@@ -686,9 +601,6 @@ impl Config {
         if let Some(r) = self.tts.iter().find(|r| !names.insert(r.name.as_str())) {
             return invalid(format!("tts: duplicate voice name {}", r.name));
         }
-        if self.ui.as_ref().is_some_and(|ui| ui.listen == self.listen) {
-            return invalid("ui: listen must differ from the voice listen address".into());
-        }
         if let Some(policy) = &self.voice_policy {
             policy.validate().map_err(ConfigError::Invalid)?;
             if let Some(v) = policy.voices().iter().find(|v| !names.contains(v.as_str())) {
@@ -706,9 +618,6 @@ impl Config {
         }
         if let Some(voice) = &self.user_voice {
             voice.validate().map_err(ConfigError::Invalid)?;
-        }
-        if self.platform.own && self.voice.mode != VoiceMode::Own {
-            return invalid("platform.own needs voice.mode = own: aliced lives on maind".into());
         }
         Ok(())
     }
@@ -760,7 +669,6 @@ mod tests {
     use super::*;
 
     const SAMPLE: &str = r#"{
-        "listen": "127.0.0.1:8443",
         "timezone": "Asia/Bangkok",
         "providers": {
             "openrouter": {"base_url": "https://openrouter.ai/api/v1", "key_file": "keys/or"}
@@ -790,8 +698,6 @@ mod tests {
     fn alice_takes_the_phrases_whole_only_for_want_of_a_chain() {
         let mut c = sample();
         c.yandex = Some(serde_json::from_str(r#"{"enabled": true}"#).unwrap());
-        assert!(!c.yandex_runs(), "aliced still answers");
-        c = c.with_own_platform();
         assert!(c.yandex_runs() && !c.alice_takes_phrases());
         for chain in ["stt", "llm", "tts"] {
             let mut c = c.clone();
@@ -818,9 +724,6 @@ mod tests {
         assert_eq!(c.assistant.phrases_dir, "phrases");
         assert!(!c.providers["openrouter"].openai().unwrap().balance_check);
         let local = c.local_asr.as_ref().unwrap();
-        assert_eq!(local.log, "/data/quasar/daemons_logs/maind.log");
-        assert_eq!((local.min_score, local.wait_ms), (-0.8, 150));
-        assert_eq!(local.command_min_score, -3.5);
         assert_eq!(
             (local.golos_min_score, local.golos_command_min_score),
             (-1.8, -3.5)
@@ -837,58 +740,21 @@ mod tests {
     }
 
     #[test]
-    fn reads_the_voice_mode() {
-        assert_eq!(sample().voice.mode, VoiceMode::Uniproxy);
-        let text = SAMPLE.replacen('{', r#"{"voice": {"mode": "shadow"},"#, 1);
-        assert_eq!(
-            Config::from_json(&text).unwrap().voice.mode,
-            VoiceMode::Shadow
-        );
-        let text = SAMPLE.replacen('{', r#"{"voice": {"mode": "own"},"#, 1);
-        assert_eq!(Config::from_json(&text).unwrap().voice.mode, VoiceMode::Own);
-        let text = SAMPLE.replacen('{', r#"{"voice": {"mode": "loud"},"#, 1);
-        assert!(Config::from_json(&text).is_err());
-        assert!(sample().voice.wake_shadow.is_empty());
-        let text = SAMPLE.replacen('{', r#"{"voice": {"wake_shadow": ["alisa"]},"#, 1);
-        let voice = Config::from_json(&text).unwrap().voice;
-        assert_eq!(voice.wake_shadow, [PathBuf::from("alisa")]);
-    }
-
-    #[test]
-    fn an_own_platform_needs_an_own_voice() {
-        assert!(!sample().platform.own);
-        let text = SAMPLE.replacen('{', r#"{"platform": {"own": true},"#, 1);
-        assert!(Config::from_json(&text).unwrap().validate().is_err());
-        let text = SAMPLE.replacen(
-            '{',
-            r#"{"platform": {"own": true}, "voice": {"mode": "own"},"#,
-            1,
-        );
-        let config = Config::from_json(&text).unwrap();
-        assert!(config.platform.own);
-        assert_eq!(config.platform.wake, [PathBuf::from("alisa")]);
-        assert_eq!(config.platform.wake_confirm, [PathBuf::from("yandex")]);
-        assert!(config.platform.commands.iter().any(|w| w == "стоп"));
-        assert!(!config.platform.wake_samples);
-        assert_eq!(config.platform.mic_clips_mb, 0);
-        assert_eq!(config.platform.wifi_country, "RU");
-        config.validate().unwrap();
-        let mut lower = config.clone();
-        lower.platform.wifi_country = "ru".into();
-        assert!(lower.validate().is_err());
-    }
-
-    #[test]
-    fn the_no_maind_config_is_the_config_with_an_own_platform() {
-        let text = SAMPLE.replacen('{', r#"{"voice": {"mode": "shadow"},"#, 1);
-        let own = Config::from_json(&text).unwrap().with_own_platform();
-        assert_eq!((own.voice.mode, own.platform.own), (VoiceMode::Own, true));
-        own.validate().unwrap();
+    fn the_platform_has_defaults_and_a_checked_country() {
+        let mut c = sample();
+        assert_eq!(c.platform.wake, [PathBuf::from("alisa")]);
+        assert_eq!(c.platform.wake_confirm, [PathBuf::from("yandex")]);
+        assert!(c.platform.commands.iter().any(|w| w == "стоп"));
+        assert!(!c.platform.wake_samples);
+        assert_eq!(c.platform.mic_clips_mb, 0);
+        assert_eq!(c.platform.wifi_country, "RU");
+        c.platform.wifi_country = "ru".into();
+        assert!(c.validate().is_err());
     }
 
     #[test]
     fn rejects_unknown_fields() {
-        let text = SAMPLE.replace("\"listen\"", "\"lisen\"");
+        let text = SAMPLE.replace("\"timezone\"", "\"time_zone\"");
         assert!(Config::from_json(&text).is_err());
     }
 
@@ -1004,17 +870,6 @@ mod tests {
         let mut c = sample();
         c.timezone = "Mars/Olympus".into();
         assert!(c.validate().is_err());
-    }
-
-    #[test]
-    fn rejects_ui_on_the_voice_port() {
-        let mut c = sample();
-        c.ui = Some(Ui {
-            listen: c.listen.clone(),
-            password_file: "pw".into(),
-            tls: UiTls::default(),
-        });
-        assert!(c.validate().unwrap_err().to_string().contains("ui:"));
     }
 
     #[test]

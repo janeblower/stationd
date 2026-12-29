@@ -242,8 +242,8 @@ async fn the_model_does_not_repeat_the_music_filler() {
     cfg.plugins = serde_json::from_value(json!({"music": {"connections": {"yt_resolver":
         {"type": "http", "base_url": format!("{}/yt", server.uri()), "allow_private": true}}}}))
     .unwrap();
-    let schedule = crate::schedule::Schedule::load(None, jiff::tz::TimeZone::UTC).unwrap();
-    let b = brain_with(cfg).with_schedule(Arc::new(schedule));
+    let speaker = crate::speaker::testing::Recorder::new();
+    let b = brain_with(cfg).with_speaker(speaker.clone(), speaker.schedule.clone());
     ready(&b, &["Включаю."]);
     let (said, _) = super::tests::think(&b, "Включи Кино Группа крови").await;
     assert_eq!(said, ["Включаю.", "«Группа крови» группы Кино."]);
@@ -581,10 +581,8 @@ async fn stop_pauses_the_radio_whatever_rules_the_config_saved() {
         {"type": "radio", "stations": {"Рекорд": "https://r/p.m3u8"}}}}}))
     .unwrap();
     cfg.validate().unwrap();
-    let schedule =
-        Arc::new(crate::schedule::Schedule::load(None, jiff::tz::TimeZone::UTC).unwrap());
-    let mut pushed = schedule.subscribe();
-    let b = brain_with(cfg).with_schedule(schedule);
+    let speaker = crate::speaker::testing::Recorder::new();
+    let b = brain_with(cfg).with_speaker(speaker.clone(), speaker.schedule.clone());
     b.set_player(Some(crate::device::Player {
         state: "playing",
         stream_id: "stationd-radio-1796732783708".into(),
@@ -599,7 +597,7 @@ async fn stop_pauses_the_radio_whatever_rules_the_config_saved() {
         "{:?}",
         thought.tools
     );
-    assert_eq!(pushed.try_recv().unwrap()[0].name, "player_pause");
+    assert_eq!(speaker.sent(), [crate::speaker::Command::Pause]);
     assert!(llm_bodies(&server).await.is_empty());
 }
 
@@ -630,10 +628,9 @@ async fn a_sleep_timer_is_set_without_the_model() {
         .mount(&server)
         .await;
     let cfg = routed_config(&server, routes());
-    let schedule =
-        Arc::new(crate::schedule::Schedule::load(None, jiff::tz::TimeZone::UTC).unwrap());
-    let _pushed = schedule.subscribe();
-    let b = brain_with(cfg).with_schedule(schedule.clone());
+    let speaker = crate::speaker::testing::Recorder::new();
+    let schedule = &speaker.schedule;
+    let b = brain_with(cfg).with_speaker(speaker.clone(), schedule.clone());
     b.set_player(Some(crate::device::Player {
         state: "playing",
         stream_id: "stationd-radio-1".into(),

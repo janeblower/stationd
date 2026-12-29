@@ -160,7 +160,7 @@ impl HwParams {
 
 impl SwParams {
     /// Starts on the first frame, not on a full buffer: with the threshold
-    /// at the buffer, as `snd_pcm_set_params` leaves it, vqe-capture never
+    /// at the buffer, as `snd_pcm_set_params` leaves it, the capture never
     /// started. Stops on an overrun, which `Pcm::read` recovers from.
     fn new(chunk: usize, buffer: usize) -> Self {
         Self {
@@ -291,24 +291,17 @@ fn is_linked_micro_preset(preset: &Preset) -> bool {
 }
 
 impl Pcm {
-    pub fn display_path(preset: &Preset, device_override: Option<&str>) -> String {
-        if let Some(dev) = device_override {
-            return dev.to_owned();
-        }
+    pub fn display_path(preset: &Preset) -> &'static str {
         if is_linked_micro_preset(preset) {
-            "pcmC0D1c+pcmC0D0c".to_owned()
+            "pcmC0D1c+pcmC0D0c"
         } else {
-            PATH.to_owned()
+            PATH
         }
     }
 
     /// Opens the capture device for `preset`, reading `chunk` frames per call.
-    pub fn open_preset(
-        preset: &Preset,
-        device_override: Option<&str>,
-        chunk: usize,
-    ) -> io::Result<Self> {
-        if device_override.is_none() && is_linked_micro_preset(preset) {
+    pub fn open_preset(preset: &Preset, chunk: usize) -> io::Result<Self> {
+        if is_linked_micro_preset(preset) {
             let mics = RawPcm::open(
                 MICRO_MICS_PATH,
                 8,
@@ -335,14 +328,13 @@ impl Pcm {
                 spk_buf: vec![0u8; chunk * 2 * 2],
             }));
         }
-        let path = device_override.unwrap_or(PATH);
         let (period, buffer) = if preset.in_rate == 96_000 {
             (PERIOD, BUFFER)
         } else {
             (MICRO_PERIOD, MICRO_BUFFER)
         };
         let raw = RawPcm::open(
-            path,
+            PATH,
             preset.channels(),
             preset.in_rate,
             period,

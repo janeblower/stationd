@@ -1,8 +1,5 @@
-//! One voice request: recognition, the answer, its speech, reported as
-//! `Progress` to whoever plays it.
+//! One voice request: recognition, the answer, its speech.
 
-use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
@@ -12,12 +9,10 @@ use tokio::sync::mpsc;
 
 use crate::brain::{Brain, Phrase, RULE_ROUTE};
 use crate::capture::{Capture, Utterance};
-use crate::config;
+use crate::device::Player;
 use crate::fallback::{Attempt, ChainError, Success};
 use crate::journal::log;
-use crate::local_asr::{self, Heard, LocalAsr};
-use crate::providers::Transcript;
-use crate::session::{Reply, VoiceRequest};
+use crate::local_asr;
 use crate::speech::Live;
 use crate::voice_features::{self, Style};
 
@@ -29,42 +24,27 @@ const UNHEARD: &str = "…";
 static WAKE_WORD: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)^\W*алиса\b\W*").expect("valid pattern"));
 
-/// Progress of one voice request, reported back to its connection.
-pub enum Progress {
-    Heard { id: String, text: String },
-    Answered { id: String, reply: Reply },
-    Speaking { id: String, text: String },
-    Audio { id: String, audio: Vec<u8> },
-    Spoken { id: String },
-    Done { id: String },
+/// What was said after the wake word.
+pub struct VoiceRequest {
+    pub id: String,
+    /// Ogg/Opus.
+    pub audio: Vec<u8>,
+    pub player: Option<Player>,
 }
 
-/// A request left without a spoken answer; `speaking` tells whether its card
-/// and speech stream were already sent.
-struct Unanswered {
-    error: ChainError,
-    speaking: bool,
-}
-
-/// The speaker's offline recognizer, tried before cloud recognition.
-#[derive(Clone)]
-pub struct Local {
-    pub asr: Arc<LocalAsr>,
-    pub settings: Arc<config::LocalAsr>,
-    pub commands: Arc<HashSet<String>>,
-}
+/// Where the speech of an answer goes: Ogg/Opus in pieces.
+pub type Speech = mpsc::UnboundedSender<Vec<u8>>;
 
 /// Runs the cascade for one request. A failed request gets a recorded phrase.
 /// `live` is the phrase already being recognized on the first stt route.
 pub async fn handle(
     brain: Arc<Brain>,
-    local: Option<Local>,
     live: Option<Live>,
     capture: Option<Arc<Capture>>,
     req: VoiceRequest,
-    progress: mpsc::UnboundedSender<Progress>,
+    speech: Speech,
 ) {
-    let id = req.message_id;
+    let id = req.id;
     match &req.player {
         Some(p) => log(format_args!(
             "{id}: player {} {} at {} ms",
@@ -74,14 +54,10 @@ pub async fn handle(
     }
     let quiet = nothing_plays(req.player.as_ref());
     brain.set_player(req.player);
-    let report = |p| {
-        let _ = progress.send(p);
-    };
     let started = Instant::now();
-    let request_id = req.request_id.as_deref();
     let (verdict, (heard, local_heard)) = tokio::join!(
-        brain.assess(&id, request_id, &req.audio),
-        hear(&brain, local.as_ref(), live, &id, &req.audio)
+        brain.assess(&id, &req.audio),
+        brain.transcribe(&req.audio, live)
     );
     let verdict = verdict.unwrap_or_default();
     let (text, trusted) = match &heard {
@@ -105,14 +81,12 @@ pub async fn handle(
             (UNHEARD.to_owned(), false)
         }
     };
-    brain.note_recognized(&id, &text);
     if let Some(capture) = &capture {
         let ok = heard.as_ref().ok();
         capture.keep(
             req.audio.clone(),
             Utterance {
                 message_id: id.clone(),
-                request_id: req.request_id.clone(),
                 at: jiff::Timestamp::now().to_string(),
                 text: ok.map(|s| s.value.text.clone()),
                 route: ok.map(|s| s.route.clone()),
@@ -122,55 +96,37 @@ pub async fn handle(
             },
         );
     }
-    // The speaker's own recognizer was confident: a command, not a false trigger.
+    // The speaker's own recognizer was sure: a command, not a false trigger.
     let dropped = verdict.drop.filter(|_| !trusted);
     if let Some(why) = dropped {
         log(format_args!("{id}: dropped silently ({why}): {text}"));
     }
-    report(Progress::Heard {
-        id: id.clone(),
-        text: if dropped.is_some() {
-            String::new()
-        } else {
-            text.clone()
-        },
-    });
     if text.is_empty() || dropped.is_some() {
-        report(Progress::Done { id });
         return;
     }
     // A ring or an answer the word stops itself; this one has nothing to stop.
     if quiet && crate::router::only_stops(&text) {
-        log(format_args!("{id}: nothing to stop: {text}"));
-        report(Progress::Done { id });
-        return;
+        return log(format_args!("{id}: nothing to stop: {text}"));
     }
     if heard.is_ok() && !trusted && verdict.noisy && voice_features::unsure(&text) {
-        reask(&brain, &id, &text, &report).await;
-        report(Progress::Done { id });
-        return;
+        return reask(&brain, &id, &text, &speech).await;
     }
     let style = verdict.style();
     let failure = match heard {
-        Ok(_) => answer(&brain, &id, &text, &style, started, &report).await,
-        Err(error) => Some(Unanswered {
-            error,
-            speaking: false,
-        }),
+        Ok(_) => answer(&brain, &id, &text, &style, started, &speech).await,
+        Err(error) => Some(error),
     };
     if let Some(failure) = failure {
-        apologize(&brain, &id, failure, &report).await;
+        apologize(&brain, &id, &failure, &speech).await;
     }
     log(format_args!(
         "{id}: done in {} ms",
         started.elapsed().as_millis()
     ));
-    report(Progress::Done { id });
 }
 
-/// The player is known to be silent; «unknown» may be maind's own.
-fn nothing_plays(player: Option<&crate::device::Player>) -> bool {
-    player.is_none_or(|p| matches!(p.state, "idle" | "stopped" | "paused" | "finished"))
+fn nothing_plays(player: Option<&Player>) -> bool {
+    player.is_none_or(|p| p.state != "playing")
 }
 
 /// Every recognizer answered, and none heard words: talk far off or the
@@ -184,92 +140,28 @@ fn heard_nothing(err: &crate::fallback::ChainError) -> bool {
 }
 
 /// Asks the user to repeat a phrase that noise may have garbled.
-async fn reask(brain: &Brain, id: &str, text: &str, report: &impl Fn(Progress)) {
+async fn reask(brain: &Brain, id: &str, text: &str, speech: &Speech) {
     log(format_args!(
         "{id}: noisy and unsure of [{text}], asking again"
     ));
     match brain.voice(voice_features::REASK).await {
-        Ok(voiced) => report(Progress::Answered {
-            id: id.to_owned(),
-            reply: Reply {
-                text: voice_features::REASK.to_owned(),
-                audio: voiced.value,
-            },
-        }),
+        Ok(voiced) => {
+            let _ = speech.send(voiced.value);
+        }
         Err(err) => log(format_args!("{id}: tts failed: {err}")),
     }
 }
 
-/// Speaks `text` as the answer to a pushed say action's request.
-pub async fn say(
-    brain: Arc<Brain>,
-    id: String,
-    text: String,
-    progress: mpsc::UnboundedSender<Progress>,
-) {
+/// Speaks `text`, as a reminder.
+pub async fn say(brain: Arc<Brain>, text: String, speech: Speech) {
+    let id = uuid::Uuid::new_v4();
     log(format_args!("{id}: saying {text}"));
     match brain.voice(&text).await {
         Ok(voiced) => {
-            let reply = Reply {
-                text,
-                audio: voiced.value,
-            };
-            let _ = progress.send(Progress::Answered {
-                id: id.clone(),
-                reply,
-            });
+            let _ = speech.send(voiced.value);
         }
         Err(err) => log(format_args!("{id}: tts failed: {err}")),
     }
-    let _ = progress.send(Progress::Done { id });
-}
-
-/// The offline recognizer's phrase when it is there and confident enough,
-/// otherwise cloud recognition of `audio`; with the offline phrase, if any.
-async fn hear(
-    brain: &Brain,
-    local: Option<&Local>,
-    live: Option<Live>,
-    id: &str,
-    audio: &[u8],
-) -> (Result<Success<Transcript>, ChainError>, Option<Heard>) {
-    let mut heard = None;
-    if let Some(Local {
-        asr,
-        settings,
-        commands,
-    }) = local
-    {
-        let wait = Duration::from_millis(settings.wait_ms);
-        match asr.take(id, wait).await {
-            Some(h)
-                if local_asr::accepts(
-                    &h,
-                    (settings.min_score, settings.command_min_score),
-                    commands,
-                ) =>
-            {
-                let score = h.score.map_or("?".into(), |s| format!("{s:.3}"));
-                let ok = Success {
-                    value: h.text.clone().into(),
-                    route: format!("{}, score {score}", local_asr::ROUTE),
-                    failures: Vec::new(),
-                };
-                return (Ok(ok), Some(h));
-            }
-            Some(h) => {
-                log(format_args!(
-                    "{id}: local phrase [{}] score {:?} not used",
-                    h.text, h.score
-                ));
-                heard = Some(h);
-            }
-            None => log(format_args!("{id}: no local phrase")),
-        }
-    }
-    let hint = heard.as_ref().map(|h| h.text.as_str());
-    let (result, scored) = brain.transcribe(audio, hint, live).await;
-    (result, heard.or(scored))
 }
 
 /// Speaks the answer sentence by sentence while the model is still writing it.
@@ -279,8 +171,8 @@ async fn answer(
     text: &str,
     style: &Style,
     request_started: Instant,
-    report: &impl Fn(Progress),
-) -> Option<Unanswered> {
+    speech: &Speech,
+) -> Option<ChainError> {
     let started = Instant::now();
     let (said_tx, mut said_rx) = mpsc::unbounded_channel();
     let thinking = async move {
@@ -305,23 +197,14 @@ async fn answer(
         drop(said_tx);
         (thought, started.elapsed())
     };
-    let announced = AtomicBool::new(false);
     // Logged once the answer is known to be the model's, not a rule's.
     let first_sentence = std::sync::OnceLock::new();
-    // The answer card goes out with the first sentence: aliced needs it
-    // before the speech, and the rest is not written yet.
-    let sentences = futures_util::stream::poll_fn(|cx| said_rx.poll_recv(cx)).inspect(|first| {
-        if !announced.swap(true, Ordering::Relaxed) {
-            let _ = first_sentence.set(started.elapsed().as_millis());
-            report(Progress::Speaking {
-                id: id.to_owned(),
-                text: first.clone(),
-            });
-        }
+    let sentences = futures_util::stream::poll_fn(|cx| said_rx.poll_recv(cx)).inspect(|_| {
+        let _ = first_sentence.set(started.elapsed().as_millis());
     });
     let ((thought, thinking_took), unspoken) = tokio::join!(
         thinking,
-        speak(brain, id, sentences, style, request_started, report)
+        speak(brain, id, sentences, style, request_started, speech)
     );
     let by_rule = matches!(&thought, Ok(t) if t.route == RULE_ROUTE);
     if let Some(ms) = first_sentence.get().filter(|_| !by_rule) {
@@ -350,25 +233,20 @@ async fn answer(
         }
         Err(error) => {
             log(format_args!("{id}: llm failed: {error}"));
-            let speaking = announced.load(Ordering::Relaxed);
-            return Some(Unanswered { error, speaking });
+            return Some(error);
         }
     }
-    unspoken.map(|error| Unanswered {
-        error,
-        speaking: announced.load(Ordering::Relaxed),
-    })
+    unspoken
 }
 
-/// Streams the speech of `sentences`; the first one is announced with
-/// `Progress::Speaking` before it is pulled.
+/// Streams the speech of `sentences`; the error if none of it was sent.
 async fn speak(
     brain: &Brain,
     id: &str,
     sentences: impl futures_util::Stream<Item = String> + Unpin,
     style: &Style,
     request_started: Instant,
-    report: &impl Fn(Progress),
+    speech: &Speech,
 ) -> Option<ChainError> {
     let mut spoken = 0;
     let mut sentence_bytes = 0;
@@ -388,11 +266,7 @@ async fn speak(
                 let ms = request_started.elapsed().as_millis();
                 log(format_args!("{id}: first audio after {ms} ms"));
             }
-            let audio = piece.audio;
-            report(Progress::Audio {
-                id: id.to_owned(),
-                audio,
-            });
+            let _ = speech.send(piece.audio);
         })
         .await;
     match result {
@@ -405,33 +279,17 @@ async fn speak(
         )),
         Ok(()) => {}
     }
-    report(Progress::Spoken { id: id.to_owned() });
     None
 }
 
-/// Plays the recorded phrase that explains the failure. If even that is
-/// missing, aliced times out and plays its own error sound.
-async fn apologize(brain: &Brain, id: &str, failure: Unanswered, report: &impl Fn(Progress)) {
-    let phrase = Phrase::for_failure(&failure.error);
-    let reply = brain
-        .phrase(phrase)
-        .await
-        .inspect_err(|e| log(format_args!("{id}: {phrase:?} phrase failed: {e}")))
-        .ok();
-    let id = id.to_owned();
-    match (reply, failure.speaking) {
-        (Some(reply), false) => report(Progress::Answered { id, reply }),
-        (reply, true) => {
-            if let Some(reply) = reply {
-                let audio = reply.audio;
-                report(Progress::Audio {
-                    id: id.clone(),
-                    audio,
-                });
-            }
-            report(Progress::Spoken { id });
+/// Plays the recorded phrase that explains the failure.
+async fn apologize(brain: &Brain, id: &str, failure: &ChainError, speech: &Speech) {
+    let phrase = Phrase::for_failure(failure);
+    match brain.phrase(phrase).await {
+        Ok(reply) => {
+            let _ = speech.send(reply.audio);
         }
-        (None, false) => {}
+        Err(err) => log(format_args!("{id}: {phrase:?} phrase failed: {err}")),
     }
 }
 
@@ -476,7 +334,7 @@ mod tests {
 
     #[test]
     fn a_bare_stop_with_nothing_playing_asks_for_nothing() {
-        let player = |state| crate::device::Player {
+        let player = |state| Player {
             state,
             stream_id: String::new(),
             offset_ms: 0,
@@ -484,7 +342,6 @@ mod tests {
         assert!(nothing_plays(None));
         assert!(nothing_plays(Some(&player("paused"))));
         assert!(!nothing_plays(Some(&player("playing"))));
-        assert!(!nothing_plays(Some(&player("unknown"))));
         for text in ["Стоп.", "хватит", "пауза", "Выключись!", "поставь на паузу"]
         {
             assert!(crate::router::only_stops(text), "{text}");

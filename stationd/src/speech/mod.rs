@@ -164,7 +164,7 @@ pub async fn probe(ctx: Ctx<'_>, provider: &Provider) -> Result<String, Provider
         Provider::HomeAssistant(h) => timeout_at(by, home_assistant::probe(ctx, h)).await?,
         Provider::Websocket(w) => timeout_at(by, websocket::probe(w)).await?,
         Provider::Http(h) => timeout_at(by, http::probe(ctx, h)).await?,
-        Provider::Alice(a) => crate::alice::probe(crate::alice::enabled(a)?, by).await,
+        Provider::Alice(a) => crate::alice::probe(crate::alice::enabled(a)?).await,
     }
 }
 
@@ -251,7 +251,7 @@ pub const TEST_PHRASE: &str = "Проверка синтеза речи.";
 pub(crate) fn test_config(plugins: serde_json::Value) -> Config {
     let mut config = Config::from_json(
         &serde_json::json!({
-            "listen": "127.0.0.1:1", "timezone": "UTC", "providers": {},
+            "timezone": "UTC", "providers": {},
             "stt": [], "llm": [], "tts": [],
             "assistant": {"system_prompt": "", "error_phrase": "", "no_balance_phrase": ""},
             "plugins": plugins,

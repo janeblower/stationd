@@ -1,13 +1,13 @@
 //! The own microphone chain, in place of the speaker's library: multi-channel
 //! raw capture frames (microphones followed by speaker references, matching
 //! any of the 63 stock `libyandex_evil.so` device presets) to the 16 kHz mono
-//! stream maind serves as `vqe_0` or `vqe_gain`.
+//! stream the stock firmware calls `vqe_0` or `vqe_gain`.
 
 pub mod aec;
+pub mod capture;
 pub mod clips;
 mod pcm;
 pub mod presets;
-pub mod serve;
 
 use std::f32::consts::PI;
 

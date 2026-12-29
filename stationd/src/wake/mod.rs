@@ -1,14 +1,10 @@
 //! The speaker's own spotters (`spotter_models/activation/*` and
 //! `command`) run by stationd: fbank, the nnet, then the stock smoothing
 //! and thresholds. The models are read from the speaker, never shipped.
-//!
-//! `voice.wake_shadow` runs them beside maind's spotter and only logs how
-//! the two agree; with `platform.own` they take its place.
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use tokio::sync::{broadcast, mpsc};
@@ -29,11 +25,6 @@ pub const COMMAND: &str = "/system/vendor/quasar/spotter_models/command";
 const FPS: usize = 100;
 /// How long after a hit the word is not heard again.
 const REFRACTORY: usize = FPS;
-/// The scores kept for [`Detector::peak`].
-const RECENT: usize = 3 * FPS;
-/// A hit and maind's spot this close apart are the same word.
-const MATCH: Duration = Duration::from_millis(1500);
-
 /// A stock spotter model and the settings of its `flags.txt`.
 pub struct Model {
     words: Vec<Word>,
@@ -205,7 +196,6 @@ pub struct Hit {
 struct Scorer {
     threshold: f32,
     posteriors: VecDeque<f32>,
-    recent: VecDeque<f32>,
     frames: usize,
     since_hit: usize,
     armed: bool,
@@ -216,7 +206,6 @@ impl Scorer {
         Self {
             threshold,
             posteriors: VecDeque::from(vec![0.0; smooth]),
-            recent: VecDeque::with_capacity(RECENT),
             frames: 0,
             since_hit: REFRACTORY,
             armed: true,
@@ -228,10 +217,6 @@ impl Scorer {
         self.posteriors.pop_front();
         self.posteriors.push_back(posterior);
         let score = self.posteriors.iter().sum::<f32>() / self.posteriors.len() as f32;
-        if self.recent.len() == RECENT {
-            self.recent.pop_front();
-        }
-        self.recent.push_back(score);
         self.frames += 1;
         self.since_hit += 1;
         if score < self.threshold && self.since_hit >= REFRACTORY {
@@ -247,11 +232,6 @@ impl Scorer {
 
     fn zero(&mut self) {
         self.posteriors.iter_mut().for_each(|p| *p = 0.0);
-    }
-
-    fn reset(&mut self) {
-        self.zero();
-        self.recent.clear();
     }
 }
 
@@ -280,11 +260,6 @@ impl Detector {
             zero_after_hit: model.zero_after_hit,
             verifier: model.verifier,
         }
-    }
-
-    /// The first word: an activation model has only one.
-    pub fn word(&self) -> &str {
-        self.name(0)
     }
 
     pub fn name(&self, word: usize) -> &str {
@@ -322,16 +297,9 @@ impl Detector {
         hits
     }
 
-    /// The highest score of the first word in the last three seconds.
-    pub fn peak(&self) -> f32 {
-        self.words
-            .first()
-            .map_or(0.0, |(_, s)| s.recent.iter().copied().fold(0.0, f32::max))
-    }
-
     pub fn reset(&mut self) {
         self.net.reset();
-        self.words.iter_mut().for_each(|(_, s)| s.reset());
+        self.words.iter_mut().for_each(|(_, s)| s.zero());
     }
 }
 
@@ -343,8 +311,7 @@ pub struct Heard {
     pub verifier: Option<Arc<Verifier>>,
 }
 
-/// Runs `models` on the microphone `live` in place of maind's spotter,
-/// skipping the blocks heard while `muted`. Each model comes with whether
+/// Runs `models` on the microphone `live`, skipping the blocks heard while `muted`. Each model comes with whether
 /// its word needs confirming.
 pub fn listen(
     models: Vec<(Model, bool)>,
@@ -427,132 +394,6 @@ fn distance(a: &[char], b: &[char]) -> usize {
     row[b.len()]
 }
 
-/// Loads the models named in `voice.wake_shadow`, logging those that fail.
-pub fn load(names: &[PathBuf]) -> Vec<Model> {
-    names
-        .iter()
-        .filter_map(|name| {
-            Model::load(name)
-                .map_err(|err| log(format_args!("wake: {err:#}")))
-                .ok()
-        })
-        .collect()
-}
-
-/// A word on one side, waiting for the other.
-struct Pending {
-    word: String,
-    at: Instant,
-    score: Option<f32>,
-}
-
-/// Pairs own hits with maind's spots and says how each pair went.
-#[derive(Default)]
-struct Compare {
-    own: Vec<Pending>,
-    maind: Vec<Pending>,
-}
-
-impl Compare {
-    fn own(&mut self, word: &str, at: Instant, score: f32) -> Option<String> {
-        if let Some(i) = self.maind.iter().position(|m| m.word == word) {
-            let m = self.maind.remove(i);
-            return Some(both(word, at, m.at, score));
-        }
-        self.own.push(Pending {
-            word: word.to_owned(),
-            at,
-            score: Some(score),
-        });
-        None
-    }
-
-    fn maind(&mut self, word: &str, at: Instant) -> Option<String> {
-        if let Some(i) = self.own.iter().position(|o| o.word == word) {
-            let o = self.own.remove(i);
-            return Some(both(word, o.at, at, o.score.unwrap_or(0.0)));
-        }
-        self.maind.push(Pending {
-            word: word.to_owned(),
-            at,
-            score: None,
-        });
-        None
-    }
-
-    /// The words the other side missed by `now`; `peak` is the own score
-    /// of a word maind alone heard.
-    fn expire(&mut self, now: Instant, peak: impl Fn(&str) -> Option<f32>) -> Vec<String> {
-        let old = |p: &Pending| now.saturating_duration_since(p.at) >= MATCH;
-        let mut lines = Vec::new();
-        for p in self.own.extract_if(.., |p| old(p)) {
-            let score = p.score.unwrap_or(0.0);
-            lines.push(format!("wake: «{}» own only, score {score:.2}", p.word));
-        }
-        for p in self.maind.extract_if(.., |p| old(p)) {
-            lines.push(match peak(&p.word) {
-                Some(peak) => format!("wake: «{}» maind only, own peak {peak:.2}", p.word),
-                None => format!("wake: «{}» maind only, no own model", p.word),
-            });
-        }
-        lines
-    }
-}
-
-fn both(word: &str, own: Instant, maind: Instant, score: f32) -> String {
-    let ms = |d: Duration| d.as_millis();
-    let lag = if own >= maind {
-        format!("{} ms after", ms(own - maind))
-    } else {
-        format!("{} ms before", ms(maind - own))
-    };
-    format!("wake: «{word}» both, own {lag} maind, score {score:.2}")
-}
-
-/// Runs `models` on the microphone `live` and logs how they agree with
-/// maind's spots, sent as they come on the returned channel. Only logs.
-pub fn shadow(
-    models: Vec<Model>,
-    mut live: broadcast::Receiver<Arc<[i16]>>,
-) -> std::sync::mpsc::Sender<(String, Instant)> {
-    let (spots, spotted) = std::sync::mpsc::channel::<(String, Instant)>();
-    let mut detectors: Vec<Detector> = models.into_iter().map(Detector::new).collect();
-    let words: Vec<&str> = detectors.iter().flat_map(|d| d.words()).collect();
-    log(format_args!("wake: shadow of maind's spotter: {words:?}"));
-    let run = move || {
-        let mut compare = Compare::default();
-        loop {
-            let block = match live.blocking_recv() {
-                Ok(block) => block,
-                Err(broadcast::error::RecvError::Lagged(n)) => {
-                    log(format_args!("wake: {n} blocks behind, starting over"));
-                    detectors.iter_mut().for_each(Detector::reset);
-                    continue;
-                }
-                Err(broadcast::error::RecvError::Closed) => return,
-            };
-            let mut lines = Vec::new();
-            for d in &mut detectors {
-                for hit in d.push(&block) {
-                    lines.extend(compare.own(d.name(hit.word), Instant::now(), hit.score));
-                }
-            }
-            for (word, at) in spotted.try_iter() {
-                lines.extend(compare.maind(&word, at));
-            }
-            let peak = |w: &str| detectors.iter().find(|d| d.word() == w).map(Detector::peak);
-            lines.extend(compare.expire(Instant::now(), peak));
-            for line in lines {
-                log(format_args!("{line}"));
-            }
-        }
-    };
-    if let Err(err) = std::thread::Builder::new().name("wake".into()).spawn(run) {
-        log(format_args!("wake: {err}"));
-    }
-    spots
-}
-
 #[cfg(test)]
 impl Model {
     /// Hears the "word" in every recording: the net passes the fbank
@@ -576,46 +417,6 @@ impl Model {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn pairs_hits_with_spots() {
-        let t = Instant::now();
-        let mut c = Compare::default();
-        assert_eq!(c.maind("алиса", t), None);
-        let line = c.own("алиса", t + Duration::from_millis(120), 0.98);
-        assert_eq!(
-            line.as_deref(),
-            Some("wake: «алиса» both, own 120 ms after maind, score 0.98")
-        );
-        assert_eq!(c.own("алиса", t + Duration::from_secs(5), 0.8), None);
-        let line = c.maind("алиса", t + Duration::from_millis(5_300));
-        assert_eq!(
-            line.as_deref(),
-            Some("wake: «алиса» both, own 300 ms before maind, score 0.80")
-        );
-        assert!(
-            c.expire(t + Duration::from_secs(60), |_| Some(0.0))
-                .is_empty()
-        );
-    }
-
-    #[test]
-    fn reports_what_one_side_missed() {
-        let t = Instant::now();
-        let mut c = Compare::default();
-        c.own("алиса", t, 0.81);
-        c.maind("яндекс", t);
-        assert!(c.expire(t + Duration::from_secs(1), |_| None).is_empty());
-        let lines = c.expire(t + MATCH, |w| (w == "яндекс").then_some(0.31));
-        assert_eq!(
-            lines,
-            [
-                "wake: «алиса» own only, score 0.81",
-                "wake: «яндекс» maind only, own peak 0.31"
-            ]
-        );
-        assert!(c.expire(t + MATCH * 2, |_| None).is_empty());
-    }
 
     #[test]
     fn asr_confirms_the_word_not_its_lookalikes() {

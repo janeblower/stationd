@@ -53,7 +53,7 @@ pub struct Server {
     save_gate: std::sync::Mutex<()>,
     /// Of the TLS certificate, shown so a person can check it.
     pub fingerprint: Option<String>,
-    /// With `platform.own`: the Wi-Fi page.
+    /// The Wi-Fi page.
     pub wifi: Option<Arc<crate::platform::setup::Wifi>>,
 }
 
@@ -705,7 +705,7 @@ impl Server {
 }
 
 fn no_wifi() -> Response {
-    Response::error(404, "Wi-Fi is managed by stationd only with platform.own")
+    Response::error(404, "Wi-Fi is not managed here")
 }
 
 /// Serves the UI until the listener fails; `restart` is notified after a

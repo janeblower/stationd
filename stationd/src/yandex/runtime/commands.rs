@@ -12,6 +12,7 @@ use super::turn::{run_server_action, run_text_turn};
 use crate::journal::log;
 use crate::platform::player::RewindMode;
 use crate::ring::Flash;
+use crate::speaker::Command;
 use crate::yandex::glagol::GlagolCommand;
 
 /// What a Glagol command asks the cloud for.
@@ -83,7 +84,7 @@ pub(super) async fn glagol_command_loop(
             GlagolCommand::Stop => {
                 asker = Asker::new(shared.clone());
                 let _ = shared.stop_ring().await;
-                let _ = shared.drive_player(&crate::device::audio_stop_directive());
+                let _ = shared.run(Command::StopPlayer);
                 shared.set_current_player(None);
                 shared.set_pending_next(None);
                 shared.deps.sounding.playing.store(false, Ordering::Relaxed);
@@ -154,7 +155,7 @@ pub(super) async fn glagol_command_loop(
                 }
             }
             GlagolCommand::ServerAction { name, payload } => {
-                let payload = payload.as_object().cloned().map(crate::device::json_struct);
+                let payload = payload.as_object().cloned().map(crate::proto::json_struct);
                 asker.action(name, payload);
             }
             GlagolCommand::UpdateState => {

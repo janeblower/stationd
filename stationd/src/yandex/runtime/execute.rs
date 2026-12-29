@@ -13,14 +13,16 @@ use super::cloud::fit_5_bands;
 use super::sound::play_stock_cue;
 use super::state::{ActivePlayer, SharedState, StackCallback};
 use super::turn::run_server_action;
-use crate::device::stream_field;
 use crate::journal::log;
 use crate::platform::player::RewindMode;
 use crate::playback;
 use crate::proto::{Directive, activation_day::Day};
 use crate::ring::{Flash, Show};
 use crate::schedule::Kind as ScheduleKind;
-use crate::yandex::directives::{DirectiveAction, parse_directive, run_sequence};
+use crate::speaker::Command;
+use crate::yandex::directives::{
+    DirectiveAction, parse_directive, run_sequence, stream_field, stream_of,
+};
 
 const SNOOZE_SECS: i64 = 5 * 60;
 const RESTART_AFTER_MS: u64 = 5_000;
@@ -83,23 +85,14 @@ pub(super) async fn execute_one(shared: &Arc<SharedState>, action: DirectiveActi
         }
         DirectiveAction::VolumeMute(muted) => shared.deps.volume.mute(muted)?,
         DirectiveAction::AudioPlay { directive } => {
-            let stream_id = stream_field(&directive, "id")
-                .and_then(|k| match k {
-                    Kind::StringValue(s) => Some(s.clone()),
-                    _ => None,
-                })
-                .unwrap_or_default();
-            let offset_ms = stream_field(&directive, "offset_ms")
-                .and_then(|k| match k {
-                    Kind::NumberValue(n) => Some(*n as i64),
-                    _ => None,
-                })
-                .unwrap_or_default();
             let (title, subtitle, duration_ms) = extract_audio_metadata(&directive);
+            let stream = stream_of(&directive, &title);
+            let stream_id = stream.id.clone();
+            let offset_ms = i64::try_from(stream.offset_ms).unwrap_or_default();
             let started_cb = extract_audio_callback(&directive, "on_started");
             let stopped_cb = extract_audio_callback(&directive, "on_stopped");
             let next_cb = extract_audio_callback(&directive, "on_finished");
-            if let Err(err) = shared.drive_player(&directive) {
+            if let Err(err) = shared.run(Command::Play(stream)) {
                 if let Some(cb) = extract_audio_callback(&directive, "on_failed") {
                     fire_callback(shared, &cb).await;
                 }
@@ -125,7 +118,7 @@ pub(super) async fn execute_one(shared: &Arc<SharedState>, action: DirectiveActi
             }
         }
         DirectiveAction::AudioStop => {
-            let stopped = shared.drive_player(&crate::device::audio_stop_directive());
+            let stopped = shared.run(Command::StopPlayer);
             let prev = shared.current_player.lock().ok().and_then(|mut g| g.take());
             shared.set_pending_next(None);
             shared.deps.sounding.playing.store(false, Ordering::Relaxed);
@@ -137,11 +130,7 @@ pub(super) async fn execute_one(shared: &Arc<SharedState>, action: DirectiveActi
             stopped?;
         }
         DirectiveAction::PlayerPause => {
-            let pause_dir = crate::device::player_pause_directives()
-                .into_iter()
-                .next()
-                .unwrap_or_else(crate::device::audio_stop_directive);
-            let paused = shared.drive_player(&pause_dir);
+            let paused = shared.run(Command::Pause);
             let mut stop_cb = None;
             if let Ok(mut g) = shared.current_player.lock()
                 && let Some(p) = g.as_mut()

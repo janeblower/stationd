@@ -22,6 +22,7 @@ use crate::fillers::Category;
 use crate::journal::log;
 use crate::providers::ToolCall;
 use crate::schedule::Schedule;
+use crate::speaker::Speaker;
 
 #[cfg(test)]
 mod builtin;
@@ -79,6 +80,7 @@ pub struct Skills {
     held: Mutex<BTreeMap<String, String>>,
     pub(crate) local: Arc<Local>,
     pub(crate) schedule: Option<Arc<Schedule>>,
+    pub(crate) speaker: Option<Arc<dyn Speaker>>,
     /// Where the sleep sounds are served on loopback.
     pub(crate) sound_port: Option<u16>,
     /// The web search model behind `web_search` when Tavily fails.
@@ -230,6 +232,7 @@ impl Skills {
             held: Mutex::default(),
             local: Arc::default(),
             schedule: None,
+            speaker: None,
             sound_port: None,
             online: None,
             alice: None,
@@ -508,6 +511,7 @@ impl Skills {
                 .collect(),
             home: self.home.clone().filter(|_| used(config::HA)),
             schedule: self.schedule.clone().filter(|_| used(config::DEVICE)),
+            speaker: self.speaker.clone().filter(|_| used(config::DEVICE)),
             tz: self
                 .schedule
                 .as_ref()
@@ -817,6 +821,8 @@ fn slow_kind(tool: &config::Tool) -> Option<Category> {
 mod tests {
     use super::*;
     use crate::providers::FunctionCall;
+    use crate::speaker::Command;
+    use crate::speaker::testing::Recorder;
     use wiremock::matchers::{header, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -891,10 +897,15 @@ mod tests {
         );
     }
 
-    fn with_schedule(mut skills: Skills) -> Skills {
-        let schedule = Arc::new(Schedule::load(None, jiff::tz::TimeZone::UTC).unwrap());
-        skills.schedule = Some(schedule);
-        skills
+    fn with_speaker(mut skills: Skills) -> (Skills, Arc<Recorder>) {
+        let speaker = Recorder::new();
+        skills.schedule = Some(speaker.schedule.clone());
+        skills.speaker = Some(speaker.clone());
+        (skills, speaker)
+    }
+
+    fn with_schedule(skills: Skills) -> Skills {
+        with_speaker(skills).0
     }
 
     async fn names(skills: &Skills) -> Vec<Value> {
@@ -964,7 +975,6 @@ mod tests {
     #[tokio::test]
     async fn timer_tools_appear_with_a_schedule() {
         let skills = with_schedule(skills(json!({}), 3_000));
-        let _rx = skills.schedule.as_ref().unwrap().subscribe();
         assert_eq!(
             names(&skills).await,
             [
@@ -1009,7 +1019,6 @@ mod tests {
                                          "sounds": {"enabled": false}}}}),
             300,
         ));
-        let _rx = skills.schedule.as_ref().unwrap().subscribe();
         assert_eq!(
             names(&skills).await,
             [
@@ -1035,8 +1044,7 @@ mod tests {
                                   "volume": {"enabled": false}, "alarms": {"enabled": false},
                                   "sounds": {"enabled": false}}}});
         assert!(skills(plugins.clone(), 300).definitions().await.is_empty());
-        let skills = with_schedule(skills(plugins, 300));
-        let mut rx = skills.schedule.as_ref().unwrap().subscribe();
+        let (skills, speaker) = with_speaker(skills(plugins, 300));
         assert_eq!(
             names(&skills).await,
             [
@@ -1051,9 +1059,9 @@ mod tests {
             .run(&call("play_radio", r#"{"station": "рекорд"}"#))
             .await;
         assert!(!out.contains("error"), "{out}");
-        assert_eq!(rx.try_recv().unwrap()[0].name, "audio_play");
+        assert!(matches!(speaker.sent()[..], [Command::Play(_)]));
         skills.run(&call("stop_radio", "")).await;
-        assert_eq!(rx.try_recv().unwrap()[0].name, "audio_stop");
+        assert_eq!(speaker.sent(), [Command::StopPlayer]);
     }
 
     #[tokio::test]
@@ -1284,7 +1292,6 @@ mod tests {
         ));
         let api = skills.apis.get_mut("yt_resolver").unwrap();
         api.key_file = key.clone();
-        let _rx = skills.schedule.as_ref().unwrap().subscribe();
         let defs = names(&skills).await;
         assert!(defs.contains(&json!("play_music")), "{defs:?}");
         let play = call("play_music", r#"{"query": "Кино"}"#);
@@ -1416,13 +1423,12 @@ mod tests {
                 "skills": {"mine": {"title": "Моё", "tools": ["my_radio"]}}}});
         let parsed: BTreeMap<String, Plugin> = serde_json::from_value(plugins.clone()).unwrap();
         config::plugins_valid(&parsed).unwrap();
-        let skills = with_schedule(skills(plugins, 3_000));
-        let mut rx = skills.schedule.as_ref().unwrap().subscribe();
+        let (skills, speaker) = with_speaker(skills(plugins, 3_000));
         let out = skills
             .run(&call("my_radio", r#"{"station": "джаз"}"#))
             .await;
         assert_eq!(out, r#"{"playing":"Джаз"}"#);
-        assert_eq!(rx.try_recv().unwrap()[0].name, "audio_play");
+        assert!(matches!(speaker.sent()[..], [Command::Play(_)]));
     }
 
     /// Every built-in tool's definition as the model sees it, for a config

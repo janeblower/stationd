@@ -1,13 +1,12 @@
 //! Unified native Yandex Station runtime (`yandex.enabled = true`).
 //!
-//! Replaces `maind` (`aliced`, `syncd`, `glagold`, `mediad`) inside `stationd`:
+//! Takes the place of the stock programs:
 //! - Loads hardware identity (`DeviceIdentity`) + OP-TEE `KeymasterClient` + `AuthManager`.
 //! - Periodically syncs with `quasar.yandex.net` (`/get_sync_info`, `/glagol/device_list`)
 //!   and refreshes OAuth credentials before expiry.
 //! - Maintains a persistent `wss://uniproxy.alice.yandex.net/uni.ws` AAPI session
 //!   with exponential-backoff reconnect and asynchronous `Push` directive execution.
-//! - Drives voice turns from `platform.own` (`vqe-capture` + local wake-word spotter
-//!   or Action button): streams live Ogg/Opus `VoiceInput`, obeys server
+//! - Drives voice turns from the local wake-word spotter or the Action button: streams live Ogg/Opus `VoiceInput`, obeys server
 //!   `SpotterValidation` and `AsrResult.end_of_utt`, plays streaming `TtsSpeak`
 //!   Ogg/Opus replies through `playback::Player`, and executes ordered `Directive`
 //!   sequences (`tts_play_placeholder`, volume, player, timers/alarms, Bluetooth).
@@ -24,7 +23,7 @@ mod sound;
 mod state;
 mod talk;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 mod turn;
 mod voice;
 
@@ -40,13 +39,13 @@ use crate::brain::Brain;
 use crate::device::{QUASAR_DATA, volume_now};
 use crate::duck::Ducker;
 use crate::journal::log;
-use crate::maind::Spot;
+use crate::listen::Spot;
 use crate::platform::bluetooth::BluetoothController;
 use crate::platform::{MicMute, Player as MediaPlayer, Volume};
-use crate::proto::Directive;
 use crate::providers::http_client;
 use crate::ring::Ring;
 use crate::schedule::Schedule;
+use crate::speaker::{Event, Speaker};
 use crate::voice::Sounding;
 use crate::yandex::YandexConfig;
 use crate::yandex::auth::{AuthEndpoints, AuthManager};
@@ -57,7 +56,6 @@ use crate::yandex::keymaster::KeymasterClient;
 use cloud::{sync_loop, uniproxy_supervisor};
 use commands::glagol_command_loop;
 use follow::follow;
-pub(crate) use native::Link;
 pub use native::Native;
 use state::SharedState;
 use voice::voice_loop;
@@ -115,6 +113,7 @@ impl Drop for RingingGuard {
 pub struct YandexDeps {
     /// Speaks the reminders the cloud could not.
     pub brain: Arc<Brain>,
+    pub speaker: Arc<dyn Speaker>,
     pub volume: Arc<Volume>,
     pub player: Arc<MediaPlayer>,
     pub schedule: Arc<Schedule>,
@@ -180,7 +179,7 @@ pub fn start(
     deps: YandexDeps,
     native: &Native,
     spots: Option<mpsc::UnboundedReceiver<Spot>>,
-    pushes: broadcast::Receiver<Vec<Directive>>,
+    events: broadcast::Receiver<Event>,
 ) {
     let Prepared {
         cfg,
@@ -209,8 +208,8 @@ pub fn start(
     tokio::spawn(sync_loop(shared.clone(), glagol_state_rx, glagol_cmd_tx));
     tokio::spawn(uniproxy_supervisor(shared.clone()));
     match spots {
-        Some(spots) => tokio::spawn(voice_loop(shared.clone(), spots, pushes)),
-        None => tokio::spawn(follow(shared.clone(), pushes)),
+        Some(spots) => tokio::spawn(voice_loop(shared.clone(), spots, events)),
+        None => tokio::spawn(follow(shared.clone(), events)),
     };
     tokio::spawn(glagol_command_loop(shared, glagol_cmd_rx));
 }

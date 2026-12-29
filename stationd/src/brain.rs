@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use futures_util::future::join_all;
 use reqwest::Client;
-use tokio::sync::{Notify, OnceCell, mpsc, watch};
+use tokio::sync::{Notify, OnceCell, mpsc};
 
 use tokio::time::Instant;
 
@@ -26,9 +26,9 @@ use crate::providers::{
 use crate::router::{Answer, Backend, Decision, Route, Router, Rule, Rules, decisions_url};
 use crate::schedule::Schedule;
 use crate::sentences::Splitter;
-use crate::session::Reply;
 use crate::skills::night::{Night, quieter};
 use crate::skills::{Health, Skills, search};
+use crate::speaker::Speaker;
 use crate::speech;
 use crate::voice_features::{Style, Tracker};
 use crate::voices::{self, Moment};
@@ -147,18 +147,15 @@ pub struct Brain {
     making: Mutex<fill::Making>,
     /// The user's voice: medians of normal speech and the last utterances.
     heard: Tracker,
-    /// The text of the last voice request, for the shadow path to compare.
-    recognized: watch::Sender<Option<Recognized>>,
     /// The offline recognizer's command words, read at the first scored phrase.
     commands: std::sync::OnceLock<HashSet<String>>,
 }
 
-/// What a voice request was recognized as, and when.
-#[derive(Debug, Clone)]
-pub struct Recognized {
-    pub at: std::time::Instant,
-    pub id: String,
+/// A phrase and its speech, Ogg/Opus.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Reply {
     pub text: String,
+    pub audio: Vec<u8>,
 }
 
 impl Brain {
@@ -196,36 +193,8 @@ impl Brain {
             error_phrase: OnceCell::new(),
             no_balance_phrase: OnceCell::new(),
             no_wifi_phrase: OnceCell::new(),
-            recognized: watch::Sender::new(None),
             commands: std::sync::OnceLock::new(),
         }
-    }
-
-    /// Recognizes `ogg` along the STT chain; `hint` is the offline
-    /// recognizer's untrusted phrase, given to the engines that take a prompt.
-    /// `live`, from [`Self::listen_live`], stands for the first route. Also
-    /// returns the phrase of a route that scores it, as asr-golos does.
-    pub async fn transcribe(
-        &self,
-        ogg: &[u8],
-        hint: Option<&str>,
-        live: Option<speech::Live>,
-    ) -> (
-        Result<Success<providers::Transcript>, ChainError>,
-        Option<Heard>,
-    ) {
-        self.transcribe_with(ogg, hint, &self.cooldowns, live).await
-    }
-
-    /// Recognizes `ogg` beside the voice requests: its failures put no
-    /// route on cooldown for them.
-    pub async fn transcribe_aside(
-        &self,
-        ogg: &[u8],
-    ) -> Result<Success<providers::Transcript>, ChainError> {
-        self.transcribe_with(ogg, None, &Cooldowns::default(), None)
-            .await
-            .0
     }
 
     /// Recognizes `audio` as it comes on the first STT route alone, sure
@@ -239,7 +208,7 @@ impl Brain {
         let Some(Provider::Websocket(p)) = self.config.providers.get(&route.provider) else {
             return Err("the first stt route is no websocket".into());
         };
-        if !speech::websocket::streams(p, crate::maind::mic::SAMPLE_RATE) {
+        if !speech::websocket::streams(p, crate::listen::SAMPLE_RATE) {
             return Err("the first stt route does not stream".into());
         }
         speech::websocket::transcribe_check(p, audio, WAKE_CHECK_WITHIN)
@@ -248,26 +217,28 @@ impl Brain {
             .map_err(|e| e.to_string())
     }
 
-    /// A scored phrase below the `local_asr` thresholds is passed over, as
-    /// maind's offline phrases are: the next routes get it as their hint,
-    /// and it is the answer only when they all fail.
-    async fn transcribe_with(
+    /// Recognizes `ogg` along the STT chain. `live`, from
+    /// [`Self::listen_live`], stands for the first route. Also returns the
+    /// phrase of a route that scores it, as asr-golos does.
+    ///
+    /// A scored phrase below the `local_asr` thresholds is passed over: the
+    /// next routes get it as their hint, and it is the answer only when they
+    /// all fail.
+    pub async fn transcribe(
         &self,
         ogg: &[u8],
-        hint: Option<&str>,
-        cooldowns: &Cooldowns,
         mut live: Option<speech::Live>,
     ) -> (
         Result<Success<providers::Transcript>, ChainError>,
         Option<Heard>,
     ) {
         let scored: Mutex<Option<(&SttRoute, providers::Transcript)>> = Mutex::new(None);
-        let result = fallback::run(&self.config.stt, stt_label, cooldowns, |route| {
+        let result = fallback::run(&self.config.stt, stt_label, &self.cooldowns, |route| {
             let live = live.take_if(|_| std::ptr::eq(route, &self.config.stt[0]));
             let scored = &scored;
             async move {
                 let unsure = lock(scored).as_ref().map(|(_, t)| t.text.clone());
-                let hint = unsure.as_deref().or(hint);
+                let hint = unsure.as_deref();
                 let heard = match live {
                     Some(live) => live.result(route).await?,
                     None => self.hear(&self.config, route, ogg, hint).await?,
@@ -333,22 +304,9 @@ impl Brain {
         local_asr::accepts(&heard, thresholds, commands)
     }
 
-    /// Tells the shadow path what request `id` was recognized as.
-    pub fn note_recognized(&self, id: &str, text: &str) {
-        self.recognized.send_replace(Some(Recognized {
-            at: std::time::Instant::now(),
-            id: id.to_owned(),
-            text: text.to_owned(),
-        }));
-    }
-
-    /// Follows what the voice requests are recognized as.
-    pub fn recognized(&self) -> watch::Receiver<Option<Recognized>> {
-        self.recognized.subscribe()
-    }
-
-    /// Offers the timer and reminder tools over `schedule`.
-    pub fn with_schedule(mut self, schedule: Arc<Schedule>) -> Self {
+    /// Offers the tools that act on the speaker.
+    pub fn with_speaker(mut self, speaker: Arc<dyn Speaker>, schedule: Arc<Schedule>) -> Self {
+        self.skills.speaker = Some(speaker);
         self.skills.schedule = Some(schedule);
         self
     }
@@ -391,8 +349,7 @@ impl Brain {
         self.skills.health()
     }
 
-    /// The speaker's player for the tools answering the next request; `None`
-    /// when aliced did not report it.
+    /// The speaker's player for the tools answering the next request.
     pub fn set_player(&self, player: Option<crate::device::Player>) {
         if let (Some(schedule), Some(p)) = (&self.skills.schedule, &player) {
             schedule.observe(p);
@@ -1192,13 +1149,8 @@ impl Brain {
         Ok((thought(said, None, used, None), steps))
     }
 
-    /// Whether an Alice provider is on that needs aliced's credentials.
-    pub fn alice_on(&self) -> bool {
-        self.config.alice().is_some_and(|p| p.native.is_none())
-    }
-
     /// The native session, for trying an unsaved config with it.
-    pub(crate) fn native(&self) -> Option<Native> {
+    pub(crate) fn native(&self) -> Native {
         self.config.native.clone()
     }
 
@@ -1503,11 +1455,8 @@ fn label(r: &LlmRoute) -> String {
 
 /// Has the native runtime carry `d` out; whether it did.
 async fn carry_out(p: &AliceProvider, d: &Directive, used: &Mutex<Vec<String>>) -> bool {
-    let Some(native) = &p.native else {
-        return false;
-    };
     let started = Instant::now();
-    let done = native.carry_out(d).await;
+    let done = p.native.carry_out(d).await;
     let result = match &done {
         Ok(()) => serde_json::json!({ "ok": true }),
         Err(err) => serde_json::json!({ "error": format!("{err:#}") }),
@@ -1566,7 +1515,6 @@ mod tests {
             })
         };
         Config {
-            listen: "127.0.0.1:0".into(),
             timezone: "Asia/Bangkok".into(),
             providers: [
                 ("free".into(), provider("free")),
@@ -1618,12 +1566,11 @@ mod tests {
             router: None,
             fillers: None,
             user_voice: None,
-            voice: Default::default(),
             platform: Default::default(),
             yandex: None,
             ui: None,
             dir: Default::default(),
-            native: None,
+            native: Default::default(),
         }
     }
 
@@ -1920,20 +1867,16 @@ mod tests {
 
     /// A brain whose first model is Alice at a local Uniproxy, then `free`.
     async fn alice_brain(server: &MockServer, says: &'static str) -> Brain {
-        use crate::alice::tests::{provider, response, server_event, test_hello, uniproxy};
+        use crate::alice::tests::{response, server_event};
         use crate::proto::client_event::Event as C;
-        let url = uniproxy(move |id, _, event| match event {
+        let (_, alice) = crate::yandex::runtime::tests::pipeline(move |id, _, event| match event {
             C::TextInput(_) => vec![server_event(id, None, response(Some(says), Vec::new()))],
             _ => Vec::new(),
         })
         .await;
-        crate::alice::set_hello(
-            vec![("x-uprx-oauth-token".into(), "y0_test".into())],
-            test_hello(),
-        );
         let mut cfg = config(server);
         cfg.providers
-            .insert("alice".into(), Provider::Alice(Box::new(provider(&url))));
+            .insert("alice".into(), Provider::Alice(Box::new(alice)));
         let mut first = cfg.llm[0].clone();
         first.provider = "alice".into();
         first.model = crate::config::ALICE_MODEL.into();
@@ -2108,7 +2051,7 @@ mod tests {
             .await;
         let b = brain(&server);
 
-        let heard = b.transcribe(b"ogg", None, None).await.0.unwrap();
+        let heard = b.transcribe(b"ogg", None).await.0.unwrap();
         assert_eq!(heard.value.text, "Привет");
         let (said, answer) = think(&b, &heard.value.text).await;
         let answer = answer.unwrap();
@@ -2170,7 +2113,7 @@ mod tests {
         assert_eq!(balances.len(), 1, "only providers with balance_check");
         assert_eq!(balances[0].1, Ok(0.0));
 
-        let err = b.transcribe(b"ogg", None, None).await.0.unwrap_err();
+        let err = b.transcribe(b"ogg", None).await.0.unwrap_err();
         assert_eq!(err.0[0].error, ProviderError::NoCredits);
         assert_eq!(Phrase::for_failure(&err), Phrase::NoBalance);
         assert!(b.voice("free model still works").await.is_ok());
@@ -2289,7 +2232,7 @@ mod tests {
         let b = brain_with(cfg);
 
         let heard = b
-            .transcribe(crate::speech::TEST_CLIP, None, None)
+            .transcribe(crate::speech::TEST_CLIP, None)
             .await
             .0
             .unwrap();
@@ -2354,26 +2297,24 @@ mod tests {
             };
             Some(speech::Live(tokio::spawn(async move { Ok(heard) })))
         };
-        let (heard, local) = b.transcribe(b"ogg", None, live("стоп", None)).await;
+        let (heard, local) = b.transcribe(b"ogg", live("стоп", None)).await;
         let heard = heard.unwrap();
         assert_eq!(
             (heard.value.text.as_str(), heard.route.as_str()),
             ("стоп", "stt golos/")
         );
         assert_eq!(local, None);
-        let heard = b.transcribe(b"ogg", None, live("", None)).await.0.unwrap();
+        let heard = b.transcribe(b"ogg", live("", None)).await.0.unwrap();
         assert_eq!(heard.value.text, "облако");
         assert_eq!(heard.failures[0].route, "stt golos/");
 
-        let (heard, local) = b
-            .transcribe(b"ogg", None, live("включи свет", Some(-0.5)))
-            .await;
+        let (heard, local) = b.transcribe(b"ogg", live("включи свет", Some(-0.5))).await;
         let heard = heard.unwrap();
         assert_eq!(heard.route, "local asr golos, score -0.500");
         assert_eq!(local.unwrap().score, Some(-0.5));
 
         let (heard, local) = b
-            .transcribe(b"ogg", None, live("когда были четверг", Some(-2.5)))
+            .transcribe(b"ogg", live("когда были четверг", Some(-2.5)))
             .await;
         let heard = heard.unwrap();
         assert_eq!(heard.value.text, "когда будет четверг", "the cloud, hinted");
@@ -2390,7 +2331,7 @@ mod tests {
         );
 
         let (heard, _) = b
-            .transcribe(b"ogg", None, live("яркость столи", Some(-2.459)))
+            .transcribe(b"ogg", live("яркость столи", Some(-2.459)))
             .await;
         let heard = heard.unwrap();
         assert_eq!(

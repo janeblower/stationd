@@ -12,6 +12,8 @@ pub mod keymaster;
 pub mod mdns;
 pub mod runtime;
 pub mod smart_volume;
+#[cfg(test)]
+pub(crate) mod test_directives;
 pub mod uniproxy;
 pub mod uniproxy_proto;
 

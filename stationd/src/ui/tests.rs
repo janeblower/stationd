@@ -29,9 +29,9 @@ impl Fixture {
         std::fs::write(&config_path, config.to_string()).unwrap();
         let config = Config::load(&config_path).unwrap();
         let keys = [("openrouter".to_owned(), Secret::new(OLD_KEY))].into();
-        let schedule = crate::schedule::Schedule::load(None, jiff::tz::TimeZone::UTC).unwrap();
-        let brain =
-            Brain::new(config, keys, http_client().unwrap()).with_schedule(Arc::new(schedule));
+        let speaker = crate::speaker::testing::Recorder::new();
+        let brain = Brain::new(config, keys, http_client().unwrap())
+            .with_speaker(speaker.clone(), speaker.schedule.clone());
         let brain = Arc::new(brain);
         Self {
             server: Server::new(config_path, PASSWORD, brain),
@@ -83,7 +83,6 @@ impl Drop for Fixture {
 fn config_json(dir: &Path) -> String {
     let key_file = dir.join("or.key").display().to_string();
     json!({
-        "listen": "127.0.0.1:8443",
         "timezone": "Asia/Bangkok",
         "providers": {
             "openrouter": {"base_url": "https://openrouter.ai/api/v1", "key_file": key_file}

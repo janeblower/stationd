@@ -61,25 +61,14 @@ fn yes() -> bool {
     true
 }
 
-/// Yandex Alice through the real Uniproxy: recognition, text answers and
-/// synthesis. With `yandex` running they go through its session, and `url`,
-/// `addresses` and `mark` are not used. Otherwise the credentials are those
-/// aliced sends, and only stationd's own socket, marked `mark`, may reach
-/// `addresses`; the rest of the speaker stays cut off from Yandex.
+/// Yandex Alice as a provider: recognition, text answers and synthesis
+/// through the session of `yandex`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AliceProvider {
-    /// Off: no firewall exception, no connection; chains skip it.
+    /// Off: chains skip it.
     #[serde(default)]
     pub enabled: bool,
-    #[serde(default = "default_alice_url")]
-    pub url: String,
-    /// Uniproxy's addresses, used instead of DNS: Yandex names stay blocked.
-    #[serde(default = "default_alice_addresses")]
-    pub addresses: Vec<String>,
-    /// SO_MARK of stationd's socket, the one thing the firewall lets through.
-    #[serde(default = "default_alice_mark")]
-    pub mark: u32,
     #[serde(default = "default_alice_lang")]
     pub lang: String,
     #[serde(default = "default_alice_topic")]
@@ -101,7 +90,7 @@ pub struct AliceProvider {
     pub deferred_ms: u64,
     /// The `yandex` session, set by [`super::Config::use_native`].
     #[serde(skip)]
-    pub native: Option<Native>,
+    pub native: Native,
 }
 
 /// A tool run for one of Alice's directives. A string argument that is a
@@ -115,18 +104,6 @@ pub struct DirectiveTool {
 }
 
 pub const ALICE_MODEL: &str = "alice";
-
-fn default_alice_url() -> String {
-    "wss://uniproxy.alice.yandex.net/uni.ws".into()
-}
-
-fn default_alice_addresses() -> Vec<String> {
-    vec!["213.180.193.76".into(), "213.180.204.80".into()]
-}
-
-fn default_alice_mark() -> u32 {
-    0x1771
-}
 
 fn default_alice_lang() -> String {
     "ru-RU".into()
@@ -463,22 +440,6 @@ impl Provider {
 }
 
 fn validate_alice(a: &AliceProvider) -> Result<(), String> {
-    if !a.url.starts_with("wss://") {
-        return Err("url must be wss://".into());
-    }
-    if a.addresses.is_empty() {
-        return Err("give at least one address".into());
-    }
-    if let Some(bad) = a
-        .addresses
-        .iter()
-        .find(|ip| ip.parse::<std::net::IpAddr>().is_err())
-    {
-        return Err(format!("{bad} is not an IP address"));
-    }
-    if a.mark == 0 {
-        return Err("mark must not be 0".into());
-    }
     if let Some(Err(err)) = a
         .declines
         .iter()
@@ -508,7 +469,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn alice_takes_defaults_and_refuses_unsafe_settings() {
+    fn alice_takes_defaults_and_refuses_bad_settings() {
         let p: Provider = serde_json::from_value(json!({"kind": "alice"})).unwrap();
         assert_eq!(p.kind(), "alice");
         assert!(p.alice().is_none(), "off until enabled");
@@ -516,17 +477,10 @@ mod tests {
         let on: Provider =
             serde_json::from_value(json!({"kind": "alice", "enabled": true})).unwrap();
         let a = on.alice().unwrap();
-        assert_eq!(a.mark, 0x1771);
         assert_eq!(a.directives["set_timer"].tool, "set_timer");
-        for bad in [
-            json!({"kind": "alice", "url": "ws://x/uni.ws"}),
-            json!({"kind": "alice", "addresses": ["uniproxy.alice.yandex.net"]}),
-            json!({"kind": "alice", "declines": ["("]}),
-            json!({"kind": "alice", "mark": 0}),
-        ] {
-            let p: Provider = serde_json::from_value(bad.clone()).unwrap();
-            assert!(p.validate(&BTreeMap::new()).is_err(), "{bad}");
-        }
+        let bad = json!({"kind": "alice", "declines": ["("]});
+        let p: Provider = serde_json::from_value(bad).unwrap();
+        assert!(p.validate(&BTreeMap::new()).is_err());
     }
 
     #[test]

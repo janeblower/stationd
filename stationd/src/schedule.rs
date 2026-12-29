@@ -1,15 +1,9 @@
 //! Timers, alarms, reminders and sleep timers, kept in a file so they
-//! outlive a restart.
-//!
-//! Timers and alarms run on the speaker itself and ring its own sound; the
-//! entry here only lets the model list and cancel them. With stationd's
-//! own voice they ring in stationd instead: when one is due, a
-//! [`ring_directive`] goes to the voice, and aliced is not needed. A
-//! reminder is spoken: when it is due, a [`say_directive`] is pushed to the
-//! connected aliced. A sleep timer stops the speaker's player.
+//! outlive a restart. What is due is only returned; [`crate::station`] rings
+//! and says it.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use anyhow::{Context, bail};
@@ -17,18 +11,12 @@ use jiff::Timestamp;
 use jiff::civil::{Date, DateTime, Time};
 use jiff::tz::TimeZone;
 use serde::{Deserialize, Serialize};
-use tokio::sync::broadcast;
 
-use crate::device::{
-    AlarmDays, Player, alarm_add_directive, alarm_cancel_directive, audio_stop_directive,
-    is_stationd_action, played_id, ring_directive, say_directive, stream_field,
-    timer_cancel_directive, timer_pause_directive, timer_resume_directive, timer_set_directive,
-};
+use crate::device::Player;
 use crate::journal::log;
-use crate::proto::Directive;
+use crate::speaker::Command;
 
 const MAX_TIMER_S: i64 = 24 * 3600;
-const PUSH_BACKLOG: usize = 16;
 /// The model adds entries, so a loop of tool calls must not fill the flash.
 const MAX_ENTRIES: usize = 50;
 const MAX_TEXT_CHARS: usize = 200;
@@ -56,9 +44,6 @@ pub struct Entry {
     /// Seconds a paused timer had left.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paused_left: Option<i64>,
-    /// A timer or alarm that stationd rings, not the speaker.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub local: bool,
     /// The stream a sleep timer stops; it is dropped once that stream stops.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub stream: String,
@@ -68,14 +53,9 @@ pub struct Schedule {
     path: Option<PathBuf>,
     tz: TimeZone,
     entries: Mutex<Vec<Entry>>,
-    push: broadcast::Sender<Vec<Directive>>,
     /// Unix seconds of the last alarm that came due.
     last_alarm: AtomicI64,
-    /// Receivers of `push` that are stationd's own, not aliced.
-    local: AtomicUsize,
-    /// New timers and alarms ring in stationd.
-    ring_here: bool,
-    /// The stream the player plays, as far as stationd knows.
+    /// The stream the player plays.
     playing: Mutex<Option<String>>,
 }
 
@@ -94,36 +74,12 @@ impl Schedule {
             path,
             tz,
             entries: Mutex::new(entries),
-            push: broadcast::channel(PUSH_BACKLOG).0,
             last_alarm: AtomicI64::new(0),
-            local: AtomicUsize::new(0),
-            ring_here: false,
             playing: Mutex::default(),
         })
     }
 
-    /// Lets stationd ring new timers and alarms itself, for its own voice.
-    pub fn ringing_here(self, ring_here: bool) -> Self {
-        Self { ring_here, ..self }
-    }
-
-    /// Directives for the connected aliced.
-    pub fn subscribe(&self) -> broadcast::Receiver<Vec<Directive>> {
-        self.push.subscribe()
-    }
-
-    /// Directives for stationd's own voice, which speaks the reminders; it
-    /// lives as long as stationd, so it is never counted off.
-    pub fn subscribe_local(&self) -> broadcast::Receiver<Vec<Directive>> {
-        self.local.fetch_add(1, Ordering::Relaxed);
-        self.push.subscribe()
-    }
-
-    fn aliced(&self) -> bool {
-        self.push.receiver_count() > self.local.load(Ordering::Relaxed)
-    }
-
-    /// Starts a speaker timer of `seconds`.
+    /// Starts a timer of `seconds`.
     pub fn add_timer(&self, now: Timestamp, seconds: i64, title: &str) -> anyhow::Result<Entry> {
         if !(1..=MAX_TIMER_S).contains(&seconds) {
             bail!("a timer runs from 1 s to {MAX_TIMER_S} s");
@@ -137,14 +93,8 @@ impl Schedule {
             text: title.to_owned(),
             days: Vec::new(),
             paused_left: None,
-            local: self.ring_here,
             stream: String::new(),
         };
-        if !entry.local {
-            let start = u64::try_from(now.as_second()).unwrap_or_default();
-            let set = timer_set_directive(&device_id(entry.id), start, seconds as u32, title);
-            self.send(vec![set])?;
-        }
         entries.push(entry.clone());
         self.save(&entries)?;
         Ok(entry)
@@ -172,7 +122,6 @@ impl Schedule {
             text: text.trim().to_owned(),
             days: Vec::new(),
             paused_left: None,
-            local: false,
             stream: String::new(),
         };
         entries.push(entry.clone());
@@ -180,7 +129,7 @@ impl Schedule {
         Ok(entry)
     }
 
-    /// Sets a speaker alarm at the local `time`, `HH:MM`: on `days`
+    /// Sets an alarm at the local `time`, `HH:MM`: on `days`
     /// (1 = Monday) every week, else once on `date` or at the next `time`.
     pub fn add_alarm(
         &self,
@@ -227,17 +176,8 @@ impl Schedule {
             text: title.trim().to_owned(),
             days,
             paused_left: None,
-            local: self.ring_here,
             stream: String::new(),
         };
-        if !entry.local {
-            let ring = match entry.days.as_slice() {
-                [] => AlarmDays::Once(at.to_zoned_datetime(self.tz.clone()).date()),
-                days => AlarmDays::Weekdays(days.to_vec()),
-            };
-            let add = alarm_add_directive(&device_id(entry.id), time, &ring, &self.tz, &entry.text);
-            self.send(vec![add])?;
-        }
         entries.push(entry.clone());
         self.save(&entries)?;
         Ok(entry)
@@ -262,7 +202,6 @@ impl Schedule {
             text: text.to_owned(),
             days: Vec::new(),
             paused_left: None,
-            local: false,
             stream,
         };
         entries.push(entry.clone());
@@ -272,35 +211,28 @@ impl Schedule {
 
     /// The player as a request saw it.
     pub fn observe(&self, player: &Player) {
-        match player.state {
-            "unknown" => {}
-            "playing" | "buffering" => self.now_playing(Some(player.stream_id.clone())),
-            _ => self.now_playing(None),
-        }
+        let playing = player.state == "playing";
+        self.now_playing(playing.then(|| player.stream_id.clone()));
     }
 
-    fn playing(&self) -> Option<String> {
+    pub fn playing(&self) -> Option<String> {
         lock(&self.playing).clone()
     }
 
-    /// Follows the player through what stationd sends it: a pause, a stop,
-    /// the end of the stream or another stream ends the sleep timer.
-    fn follow(&self, directives: &[Directive]) {
-        for d in directives {
-            match d.name.as_str() {
-                "audio_play" => {
-                    let id = match stream_field(d, "id") {
-                        Some(prost_types::value::Kind::StringValue(id)) => id.clone(),
-                        _ => String::new(),
-                    };
-                    self.now_playing(Some(id));
-                }
-                "audio_stop" | "player_pause" => self.now_playing(None),
-                _ if played_id(d).is_some_and(|id| self.playing().as_deref() == Some(id)) => {
-                    self.now_playing(None);
-                }
-                _ => {}
-            }
+    /// Follows the player through what it is told: a pause, a stop or another
+    /// stream ends the sleep timer.
+    pub fn follow(&self, command: &Command) {
+        match command {
+            Command::Play(stream) => self.now_playing(Some(stream.id.clone())),
+            Command::Pause | Command::StopPlayer => self.now_playing(None),
+            _ => {}
+        }
+    }
+
+    /// The stream `id` came to its end; so does its sleep timer.
+    pub fn ended(&self, id: &str) {
+        if self.playing().as_deref() == Some(id) {
+            self.now_playing(None);
         }
     }
 
@@ -328,7 +260,7 @@ impl Schedule {
         Ok(())
     }
 
-    /// Pauses (`true`) or resumes a speaker timer.
+    /// Pauses (`true`) or resumes a timer.
     pub fn pause(&self, now: Timestamp, id: u32, pause: bool) -> anyhow::Result<Entry> {
         let mut entries = self.entries();
         let Some(e) = entries
@@ -341,15 +273,9 @@ impl Schedule {
             (true, Some(_)) => bail!("timer {id} is already paused"),
             (false, None) => bail!("timer {id} is not paused"),
             (true, None) => {
-                if !e.local {
-                    self.send(vec![timer_pause_directive(&device_id(id))])?;
-                }
                 e.paused_left = Some((e.at - now.as_second()).max(0));
             }
             (false, Some(left)) => {
-                if !e.local {
-                    self.send(vec![timer_resume_directive(&device_id(id))])?;
-                }
                 e.at = now.as_second() + left;
                 e.paused_left = None;
             }
@@ -376,54 +302,21 @@ impl Schedule {
         let Some(pos) = entries.iter().position(|e| e.id == id) else {
             bail!("no timer or reminder {id}");
         };
-        match entries[pos].kind {
-            _ if entries[pos].local => {}
-            Kind::Timer => self.send(vec![timer_cancel_directive(&device_id(id))])?,
-            Kind::Alarm => self.send(vec![alarm_cancel_directive(&device_id(id))])?,
-            Kind::Reminder | Kind::Stop => {}
-        }
         let entry = entries.remove(pos);
         self.save(&entries)?;
         Ok(entry)
     }
 
-    /// Drops what is due at `now`, speaks the due reminders, rings stationd's
-    /// own timers and alarms and stops the player for a due sleep timer; a
-    /// repeating alarm moves to its next day. What needs aliced waits while
-    /// none is connected; the speaker's timers and alarms ring anyway.
-    pub fn fire_due(&self, now: Timestamp) -> anyhow::Result<Vec<Entry>> {
-        let (aliced, spoken) = (self.aliced(), self.push.receiver_count() > 0);
-        let playing = self.playing();
+    /// Takes out and returns what is due at `now`; a repeating alarm moves to
+    /// its next day.
+    pub fn fire_due(&self, now: Timestamp) -> Vec<Entry> {
         let mut entries = self.entries();
-        let (due, mut kept): (Vec<Entry>, Vec<Entry>) = entries.iter().cloned().partition(|e| {
-            let ready = match e.kind {
-                Kind::Timer | Kind::Alarm => !e.local || spoken,
-                Kind::Reminder => spoken,
-                Kind::Stop => aliced,
-            };
-            e.at <= now.as_second() && e.paused_left.is_none() && ready
-        });
-        if due.is_empty() {
-            return Ok(due);
-        }
-        let pushed: Vec<Directive> = due
+        let (due, mut kept): (Vec<Entry>, Vec<Entry>) = entries
             .iter()
-            .filter_map(|e| match e.kind {
-                Kind::Reminder => Some(say_directive(&format!("Напоминаю: {}", e.text))),
-                // Unknown after a restart: the stream may still play.
-                Kind::Stop if playing.as_ref().is_some_and(|p| *p != e.stream) => {
-                    log(format_args!("sleep timer: stream changed, skipped"));
-                    None
-                }
-                Kind::Stop => Some(audio_stop_directive()),
-                Kind::Timer | Kind::Alarm if e.local => {
-                    Some(ring_directive(e.kind == Kind::Alarm, &e.text))
-                }
-                Kind::Timer | Kind::Alarm => None,
-            })
-            .collect();
-        if !pushed.is_empty() {
-            self.push_out(pushed.clone())?;
+            .cloned()
+            .partition(|e| e.at <= now.as_second() && e.paused_left.is_none());
+        if due.is_empty() {
+            return due;
         }
         for e in due.iter().filter(|e| e.kind == Kind::Alarm) {
             self.last_alarm.store(e.at, Ordering::Relaxed);
@@ -440,10 +333,11 @@ impl Schedule {
             }
         }
         *entries = kept;
-        self.save(&entries)?;
-        drop(entries);
-        self.follow(&pushed);
-        Ok(due)
+        // A full flash must not keep an alarm from ringing.
+        if let Err(err) = self.save(&entries) {
+            log(format_args!("schedule: {err:#}"));
+        }
+        due
     }
 
     /// `at` as the local wall time, for the model.
@@ -458,25 +352,6 @@ impl Schedule {
 
     pub fn tz(&self) -> &TimeZone {
         &self.tz
-    }
-
-    /// Pushes `directives` to the connected aliced; a reminder or a ring
-    /// may go to stationd's own voice alone.
-    pub(crate) fn send(&self, directives: Vec<Directive>) -> anyhow::Result<()> {
-        self.push_out(directives.clone())?;
-        self.follow(&directives);
-        Ok(())
-    }
-
-    /// [`Self::send`] for a caller holding the entries.
-    fn push_out(&self, directives: Vec<Directive>) -> anyhow::Result<()> {
-        if !self.aliced() && !directives.iter().all(is_stationd_action) {
-            bail!("the speaker is not connected");
-        }
-        self.push
-            .send(directives)
-            .map(drop)
-            .map_err(|_| anyhow::anyhow!("the speaker is not connected"))
     }
 
     fn save(&self, entries: &[Entry]) -> anyhow::Result<()> {
@@ -533,16 +408,10 @@ fn next_id(entries: &[Entry]) -> u32 {
     entries.iter().map(|e| e.id).max().unwrap_or(0) + 1
 }
 
-fn device_id(id: u32) -> String {
-    format!("stationd-{id}")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::device::said_text;
-    use crate::proto::{TimerIdDirective, TimerSetDirective};
-    use prost::Message;
+    use crate::speaker::Stream;
 
     fn utc_plus_7() -> TimeZone {
         TimeZone::get("Asia/Bangkok").unwrap()
@@ -553,14 +422,6 @@ mod tests {
     }
 
     /// 2026-12-02 23:00:00 in Bangkok (UTC+7).
-    fn player(state: &'static str, stream_id: &str) -> Player {
-        Player {
-            state,
-            stream_id: stream_id.into(),
-            offset_ms: 0,
-        }
-    }
-
     fn now() -> Timestamp {
         "2026-12-02T16:00:00Z".parse().unwrap()
     }
@@ -570,30 +431,16 @@ mod tests {
     }
 
     #[test]
-    fn timer_starts_on_the_speaker() {
+    fn a_timer_has_a_sane_length() {
         let s = schedule(None);
-        let mut rx = s.subscribe();
         let t = s.add_timer(now(), 90, "чай").unwrap();
         assert_eq!(
             (t.id, t.kind, t.at),
             (1, Kind::Timer, now().as_second() + 90)
         );
-        let pushed = rx.try_recv().unwrap();
-        let raw = TimerSetDirective::decode(pushed[0].payload_raw.as_slice()).unwrap();
-        let timer = raw.timer.unwrap();
-        assert_eq!(timer.timer_id, "stationd-1");
-        assert_eq!(timer.duration, 90);
-        assert_eq!(timer.start_timestamp, now().as_second() as u64);
-    }
-
-    #[test]
-    fn timer_needs_a_connected_speaker_and_a_sane_length() {
-        let s = schedule(None);
-        assert!(s.add_timer(now(), 60, "").is_err());
-        let _rx = s.subscribe();
         assert!(s.add_timer(now(), 0, "").is_err());
         assert!(s.add_timer(now(), MAX_TIMER_S + 1, "").is_err());
-        assert!(s.list().is_empty());
+        assert_eq!(s.list().len(), 1);
     }
 
     #[test]
@@ -610,56 +457,35 @@ mod tests {
     }
 
     #[test]
-    fn due_reminder_is_spoken_and_dropped() {
+    fn what_is_due_is_dropped() {
         let s = schedule(None);
-        let mut rx = s.subscribe();
         s.add_reminder(now(), "2026-12-02T23:01", "выключить плиту")
             .unwrap();
         s.add_reminder(now(), "2026-12-02T23:05", "позже").unwrap();
-        assert!(s.fire_due(now()).unwrap().is_empty());
-        let fired = s
-            .fire_due(now() + jiff::SignedDuration::from_secs(60))
-            .unwrap();
+        assert!(s.fire_due(now()).is_empty());
+        let fired = s.fire_due(now() + jiff::SignedDuration::from_secs(60));
         assert_eq!(fired.len(), 1);
-        let pushed = rx.try_recv().unwrap();
-        assert_eq!(
-            said_text(pushed[0].payload.as_ref()),
-            Some("Напоминаю: выключить плиту")
-        );
+        assert_eq!(fired[0].text, "выключить плиту");
         assert_eq!(s.list().len(), 1);
     }
 
     #[test]
-    fn reminder_waits_for_the_speaker_but_a_timer_does_not() {
-        let s = schedule(None);
-        let rx = s.subscribe();
-        s.add_timer(now(), 10, "").unwrap();
-        drop(rx);
-        s.add_reminder(now(), "2026-12-02T23:01", "x").unwrap();
-        let later = now() + jiff::SignedDuration::from_secs(120);
-        let fired = s.fire_due(later).unwrap();
-        assert_eq!(
-            fired.iter().map(|e| e.kind).collect::<Vec<_>>(),
-            [Kind::Timer]
-        );
-        let mut rx = s.subscribe();
-        assert_eq!(s.fire_due(later).unwrap().len(), 1);
-        assert!(rx.try_recv().is_ok());
+    fn an_entry_of_a_speaker_with_maind_still_loads() {
+        let path = temp_path();
+        let old = r#"[{"id": 3, "kind": "timer", "at": 1, "text": "чай", "local": true}]"#;
+        std::fs::write(&path, old).unwrap();
+        let s = schedule(Some(path.clone()));
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(s.fire_due(now())[0].id, 3);
     }
 
     #[test]
-    fn cancel_stops_the_speaker_timer() {
+    fn a_cancelled_entry_is_gone() {
         let s = schedule(None);
-        let mut rx = s.subscribe();
         s.add_timer(now(), 60, "").unwrap();
         s.add_reminder(now(), "2026-12-03T08:00", "x").unwrap();
-        rx.try_recv().unwrap();
         assert_eq!(s.cancel(1).unwrap().kind, Kind::Timer);
-        let pushed = rx.try_recv().unwrap();
-        let raw = TimerIdDirective::decode(pushed[0].payload_raw.as_slice()).unwrap();
-        assert_eq!(raw.timer_id, "stationd-1");
         assert_eq!(s.cancel(2).unwrap().kind, Kind::Reminder);
-        assert!(rx.try_recv().is_err());
         assert!(s.cancel(2).is_err());
     }
 
@@ -683,7 +509,6 @@ mod tests {
         let s = schedule(None);
         let long = "x".repeat(MAX_TEXT_CHARS + 1);
         assert!(s.add_reminder(now(), "2026-12-03T08:00", &long).is_err());
-        let _rx = s.subscribe();
         assert!(s.add_timer(now(), 60, &long).is_err());
         for _ in 0..MAX_ENTRIES {
             s.add_reminder(now(), "2026-12-03T08:00", "x").unwrap();
@@ -696,15 +521,9 @@ mod tests {
     #[test]
     fn alarm_rings_at_the_next_matching_local_time() {
         let s = schedule(None);
-        let mut rx = s.subscribe();
         // 23:00 Wednesday local; 07:00 comes tomorrow, Thursday.
         let once = s.add_alarm(now(), "07:00", None, &[], "").unwrap();
         assert_eq!(s.local_time(once.at), "2026-12-03T07:00:00");
-        let raw = crate::proto::AlarmAddDirective::decode(
-            rx.try_recv().unwrap()[0].payload_raw.as_slice(),
-        )
-        .unwrap();
-        assert_eq!(raw.alarm.unwrap().alarm_id, "stationd-1");
         let weekend = s
             .add_alarm(now(), "09:30", None, &[6, 7], "выходные")
             .unwrap();
@@ -728,14 +547,13 @@ mod tests {
     #[test]
     fn a_repeating_alarm_moves_on_and_a_one_time_alarm_goes() {
         let s = schedule(None);
-        let mut rx = s.subscribe();
         let daily = s
             .add_alarm(now(), "07:00", None, &[1, 2, 3, 4, 5], "")
             .unwrap();
         let once = s.add_alarm(now(), "07:00", None, &[], "").unwrap();
         let ring = Timestamp::from_second(daily.at).unwrap();
         assert!(!s.alarm_rang_within(ring, 1800));
-        let fired = s.fire_due(ring).unwrap();
+        let fired = s.fire_due(ring);
         assert_eq!(fired.len(), 2);
         assert!(s.alarm_rang_within(ring + jiff::SignedDuration::from_secs(60), 1800));
         let left = s.list();
@@ -746,39 +564,23 @@ mod tests {
         );
         s.cancel(once.id).unwrap_err();
         s.cancel(daily.id).unwrap();
-        let mut names = Vec::new();
-        while let Ok(pushed) = rx.try_recv() {
-            names.extend(pushed.into_iter().map(|d| d.name));
-        }
-        assert_eq!(
-            names,
-            [
-                "alarm_add_directive",
-                "alarm_add_directive",
-                "alarm_cancel_directive"
-            ]
-        );
     }
 
     #[test]
     fn a_paused_timer_keeps_its_time_left() {
         let s = schedule(None);
-        let mut rx = s.subscribe();
         s.add_timer(now(), 300, "").unwrap();
-        rx.try_recv().unwrap();
         let later = now() + jiff::SignedDuration::from_secs(100);
         let paused = s.pause(later, 1, true).unwrap();
         assert_eq!(paused.paused_left, Some(200));
-        assert_eq!(rx.try_recv().unwrap()[0].name, "timer_pause_directive");
         assert!(s.pause(later, 1, true).is_err());
         let much_later = now() + jiff::SignedDuration::from_secs(1000);
-        assert!(s.fire_due(much_later).unwrap().is_empty());
+        assert!(s.fire_due(much_later).is_empty());
         let resumed = s.pause(much_later, 1, false).unwrap();
         assert_eq!(
             (resumed.at, resumed.paused_left),
             (much_later.as_second() + 200, None)
         );
-        assert_eq!(rx.try_recv().unwrap()[0].name, "timer_resume_directive");
         assert!(s.pause(much_later, 1, false).is_err());
         assert!(s.pause(much_later, 9, true).is_err());
     }
@@ -786,22 +588,18 @@ mod tests {
     #[test]
     fn a_sleep_timer_stops_the_player_and_replaces_the_last_one() {
         let s = schedule(None);
-        let mut rx = s.subscribe();
         assert!(
             s.add_stop(now(), 1800, "дождь").is_err(),
             "nothing is playing"
         );
-        s.observe(&player("playing", "s1"));
+        s.now_playing(Some("s1".into()));
         s.add_stop(now(), 1800, "дождь").unwrap();
         let last = s.add_stop(now(), 600, "море").unwrap();
         assert_eq!(s.list().len(), 1);
         assert!(s.add_stop(now(), 0, "").is_err());
-        let fired = s
-            .fire_due(Timestamp::from_second(last.at).unwrap())
-            .unwrap();
+        let fired = s.fire_due(Timestamp::from_second(last.at).unwrap());
         assert_eq!(fired[0].kind, Kind::Stop);
-        assert_eq!(rx.try_recv().unwrap()[0].name, "audio_stop");
-        s.observe(&player("playing", "s1"));
+        s.now_playing(Some("s1".into()));
         s.add_stop(now(), 600, "").unwrap();
         s.clear_stop().unwrap();
         assert!(s.list().is_empty());
@@ -809,124 +607,25 @@ mod tests {
 
     #[test]
     fn a_sleep_timer_goes_when_its_stream_stops_pauses_or_changes() {
-        use crate::device::{
-            audio_play_directive, played_directive, player_pause_directives, stop_directive,
-        };
+        let play = |id: &str| Command::Play(Stream::new(id, "http://x/a.mp3", "", 0));
         let s = schedule(None);
-        let _rx = s.subscribe();
         let set = |s: &Schedule| {
-            s.send(vec![audio_play_directive("s1", "http://x/a.mp3", "", 0)])
-                .unwrap();
+            s.follow(&play("s1"));
             s.add_stop(now(), 1800, "").unwrap();
         };
-        type Stop<'a> = &'a dyn Fn(&Schedule);
-        let cases: [(&str, Stop); 7] = [
-            ("the action button", &|s| {
-                s.send(vec![stop_directive(), audio_stop_directive()])
-                    .unwrap();
-            }),
-            ("a pause", &|s| s.send(player_pause_directives()).unwrap()),
-            ("another stream", &|s| {
-                s.send(vec![audio_play_directive("s2", "http://x/b.mp3", "", 0)])
-                    .unwrap();
-            }),
-            ("the stream's end", &|s| {
-                s.send(vec![played_directive("s1")]).unwrap();
-            }),
-            ("maind paused it", &|s| s.observe(&player("paused", "s1"))),
-            ("maind stopped it", &|s| s.observe(&player("stopped", "s1"))),
-            ("maind plays another", &|s| {
-                s.observe(&player("playing", "s3"))
-            }),
-        ];
-        for (what, stop) in cases {
+        for command in [Command::StopPlayer, Command::Pause, play("s2")] {
             set(&s);
-            stop(&s);
-            assert!(s.list().is_empty(), "{what}");
+            s.follow(&command);
+            assert!(s.list().is_empty(), "{command:?}");
         }
         set(&s);
-        s.observe(&player("playing", "s1"));
-        s.send(vec![played_directive("s0")]).unwrap();
-        s.observe(&player("unknown", ""));
-        assert_eq!(s.list().len(), 1, "the same stream plays on");
-    }
-
-    #[test]
-    fn a_sleep_timer_left_by_another_stream_stops_nothing() {
-        let s = schedule(None);
-        let mut rx = s.subscribe();
-        s.observe(&player("playing", "s1"));
-        let stop = s.add_stop(now(), 60, "").unwrap();
-        // As if the stream changed unseen, the entry kept.
-        *lock(&s.playing) = Some("s2".into());
-        let due = Timestamp::from_second(stop.at).unwrap();
-        assert_eq!(s.fire_due(due).unwrap()[0].kind, Kind::Stop);
-        assert!(rx.try_recv().is_err(), "no audio_stop");
+        s.ended("s1");
         assert!(s.list().is_empty());
-    }
-
-    #[test]
-    fn own_voice_speaks_reminders_but_the_player_waits_for_aliced() {
-        let s = schedule(None);
-        let mut voice = s.subscribe_local();
-        s.add_reminder(now(), "2026-12-02T23:01", "чай").unwrap();
-        s.observe(&player("playing", "s1"));
-        s.add_stop(now(), 120, "дождь").unwrap();
-        let later = now() + jiff::SignedDuration::from_secs(180);
-        let fired = s.fire_due(later).unwrap();
-        assert_eq!(
-            fired.iter().map(|e| e.kind).collect::<Vec<_>>(),
-            [Kind::Reminder]
-        );
-        assert_eq!(voice.try_recv().unwrap()[0].name, crate::device::SAY_ACTION);
-        let err = s.send(vec![audio_stop_directive()]).unwrap_err();
-        assert_eq!(err.to_string(), "the speaker is not connected");
-        let mut aliced = s.subscribe();
-        assert_eq!(s.fire_due(later).unwrap()[0].kind, Kind::Stop);
-        assert_eq!(aliced.try_recv().unwrap()[0].name, "audio_stop");
-    }
-
-    #[test]
-    fn own_voice_rings_its_timers_and_alarms_without_aliced() {
-        use crate::device::rings_alarm;
-        let path = temp_path();
-        let s = schedule(Some(path.clone())).ringing_here(true);
-        let mut voice = s.subscribe_local();
-        let timer = s.add_timer(now(), 60, "чай").unwrap();
-        let alarm = s.add_alarm(now(), "23:02", None, &[], "").unwrap();
-        assert!(timer.local && alarm.local);
-        assert!(voice.try_recv().is_err(), "nothing for the speaker");
-        s.pause(now(), timer.id, true).unwrap();
-        s.pause(now(), timer.id, false).unwrap();
-        assert!(voice.try_recv().is_err());
-        let fired = s
-            .fire_due(now() + jiff::SignedDuration::from_secs(60))
-            .unwrap();
-        assert_eq!(fired[0].kind, Kind::Timer);
-        assert_eq!(rings_alarm(&voice.try_recv().unwrap()[0]), Some(false));
-        let ring = Timestamp::from_second(alarm.at).unwrap();
-        assert_eq!(s.fire_due(ring).unwrap()[0].kind, Kind::Alarm);
-        assert_eq!(rings_alarm(&voice.try_recv().unwrap()[0]), Some(true));
-        assert!(s.alarm_rang_within(ring, 1800));
-        let again = schedule(Some(path.clone())).ringing_here(true);
-        again.add_timer(now(), 60, "").unwrap();
-        assert!(again.list()[0].local, "kept on disk");
-        again.cancel(1).unwrap();
-        std::fs::remove_file(path).unwrap();
-    }
-
-    #[test]
-    fn the_speakers_own_timers_still_ring_there_with_own_voice() {
-        let s = schedule(None);
-        let mut aliced = s.subscribe();
-        s.add_timer(now(), 60, "").unwrap();
-        aliced.try_recv().unwrap();
-        drop(aliced);
-        let s = s.ringing_here(true);
-        let mut voice = s.subscribe_local();
-        let later = now() + jiff::SignedDuration::from_secs(60);
-        assert_eq!(s.fire_due(later).unwrap().len(), 1);
-        assert!(voice.try_recv().is_err(), "the speaker rings it");
+        set(&s);
+        s.ended("s0");
+        s.follow(&play("s1"));
+        s.follow(&Command::Volume(3));
+        assert_eq!(s.list().len(), 1, "the same stream plays on");
     }
 
     #[test]

@@ -528,7 +528,6 @@ fn decode_with_ack(data: &[u8]) -> Option<(UniProxyEvent, Option<String>)> {
                         ack,
                     ))
                 }
-                _ => None,
             }
         }
     }
@@ -727,7 +726,7 @@ mod tests {
                 },
                 S::Push(Push {
                     push_ids: vec!["pid-1".into()],
-                    directives: vec![crate::device::sound_set_level_directive(6)],
+                    directives: vec![crate::yandex::test_directives::sound_set_level_directive(6)],
                 }),
             )))
             .await

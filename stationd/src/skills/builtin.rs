@@ -12,7 +12,8 @@ use serde_json::{Value, json};
 use super::rhai_tool::{self, Host};
 use super::view;
 use crate::config::{self, BUILTIN, Implementation, Plugin, Tool};
-use crate::schedule::Schedule;
+use crate::speaker::Command;
+use crate::speaker::testing::Recorder;
 
 mod device;
 mod lists;
@@ -86,20 +87,17 @@ pub(super) async fn define(name: &str, host: Host) -> Result<Value, String> {
     }
 }
 
-fn schedule() -> Arc<Schedule> {
-    Arc::new(Schedule::load(None, jiff::tz::TimeZone::UTC).unwrap())
-}
-
-fn device(schedule: &Arc<Schedule>) -> Host {
+fn device(speaker: &Arc<Recorder>) -> Host {
     Host {
-        schedule: Some(schedule.clone()),
+        schedule: Some(speaker.schedule.clone()),
+        speaker: Some(speaker.clone()),
         ..Host::default()
     }
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn script_errors_reach_the_model_as_thrown() {
-    let err = call("set_timer", device(&schedule()), json!({}))
+    let err = call("set_timer", device(&Recorder::new()), json!({}))
         .await
         .unwrap_err();
     assert_eq!(err, "seconds is required");
@@ -137,15 +135,14 @@ fn every_builtin_package_loads_and_its_scripts_compile() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore]
 async fn overhead() {
-    let schedule = schedule();
-    let _rx = schedule.subscribe();
+    let speaker = Recorder::new();
     let time = |n: u32, name: &'static str, args: Value| {
-        let schedule = schedule.clone();
+        let speaker = speaker.clone();
         async move {
             let mut took = Vec::new();
             for _ in 0..n {
                 let started = std::time::Instant::now();
-                call(name, device(&schedule), args.clone()).await.unwrap();
+                call(name, device(&speaker), args.clone()).await.unwrap();
                 took.push(started.elapsed());
             }
             took.sort();
@@ -156,7 +153,7 @@ async fn overhead() {
     let list = time(200, "list_timers", json!({})).await;
     let started = std::time::Instant::now();
     for _ in 0..200 {
-        std::hint::black_box(schedule.list());
+        std::hint::black_box(speaker.schedule.list());
     }
     let direct = started.elapsed() / 200;
     let set = time(200, "set_volume", json!({"percent": 45})).await;

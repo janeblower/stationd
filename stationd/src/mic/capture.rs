@@ -1,15 +1,10 @@
-//! `stationd --capture [-P PRESET] [-c vqe_0|vqe_gain] [--agc] [-d DEV] [-p PORT] [-f FILE.wav|- [-o OUT.wav]]`:
-//! the microphone chain for stationd when maind is not running. Reads ALSA
-//! capture or a raw multi-channel WAV, runs it through the open Rust VQE chain
-//! using any of the 63 stock device presets, and serves the result on
-//! 127.0.0.1:PORT in maind's :9850 framing.
+//! The speaker's microphones: ALSA capture through the open Rust VQE chain.
 //!
-//! With `-f` it waits for the first client, sends as fast as the clients
-//! take it and exits at the end of the file; with `-o` it writes the
-//! result as a WAV and serves nothing.
+//! `stationd --capture [-P PRESET] [-c vqe_0|vqe_gain] [--agc] -f IN.wav|- -o OUT.wav`
+//! runs a raw multi-channel recording through the same chain, with any of the
+//! 63 stock device presets.
 
-use std::io::{ErrorKind, Read, Write};
-use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::io::Read;
 use std::time::Duration;
 
 use anyhow::{Context, bail, ensure};
@@ -19,11 +14,10 @@ use super::clips::{self, Ring};
 use super::pcm::Pcm;
 use super::{Chain, OUT_RATE, OutputChannel, Preset};
 use crate::journal::log;
-use crate::maind::mic;
+use crate::listen::Mic;
 use crate::speech::convert::wav;
 
-const PORT: u16 = 9850;
-/// maind sends blocks of 32 ms.
+/// Blocks of 32 ms.
 const FRAME: usize = 2 * BLOCK;
 const RETRY: Duration = Duration::from_secs(1);
 
@@ -37,9 +31,39 @@ fn skipped_chunks(preset: &Preset) -> usize {
     2 * preset.in_rate as usize / (BLOCK * preset.factor())
 }
 
+/// Feeds `mic` from the speaker's microphones for good, on a thread of its
+/// own.
+pub fn start(mic: Mic) {
+    let run = move || {
+        let preset = Preset::detect();
+        log(format_args!(
+            "capture: {} ({} {})",
+            Pcm::display_path(preset),
+            preset.name,
+            preset.default_output.name()
+        ));
+        let mut device = Device::new(preset);
+        let mut ring = Ring::for_preset(clips::DIR, preset);
+        process(
+            preset,
+            preset.default_output,
+            false,
+            &mut |chunk| {
+                device.read(chunk);
+                ring.push(chunk);
+                true
+            },
+            &mut |block| mic.push(block),
+        );
+    };
+    if let Err(err) = std::thread::Builder::new().name("mic".into()).spawn(run) {
+        log(format_args!("capture: {err}"));
+    }
+}
+
 pub fn run(args: &[String]) -> anyhow::Result<()> {
-    let (mut file, mut output, mut port) = (None, None, PORT);
-    let (mut preset, mut channel, mut device, mut agc) = (None, None, None, false);
+    let (mut file, mut output) = (None, None);
+    let (mut preset, mut channel, mut agc) = (None, None, false);
     let mut args = args.iter();
     while let Some(flag) = args.next() {
         match flag.as_str() {
@@ -71,8 +95,6 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
         match flag.as_str() {
             "-f" => file = Some(value),
             "-o" => output = Some(value),
-            "-p" => port = value.parse().context("-p")?,
-            "-d" => device = Some(value.as_str()),
             "-c" => {
                 channel = Some(
                     OutputChannel::parse(value)
@@ -85,15 +107,12 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
                 })?)
             }
             _ => bail!(
-                "usage: stationd --capture [--list-presets] [-P PRESET] [-c vqe_0|vqe_gain] [--agc] [-d DEV] [-p PORT] [-f FILE.wav|- [-o OUT.wav]]"
+                "usage: stationd --capture [--list-presets] [-P PRESET] [-c vqe_0|vqe_gain] [--agc] -f FILE.wav|- -o OUT.wav"
             ),
         }
     }
-    let Some(file) = file else {
-        ensure!(output.is_none(), "-o needs -f");
-        let preset = preset.unwrap_or_else(Preset::detect);
-        let channel = channel.unwrap_or(preset.default_output);
-        return live(port, preset, channel, agc, device);
+    let (Some(file), Some(output)) = (file, output) else {
+        bail!("needs -f and -o");
     };
     let mut input: Box<dyn Read> = if file == "-" {
         Box::new(std::io::stdin().lock())
@@ -117,64 +136,15 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
         })?,
     };
     let channel = channel.unwrap_or(preset.default_output);
-    if let Some(output) = output {
-        let mut pcm = Vec::new();
-        process(
-            preset,
-            channel,
-            agc,
-            &mut |chunk| read_chunk(&mut input, chunk),
-            &mut |frame| pcm.extend(frame),
-        );
-        return std::fs::write(output, wav(&pcm, OUT_RATE))
-            .with_context(|| format!("write {output}"));
-    }
-    let mut clients = Clients::listen(port, true)?;
-    log(format_args!(
-        "capture: {file} ({} {}), waiting on 127.0.0.1:{port}",
-        preset.name,
-        channel.name()
-    ));
-    clients.wait()?;
+    let mut pcm = Vec::new();
     process(
         preset,
         channel,
         agc,
         &mut |chunk| read_chunk(&mut input, chunk),
-        &mut |frame| clients.send(frame),
+        &mut |block| pcm.extend(block),
     );
-    Ok(())
-}
-
-fn live(
-    port: u16,
-    preset: &'static Preset,
-    channel: OutputChannel,
-    agc: bool,
-    device_override: Option<&str>,
-) -> anyhow::Result<()> {
-    let mut clients = Clients::listen(port, false)?;
-    log(format_args!(
-        "capture: {} ({} {}{}), listening on 127.0.0.1:{port}",
-        Pcm::display_path(preset, device_override),
-        preset.name,
-        channel.name(),
-        if agc { " +agc" } else { "" }
-    ));
-    let mut device = Device::new(preset, device_override);
-    let mut ring = Ring::for_preset(clips::DIR, preset);
-    process(
-        preset,
-        channel,
-        agc,
-        &mut |chunk| {
-            device.read(chunk);
-            ring.push(chunk);
-            true
-        },
-        &mut |frame| clients.send(frame),
-    );
-    Ok(())
+    std::fs::write(output, wav(&pcm, OUT_RATE)).with_context(|| format!("write {output}"))
 }
 
 /// Runs the chain over the chunks `read` fills until it returns false.
@@ -242,18 +212,19 @@ fn skip_wav_header(input: &mut dyn Read) -> anyhow::Result<(u16, u32)> {
 /// The device, opened again whenever it fails.
 struct Device {
     preset: &'static Preset,
-    device_override: Option<String>,
     pcm: Option<Pcm>,
     skip: usize,
+    /// The failure last logged: a device that stays away is not news.
+    failed: Option<String>,
 }
 
 impl Device {
-    fn new(preset: &'static Preset, device_override: Option<&str>) -> Self {
+    fn new(preset: &'static Preset) -> Self {
         Self {
             preset,
-            device_override: device_override.map(str::to_owned),
             pcm: None,
             skip: 0,
+            failed: None,
         }
     }
 
@@ -261,94 +232,39 @@ impl Device {
     /// over a reopening: the microphones and the references share the frames.
     fn read(&mut self, chunk: &mut [u8]) {
         let frame_bytes = 2 * self.preset.channels();
-        let dev = self.device_override.as_deref();
         loop {
-            let Some(pcm) = &mut self.pcm else {
-                match Pcm::open_preset(self.preset, dev, chunk.len() / frame_bytes) {
+            let read = match &mut self.pcm {
+                Some(pcm) => pcm.read(chunk),
+                None => match Pcm::open_preset(self.preset, chunk.len() / frame_bytes) {
                     Ok(pcm) => {
                         self.pcm = Some(pcm);
                         self.skip = skipped_chunks(self.preset);
+                        continue;
                     }
-                    Err(err) => {
-                        log(format_args!(
-                            "capture: {}: {err}",
-                            Pcm::display_path(self.preset, dev)
-                        ));
-                        std::thread::sleep(RETRY);
-                    }
-                }
-                continue;
+                    Err(err) => Err(err),
+                },
             };
-            if let Err(err) = pcm.read(chunk) {
-                log(format_args!(
-                    "capture: {} stopped: {err}",
-                    Pcm::display_path(self.preset, dev)
-                ));
-                self.pcm = None;
-                std::thread::sleep(RETRY);
-            } else if self.skip > 0 {
-                self.skip -= 1;
-            } else {
-                return;
-            }
-        }
-    }
-}
-
-struct Clients {
-    listener: TcpListener,
-    streams: Vec<TcpStream>,
-    /// Reading a file there is no capture to stall: a slow client is
-    /// waited for, not dropped.
-    patient: bool,
-}
-
-impl Clients {
-    fn listen(port: u16, patient: bool) -> anyhow::Result<Self> {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))
-            .with_context(|| format!("listen on 127.0.0.1:{port}"))?;
-        Ok(Self {
-            listener,
-            streams: Vec::new(),
-            patient,
-        })
-    }
-
-    fn wait(&mut self) -> anyhow::Result<()> {
-        self.streams.push(self.listener.accept()?.0);
-        Ok(())
-    }
-
-    /// Sends one block to everyone connected by now. A client that cannot
-    /// take a whole frame at once is dropped: half a frame would break its
-    /// stream.
-    fn send(&mut self, samples: &[i16]) {
-        let patient = self.patient;
-        if self.listener.set_nonblocking(true).is_ok() {
-            while let Ok((stream, _)) = self.listener.accept() {
-                if stream.set_nonblocking(!patient).is_ok() {
-                    self.streams.push(stream);
+            match read {
+                Err(err) => {
+                    self.pcm = None;
+                    self.fail(err.to_string());
+                    std::thread::sleep(RETRY);
+                }
+                Ok(()) if self.skip > 0 => self.skip -= 1,
+                Ok(()) => {
+                    self.failed = None;
+                    return;
                 }
             }
         }
-        let frame = mic::block(samples);
-        self.streams.retain_mut(|stream| {
-            // What a client sends is its channel request: all get the same.
-            let mut request = [0; 256];
-            let open = patient
-                || match stream.read(&mut request) {
-                    Ok(0) => false,
-                    Ok(_) => true,
-                    Err(err) => {
-                        matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted)
-                    }
-                };
-            open && if patient {
-                stream.write_all(&frame).is_ok()
-            } else {
-                matches!(stream.write(&frame), Ok(n) if n == frame.len())
-            }
-        });
+    }
+
+    fn fail(&mut self, err: String) {
+        if self.failed.as_ref() != Some(&err) {
+            let path = Pcm::display_path(self.preset);
+            log(format_args!("capture: {path}: {err}"));
+            self.failed = Some(err);
+        }
     }
 }
 
@@ -375,32 +291,23 @@ mod tests {
         assert!(skip_wav_header(&mut &b"RIFF0000WAVE"[..]).is_err());
     }
 
-    #[tokio::test]
-    async fn a_file_is_served_in_mainds_frames() {
-        let mut clients = Clients::listen(0, true).unwrap();
-        let address = clients.listener.local_addr().unwrap();
+    #[test]
+    fn a_file_goes_through_the_chain_in_blocks() {
         let file = wav8(40 * BLOCK * CUCUMBER_PRESET.factor());
-        let server = std::thread::spawn(move || {
-            let mut input: &[u8] = &file;
-            let (ch, rate) = skip_wav_header(&mut input).unwrap();
-            let preset = Preset::from_wav(ch, rate).unwrap();
-            clients.wait().unwrap();
-            process(
-                preset,
-                preset.default_output,
-                false,
-                &mut |chunk| read_chunk(&mut input, chunk),
-                &mut |frame| clients.send(frame),
-            );
-        });
-        let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        let mut input: &[u8] = &file;
+        let (ch, rate) = skip_wav_header(&mut input).unwrap();
+        let preset = Preset::from_wav(ch, rate).unwrap();
         let mut heard = 0;
-        while let Some(env) = crate::maind::frame::read(&mut stream).await.unwrap() {
-            let block = mic::samples(&env).unwrap().unwrap();
-            assert_eq!(block.len(), FRAME);
-            heard += block.len();
-        }
-        server.join().unwrap();
+        process(
+            preset,
+            preset.default_output,
+            false,
+            &mut |chunk| read_chunk(&mut input, chunk),
+            &mut |block| {
+                assert_eq!(block.len(), FRAME);
+                heard += block.len();
+            },
+        );
         // The first chunk fills the decimator, an odd block stays behind.
         assert_eq!(heard, 38 * BLOCK);
     }

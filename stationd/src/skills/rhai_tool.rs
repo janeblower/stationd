@@ -30,6 +30,7 @@ use super::rss::Rss;
 use super::web;
 use crate::config::RHAI_MAX_SCRIPT_BYTES;
 use crate::schedule::Schedule;
+use crate::speaker::Speaker;
 
 mod host;
 
@@ -72,6 +73,7 @@ pub struct Host {
     pub apis: BTreeMap<String, web::Api>,
     pub home: Option<Arc<Home>>,
     pub schedule: Option<Arc<Schedule>>,
+    pub speaker: Option<Arc<dyn Speaker>>,
     pub tz: jiff::tz::TimeZone,
     /// Speaker actions are only logged: trying a tool from the panel must
     /// not act on the speaker.
@@ -98,6 +100,7 @@ impl Default for Host {
             apis: BTreeMap::new(),
             home: None,
             schedule: None,
+            speaker: None,
             tz: jiff::tz::TimeZone::UTC,
             dry_run: false,
             connections: BTreeMap::new(),
@@ -312,6 +315,13 @@ impl Ctx {
             .home
             .as_deref()
             .ok_or_else(|| "home_assistant is not in the tool's uses".into())
+    }
+
+    fn speaker(&self) -> Result<&dyn Speaker, Fail> {
+        self.host
+            .speaker
+            .as_deref()
+            .ok_or_else(|| "device is not in the tool's uses".into())
     }
 
     fn schedule(&self) -> Result<&Arc<Schedule>, Fail> {

@@ -1,4 +1,4 @@
-//! Voice turns, and what the rest of stationd pushes to the runtime.
+//! Voice turns, and what the speaker does beside them.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -9,6 +9,7 @@ use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
 
 use super::execute::{can_execute, execute_one, fire_callback};
+use super::follow::stopped;
 use super::ringing::{remind, start_ring};
 use super::sound::play_pcm;
 use super::state::SharedState;
@@ -17,14 +18,15 @@ use super::turn::{Reply, Request, TURN_TIMEOUT, run_server_action};
 use super::{AbortOnDrop, AnsweringGuard};
 use crate::alice::best_text;
 use crate::audio::OggOpusStream;
-use crate::device::{QUASAR_DATA, played_id, rings_alarm, said_text, volume_now};
+use crate::device::{QUASAR_DATA, volume_now};
 use crate::journal::log;
-use crate::maind::{Spot, mic};
+use crate::listen::{SAMPLE_RATE, Spot};
 use crate::platform::player::RewindMode;
 use crate::playback;
-use crate::proto::{CloseReason, Directive, SpotterResult};
+use crate::proto::{CloseReason, SpotterResult};
 use crate::ring::Flash;
-use crate::yandex::directives::parse_directive;
+use crate::speaker::{By, Command, Event};
+use crate::yandex::directives::DirectiveAction;
 use crate::yandex::uniproxy::UniProxyEvent;
 
 const EARCON_MAX: Duration = Duration::from_secs(2);
@@ -32,7 +34,7 @@ const EARCON_MAX: Duration = Duration::from_secs(2);
 pub(super) async fn voice_loop(
     shared: Arc<SharedState>,
     mut spots: mpsc::UnboundedReceiver<Spot>,
-    mut pushes: broadcast::Receiver<Vec<Directive>>,
+    mut events: broadcast::Receiver<Event>,
 ) {
     let mut active: Option<JoinHandle<()>> = None;
     loop {
@@ -55,9 +57,8 @@ pub(super) async fn voice_loop(
                     handle_voice_turn(shared, spot).await;
                 }));
             }
-            pushed = pushes.recv() => {
-                let Ok(directives) = pushed else { continue };
-                if directives.iter().any(|d| d.name == crate::device::STOP_ACTION) {
+            event = events.recv() => match event {
+                Ok(Event::Done(Command::Stop, _)) => {
                     shared.follow_up_pending.store(false, Ordering::SeqCst);
                     let stopped_ring = shared.stop_ring().await;
                     if let Some(prev) = active.take() {
@@ -69,56 +70,11 @@ pub(super) async fn voice_loop(
                     }
                     shared.set_alice_state("IDLE");
                 }
-                for is_alarm in directives.iter().filter_map(rings_alarm) {
-                    shared.forget_gone_schedule_ids();
-                    start_ring(&shared, is_alarm).await;
+                Ok(event) => heed(&shared, event).await,
+                Err(broadcast::error::RecvError::Lagged(n)) => {
+                    log(format_args!("yandex: {n} events missed"));
                 }
-                if directives
-                    .iter()
-                    .any(|d| matches!(d.name.as_str(), "audio_stop" | "player_pause"))
-                {
-                    let is_stop = directives.iter().any(|d| d.name == "audio_stop");
-                    let stop_cb = if is_stop {
-                        let _ = shared
-                            .deps
-                            .player
-                            .carry_out(&crate::device::audio_stop_directive());
-                        let prev = shared.current_player.lock().ok().and_then(|mut g| g.take());
-                        shared.set_pending_next(None);
-                        prev.and_then(|p| p.on_stopped)
-                    } else {
-                        let pause_dir = crate::device::player_pause_directives()
-                            .into_iter()
-                            .next()
-                            .unwrap_or_else(crate::device::audio_stop_directive);
-                        let _ = shared.deps.player.carry_out(&pause_dir);
-                        let mut cb = None;
-                        if let Ok(mut g) = shared.current_player.lock()
-                            && let Some(p) = g.as_mut()
-                        {
-                            p.offset_ms = p.position_ms();
-                            p.started = None;
-                            cb = p.on_stopped.clone();
-                        }
-                        cb
-                    };
-                    shared.deps.sounding.playing.store(false, Ordering::Relaxed);
-                    shared.deps.ring.flash(Flash::PlayerPause);
-                    shared.set_alice_state("IDLE");
-                    if let Some(cb) = stop_cb {
-                        fire_callback(&shared, &cb).await;
-                    }
-                    log(format_args!("yandex player: stopped"));
-                }
-                for d in &directives {
-                    switch_track(&shared, d).await;
-                }
-                for text in directives.iter().filter_map(|d| said_text(d.payload.as_ref())) {
-                    tokio::spawn(remind(shared.clone(), text.to_owned()));
-                }
-                for ended_id in directives.iter().filter_map(played_id) {
-                    stream_ended(&shared, ended_id);
-                }
+                Err(broadcast::error::RecvError::Closed) => break,
             }
         }
     }
@@ -128,20 +84,43 @@ pub(super) async fn voice_loop(
     }
 }
 
-/// Carries out the buttons' `player_next_track` and `player_previous_track`
-/// if the cloud's stream can be switched.
-pub(super) async fn switch_track(shared: &Arc<SharedState>, d: &Directive) {
-    if !matches!(
-        d.name.as_str(),
-        "player_next_track" | "player_previous_track"
-    ) {
-        return;
+async fn heed(shared: &Arc<SharedState>, event: Event) {
+    match event {
+        Event::Ring { alarm } => {
+            shared.forget_gone_schedule_ids();
+            start_ring(shared, alarm).await;
+        }
+        Event::Ended(id) => stream_ended(shared, &id),
+        Event::Done(Command::Say(text), _) => {
+            tokio::spawn(remind(shared.clone(), text));
+        }
+        // The runtime does the rest itself for its own commands.
+        Event::Done(_, By::Cloud) => {}
+        Event::Done(command @ (Command::StopPlayer | Command::Pause), _) => {
+            let callback = stopped(shared, &command);
+            shared.deps.sounding.playing.store(false, Ordering::Relaxed);
+            shared.deps.ring.flash(Flash::PlayerPause);
+            shared.set_alice_state("IDLE");
+            if let Some(callback) = callback {
+                fire_callback(shared, &callback).await;
+            }
+        }
+        Event::Done(command, _) => switch_track(shared, &command).await,
     }
-    let action = parse_directive(d);
+}
+
+/// Goes to the next or the previous track if the cloud's stream can be
+/// switched.
+pub(super) async fn switch_track(shared: &Arc<SharedState>, command: &Command) {
+    let action = match command {
+        Command::Next => DirectiveAction::PlayerNext,
+        Command::Previous => DirectiveAction::PlayerPrevious,
+        _ => return,
+    };
     if !can_execute(shared, &action) {
-        log(format_args!("yandex {}: no track to go to", d.name));
+        log(format_args!("yandex {command:?}: no track to go to"));
     } else if let Err(err) = execute_one(shared, action).await {
-        log(format_args!("yandex {}: {err:#}", d.name));
+        log(format_args!("yandex {command:?}: {err:#}"));
     }
 }
 
@@ -272,7 +251,7 @@ pub(super) async fn handle_voice_turn(shared: Arc<SharedState>, mut spot: Spot) 
                 match block {
                     Some(pcm) => {
                         shared.smart_volume.observe_pcm(&pcm);
-                        match opus.push(&pcm, mic::SAMPLE_RATE) {
+                        match opus.push(&pcm, SAMPLE_RATE) {
                             Ok(bytes) if !bytes.is_empty() => {
                                 sent_audio_bytes += bytes.len();
                                 if voice.send_audio(&bytes).is_err() {

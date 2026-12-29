@@ -1,8 +1,10 @@
-//! Minimal subset of the Uniproxy protobuf protocol spoken by aliced.
+//! Minimal subset of the Uniproxy protobuf protocol of Alice.
 //!
 //! Only the fields stationd reads or writes are declared; unknown fields are
 //! skipped by prost on decode. Field numbers follow `NAlice.NAliceApi.TClientMessage`
 //! and `TServerMessage`, checked against fixtures generated from the full schema.
+
+use prost_types::{Struct, Value, value::Kind};
 
 /// Placeholder for protobuf messages whose content is irrelevant to stationd.
 #[derive(Clone, Copy, PartialEq, Eq, prost::Message)]
@@ -79,10 +81,7 @@ pub mod client_message {
 pub struct ClientEvent {
     #[prost(message, optional, tag = "1")]
     pub header: Option<EventHeader>,
-    #[prost(
-        oneof = "client_event::Event",
-        tags = "2, 3, 5, 7, 9, 10, 11, 12, 13, 28"
-    )]
+    #[prost(oneof = "client_event::Event", tags = "2, 3, 5, 9, 10, 11, 12, 13")]
     pub event: Option<client_event::Event>,
 }
 
@@ -96,8 +95,6 @@ pub mod client_event {
         /// Carries the device OAuth token; its content is deliberately not decoded.
         #[prost(message, tag = "5")]
         SynchronizeStateRequest(super::Unit),
-        #[prost(message, tag = "7")]
-        MatchedUser(super::Unit),
         #[prost(message, tag = "9")]
         Ack(super::Unit),
         #[prost(message, tag = "10")]
@@ -110,8 +107,6 @@ pub mod client_event {
         /// Synthesis only, as stationd asks it of the real Uniproxy.
         #[prost(message, boxed, tag = "13")]
         TtsGenerate(Box<super::TtsGenerate>),
-        #[prost(message, tag = "28")]
-        RequestStat(super::RequestStat),
     }
 }
 
@@ -147,32 +142,11 @@ pub struct TtsGenerate {
     pub volume: f64,
 }
 
-/// `TAliceRequestProto`, reduced to its header and event.
+/// `TAliceRequestProto`, reduced to its header.
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct AliceRequest {
     #[prost(message, optional, tag = "1")]
     pub header: Option<AliceRequestHeader>,
-    #[prost(message, optional, boxed, tag = "3")]
-    pub request: Option<Box<AliceRequestBody>>,
-}
-
-#[derive(Clone, PartialEq, prost::Message)]
-pub struct AliceRequestBody {
-    #[prost(message, optional, tag = "1")]
-    pub event: Option<AliceEvent>,
-    /// `DeviceState` and `DeviceStateRaw` share a oneof; the raw form holds
-    /// the same message, encoded.
-    #[prost(message, optional, tag = "4")]
-    pub device_state: Option<DeviceState>,
-    #[prost(bytes = "vec", optional, tag = "18")]
-    pub device_state_raw: Option<Vec<u8>>,
-}
-
-/// `NAlice.NAliceApi.TDeviceState`, reduced to its audio player.
-#[derive(Clone, PartialEq, prost::Message)]
-pub struct DeviceState {
-    #[prost(message, optional, tag = "22")]
-    pub audio_player: Option<AudioPlayer>,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
@@ -192,15 +166,6 @@ pub struct CurrentlyPlaying {
     pub stream_id: Option<String>,
 }
 
-/// `NAlice.TEvent`: a server action comes back with its directive's name and payload.
-#[derive(Clone, PartialEq, prost::Message)]
-pub struct AliceEvent {
-    #[prost(string, optional, tag = "9")]
-    pub name: Option<String>,
-    #[prost(message, optional, tag = "8")]
-    pub payload: Option<prost_types::Struct>,
-}
-
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct AliceRequestHeader {
     #[prost(string, optional, tag = "1")]
@@ -216,14 +181,6 @@ pub struct AliceRequestHeader {
 pub struct RequestRef {
     #[prost(string, tag = "1")]
     pub request_message_id: String,
-}
-
-#[derive(Clone, PartialEq, prost::Message)]
-pub struct RequestStat {
-    #[prost(string, tag = "2")]
-    pub request_message_id: String,
-    #[prost(string, optional, tag = "3")]
-    pub error: Option<String>,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
@@ -246,10 +203,7 @@ pub mod server_message {
 pub struct ServerEvent {
     #[prost(message, optional, tag = "1")]
     pub header: Option<EventHeader>,
-    #[prost(
-        oneof = "server_event::Event",
-        tags = "2, 3, 5, 10, 13, 14, 15, 16, 24, 36"
-    )]
+    #[prost(oneof = "server_event::Event", tags = "2, 3, 5, 13, 14, 16, 24")]
     pub event: Option<server_event::Event>,
 }
 
@@ -262,20 +216,14 @@ pub mod server_event {
         DeferredAliceResponse(super::DeferredAliceResponse),
         #[prost(message, tag = "5")]
         Push(super::Push),
-        #[prost(message, tag = "10")]
-        InputStartAck(super::InputStartAck),
         #[prost(message, tag = "13")]
         AsrResult(super::AsrResult),
         #[prost(message, tag = "14")]
         TtsSpeak(super::TtsSpeak),
-        #[prost(message, tag = "15")]
-        ServerRequestReady(super::Unit),
         #[prost(message, tag = "16")]
         SpotterValidation(super::SpotterValidation),
         #[prost(message, tag = "24")]
         SynchronizeStateResponse(super::SynchronizeStateResponse),
-        #[prost(message, tag = "36")]
-        RequestStatAck(super::Unit),
     }
 }
 
@@ -304,14 +252,7 @@ pub struct Push {
     pub directives: Vec<Directive>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, prost::Message)]
-pub struct InputStartAck {
-    #[prost(uint64, tag = "1")]
-    pub request_start_time: u64,
-}
-
-/// aliced holds a locally executed fast command until the server confirms the
-/// wake word, or for 4 s when no confirmation comes.
+/// Whether the cloud heard the wake word too.
 #[derive(Clone, Copy, PartialEq, Eq, prost::Message)]
 pub struct SpotterValidation {
     #[prost(enumeration = "SpotterResult", tag = "1")]
@@ -448,7 +389,7 @@ pub struct Directive {
     pub is_led_silent: bool,
     #[prost(message, optional, tag = "5")]
     pub payload: Option<prost_types::Struct>,
-    /// The typed directive itself; aliced's capabilities read only this one.
+    /// The typed directive itself.
     #[prost(bytes = "vec", tag = "15")]
     pub payload_raw: Vec<u8>,
 }
@@ -555,4 +496,64 @@ pub struct Timezone {
     pub timezone_name: String,
     #[prost(int64, tag = "2")]
     pub offset_seconds: i64,
+}
+
+pub(crate) fn json_struct(object: serde_json::Map<String, serde_json::Value>) -> Struct {
+    Struct {
+        fields: object
+            .into_iter()
+            .map(|(k, v)| (k, json_value(v)))
+            .collect(),
+    }
+}
+
+pub(crate) fn json_value(value: serde_json::Value) -> Value {
+    use serde_json::Value as J;
+    let kind = match value {
+        J::Null => Kind::NullValue(0),
+        J::Bool(b) => Kind::BoolValue(b),
+        J::Number(n) => Kind::NumberValue(n.as_f64().unwrap_or_default()),
+        J::String(s) => Kind::StringValue(s),
+        J::Array(items) => Kind::ListValue(prost_types::ListValue {
+            values: items.into_iter().map(json_value).collect(),
+        }),
+        J::Object(object) => Kind::StructValue(json_struct(object)),
+    };
+    Value { kind: Some(kind) }
+}
+
+/// The inverse of [`json_struct`]. Whole numbers come out as integers.
+pub(crate) fn struct_json(s: &Struct) -> serde_json::Value {
+    s.fields
+        .iter()
+        .map(|(k, v)| (k.clone(), value_json(v)))
+        .collect::<serde_json::Map<_, _>>()
+        .into()
+}
+
+fn value_json(value: &Value) -> serde_json::Value {
+    use serde_json::Value as J;
+    match &value.kind {
+        None | Some(Kind::NullValue(_)) => J::Null,
+        Some(Kind::BoolValue(b)) => J::Bool(*b),
+        Some(Kind::NumberValue(n)) if n.fract() == 0.0 && n.abs() < 9e15 => J::from(*n as i64),
+        Some(Kind::NumberValue(n)) => J::from(*n),
+        Some(Kind::StringValue(s)) => J::String(s.clone()),
+        Some(Kind::ListValue(l)) => J::Array(l.values.iter().map(value_json).collect()),
+        Some(Kind::StructValue(s)) => struct_json(s),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn struct_json_inverts_json_struct() {
+        let json = serde_json::json!({"a": {"b": [1, true, null, 0.5]}, "c": "d", "n": -3});
+        let serde_json::Value::Object(o) = json.clone() else {
+            unreachable!()
+        };
+        assert_eq!(struct_json(&json_struct(o)), json);
+    }
 }

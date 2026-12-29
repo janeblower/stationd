@@ -6,13 +6,10 @@ use rhai::{Array, Dynamic, Engine, Map};
 use serde_json::{Value, json};
 
 use super::{Ctx, Fail, MAX_LOG_CHARS, with_ctx};
-use crate::device::{
-    audio_play_directive, audio_stop_directive, player_pause_directives, sound_mute_directive,
-    sound_set_level_directive,
-};
 use crate::journal::log;
 use crate::schedule::{Entry, Schedule};
 use crate::skills::{Health, lock, sounds, web};
+use crate::speaker::{By, Command, Speaker, Stream};
 
 const MAX_HTTP_BYTES: u64 = 256 << 10;
 const MAX_VOLUME: i64 = 10;
@@ -326,7 +323,12 @@ fn schedule(engine: &mut Engine) {
         })
     });
     engine.register_fn("schedule_sleep_clear", || {
-        with_ctx(|c| act(c, "schedule_sleep_clear", &json!({}), |s| s.clear_stop()))
+        with_ctx(|c| {
+            let schedule = c.schedule()?;
+            act(c, "schedule_sleep_clear", &json!({}), |_| {
+                schedule.clear_stop().map_err(|e| format!("{e:#}"))
+            })
+        })
     });
 }
 
@@ -402,18 +404,10 @@ fn device(engine: &mut Engine) {
         })
     });
     engine.register_fn("player_pause", || {
-        with_ctx(|c| {
-            act(c, "player_pause", &json!({}), |s| {
-                s.send(player_pause_directives())
-            })
-        })
+        with_ctx(|c| run(c, "player_pause", &json!({}), Command::Pause))
     });
     engine.register_fn("player_stop", || {
-        with_ctx(|c| {
-            act(c, "player_stop", &json!({}), |s| {
-                s.send(vec![audio_stop_directive()])
-            })
-        })
+        with_ctx(|c| run(c, "player_stop", &json!({}), Command::StopPlayer))
     });
     engine.register_fn("volume_get", || {
         with_ctx(|c| {
@@ -432,10 +426,7 @@ fn device(engine: &mut Engine) {
     engine.register_fn("volume_mute", |muted: bool| {
         with_ctx(|c| {
             let args = json!({ "muted": muted });
-            act(c, "volume_mute", &args, |s| {
-                s.send(vec![sound_mute_directive(muted)])
-            })
-            .map(drop)?;
+            run(c, "volume_mute", &args, Command::Mute(muted)).map(drop)?;
             done(c, args)
         })
     });
@@ -483,9 +474,8 @@ fn device(engine: &mut Engine) {
 fn play(c: &Ctx, id: &str, url: &str, title: &str, offset_ms: i64) -> Out {
     let offset = u64::try_from(offset_ms).unwrap_or_default();
     let args = json!({"id": id, "url": url, "title": title, "offset_ms": offset});
-    act(c, "player_play", &args, |s| {
-        s.send(vec![audio_play_directive(id, url, title, offset)])
-    })
+    let stream = Stream::new(id, url, title, offset);
+    run(c, "player_play", &args, Command::Play(stream))
 }
 
 fn set_volume(c: &Ctx, level: i64) -> Out {
@@ -496,10 +486,7 @@ fn set_volume(c: &Ctx, level: i64) -> Out {
     }
     let args = json!({ "level": level });
     let level = u8::try_from(level).map_err(|_| Fail::from("level out of range"))?;
-    act(c, "volume_set", &args, |s| {
-        s.send(vec![sound_set_level_directive(level)])
-    })
-    .map(drop)?;
+    run(c, "volume_set", &args, Command::Volume(level)).map(drop)?;
     done(c, args)
 }
 
@@ -516,14 +503,18 @@ fn act(
     c: &Ctx,
     name: &str,
     args: &Value,
-    action: impl FnOnce(&Schedule) -> anyhow::Result<()>,
+    action: impl FnOnce(&dyn Speaker) -> Result<(), String>,
 ) -> Out {
-    let schedule = c.schedule()?;
+    let speaker = c.speaker()?;
     if c.host.dry_run {
         return dry(c, name, args);
     }
-    action(schedule).map_err(|e| Fail::from(format!("{e:#}")))?;
+    action(speaker).map_err(Fail::from)?;
     Ok(Dynamic::UNIT)
+}
+
+fn run(c: &Ctx, name: &str, args: &Value, command: Command) -> Out {
+    act(c, name, args, |s| s.run(command, By::Skill))
 }
 
 fn dry(c: &Ctx, name: &str, args: &Value) -> Out {

@@ -1,16 +1,15 @@
 //! Night mode: during a local time window the volume is kept at or below a
 //! cap and speech is made quieter.
 //!
-//! «Громче» is handled by the speaker itself, so the cap cannot refuse it;
-//! it is enforced by checking maind's volume and setting it back down.
+//! The cap is enforced by checking the volume and setting it back down.
 
 use std::path::Path;
 
 use jiff::civil::Time;
 
 use crate::config::Settings;
-use crate::device::sound_set_level_directive;
 use crate::schedule::Schedule;
+use crate::speaker::{By, Command, Speaker};
 
 const DEFAULT_START: Time = Time::constant(23, 0, 0, 0);
 const DEFAULT_END: Time = Time::constant(7, 0, 0, 0);
@@ -59,6 +58,7 @@ impl Night {
     /// it was lowered from.
     pub fn enforce(
         &self,
+        speaker: &dyn Speaker,
         schedule: &Schedule,
         data: &Path,
         now: jiff::Timestamp,
@@ -71,7 +71,9 @@ impl Night {
         if level <= self.max_level {
             return Ok(None);
         }
-        schedule.send(vec![sound_set_level_directive(self.max_level)])?;
+        speaker
+            .run(Command::Volume(self.max_level), By::Skill)
+            .map_err(anyhow::Error::msg)?;
         Ok(Some(level))
     }
 }
@@ -127,17 +129,19 @@ mod tests {
     fn the_cap_lowers_the_volume_at_night_but_never_raises_it() {
         let tz = jiff::tz::TimeZone::get("Asia/Bangkok").unwrap();
         let schedule = Schedule::load(None, tz).unwrap();
-        let mut rx = schedule.subscribe();
+        let speaker = crate::speaker::testing::Recorder::new();
+        let enforce =
+            |night: &Night, data: &Path, at| night.enforce(&*speaker, &schedule, data, at).unwrap();
         let night = Night::new(&Settings::default());
         let at_night: jiff::Timestamp = "2026-12-02T17:00:00Z".parse().unwrap();
         let by_day: jiff::Timestamp = "2026-12-03T05:00:00Z".parse().unwrap();
         let loud = data_dir("12");
-        assert_eq!(night.enforce(&schedule, &loud, by_day).unwrap(), None);
-        assert_eq!(night.enforce(&schedule, &loud, at_night).unwrap(), Some(6));
-        assert_eq!(rx.try_recv().unwrap()[0].name, "sound_set_level");
+        assert_eq!(enforce(&night, &loud, by_day), None);
+        assert_eq!(enforce(&night, &loud, at_night), Some(6));
+        assert_eq!(speaker.sent(), [Command::Volume(3)]);
         let quiet = data_dir("2");
-        assert_eq!(night.enforce(&schedule, &quiet, at_night).unwrap(), None);
-        assert!(rx.try_recv().is_err());
+        assert_eq!(enforce(&night, &quiet, at_night), None);
+        assert_eq!(speaker.sent(), []);
         for dir in [loud, quiet] {
             std::fs::remove_dir_all(dir).unwrap();
         }

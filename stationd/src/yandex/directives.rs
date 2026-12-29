@@ -9,8 +9,10 @@ use std::pin::Pin;
 use prost::Message;
 use prost_types::value::Kind;
 
+use crate::platform::dsp::DspChain;
 use crate::platform::player::RewindMode;
 use crate::proto::{AlarmAddDirective, Directive, TimerIdDirective, TimerSetDirective};
+use crate::speaker::Stream;
 use crate::yandex::uniproxy_proto::{
     AlarmSoundSettingsUpdateDirective, AlarmUpdateSoundLevelDirective, AudioSetSpeedLevelDirective,
     NotifyDirective, SetAdjustableEqualizerBandsDirective, SetBlockedDirective,
@@ -516,10 +518,52 @@ fn payload_band_gains(d: &Directive) -> Option<Vec<f64>> {
     (!vals.is_empty()).then_some(vals)
 }
 
+/// A field of an `audio_play` directive's `stream`.
+pub(crate) fn stream_field<'a>(d: &'a Directive, key: &str) -> Option<&'a Kind> {
+    match d.payload.as_ref()?.fields.get("stream")?.kind.as_ref()? {
+        Kind::StructValue(s) => s.fields.get(key)?.kind.as_ref(),
+        _ => None,
+    }
+}
+
+/// What an `audio_play` directive plays.
+pub(crate) fn stream_of(d: &Directive, title: &str) -> Stream {
+    let text = |key| match stream_field(d, key) {
+        Some(Kind::StringValue(s)) => s.as_str(),
+        _ => "",
+    };
+    let number = |key| match stream_field(d, key) {
+        Some(Kind::NumberValue(n)) if *n > 0.0 => Some(*n),
+        _ => None,
+    };
+    let offset_ms = number("offset_ms").unwrap_or_default() as u64;
+    Stream {
+        hls: text("format") == "HLS",
+        speed: number("playback_speed").unwrap_or(1.0),
+        gain_db: gain_db(d),
+        ..Stream::new(text("id"), text("url"), title, offset_ms)
+    }
+}
+
+/// The gain that evens out the loudness `stream.normalization` tells.
+fn gain_db(d: &Directive) -> f64 {
+    let Some(Kind::StructValue(norm)) = stream_field(d, "normalization") else {
+        return 0.0;
+    };
+    let num = |k: &str| match norm.fields.get(k)?.kind.as_ref()? {
+        Kind::NumberValue(n) => Some(*n),
+        _ => None,
+    };
+    match (num("integrated_loudness"), num("true_peak")) {
+        (Some(lufs), peak) => DspChain::normalization_db(lufs, peak.unwrap_or(0.0)),
+        _ => 0.0,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::device::{
+    use crate::yandex::test_directives::{
         audio_play_directive, sound_mute_directive, sound_set_level_directive,
         timer_cancel_directive, timer_set_directive,
     };
@@ -599,6 +643,33 @@ mod tests {
         .await;
 
         assert_eq!(*log.lock().unwrap(), vec!["VOL:6", "TTS_DONE", "PLAY"]);
+    }
+
+    #[test]
+    fn a_stream_keeps_its_format_speed_and_loudness() {
+        let song = audio_play_directive("s", "https://x/a.m3u8", "", 4_500);
+        let hls = stream_of(&song, "Песня");
+        assert_eq!(
+            hls,
+            Stream::new("s", "https://x/a.m3u8", "Песня", 4_500),
+            "at its own speed and loudness"
+        );
+        let payload = serde_json::json!({"stream": {
+            "id": "s", "url": "https://x/a", "format": "HLS", "playback_speed": 1.5,
+            "normalization": {"integrated_loudness": -8.0, "true_peak": -1.0},
+        }});
+        let serde_json::Value::Object(payload) = payload else {
+            unreachable!()
+        };
+        let stream = stream_of(
+            &Directive {
+                payload: Some(crate::proto::json_struct(payload)),
+                ..Default::default()
+            },
+            "",
+        );
+        assert!(stream.hls && stream.gain_db < 0.0, "{stream:?}");
+        assert_eq!((stream.speed, stream.offset_ms), (1.5, 0));
     }
 
     #[test]

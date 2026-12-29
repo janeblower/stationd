@@ -1,5 +1,5 @@
-//! The `skills` section configs had before plugins, turned into plugins on
-//! load so that old configs keep working until they are saved again.
+//! What old configs hold, turned into today's on load so that they keep
+//! working until they are saved again.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -41,6 +41,26 @@ const SWITCHED: [(&str, &str); 6] = [
     ("reminders", "device"),
     ("volume", "device"),
 ];
+
+/// Drops what a speaker with maind needed.
+pub(super) fn forget_maind(config: &mut Value) {
+    let drop = |section: Option<&mut Value>, keys: &[&str]| {
+        if let Some(Value::Object(section)) = section {
+            section.retain(|k, _| !keys.contains(&k.as_str()));
+        }
+    };
+    if let Some(Value::Object(providers)) = config.get_mut("providers") {
+        for p in providers.values_mut().filter(|p| p["kind"] == "alice") {
+            drop(Some(p), &["url", "addresses", "mark"]);
+        }
+    }
+    drop(config.get_mut("platform"), &["own"]);
+    drop(
+        config.get_mut("local_asr"),
+        &["log", "min_score", "command_min_score", "wait_ms"],
+    );
+    drop(Some(config), &["listen", "voice"]);
+}
 
 /// Moves an old `skills` section into `tool_timeout_ms` and `plugins`.
 pub(super) fn migrate(config: &mut Value) -> Result<(), String> {
@@ -140,7 +160,7 @@ mod tests {
     use serde_json::json;
 
     fn migrated(skills: Value) -> Value {
-        let mut config = json!({"listen": "x", "skills": skills});
+        let mut config = json!({"timezone": "x", "skills": skills});
         migrate(&mut config).unwrap();
         config
     }
@@ -212,10 +232,31 @@ mod tests {
     }
 
     #[test]
+    fn a_config_of_a_speaker_with_maind_loses_its_keys() {
+        let mut c = json!({
+            "listen": "x", "timezone": "UTC", "voice": {"mode": "own"},
+            "platform": {"own": true, "wifi_country": "RU"},
+            "local_asr": {"log": "l", "min_score": -1, "golos_min_score": -2,
+                          "command_min_score": -1, "wait_ms": 1},
+            "providers": {"a": {"kind": "alice", "url": "u", "addresses": [], "mark": 1,
+                                "enabled": true},
+                          "v": {"kind": "websocket", "url": "ws://h"}},
+        });
+        forget_maind(&mut c);
+        let left = json!({
+            "timezone": "UTC", "platform": {"wifi_country": "RU"},
+            "local_asr": {"golos_min_score": -2},
+            "providers": {"a": {"kind": "alice", "enabled": true},
+                          "v": {"kind": "websocket", "url": "ws://h"}},
+        });
+        assert_eq!(c, left);
+    }
+
+    #[test]
     fn configs_without_skills_are_untouched() {
-        let mut c = json!({"listen": "x"});
+        let mut c = json!({"timezone": "x"});
         migrate(&mut c).unwrap();
-        assert_eq!(c, json!({"listen": "x"}));
+        assert_eq!(c, json!({"timezone": "x"}));
         assert!(migrated(json!({})).get("plugins").is_none());
     }
 }

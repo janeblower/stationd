@@ -1,6 +1,5 @@
 use super::*;
 use crate::config::{HomeAssistantConnection, HttpAuth, HttpConnection};
-use crate::schedule::Schedule;
 use wiremock::matchers::{body_json, header, method, path};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
@@ -272,24 +271,25 @@ async fn home_assistant_keeps_its_safety_rules() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn device_actions_use_the_builtin_checks_and_a_test_does_none() {
-    let schedule = Arc::new(Schedule::load(None, jiff::tz::TimeZone::UTC).unwrap());
-    let mut rx = schedule.subscribe();
-    let mut h = host();
-    h.schedule = Some(schedule.clone());
+    let speaker = crate::speaker::testing::Recorder::new();
+    let host = || Host {
+        schedule: Some(speaker.schedule.clone()),
+        speaker: Some(speaker.clone()),
+        ..host()
+    };
+    let h = host();
     let out = run_ok(h, "set_volume(4)", json!({})).await;
     assert_eq!(out.result.unwrap(), json!({"level": 4}));
-    assert_eq!(rx.try_recv().unwrap()[0].name, "sound_set_level");
-    let mut h = host();
-    h.schedule = Some(schedule.clone());
+    assert_eq!(speaker.sent(), [crate::speaker::Command::Volume(4)]);
+    let h = host();
     let err = error_of(h, "set_volume(15)").await;
     assert!(err.contains("ask the user again"), "{err}");
     let mut h = host();
-    h.schedule = Some(schedule.clone());
     h.dry_run = true;
     let out = run_ok(h, r#"set_volume(4); set_timer(60, "чай")"#, json!({})).await;
     assert_eq!(out.result.unwrap(), json!({"dry_run": true}));
     assert_eq!(out.logs.len(), 2);
-    assert!(rx.try_recv().is_err());
+    assert_eq!(speaker.sent(), []);
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -4,21 +4,22 @@
 use serde_json::json;
 
 use super::*;
-use crate::alice::tests::{directive, provider, response, server_event, soon, uniproxy};
+use crate::alice::tests::{directive, response, server_event, soon, uniproxy};
 use crate::alice::{Step, Verdict, ask, judge, recognize, synthesize};
 use crate::config::AliceProvider;
-use crate::device::{
-    audio_play_directive, audio_stop_directive, player_pause_directives, stop_directive,
-};
 use crate::proto::{AsrRecognition, AsrResult, DeferredAliceResponse, DeferredAnswer};
 use crate::providers::ProviderError;
+use crate::speaker::{By, Command, Stream};
 use crate::yandex::runtime::Native;
 use crate::yandex::runtime::follow::note;
 use crate::yandex::runtime::state::{ActivePlayer, StackCallback};
+use crate::yandex::test_directives::{
+    audio_play_directive, audio_stop_directive, player_pause_directive,
+};
 
 /// A station whose phrases go along the pipeline, at a cloud that answers
 /// each event with `answer`, and the provider that uses its session.
-async fn pipeline<F>(answer: F) -> (Station, AliceProvider)
+pub(crate) async fn pipeline<F>(answer: F) -> (Station, AliceProvider)
 where
     F: Fn(&str, &str, &C) -> Vec<Vec<u8>> + Send + Sync + 'static,
 {
@@ -28,8 +29,9 @@ where
     let native = Native::default();
     native.started(station.shared.clone());
     let p = AliceProvider {
-        native: Some(native),
-        ..provider("ws://127.0.0.1:1/not-used")
+        enabled: true,
+        native,
+        ..AliceProvider::new()
     };
     (station, p)
 }
@@ -48,16 +50,28 @@ fn recognized(text: &str, end: bool) -> S {
 #[tokio::test]
 async fn hearing_text_and_voice_share_the_native_session() {
     let (_station, p) = pipeline(|id, _, event| match event {
-        C::AsrRecognize(_) => vec![
-            server_event(id, None, recognized("Сколько", false)),
-            server_event("other", None, recognized("Чужое", true)),
-            server_event(id, None, recognized("Сколько времени", true)),
-        ],
+        C::AsrRecognize(a) => {
+            assert_eq!(
+                (a.lang.as_str(), a.topic.as_str()),
+                ("ru-RU", "quasar-general")
+            );
+            vec![
+                server_event(id, None, recognized("Сколько", false)),
+                server_event("other", None, recognized("Чужое", true)),
+                server_event(id, None, recognized("Сколько времени", true)),
+            ]
+        }
         C::TextInput(_) => vec![
             server_event("other", None, response(Some("Чужое"), vec![])),
             server_event(id, None, response(Some("Сейчас 13:45."), vec![])),
         ],
-        C::TtsGenerate(_) => speech(id),
+        C::TtsGenerate(t) => {
+            assert_eq!(
+                (t.voice.as_str(), t.text.as_str()),
+                ("shitova.us", "Сейчас 13:45.")
+            );
+            speech(id)
+        }
         _ => vec![],
     })
     .await;
@@ -111,14 +125,14 @@ async fn without_a_session_the_provider_fails_at_once() {
     let (station, p) = pipeline(|_, _, _| vec![]).await;
     *station.shared.session.write().await = None;
     let not_started = AliceProvider {
-        native: Some(Native::default()),
+        native: Native::default(),
         ..p.clone()
     };
     for p in [p, not_started] {
         let failed = ask(&p, "привет", soon()).await;
         assert!(matches!(failed, Err(ProviderError::Transport(_))));
         assert!(recognize(&p, None, b"OggS", soon()).await.is_err());
-        assert!(crate::alice::probe(&p, soon()).await.is_err());
+        assert!(crate::alice::probe(&p).await.is_err());
     }
 }
 
@@ -178,14 +192,13 @@ async fn what_the_speaker_can_do_is_settled_before_anything_is_done() {
     }
     assert_eq!(volume(), "6");
 
-    p.native.as_ref().unwrap().carry_out(&loud).await.unwrap();
+    p.native.carry_out(&loud).await.unwrap();
     assert_eq!(volume(), "16");
 
     let timer = directive("set_timer", json!({"duration": 300.0}));
     let ours = judge(&p, &action(vec![timer.clone()]));
     assert!(matches!(ours, Verdict::Say { steps } if matches!(steps[0], Step::Tool(..))));
-    let _aliced = station.shared.deps.schedule.subscribe();
-    let native = p.native.as_ref().unwrap();
+    let native = &p.native;
     let timer = directive("set_timer", json!({"duration": 300.0, "timer_id": "ya-7"}));
     native.carry_out(&timer).await.unwrap();
     assert!(native.can(&directive("cancel_timer", json!({"timer_id": "ya-7"}))));
@@ -214,7 +227,6 @@ async fn a_failure_after_something_was_done_is_said_and_not_handed_over() {
         })
         .await;
         let config = json!({
-            "listen": "127.0.0.1:0",
             "timezone": "UTC",
             "llm": [{"provider": "alice", "model": "alice"}],
         });
@@ -232,11 +244,10 @@ async fn a_failure_after_something_was_done_is_said_and_not_handed_over() {
 async fn an_unknown_timer_or_alarm_is_never_told_to_be_cancelled() {
     let (station, p) = pipeline(|_, _, _| vec![]).await;
     let schedule = &station.shared.deps.schedule;
-    let _aliced = schedule.subscribe();
     let now = Timestamp::now();
     schedule.add_timer(now, 300, "").unwrap();
     schedule.add_alarm(now, "07:00", None, &[1], "").unwrap();
-    let native = p.native.as_ref().unwrap();
+    let native = &p.native;
     for (name, key) in [
         ("cancel_timer", "timer_id"),
         ("pause_timer", "timer_id"),
@@ -268,37 +279,46 @@ fn cloud_stream(id: &str) -> ActivePlayer {
 
 #[tokio::test]
 async fn beside_the_pipeline_the_player_and_the_ring_have_one_owner() {
-    let (station, _) = pipeline(|_, _, _| vec![]).await;
+    let (mut station, _) = pipeline(|_, _, _| vec![]).await;
     let shared = &station.shared;
-    let mut pushed = shared.deps.schedule.subscribe();
-    let names = |pushed: Vec<Directive>| pushed[0].name.clone();
+    let current = || shared.current_player.lock().unwrap().clone();
+    let ours = |command| Event::Done(command, By::Skill);
 
     let play = audio_play_directive("ya", "http://127.0.0.1:9/a.mp3", "", 0);
     execute_directives(shared, std::slice::from_ref(&play), None).await;
-    assert_eq!(names(pushed.try_recv().unwrap()), "audio_play");
-    assert!(
-        !shared.deps.player.loaded(),
-        "the schedule's follower plays it"
-    );
-
-    let current = || shared.current_player.lock().unwrap().clone();
-    note(shared, &play).await;
+    let told = station.events.try_recv().unwrap();
+    let stream = Stream::new("ya", "http://127.0.0.1:9/a.mp3", "", 0);
+    assert_eq!(told, Event::Done(Command::Play(stream), By::Cloud));
+    note(shared, &told).await;
     assert!(current().is_some(), "its own stream goes on");
-    note(shared, &player_pause_directives()[0]).await;
+    note(shared, &ours(Command::Pause)).await;
     assert!(current().unwrap().started.is_none());
-    let ours = audio_play_directive("ours", "http://127.0.0.1:9/b.mp3", "", 0);
-    note(shared, &ours).await;
+    let other = Stream::new("ours", "http://127.0.0.1:9/b.mp3", "", 0);
+    note(shared, &ours(Command::Play(other))).await;
     assert!(current().is_none(), "replaced by a stream of ours");
 
     shared.set_current_player(Some(cloud_stream("ya")));
-    note(shared, &audio_stop_directive()).await;
+    note(shared, &ours(Command::StopPlayer)).await;
     assert!(current().is_none());
 
+    while station.events.try_recv().is_ok() {}
     assert!(!shared.stop_ring().await, "nothing rings");
     shared.deps.sounding.ringing.store(true, Ordering::Relaxed);
     assert!(shared.stop_ring().await);
-    assert_eq!(pushed.try_recv().unwrap(), [stop_directive()]);
-    assert!(pushed.try_recv().is_err());
+    let stopped = Event::Done(Command::Stop, By::Cloud);
+    let told: Vec<Event> = std::iter::from_fn(|| station.events.try_recv().ok()).collect();
+    assert!(told.contains(&stopped), "{told:?}");
+}
+
+#[tokio::test]
+async fn what_the_cloud_stops_and_pauses_goes_through_the_speaker() {
+    let (mut station, _) = pipeline(|_, _, _| vec![]).await;
+    let both = [player_pause_directive(), audio_stop_directive()];
+    execute_directives(&station.shared, &both, None).await;
+    for command in [Command::Pause, Command::StopPlayer] {
+        let told = station.events.try_recv().unwrap();
+        assert_eq!(told, Event::Done(command, By::Cloud));
+    }
 }
 
 #[tokio::test]
@@ -312,10 +332,7 @@ async fn the_next_track_button_asks_the_cloud_only_while_its_stream_has_one() {
     })
     .await;
     let shared = &station.shared;
-    let next = Directive {
-        name: "player_next_track".into(),
-        ..Default::default()
-    };
+    let next = Event::Done(Command::Next, By::Button);
     note(shared, &next).await;
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(asked.try_recv().is_err(), "nothing of the cloud's plays");

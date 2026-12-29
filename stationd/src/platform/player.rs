@@ -1,5 +1,4 @@
-//! The speaker's player without `maind --mediad`: `audio_play` streams an
-//! HLS station or a file over HTTP, symphonia decodes it, and the speaker's
+//! The speaker's player: it streams an HLS station or a file over HTTP, symphonia decodes it, and the speaker's
 //! `aplay` plays it on `default` as mediad did, so maind's Master volume and
 //! stationd's duck apply to it unchanged.
 
@@ -10,7 +9,6 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use anyhow::{Context, bail};
-use prost_types::value::Kind;
 use reqwest::{StatusCode, Url, header};
 use symphonia::core::codecs::audio::AudioDecoderOptions;
 use symphonia::core::errors::Error as DecodeError;
@@ -24,10 +22,8 @@ use tokio::task::JoinHandle;
 
 use super::dsp::DspChain;
 use crate::audio::Resampler;
-use crate::device::{played_directive, stream_field};
 use crate::journal::log;
-use crate::proto::Directive;
-use crate::schedule::Schedule;
+use crate::speaker::Stream;
 
 /// mediad's caps on `default`.
 const RATE: u32 = 48_000;
@@ -52,7 +48,7 @@ pub enum RewindMode {
 /// The stream last begun, until it ends or is stopped.
 #[derive(Clone)]
 struct Track {
-    directive: Directive,
+    stream: Stream,
     at: Arc<Position>,
 }
 
@@ -67,7 +63,10 @@ struct Position {
 /// Plays one stream at a time.
 pub struct Player {
     client: reqwest::Client,
-    schedule: Arc<Schedule>,
+    /// Told the id of a stream that came to its end.
+    ended: Arc<dyn Fn(&str) + Send + Sync>,
+    /// A button's thread is not the runtime's.
+    rt: tokio::runtime::Handle,
     now: Mutex<Option<Playing>>,
     last: Arc<Mutex<Option<Track>>>,
     eq_gains: Arc<Mutex<([f64; 5], f64)>>,
@@ -96,11 +95,13 @@ impl Drop for Playing {
 }
 
 impl Player {
-    /// The stream's end is told to `schedule` as a `stationd_played`.
-    pub fn new(schedule: Arc<Schedule>) -> anyhow::Result<Self> {
+    /// `ended` is told the id of each stream that came to its end or was
+    /// lost.
+    pub fn new(ended: impl Fn(&str) + Send + Sync + 'static) -> anyhow::Result<Self> {
         Ok(Self {
             client: http_client()?,
-            schedule,
+            ended: Arc::new(ended),
+            rt: tokio::runtime::Handle::try_current()?,
             now: Mutex::default(),
             last: Arc::default(),
             eq_gains: Arc::new(Mutex::new(([0.0; 5], 0.0))),
@@ -168,7 +169,7 @@ impl Player {
         } else {
             track.at.ms.load(Ordering::Relaxed)
         };
-        self.play_at(&track.directive, Some(ms))?;
+        self.play_at(&track.stream, Some(ms))?;
         Ok(true)
     }
 
@@ -185,49 +186,30 @@ impl Player {
             RewindMode::Backward => cur_ms.saturating_sub(amount_ms),
             RewindMode::Absolute => amount_ms,
         };
-        self.play_at(&track.directive, Some(target_ms))?;
+        self.play_at(&track.stream, Some(target_ms))?;
         Ok(true)
     }
 
-    /// Carries out a player directive; `None` for any other.
-    pub fn carry_out(&self, d: &Directive) -> Option<anyhow::Result<()>> {
-        match d.name.as_str() {
-            "audio_play" => Some(self.play_at(d, None)),
-            "player_pause" => {
-                lock(&self.now).take();
-                Some(Ok(()))
-            }
-            "audio_stop" => {
-                lock(&self.now).take();
-                lock(&self.last).take();
-                Some(Ok(()))
-            }
-            "player_continue" | "audio_player_continue_directive" => {
-                Some(self.resume().map(|_| ()))
-            }
-            "clear_queue" => Some(Ok(())),
-            _ => None,
-        }
+    pub fn play(&self, stream: &Stream) -> anyhow::Result<()> {
+        self.play_at(stream, None)
     }
 
-    fn play_at(&self, d: &Directive, override_offset_ms: Option<u64>) -> anyhow::Result<()> {
-        let text = |key| match stream_field(d, key) {
-            Some(Kind::StringValue(s)) => Some(s.clone()),
-            _ => None,
-        };
-        let url: Url = text("url").context("no stream url")?.parse()?;
-        let id = text("id").unwrap_or_default();
-        let offset_ms = override_offset_ms.unwrap_or_else(|| match stream_field(d, "offset_ms") {
-            Some(Kind::NumberValue(n)) => n.max(0.0) as u64,
-            _ => 0,
-        });
+    pub fn pause(&self) {
+        lock(&self.now).take();
+    }
+
+    pub fn stop(&self) {
+        lock(&self.now).take();
+        lock(&self.last).take();
+    }
+
+    fn play_at(&self, stream: &Stream, override_offset_ms: Option<u64>) -> anyhow::Result<()> {
+        let url: Url = stream.url.parse().context("bad stream url")?;
+        let offset_ms = override_offset_ms.unwrap_or(stream.offset_ms);
         if override_offset_ms.is_none() {
-            self.set_speed(match stream_field(d, "playback_speed") {
-                Some(Kind::NumberValue(speed)) if *speed > 0.0 => *speed,
-                _ => 1.0,
-            });
+            self.set_speed(stream.speed);
         }
-        let norm_db = normalization_from_directive(d);
+        let (id, hls, norm_db) = (stream.id.clone(), stream.hls, stream.gain_db);
         let eq_gains = self.eq_gains.clone();
         let eq_gen = self.eq_gen.clone();
         let speed_x100 = self.speed_x100.clone();
@@ -241,15 +223,14 @@ impl Player {
             ..Default::default()
         });
         *lock(&self.last) = Some(Track {
-            directive: d.clone(),
+            stream: stream.clone(),
             at: at.clone(),
         });
         let fetched_at = at.clone();
         let last = self.last.clone();
         let (tx, rx) = mpsc::channel(AHEAD);
         let client = self.client.clone();
-        let hls = text("format").as_deref() == Some("HLS");
-        let fetch = tokio::spawn(async move {
+        let fetch = self.rt.spawn(async move {
             let fetched = if hls {
                 crate::platform::hls::audio(client, url, tx, &fetched_at.live).await
             } else {
@@ -261,8 +242,8 @@ impl Player {
         });
         let stop = Arc::new(AtomicBool::new(false));
         let aplay = Arc::new(Mutex::new(None));
-        let (stopped, out, schedule) = (stop.clone(), aplay.clone(), self.schedule.clone());
-        let rt = tokio::runtime::Handle::try_current().ok();
+        let (stopped, out) = (stop.clone(), aplay.clone());
+        let (ended, rt) = (self.ended.clone(), self.rt.clone());
         std::thread::spawn(move || {
             let mut output = Output::default();
             let mut write_fn = |stereo: &[i16]| {
@@ -281,7 +262,7 @@ impl Player {
             let started = output.stdin.is_some();
             let played = played.and_then(|()| output.finish(&out));
             let failed = failure_sound(hls, started, stopped.load(Ordering::Relaxed));
-            if let (Some(sound), Some(rt)) = (failed, rt) {
+            if let Some(sound) = failed {
                 log(format_args!("player: {id} did not start"));
                 rt.spawn(crate::playback::play_stock(sound));
             }
@@ -294,28 +275,11 @@ impl Player {
             if !stopped.load(Ordering::Relaxed) {
                 log(format_args!("player: {id} ended"));
                 lock(&last).take_if(|t| Arc::ptr_eq(&t.at, &at));
-                if let Err(err) = schedule.send(vec![played_directive(&id)]) {
-                    log(format_args!("player: {err:#}"));
-                }
+                ended(&id);
             }
         });
         *now = Some(Playing { stop, aplay, fetch });
         Ok(())
-    }
-}
-
-/// Extracts ReplayGain normalization dB from `stream.normalization` if present.
-fn normalization_from_directive(d: &Directive) -> f64 {
-    let Some(Kind::StructValue(norm)) = stream_field(d, "normalization") else {
-        return 0.0;
-    };
-    let num = |k: &str| match norm.fields.get(k)?.kind.as_ref()? {
-        Kind::NumberValue(n) => Some(*n),
-        _ => None,
-    };
-    match (num("integrated_loudness"), num("true_peak")) {
-        (Some(lufs), peak) => DspChain::normalization_db(lufs, peak.unwrap_or(0.0)),
-        _ => 0.0,
     }
 }
 
@@ -584,22 +548,9 @@ mod tests {
     use wiremock::matchers::path;
     use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
-    #[test]
-    fn stops_and_pauses_but_leaves_other_directives() {
-        use crate::device::{audio_stop_directive, player_pause_directives, sound_mute_directive};
-        let player = player();
-        let mut ds = player_pause_directives();
-        ds.push(audio_stop_directive());
-        for d in &ds {
-            assert!(player.carry_out(d).unwrap().is_ok(), "{}", d.name);
-        }
-        assert!(player.carry_out(&sound_mute_directive(true)).is_none());
-    }
-
     fn player() -> Player {
         let _ = rustls::crypto::ring::default_provider().install_default();
-        let schedule = Schedule::load(None, jiff::tz::TimeZone::UTC).unwrap();
-        Player::new(Arc::new(schedule)).unwrap()
+        Player::new(|_| {}).unwrap()
     }
 
     /// About `seconds` of 48 kHz mono MP3 silence, in frames of 24 ms.
@@ -634,11 +585,11 @@ mod tests {
     #[tokio::test]
     async fn a_new_stream_starts_at_its_own_speed_and_is_forgotten_at_its_end() {
         let player = player();
-        let d = crate::device::audio_play_directive("s", "http://127.0.0.1:9/a.mp3", "", 0);
+        let stream = Stream::new("s", "http://127.0.0.1:9/a.mp3", "", 0);
         player.set_speed(2.0);
-        player.play_at(&d, Some(5_000)).unwrap();
+        player.play_at(&stream, Some(5_000)).unwrap();
         assert_eq!(player.speed(), 2.0, "a seek keeps the speed");
-        player.play_at(&d, None).unwrap();
+        player.play(&stream).unwrap();
         assert_eq!(player.speed(), 1.0);
         for _ in 0..500 {
             if lock(&player.last).is_none() {
@@ -657,7 +608,7 @@ mod tests {
             live: AtomicBool::new(true),
         };
         *lock(&player.last) = Some(Track {
-            directive: crate::device::audio_play_directive("s", "http://127.0.0.1:9/a", "", 0),
+            stream: Stream::new("s", "http://127.0.0.1:9/a", "", 0),
             at: Arc::new(at),
         });
         assert!(!player.rewind(RewindMode::Forward, 1_000).unwrap());

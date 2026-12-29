@@ -1,7 +1,6 @@
-//! `platform.own`: what `maind --platformd` did that the speaker needs
-//! without maind. Wi-Fi recovery and setup, the volume at start, the buttons, the
-//! segment clock, the clock file and the TCP congestion control; and the
-//! player of `maind --mediad`.
+//! The speaker's hardware: Wi-Fi recovery and setup, the volume at start,
+//! the buttons, the segment clock, the clock file, the TCP congestion control
+//! and the player.
 
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -11,17 +10,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::mpsc;
 
-use crate::device::{
-    QUASAR_DATA, audio_stop_directive, player_pause_directives, say_directive, stop_directive,
-    volume_now,
-};
+use crate::device::{QUASAR_DATA, volume_now};
 use crate::eou;
 use crate::journal::log;
-use crate::maind::{CONFIRM_BEFORE, Confirm, Spot};
+use crate::listen::{CONFIRM_BEFORE, Confirm, Spot};
 use crate::playback;
-use crate::proto::Directive;
 use crate::ring::{Flash, Ring, Show};
-use crate::schedule::Schedule;
+use crate::speaker::{By, Command, Speaker};
 use crate::voice::{Heeding, Sounding};
 
 pub mod bluetooth;
@@ -92,7 +87,7 @@ const SETUP_SHOW_EVERY: Duration = Duration::from_secs(5);
 pub fn start(
     volume: Arc<Volume>,
     mute: Arc<MicMute>,
-    schedule: Arc<Schedule>,
+    speaker: Arc<dyn Speaker>,
     sounding: Arc<Sounding>,
     listen: mpsc::UnboundedSender<()>,
     ring: Arc<Ring>,
@@ -122,7 +117,7 @@ pub fn start(
         spec.device_type
     ));
     let muted = mute.clone();
-    let mute_schedule = schedule.clone();
+    let mute_speaker = speaker.clone();
     let is_lite = spec.model == profile::ResolvedModel::YandexMicro;
     let stop_on_mute = is_lite;
     let held = Arc::new(AtomicU64::new(0));
@@ -155,13 +150,13 @@ pub fn start(
                     if buttons_blocked() {
                         return;
                     }
-                    let name = match gesture {
+                    let switch = match gesture {
                         buttons::Gesture::SwipeRight | buttons::Gesture::ActionDoubleClick => {
-                            "player_next_track"
+                            Command::Next
                         }
-                        buttons::Gesture::SwipeLeft => "player_previous_track",
+                        buttons::Gesture::SwipeLeft => Command::Previous,
                     };
-                    log(format_args!("buttons: gesture {gesture:?} -> {name}"));
+                    log(format_args!("buttons: gesture {gesture:?}"));
                     // A swipe begins on a volume key, which has moved the level.
                     if gesture != buttons::Gesture::ActionDoubleClick
                         && let Some(level) = level_before.take()
@@ -169,13 +164,7 @@ pub fn start(
                     {
                         log(format_args!("buttons: volume: {err:#}"));
                     }
-                    let switch = Directive {
-                        name: name.into(),
-                        ..Default::default()
-                    };
-                    if let Err(err) = schedule.send(vec![switch]) {
-                        log(format_args!("buttons: {name}: {err:#}"));
-                    }
+                    let _ = speaker.run(switch, By::Button);
                     return;
                 }
             }
@@ -223,14 +212,11 @@ pub fn start(
                         return;
                     }
                     let playing = sounding.playing.load(Ordering::Relaxed);
-                    let mut directives = vec![stop_directive()];
-                    if playing {
-                        directives.push(audio_stop_directive());
-                    }
-                    let schedule = schedule.clone();
+                    let speaker = speaker.clone();
                     let stop = move || {
-                        if let Err(err) = schedule.send(directives) {
-                            log(format_args!("buttons: stop: {err:#}"));
+                        let _ = speaker.run(Command::Stop, By::Button);
+                        if playing {
+                            let _ = speaker.run(Command::StopPlayer, By::Button);
                         }
                     };
                     if is_lite && playing {
@@ -257,7 +243,7 @@ pub fn start(
                     if muted { "off" } else { "on" }
                 ));
                 if muted && stop_on_mute {
-                    let _ = mute_schedule.send(vec![stop_directive()]);
+                    let _ = mute_speaker.run(Command::Stop, By::Button);
                 }
                 ring.flash(if muted { Flash::Mute } else { Flash::Unmute });
                 ring.mute(muted);
@@ -331,27 +317,18 @@ pub fn volume_cue(ring: Arc<Ring>, clock: mpsc::UnboundedSender<u32>) -> volume:
 
 const NO_NEXT_TRACK: &str = "Следующего трека нет";
 
-/// What a command word does.
-#[derive(Debug, PartialEq)]
-enum Command {
-    Send(Vec<Directive>),
-    Volume(i8),
-}
-
 /// «стоп» ends a ring, as the action button does; over the player it
 /// pauses, as «Алиса, стоп» does, so that «продолжи» can resume it.
 /// Nothing comes after a station or a track: «дальше» says so rather
 /// than leave the word unanswered.
 fn command(word: &str, heeding: Heeding) -> Option<Command> {
     Some(match (heeding, word) {
-        (Heeding::Ring, "стоп" | "хватит") => Command::Send(vec![stop_directive()]),
-        (Heeding::Player, "стоп" | "хватит" | "пауза") => {
-            Command::Send(player_pause_directives())
-        }
-        (Heeding::Player, "тише") => Command::Volume(-VOLUME_STEP),
-        (Heeding::Player, "громче") => Command::Volume(VOLUME_STEP),
+        (Heeding::Ring, "стоп" | "хватит") => Command::Stop,
+        (Heeding::Player, "стоп" | "хватит" | "пауза") => Command::Pause,
+        (Heeding::Player, "тише") => Command::VolumeStep(-VOLUME_STEP),
+        (Heeding::Player, "громче") => Command::VolumeStep(VOLUME_STEP),
         (Heeding::Player, "дальше" | "следующий") => {
-            Command::Send(vec![say_directive(NO_NEXT_TRACK)])
+            Command::Say(NO_NEXT_TRACK.into())
         }
         _ => return None,
     })
@@ -362,27 +339,15 @@ fn command(word: &str, heeding: Heeding) -> Option<Command> {
 pub async fn obey(
     mut words: mpsc::UnboundedReceiver<String>,
     sounding: Arc<Sounding>,
-    volume: Arc<Volume>,
-    schedule: Arc<Schedule>,
+    speaker: Arc<dyn Speaker>,
 ) {
     while let Some(word) = words.recv().await {
         let Some(heeding) = sounding.heeding() else {
             continue;
         };
-        match command(&word, heeding) {
-            Some(Command::Send(directives)) => {
-                log(format_args!("commands: «{word}» over {heeding:?}"));
-                if let Err(err) = schedule.send(directives) {
-                    log(format_args!("commands: {err:#}"));
-                }
-            }
-            Some(Command::Volume(delta)) => match volume.step(delta) {
-                Ok(level) => log(format_args!("commands: «{word}», volume {level}")),
-                Err(err) => log(format_args!("commands: volume: {err:#}")),
-            },
-            None => log(format_args!(
-                "commands: «{word}» does nothing over {heeding:?}"
-            )),
+        log(format_args!("commands: «{word}» over {heeding:?}"));
+        if let Some(command) = command(&word, heeding) {
+            let _ = speaker.run(command, By::Button);
         }
     }
 }
@@ -564,7 +529,7 @@ fn keep_sample(dir: PathBuf, pcm: Vec<i16>, word: String, verdict: Option<bool>)
         };
         let at = jiff::Timestamp::now().strftime("%Y%m%d-%H%M%S%.3f");
         let path = dir.join(format!("{at}-{word}-{what}.wav"));
-        let wav = crate::speech::convert::wav(&pcm, crate::maind::mic::SAMPLE_RATE);
+        let wav = crate::speech::convert::wav(&pcm, crate::listen::SAMPLE_RATE);
         if let Err(err) = std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&path, wav)) {
             log(format_args!("wake: {}: {err}", path.display()));
         }
@@ -672,17 +637,16 @@ mod tests {
 
     #[test]
     fn command_words_stop_the_ring_and_steer_the_player() {
-        let stop = Some(Command::Send(vec![stop_directive()]));
-        assert_eq!(command("стоп", Heeding::Ring), stop);
-        assert_eq!(command("хватит", Heeding::Ring), stop);
+        assert_eq!(command("стоп", Heeding::Ring), Some(Command::Stop));
+        assert_eq!(command("хватит", Heeding::Ring), Some(Command::Stop));
         assert_eq!(command("тише", Heeding::Ring), None);
-        let pause = Some(Command::Send(player_pause_directives()));
         for word in ["стоп", "хватит", "пауза"] {
-            assert_eq!(command(word, Heeding::Player), pause);
+            assert_eq!(command(word, Heeding::Player), Some(Command::Pause));
         }
-        assert_eq!(command("тише", Heeding::Player), Some(Command::Volume(-1)));
-        assert_eq!(command("громче", Heeding::Player), Some(Command::Volume(1)));
-        let no_next = Some(Command::Send(vec![say_directive(NO_NEXT_TRACK)]));
+        let step = |delta| Some(Command::VolumeStep(delta));
+        assert_eq!(command("тише", Heeding::Player), step(-1));
+        assert_eq!(command("громче", Heeding::Player), step(1));
+        let no_next = Some(Command::Say(NO_NEXT_TRACK.into()));
         assert_eq!(command("дальше", Heeding::Player), no_next);
         assert_eq!(command("следующий", Heeding::Player), no_next);
         assert_eq!(command("дальше", Heeding::Ring), None);

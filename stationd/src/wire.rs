@@ -3,32 +3,30 @@
 //! Protocol messages are `"AAPI"` followed by a protobuf body. Audio frames are
 //! a big-endian `u32` stream id followed by Ogg/Opus bytes.
 
+#[cfg(test)]
 use prost::Message;
 
+#[cfg(test)]
 use crate::proto::{ClientMessage, ServerMessage};
 
 pub const PREFIX: &[u8; 4] = b"AAPI";
 
-#[derive(Debug, thiserror::Error)]
-pub enum WireError {
-    #[error("frame is shorter than its header")]
-    Truncated,
-    #[error("protobuf decode failed: {0}")]
-    Decode(#[from] prost::DecodeError),
-}
-
-/// A binary WebSocket message from aliced.
+/// What the fake cloud of the tests receives.
+#[cfg(test)]
 #[derive(Debug, PartialEq)]
-pub enum ClientFrame {
+pub(crate) enum ClientFrame {
     Proto(ClientMessage),
     Audio { stream: u32, data: Vec<u8> },
 }
 
-pub fn decode_client(frame: &[u8]) -> Result<ClientFrame, WireError> {
+#[cfg(test)]
+pub(crate) fn decode_client(frame: &[u8]) -> Result<ClientFrame, String> {
     match frame.strip_prefix(PREFIX.as_slice()) {
-        Some(body) => Ok(ClientFrame::Proto(ClientMessage::decode(body)?)),
+        Some(body) => ClientMessage::decode(body)
+            .map(ClientFrame::Proto)
+            .map_err(|e| e.to_string()),
         None => {
-            let (head, data) = frame.split_first_chunk::<4>().ok_or(WireError::Truncated)?;
+            let (head, data) = frame.split_first_chunk::<4>().ok_or("a short frame")?;
             Ok(ClientFrame::Audio {
                 stream: u32::from_be_bytes(*head),
                 data: data.to_vec(),
@@ -37,12 +35,9 @@ pub fn decode_client(frame: &[u8]) -> Result<ClientFrame, WireError> {
     }
 }
 
-pub fn encode_server(msg: &ServerMessage) -> Vec<u8> {
-    let mut out = Vec::with_capacity(PREFIX.len() + msg.encoded_len());
-    out.extend_from_slice(PREFIX);
-    msg.encode(&mut out)
-        .expect("Vec<u8> grows on demand, encoding cannot run out of space");
-    out
+#[cfg(test)]
+pub(crate) fn encode_server(msg: &ServerMessage) -> Vec<u8> {
+    [PREFIX.as_slice(), &msg.encode_to_vec()].concat()
 }
 
 pub fn audio_frame(stream: u32, data: &[u8]) -> Vec<u8> {
@@ -56,29 +51,7 @@ pub fn audio_frame(stream: u32, data: &[u8]) -> Vec<u8> {
 mod tests {
     use super::*;
     use crate::fixtures;
-    use crate::proto::{
-        CloseReason, client_event::Event as C, client_message, server_event::Event as S,
-        server_message, stream_control,
-    };
-
-    fn client(hex_body: &str) -> ClientMessage {
-        let mut frame = PREFIX.to_vec();
-        frame.extend(hex::decode(hex_body).unwrap());
-        match decode_client(&frame).unwrap() {
-            ClientFrame::Proto(msg) => msg,
-            other => panic!("expected proto, got {other:?}"),
-        }
-    }
-
-    fn client_event(hex_body: &str) -> (String, Option<i64>, C) {
-        match client(hex_body).message {
-            Some(client_message::Message::Event(ev)) => {
-                let header = ev.header.unwrap();
-                (header.message_id, header.stream_id, ev.event.unwrap())
-            }
-            other => panic!("expected event, got {other:?}"),
-        }
-    }
+    use crate::proto::{server_event::Event as S, server_message};
 
     fn server(hex_body: &str) -> ServerMessage {
         ServerMessage::decode(hex::decode(hex_body).unwrap().as_slice()).unwrap()
@@ -89,66 +62,6 @@ mod tests {
             Some(server_message::Message::Event(ev)) => ev.event.unwrap(),
             other => panic!("expected event, got {other:?}"),
         }
-    }
-
-    #[test]
-    fn decodes_voice_input_header_and_stream() {
-        let (id, stream, event) = client_event(fixtures::VOICE_INPUT);
-        assert_eq!(id, "m-voice");
-        assert_eq!(stream, Some(1));
-        let C::VoiceInput(req) = event else {
-            panic!("{event:?}")
-        };
-        let header = req.header.unwrap();
-        assert_eq!(header.request_id.as_deref(), Some("req-1"));
-        assert_eq!(header.sequence_number, Some(11));
-    }
-
-    #[test]
-    fn decodes_control_events() {
-        assert!(matches!(
-            client_event(fixtures::SYNC_REQUEST).2,
-            C::SynchronizeStateRequest(_)
-        ));
-        assert!(matches!(client_event(fixtures::ACK).2, C::Ack(_)));
-        let C::ContinueRequest(r) = client_event(fixtures::CONTINUE).2 else {
-            panic!()
-        };
-        assert_eq!(r.request_message_id, "m-voice");
-        let C::CancelRequest(r) = client_event(fixtures::CANCEL_LOCAL).2 else {
-            panic!()
-        };
-        assert_eq!(r.request_message_id, "m-voice");
-        let C::RequestStat(s) = client_event(fixtures::REQUEST_STAT).2 else {
-            panic!()
-        };
-        assert_eq!(
-            (s.request_message_id.as_str(), s.error.as_deref()),
-            ("m-voice", Some("e"))
-        );
-    }
-
-    #[test]
-    fn decodes_client_stream_control() {
-        let Some(client_message::Message::StreamControl(close)) =
-            client(fixtures::CLIENT_CLOSE).message
-        else {
-            panic!()
-        };
-        assert_eq!(close.stream_id, 1);
-        let Some(stream_control::Action::Close(c)) = close.action else {
-            panic!()
-        };
-        assert_eq!(c.reason, CloseReason::Cancel as i32);
-        let Some(client_message::Message::StreamControl(spot)) =
-            client(fixtures::SPOTTER_END).message
-        else {
-            panic!()
-        };
-        assert!(matches!(
-            spot.action,
-            Some(stream_control::Action::SpotterEnd(_))
-        ));
     }
 
     #[test]
@@ -217,6 +130,6 @@ mod tests {
                 data: b"OggS".to_vec()
             }
         );
-        assert!(matches!(decode_client(&[0, 1]), Err(WireError::Truncated)));
+        assert!(decode_client(&[0, 1]).is_err());
     }
 }

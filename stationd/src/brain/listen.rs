@@ -24,7 +24,7 @@ impl Brain {
 
     /// Measures the utterance `ogg`, learns from it and decides how to
     /// answer; `None` if it cannot be decoded.
-    pub async fn assess(&self, id: &str, request_id: Option<&str>, ogg: &[u8]) -> Option<Verdict> {
+    pub async fn assess(&self, id: &str, ogg: &[u8]) -> Option<Verdict> {
         let settings = self.voice_settings();
         let started = Instant::now();
         let owned = ogg.to_vec();
@@ -47,16 +47,15 @@ impl Brain {
         if let Err(e) = self.heard.learn(&settings, &features) {
             log(format_args!("{id}: voice baseline not saved: {e}"));
         }
-        let name = request_id.unwrap_or(id);
         let notes = verdict.notes.join(", ");
         if settings.calibration {
             log(format_args!(
                 "{id}: voice {} in {took_ms} ms [{notes}]",
-                measurements(name, &features)
+                measurements(id, &features)
             ));
             if settings.save_audio
                 && let Err(e) =
-                    voice_features::keep_audio(&self.config.dir.join(DEBUG_DIR), name, ogg)
+                    voice_features::keep_audio(&self.config.dir.join(DEBUG_DIR), id, ogg)
             {
                 log(format_args!("{id}: utterance not saved: {e}"));
             }
@@ -64,7 +63,7 @@ impl Brain {
             log(format_args!("{id}: voice: {notes}"));
         }
         self.heard.record(Heard {
-            request_id: name.to_owned(),
+            request_id: id.to_owned(),
             at: self.local_now().strftime("%H:%M:%S").to_string(),
             features,
             took_ms,

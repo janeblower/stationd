@@ -22,11 +22,10 @@ use super::turn::{TURN_TIMEOUT, run_server_action, run_text_turn};
 use super::voice::handle_voice_turn;
 use super::{AbortOnDrop, YandexDeps, prepare};
 use crate::brain::Brain;
-use crate::device::sound_set_level_directive;
 use crate::duck::{Ducker, Mixer};
-use crate::maind::Spot;
+use crate::listen::Spot;
 use crate::platform::bluetooth::{BluetoothController, BluezBus};
-use crate::platform::{MicMute, Player as MediaPlayer, Volume};
+use crate::platform::{MicMute, Volume};
 use crate::proto::{
     AliceResponse, AliceResponseHeader, Directive, EventHeader, OutputSpeech, Response,
     ServerEvent, ServerMessage, SynchronizeStateResponse, TtsSpeak, VoiceResponse,
@@ -35,6 +34,7 @@ use crate::proto::{
 };
 use crate::ring::Ring;
 use crate::schedule::{Kind as ScheduleKind, Schedule};
+use crate::speaker::Event;
 use crate::voice::Sounding;
 use crate::wire::{ClientFrame, audio_frame, decode_client, encode_server};
 use crate::yandex::YandexConfig;
@@ -43,9 +43,15 @@ use crate::yandex::backend::BackendClient;
 use crate::yandex::glagol::{GlagolCommand, GlagolState};
 use crate::yandex::identity::DeviceIdentity;
 use crate::yandex::keymaster::Signer;
+use crate::yandex::test_directives::{
+    alarm_add_directive, alarm_cancel_directive, sound_set_level_directive, timer_cancel_directive,
+    timer_pause_directive, timer_resume_directive, timer_set_directive,
+};
 use crate::yandex::uniproxy::{UniProxyHandle, UniProxySettings};
 
 mod native;
+
+pub(crate) use native::pipeline;
 
 struct FakeMixer(Arc<AtomicU8>);
 impl Mixer for FakeMixer {
@@ -88,9 +94,10 @@ fn server_event(header: EventHeader, event: S) -> Vec<u8> {
 }
 
 /// A runtime with fake hardware and no session yet.
-struct Station {
+pub(crate) struct Station {
     dir: PathBuf,
     shared: Arc<SharedState>,
+    events: broadcast::Receiver<Event>,
     follow_up: mpsc::UnboundedReceiver<()>,
 }
 
@@ -126,8 +133,10 @@ impl Station {
         let volume = Arc::new(Volume::new(Box::new(FakeMixer(mixer_val.clone())), &dir));
         let tz = jiff::tz::TimeZone::get("UTC").unwrap();
         let path = Some(dir.join("schedule.json"));
-        let schedule = Arc::new(Schedule::load(path, tz).unwrap().ringing_here(true));
-        let player = Arc::new(MediaPlayer::new(schedule.clone()).unwrap());
+        let schedule = Arc::new(Schedule::load(path, tz).unwrap());
+        let speaker =
+            Arc::new(crate::station::Station::new(volume.clone(), schedule.clone()).unwrap());
+        let events = speaker.events();
         let ring = Ring::spawn(&dir.join("fb"), &dir, &dir.join("left"), true);
         let ducker = Arc::new(Ducker::new(
             Box::new(FakeMixer(mixer_val.clone())),
@@ -169,7 +178,7 @@ impl Station {
         ));
         let (follow_tx, follow_up) = mpsc::unbounded_channel();
         let mute = Arc::new(MicMute::default());
-        let config = r#"{"listen": "127.0.0.1:0", "timezone": "UTC"}"#;
+        let config = r#"{"timezone": "UTC"}"#;
         let brain = Brain::new(
             crate::config::Config::from_json(config).unwrap(),
             Default::default(),
@@ -178,7 +187,8 @@ impl Station {
         let deps = YandexDeps {
             brain: Arc::new(brain),
             volume,
-            player,
+            player: speaker.player.clone(),
+            speaker,
             schedule,
             ring,
             ducker,
@@ -202,6 +212,7 @@ impl Station {
         Self {
             dir,
             shared: Arc::new(shared),
+            events,
             follow_up,
         }
     }
@@ -505,10 +516,10 @@ async fn music_in_the_answer_leaves_no_follow_up() {
 async fn cloud_alarm_ids_outlive_a_restart() {
     let station = Station::new();
     let alarm = |id: &str| {
-        crate::device::alarm_add_directive(
+        alarm_add_directive(
             id,
             jiff::civil::time(7, 30, 0, 0),
-            &crate::device::AlarmDays::Weekdays(vec![1]),
+            &[1],
             &jiff::tz::TimeZone::UTC,
             "",
         )
@@ -517,7 +528,7 @@ async fn cloud_alarm_ids_outlive_a_restart() {
 
     let restarted = Station::at(station.dir.clone());
     let shared = &restarted.shared;
-    let cancel = |id: &str| [crate::device::alarm_cancel_directive(id)];
+    let cancel = |id: &str| [alarm_cancel_directive(id)];
     execute_directives(shared, &cancel("ya-1"), None).await;
     let left = shared.deps.schedule.list();
     assert_eq!(left.len(), 1);
@@ -763,7 +774,7 @@ async fn glagol_text_turn_and_directives_drive_uniproxy_and_volume() {
     assert!((glagol_rx.borrow().volume - 0.8).abs() < 1e-6);
 
     // Verify timer_set -> TDeviceState.timers -> pause/resume -> cancel and alarm_add -> alarms_state iCal
-    let timer_dir = crate::device::timer_set_directive("yt-1", 1000, 30, "чай");
+    let timer_dir = timer_set_directive("yt-1", 1000, 30, "чай");
     execute_directives(&shared, &[timer_dir], None).await;
     assert_eq!(shared.deps.schedule.list().len(), 1);
     let st_with_timer = shared.device_state().await;
@@ -771,27 +782,12 @@ async fn glagol_text_turn_and_directives_drive_uniproxy_and_volume() {
     assert_eq!(timers.active_timers.len(), 1);
     assert_eq!(timers.active_timers[0].timer_id, "yt-1");
     assert!(!timers.active_timers[0].paused);
-    execute_directives(
-        &shared,
-        &[crate::device::timer_pause_directive("yt-1")],
-        None,
-    )
-    .await;
+    execute_directives(&shared, &[timer_pause_directive("yt-1")], None).await;
     assert!(shared.deps.schedule.list()[0].paused_left.is_some());
     assert!(shared.device_state().await.timers.unwrap().active_timers[0].paused);
-    execute_directives(
-        &shared,
-        &[crate::device::timer_resume_directive("yt-1")],
-        None,
-    )
-    .await;
+    execute_directives(&shared, &[timer_resume_directive("yt-1")], None).await;
     assert!(shared.deps.schedule.list()[0].paused_left.is_none());
-    execute_directives(
-        &shared,
-        &[crate::device::timer_cancel_directive("yt-1")],
-        None,
-    )
-    .await;
+    execute_directives(&shared, &[timer_cancel_directive("yt-1")], None).await;
     assert!(shared.deps.schedule.list().is_empty());
 
     // Verify live 5-band Equalizer protobuf directive (TSetFixedEqualizerBandsDirective)
@@ -856,10 +852,10 @@ async fn glagol_text_turn_and_directives_drive_uniproxy_and_volume() {
     assert!(shared.notif_ring_hold.lock().await.is_none());
 
     let alarm_tz = jiff::tz::TimeZone::get("UTC").unwrap();
-    let alarm_dir = crate::device::alarm_add_directive(
+    let alarm_dir = alarm_add_directive(
         "ya-1",
         jiff::civil::time(7, 30, 0, 0),
-        &crate::device::AlarmDays::Weekdays(vec![1, 3, 5]),
+        &[1, 3, 5],
         &alarm_tz,
         "Подъём",
     );
@@ -923,12 +919,7 @@ async fn glagol_text_turn_and_directives_drive_uniproxy_and_volume() {
     assert!(crate::platform::buttons_blocked());
     crate::platform::set_buttons_blocked(false);
 
-    execute_directives(
-        &shared,
-        &[crate::device::alarm_cancel_directive("ya-1")],
-        None,
-    )
-    .await;
+    execute_directives(&shared, &[alarm_cancel_directive("ya-1")], None).await;
     assert!(shared.device_state().await.alarms_state.is_empty());
 
     // Verify @@mm_stack_engine_get_next callback capture
@@ -937,7 +928,7 @@ async fn glagol_text_turn_and_directives_drive_uniproxy_and_volume() {
         name: "@@mm_stack_engine_get_next".into(),
         analytics_type: String::new(),
         is_led_silent: false,
-        payload: Some(crate::device::json_struct(
+        payload: Some(crate::proto::json_struct(
             serde_json::json!({"stack_session_id": "s-42"})
                 .as_object()
                 .unwrap()

@@ -182,7 +182,7 @@ impl Preset {
         let compatible = std::fs::read("/proc/device-tree/compatible").unwrap_or_default();
         Self::from_compatible(&compatible).unwrap_or_else(|| {
             log(format_args!(
-                "capture: unknown model {:?}, running as cucumber; choose a preset with -P",
+                "capture: unknown model {:?}, running as cucumber",
                 String::from_utf8_lossy(&compatible)
             ));
             &CUCUMBER_PRESET

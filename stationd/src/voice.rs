@@ -1,34 +1,28 @@
-//! `voice.mode = "own"`: stationd answers the wake word on the speaker
-//! itself. One answer at a time: a new wake word cuts the current one off,
-//! speech and all. Reminders are spoken here too, since aliced, blocked,
-//! would not ask for them, and timers and alarms ring here until the wake
-//! word. As with aliced, the wake word is answered by aliced's «listening»
-//! sound and ring, and maind's player is turned down until the answer ends.
+//! stationd's own answers. One at a time: a new wake word cuts the current
+//! one off, speech and all. Reminders are spoken here too, and timers and
+//! alarms ring here until the wake word. The player is turned down until the
+//! answer ends.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use futures_util::future::{BoxFuture, maybe_done};
-use prost_types::value::Kind;
 use tokio::sync::{Mutex, broadcast, mpsc};
 use tokio::task::JoinHandle;
 
 use crate::audio::encode_ogg_opus;
 use crate::brain::Brain;
 use crate::capture::Capture;
-use crate::device::{
-    PLAYED_ACTION, Player, STOP_ACTION, played_id, rings_alarm, said_text, stream_field,
-};
+use crate::device::Player;
 use crate::duck::{self, Duck, Ducker};
 use crate::eou::End;
 use crate::journal::log;
-use crate::maind::{Spot, mic};
+use crate::listen::{SAMPLE_RATE, Spot};
 use crate::playback;
-use crate::proto::Directive;
-use crate::request::{self, Progress};
+use crate::request::{self, Speech, VoiceRequest};
 use crate::ring::{self, Flash, Ring, Show};
-use crate::session::VoiceRequest;
+use crate::speaker::{Command, Event};
 use crate::speech::Live;
 
 /// What answers and plays; the real one is [`Speaker`].
@@ -36,19 +30,15 @@ pub trait Mouth: Send + Sync + 'static {
     /// Starts recognizing the phrase from its `audio` while it is said, if
     /// the first stt route can.
     fn listen(&self, audio: mpsc::UnboundedReceiver<Arc<[i16]>>) -> Option<Live>;
-    /// Answers `ogg`, reporting as a voice request does.
+    /// Answers `ogg`.
     fn answer(
         &self,
         ogg: Vec<u8>,
         player: Option<Player>,
         live: Option<Live>,
-        progress: mpsc::UnboundedSender<Progress>,
+        speech: Speech,
     ) -> BoxFuture<'static, ()>;
-    fn say(
-        &self,
-        text: String,
-        progress: mpsc::UnboundedSender<Progress>,
-    ) -> BoxFuture<'static, ()>;
+    fn say(&self, text: String, speech: Speech) -> BoxFuture<'static, ()>;
     /// Plays the Ogg/Opus pieces until `audio` closes.
     fn play(&self, audio: mpsc::UnboundedReceiver<Vec<u8>>) -> BoxFuture<'static, ()>;
     /// Plays the «listening» sound.
@@ -59,7 +49,7 @@ pub trait Mouth: Send + Sync + 'static {
     }
     /// Rings a timer, or an alarm that grows louder, until dropped.
     fn chime(&self, alarm: bool) -> BoxFuture<'static, ()>;
-    /// Turns maind's player down until the result is dropped.
+    /// Turns the player down until the result is dropped.
     fn duck(&self) -> Duck;
     /// Lights the ring with `show` until the result is dropped.
     fn ring(&self, show: Show) -> Option<ring::Hold> {
@@ -79,11 +69,9 @@ pub struct Speaker {
     pub capture: Option<Arc<Capture>>,
     pub ducker: Arc<Ducker>,
     pub ring: Arc<Ring>,
-    /// `platform.own`: the speaker's own cues that maind would give.
-    pub own_platform: bool,
 }
 
-/// A player at the volume maind's own player has, ducked or not, also
+/// A player at the volume the media player has, ducked or not, also
 /// when the volume changes while it plays.
 fn player(ducker: &Arc<Ducker>) -> Option<playback::Player> {
     let gain = ducker.level().map(|level| {
@@ -100,7 +88,7 @@ fn player(ducker: &Arc<Ducker>) -> Option<playback::Player> {
 
 impl Mouth for Speaker {
     fn listen(&self, audio: mpsc::UnboundedReceiver<Arc<[i16]>>) -> Option<Live> {
-        self.brain.listen_live(audio, mic::SAMPLE_RATE)
+        self.brain.listen_live(audio, SAMPLE_RATE)
     }
 
     fn answer(
@@ -108,27 +96,19 @@ impl Mouth for Speaker {
         ogg: Vec<u8>,
         player: Option<Player>,
         live: Option<Live>,
-        progress: mpsc::UnboundedSender<Progress>,
+        speech: Speech,
     ) -> BoxFuture<'static, ()> {
         let req = VoiceRequest {
-            message_id: uuid::Uuid::new_v4().to_string(),
-            stream: 0,
-            request_id: None,
-            sequence_number: None,
+            id: uuid::Uuid::new_v4().to_string(),
             audio: ogg,
             player,
         };
         let (brain, capture) = (self.brain.clone(), self.capture.clone());
-        Box::pin(request::handle(brain, None, live, capture, req, progress))
+        Box::pin(request::handle(brain, live, capture, req, speech))
     }
 
-    fn say(
-        &self,
-        text: String,
-        progress: mpsc::UnboundedSender<Progress>,
-    ) -> BoxFuture<'static, ()> {
-        let id = uuid::Uuid::new_v4().to_string();
-        Box::pin(request::say(self.brain.clone(), id, text, progress))
+    fn say(&self, text: String, speech: Speech) -> BoxFuture<'static, ()> {
+        Box::pin(request::say(self.brain.clone(), text, speech))
     }
 
     fn play(&self, mut audio: mpsc::UnboundedReceiver<Vec<u8>>) -> BoxFuture<'static, ()> {
@@ -161,9 +141,6 @@ impl Mouth for Speaker {
     }
 
     fn cancel(&self) -> BoxFuture<'static, ()> {
-        if !self.own_platform {
-            return Box::pin(async {});
-        }
         self.ring.flash(Flash::Cancel);
         let Some(sound) = playback::stock_sound(playback::CANCEL) else {
             return Box::pin(async {});
@@ -199,7 +176,7 @@ impl Mouth for Speaker {
     }
 }
 
-/// Plays a short sound at maind's volume, past the duck.
+/// Plays a short sound at the speaker's volume, past the duck.
 async fn cue(ducker: Arc<Ducker>, sound: Vec<i16>) {
     let Some(mut player) = player(&ducker) else {
         return;
@@ -212,8 +189,8 @@ async fn cue(ducker: Arc<Ducker>, sound: Vec<i16>) {
     }
 }
 
-/// A ring at maind's volume, but never quieter than level 1: it must wake
-/// a speaker turned down. An alarm rises as maind's own does, whatever
+/// A ring at the speaker's volume, but never quieter than level 1: it must wake
+/// a speaker turned down. An alarm rises whatever
 /// the volume: level 1 to `max_level` (default 7) in 2 min (`alarmd` in
 /// quasar.cfg: steps of 20 s, `finishAlarmUserVolume`).
 pub(crate) fn ring_gain(ducker: Arc<Ducker>, alarm: bool) -> playback::Gain {
@@ -345,13 +322,13 @@ impl Drop for Raised<'_> {
     }
 }
 
-/// Answers each wake word from `spots` and speaks the reminders among
-/// `pushes`, until `spots` closes. Keeps `sounding.playing` set while the
+/// Answers each wake word from `spots`, rings and speaks the reminders
+/// among `events`, until `spots` closes. Keeps `sounding.playing` set while the
 /// player plays.
 pub async fn run<M: Mouth>(
     mouth: Arc<M>,
     mut spots: mpsc::UnboundedReceiver<Spot>,
-    mut pushes: broadcast::Receiver<Vec<Directive>>,
+    mut events: broadcast::Receiver<Event>,
     sounding: Arc<Sounding>,
 ) {
     let mut jobs: Vec<JoinHandle<()>> = Vec::new();
@@ -373,27 +350,29 @@ pub async fn run<M: Mouth>(
                 let job = answer(mouth.clone(), sounding.clone(), spot, player.now(Instant::now()));
                 jobs.push(tokio::spawn(job));
             }
-            pushed = pushes.recv() => match pushed {
-                Ok(directives) => {
-                    if directives.iter().any(|d| d.name == STOP_ACTION) {
-                        if busy(&jobs) {
-                            log(format_args!("own: stopped by the button"));
-                        }
-                        jobs.drain(..).for_each(|j| j.abort());
-                    }
-                    player.follow(&directives, Instant::now());
+            event = events.recv() => match event {
+                Ok(event) => {
+                    player.follow(&event, Instant::now());
                     let now = player.now(Instant::now());
                     sounding.playing.store(now.is_some_and(|p| p.state == "playing"), Ordering::Relaxed);
-                    for text in directives.iter().filter_map(|d| said_text(d.payload.as_ref())) {
-                        let job = say(mouth.clone(), sounding.clone(), text.to_owned());
-                        jobs.push(tokio::spawn(job));
-                    }
-                    for alarm in directives.iter().filter_map(rings_alarm) {
-                        jobs.push(tokio::spawn(ring_out(mouth.clone(), sounding.clone(), alarm)));
+                    match event {
+                        Event::Done(Command::Stop, _) => {
+                            if busy(&jobs) {
+                                log(format_args!("own: stopped by the button"));
+                            }
+                            jobs.drain(..).for_each(|j| j.abort());
+                        }
+                        Event::Done(Command::Say(text), _) => {
+                            jobs.push(tokio::spawn(say(mouth.clone(), sounding.clone(), text)));
+                        }
+                        Event::Ring { alarm } => {
+                            jobs.push(tokio::spawn(ring_out(mouth.clone(), sounding.clone(), alarm)));
+                        }
+                        _ => {}
                     }
                 }
                 Err(broadcast::error::RecvError::Lagged(n)) => {
-                    log(format_args!("own: {n} pushes missed"));
+                    log(format_args!("own: {n} events missed"));
                 }
                 Err(broadcast::error::RecvError::Closed) => break,
             },
@@ -464,7 +443,7 @@ async fn answer<M: Mouth>(
     }
     let serial = uuid::Uuid::new_v4().as_u128() as u32;
     let pcm = phrase.pcm;
-    let ogg = tokio::task::spawn_blocking(move || encode_ogg_opus(&pcm, mic::SAMPLE_RATE, serial))
+    let ogg = tokio::task::spawn_blocking(move || encode_ogg_opus(&pcm, SAMPLE_RATE, serial))
         .await
         .map_err(|e| e.to_string())
         .and_then(|r| r.map_err(|e| e.to_string()));
@@ -473,10 +452,10 @@ async fn answer<M: Mouth>(
         Err(err) => return log(format_args!("own: cannot encode the phrase: {err}")),
     };
     let _turn = sounding.speaking.lock().await;
-    let (progress, heard) = mpsc::unbounded_channel();
+    let (speech, heard) = mpsc::unbounded_channel();
     let (audio, played) = mpsc::unbounded_channel();
     tokio::join!(
-        mouth.answer(ogg, player, live, progress),
+        mouth.answer(ogg, player, live, speech),
         forward(heard, audio, ring.as_ref()),
         mouth.play(played)
     );
@@ -486,16 +465,11 @@ async fn say<M: Mouth>(mouth: Arc<M>, sounding: Arc<Sounding>, text: String) {
     let _turn = sounding.speaking.lock().await;
     let _duck = mouth.duck();
     let _ring = mouth.ring(Show::Speaking);
-    let (progress, heard) = mpsc::unbounded_channel();
-    let (audio, played) = mpsc::unbounded_channel();
-    tokio::join!(
-        mouth.say(text, progress),
-        forward(heard, audio, None),
-        mouth.play(played)
-    );
+    let (speech, played) = mpsc::unbounded_channel();
+    tokio::join!(mouth.say(text, speech), mouth.play(played));
 }
 
-/// Rings with maind's player turned down until the wake word cuts it off.
+/// Rings with the player turned down until the wake word cuts it off.
 async fn ring_out<M: Mouth>(mouth: Arc<M>, sounding: Arc<Sounding>, alarm: bool) {
     let _turn = sounding.speaking.lock().await;
     let _ringing = Raised::new(&sounding.ringing);
@@ -511,22 +485,13 @@ async fn ring_out<M: Mouth>(mouth: Arc<M>, sounding: Arc<Sounding>, alarm: bool)
     }
 }
 
-/// Passes on the speech of a request's progress; the ring turns to
-/// «speaking» as it starts.
+/// Passes on the speech; the ring turns to «speaking» as it starts.
 async fn forward(
-    mut progress: mpsc::UnboundedReceiver<Progress>,
+    mut speech: mpsc::UnboundedReceiver<Vec<u8>>,
     audio: mpsc::UnboundedSender<Vec<u8>>,
     ring: Option<&ring::Hold>,
 ) {
-    while let Some(p) = progress.recv().await {
-        let piece = match p {
-            Progress::Answered { reply, .. } => reply.audio,
-            Progress::Audio { audio, .. } => audio,
-            Progress::Done { .. } => break,
-            Progress::Heard { .. } | Progress::Speaking { .. } | Progress::Spoken { .. } => {
-                continue;
-            }
-        };
+    while let Some(piece) = speech.recv().await {
         if let Some(ring) = ring {
             ring.speak();
         }
@@ -534,8 +499,7 @@ async fn forward(
     }
 }
 
-/// The speaker's player as stationd's own directives left it: aliced no
-/// longer reports it. A pause by the speaker's button goes unseen.
+/// The speaker's player as the commands left it.
 #[derive(Default)]
 struct Tracked {
     player: Option<Player>,
@@ -543,47 +507,33 @@ struct Tracked {
 }
 
 impl Tracked {
-    fn follow(&mut self, directives: &[Directive], now: Instant) {
-        for d in directives {
-            let state = match d.name.as_str() {
-                "audio_play" => {
-                    self.player = Some(Player {
-                        state: "playing",
-                        stream_id: stream_field(d, "id")
-                            .and_then(|k| match k {
-                                Kind::StringValue(s) => Some(s.clone()),
-                                _ => None,
-                            })
-                            .unwrap_or_default(),
-                        offset_ms: stream_field(d, "offset_ms")
-                            .and_then(|k| match k {
-                                Kind::NumberValue(n) => Some(*n as i64),
-                                _ => None,
-                            })
-                            .unwrap_or_default(),
-                    });
+    fn follow(&mut self, event: &Event, now: Instant) {
+        let state = match event {
+            Event::Done(Command::Play(stream), _) => {
+                self.player = Some(Player {
+                    state: "playing",
+                    stream_id: stream.id.clone(),
+                    offset_ms: i64::try_from(stream.offset_ms).unwrap_or_default(),
+                });
+                self.since = Some(now);
+                return;
+            }
+            Event::Done(Command::Resume, _) => {
+                if let Some(p) = self.player.as_mut().filter(|p| p.state == "paused") {
+                    p.state = "playing";
                     self.since = Some(now);
-                    continue;
                 }
-                "player_pause" => "paused",
-                "player_continue" => {
-                    if let Some(p) = self.player.as_mut().filter(|p| p.state == "paused") {
-                        p.state = "playing";
-                        self.since = Some(now);
-                    }
-                    continue;
-                }
-                "audio_stop" => "stopped",
-                // A stream that ended after another began says nothing.
-                PLAYED_ACTION
-                    if self.player.as_ref().map(|p| p.stream_id.as_str()) == played_id(d) =>
-                {
-                    "finished"
-                }
-                _ => continue,
-            };
-            self.player = self.now(now).map(|p| Player { state, ..p });
-        }
+                return;
+            }
+            Event::Done(Command::Pause, _) => "paused",
+            Event::Done(Command::StopPlayer, _) => "stopped",
+            // A stream that ended after another began says nothing.
+            Event::Ended(id) if self.player.as_ref().is_some_and(|p| p.stream_id == *id) => {
+                "finished"
+            }
+            _ => return,
+        };
+        self.player = self.now(now).map(|p| Player { state, ..p });
     }
 
     /// The player at `now`, its position moved on while it plays.
@@ -607,12 +557,24 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::device::{audio_play_directive, audio_stop_directive, player_pause_directives};
-    use crate::maind::Phrase;
-    use crate::session::Reply;
+    use crate::listen::Phrase;
+    use crate::speaker::{By, Stream};
+
+    fn done(command: Command) -> Event {
+        Event::Done(command, By::Skill)
+    }
+
+    fn play(id: &str, offset_ms: u64) -> Event {
+        done(Command::Play(Stream::new(
+            id,
+            "http://x/a.mp3",
+            "",
+            offset_ms,
+        )))
+    }
 
     /// Records what it is asked; `hang` keeps the first playback going
-    /// until it is dropped. Answers find maind's player turned down.
+    /// until it is dropped. Answers find the player turned down.
     struct Fake {
         seen: Arc<StdMutex<Vec<String>>>,
         hang: bool,
@@ -660,15 +622,6 @@ mod tests {
         }
     }
 
-    fn reply(progress: &mpsc::UnboundedSender<Progress>, text: &str) {
-        let reply = Reply {
-            text: text.into(),
-            audio: text.as_bytes().to_vec(),
-        };
-        let id = "x".to_owned();
-        let _ = progress.send(Progress::Answered { id, reply });
-    }
-
     impl Mouth for Fake {
         fn listen(&self, _: mpsc::UnboundedReceiver<Arc<[i16]>>) -> Option<Live> {
             None
@@ -679,23 +632,19 @@ mod tests {
             ogg: Vec<u8>,
             player: Option<Player>,
             _: Option<Live>,
-            progress: mpsc::UnboundedSender<Progress>,
+            speech: Speech,
         ) -> BoxFuture<'static, ()> {
             assert!(ogg.starts_with(b"OggS"));
             assert_eq!(self.master(), 18, "ducked while answering");
             assert_eq!(self.shown.borrow().1, Show::Thinking);
             let state = player.map_or("none", |p| p.state);
             self.seen.lock().unwrap().push(format!("answer, {state}"));
-            reply(&progress, "answer");
+            let _ = speech.send(b"answer".to_vec());
             Box::pin(async {})
         }
 
-        fn say(
-            &self,
-            text: String,
-            progress: mpsc::UnboundedSender<Progress>,
-        ) -> BoxFuture<'static, ()> {
-            reply(&progress, &text);
+        fn say(&self, text: String, speech: Speech) -> BoxFuture<'static, ()> {
+            let _ = speech.send(text.into_bytes());
             Box::pin(async {})
         }
 
@@ -774,8 +723,8 @@ mod tests {
     async fn a_word_asr_did_not_hear_shows_nothing() {
         let mouth = Arc::new(Fake::default());
         let (spots, rx) = mpsc::unbounded_channel();
-        let (_push, pushes) = broadcast::channel(4);
-        let running = tokio::spawn(run(mouth.clone(), rx, pushes, Arc::default()));
+        let (_told, events) = broadcast::channel(4);
+        let running = tokio::spawn(run(mouth.clone(), rx, events, Arc::default()));
         let shown = *mouth.shown.borrow();
         let (said, verdict) = tokio::sync::oneshot::channel();
         spots
@@ -811,8 +760,8 @@ mod tests {
             ..Fake::default()
         });
         let (spots, rx) = mpsc::unbounded_channel();
-        let (_push, pushes) = broadcast::channel(4);
-        let running = tokio::spawn(run(mouth.clone(), rx, pushes, Arc::default()));
+        let (_told, events) = broadcast::channel(4);
+        let running = tokio::spawn(run(mouth.clone(), rx, events, Arc::default()));
         let button = || Spot {
             button: true,
             ..spot(End::Spoken)
@@ -852,8 +801,8 @@ mod tests {
             ..Fake::default()
         });
         let (spots, rx) = mpsc::unbounded_channel();
-        let (_push, pushes) = broadcast::channel(4);
-        let running = tokio::spawn(run(mouth.clone(), rx, pushes, Arc::default()));
+        let (_told, events) = broadcast::channel(4);
+        let running = tokio::spawn(run(mouth.clone(), rx, events, Arc::default()));
         for n in 1..=2 {
             spots.send(spot(End::Spoken)).unwrap();
             until(|| mouth.seen().len() >= 3 * n).await;
@@ -871,8 +820,8 @@ mod tests {
             ..Fake::default()
         });
         let (spots, rx) = mpsc::unbounded_channel();
-        let (_push, pushes) = broadcast::channel(4);
-        let running = tokio::spawn(run(mouth.clone(), rx, pushes, Arc::default()));
+        let (_told, events) = broadcast::channel(4);
+        let running = tokio::spawn(run(mouth.clone(), rx, events, Arc::default()));
         spots.send(spot(End::Spoken)).unwrap();
         until(|| mouth.seen().len() >= 2).await;
         assert_eq!(mouth.seen(), ["answer, none", "play answer"]);
@@ -909,8 +858,8 @@ mod tests {
     async fn silence_after_the_wake_word_is_left_unanswered() {
         let mouth = Arc::new(Fake::default());
         let (spots, rx) = mpsc::unbounded_channel();
-        let (_push, pushes) = broadcast::channel(4);
-        let running = tokio::spawn(run(mouth.clone(), rx, pushes, Arc::default()));
+        let (_told, events) = broadcast::channel(4);
+        let running = tokio::spawn(run(mouth.clone(), rx, events, Arc::default()));
         spots.send(spot(End::Silent)).unwrap();
         settle().await;
         assert_eq!(mouth.seen(), ["cancel"]);
@@ -925,12 +874,11 @@ mod tests {
     async fn reminders_are_spoken_and_the_player_is_followed() {
         let mouth = Arc::new(Fake::default());
         let (spots, rx) = mpsc::unbounded_channel();
-        let (push, pushes) = broadcast::channel(4);
-        let running = tokio::spawn(run(mouth.clone(), rx, pushes, Arc::default()));
-        push.send(vec![crate::device::say_directive("Напоминаю: чай")])
+        let (told, events) = broadcast::channel(4);
+        let running = tokio::spawn(run(mouth.clone(), rx, events, Arc::default()));
+        told.send(done(Command::Say("Напоминаю: чай".into())))
             .unwrap();
-        push.send(vec![audio_play_directive("s1", "http://x/a.mp3", "", 0)])
-            .unwrap();
+        told.send(play("s1", 0)).unwrap();
         until(|| mouth.seen().len() >= 2).await;
         spots.send(spot(End::Spoken)).unwrap();
         until(|| mouth.seen().len() >= 5).await;
@@ -952,10 +900,9 @@ mod tests {
     async fn a_ring_goes_on_until_the_wake_word() {
         let mouth = Arc::new(Fake::default());
         let (spots, rx) = mpsc::unbounded_channel();
-        let (push, pushes) = broadcast::channel(4);
-        let running = tokio::spawn(run(mouth.clone(), rx, pushes, Arc::default()));
-        push.send(vec![crate::device::ring_directive(true, "")])
-            .unwrap();
+        let (told, events) = broadcast::channel(4);
+        let running = tokio::spawn(run(mouth.clone(), rx, events, Arc::default()));
+        told.send(Event::Ring { alarm: true }).unwrap();
         until(|| !mouth.seen().is_empty()).await;
         settle().await;
         assert_eq!(mouth.seen(), ["ring alarm"]);
@@ -980,12 +927,11 @@ mod tests {
     async fn the_action_button_stops_a_ring() {
         let mouth = Arc::new(Fake::default());
         let (spots, rx) = mpsc::unbounded_channel();
-        let (push, pushes) = broadcast::channel(4);
-        let running = tokio::spawn(run(mouth.clone(), rx, pushes, Arc::default()));
-        push.send(vec![crate::device::ring_directive(false, "")])
-            .unwrap();
+        let (told, events) = broadcast::channel(4);
+        let running = tokio::spawn(run(mouth.clone(), rx, events, Arc::default()));
+        told.send(Event::Ring { alarm: false }).unwrap();
         until(|| !mouth.seen().is_empty()).await;
-        push.send(vec![crate::device::stop_directive()]).unwrap();
+        told.send(done(Command::Stop)).unwrap();
         until(|| mouth.seen().len() >= 2 && mouth.master() == 82).await;
         assert_eq!(mouth.seen(), ["ring timer", "ring over"]);
         drop(spots);
@@ -1015,36 +961,32 @@ mod tests {
     }
 
     #[test]
-    fn follows_the_player_through_its_directives() {
+    fn follows_the_player_through_its_commands() {
         let t0 = Instant::now();
         let mut tracked = Tracked::default();
         assert_eq!(tracked.now(t0), None);
-        tracked.follow(
-            &[audio_play_directive("s1", "http://x/a.mp3", "", 4_000)],
-            t0,
-        );
+        tracked.follow(&play("s1", 4_000), t0);
         let later = t0 + Duration::from_secs(10);
         let playing = tracked.now(later).unwrap();
         assert_eq!(
             (playing.state, playing.stream_id.as_str(), playing.offset_ms),
             ("playing", "s1", 14_000)
         );
-        tracked.follow(&player_pause_directives(), later);
+        tracked.follow(&done(Command::Pause), later);
         let paused = tracked.now(later + Duration::from_secs(60)).unwrap();
         assert_eq!((paused.state, paused.offset_ms), ("paused", 14_000));
-        tracked.follow(&[audio_stop_directive()], later);
+        tracked.follow(&done(Command::StopPlayer), later);
         assert_eq!(tracked.now(later).unwrap().state, "stopped");
     }
 
     #[test]
     fn only_the_stream_playing_can_end() {
-        use crate::device::played_directive;
         let t0 = Instant::now();
         let mut tracked = Tracked::default();
-        tracked.follow(&[audio_play_directive("s2", "http://x/a.mp3", "", 0)], t0);
-        tracked.follow(&[played_directive("s1")], t0);
+        tracked.follow(&play("s2", 0), t0);
+        tracked.follow(&Event::Ended("s1".into()), t0);
         assert_eq!(tracked.now(t0).unwrap().state, "playing");
-        tracked.follow(&[played_directive("s2")], t0);
+        tracked.follow(&Event::Ended("s2".into()), t0);
         assert_eq!(tracked.now(t0).unwrap().state, "finished");
     }
 
@@ -1052,12 +994,12 @@ mod tests {
     fn a_resumed_stream_plays_on_from_where_it_was_paused() {
         let t0 = Instant::now();
         let at = |s| t0 + Duration::from_secs(s);
-        let go_on = [crate::device::player_continue_directive()];
+        let go_on = done(Command::Resume);
         let mut tracked = Tracked::default();
         tracked.follow(&go_on, t0);
         assert!(tracked.now(t0).is_none());
-        tracked.follow(&[audio_play_directive("s", "http://x/a.mp3", "", 0)], t0);
-        tracked.follow(&player_pause_directives(), at(5));
+        tracked.follow(&play("s", 0), t0);
+        tracked.follow(&done(Command::Pause), at(5));
         tracked.follow(&go_on, at(60));
         let now = tracked.now(at(62)).unwrap();
         assert_eq!((now.state, now.offset_ms), ("playing", 7_000));

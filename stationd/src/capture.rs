@@ -40,7 +40,6 @@ fn default_max_mb() -> u64 {
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Utterance {
     pub message_id: String,
-    pub request_id: Option<String>,
     pub at: String,
     /// The recognized text and its route, the offline recognizer's when
     /// `local_used`; `None` when recognition failed.
@@ -160,7 +159,6 @@ mod tests {
     fn utterance(id: &str) -> Utterance {
         Utterance {
             message_id: id.into(),
-            request_id: Some("req-1".into()),
             at: "2026-12-07T09:58:00Z".into(),
             text: Some("Выключи свет в коридоре.".into()),
             route: Some("stt openrouter/whisper".into()),
@@ -191,7 +189,6 @@ mod tests {
         assert_eq!(line["duration_ms"], samples * 1000 / u64::from(RATE));
         assert_eq!(line["wav"], "m-1x.wav");
         assert_eq!(line["message_id"], "m-1/../x");
-        assert_eq!(line["request_id"], "req-1");
         assert_eq!(line["text"], "Выключи свет в коридоре.");
         assert_eq!(line["local_score"], -0.9);
         assert_eq!(line["local_used"], false);
