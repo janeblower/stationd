@@ -132,7 +132,12 @@ async fn a_wav_is_played_and_what_is_no_audio_refused() {
     let server = answer(error.to_vec(), "application/json").await;
     let sound = said(&server, route.clone(), false).await;
     assert_eq!(sound.unwrap_err(), ProviderError::NoCredits);
-    for (body, kind) in [(vec![1, 2], "audio/mpeg"), (vec![], "audio/pcm")] {
+    for (body, kind) in [
+        (vec![1, 2], "audio/mpeg"),
+        (vec![1, 2], "audio/ogg; codecs=opus"),
+        (b"<html>".to_vec(), "text/html"),
+        (vec![], "audio/pcm"),
+    ] {
         let sound = said(&answer(body, kind).await, route.clone(), false).await;
         assert!(
             matches!(sound, Err(ProviderError::BadResponse(_))),

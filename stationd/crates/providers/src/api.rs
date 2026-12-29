@@ -150,10 +150,17 @@ fn meaning(err: http::Error) -> ProviderError {
 /// The `error` of an answer or of an event in a stream.
 pub(crate) fn reported_error(value: &Value) -> Option<ProviderError> {
     let error = value.get("error").filter(|e| !e.is_null())?;
-    let code = error["code"].as_u64().and_then(|c| u16::try_from(c).ok());
+    let number = error["code"].as_u64().and_then(|c| u16::try_from(c).ok());
+    let name = error["code"].as_str().or(error["type"].as_str());
+    let code = number.unwrap_or(match name.unwrap_or_default() {
+        "authentication_error" | "invalid_api_key" => 401,
+        "billing_error" | "insufficient_quota" => 402,
+        "rate_limit_error" | "rate_limit_exceeded" => 429,
+        _ => 500,
+    });
     let message = error["message"].as_str().or(error.as_str());
     Some(meaning(http::Error::Status {
-        code: code.unwrap_or(500),
+        code,
         retry_after: None,
         body: cut(message.unwrap_or_default(), ERROR_CHARS),
     }))
@@ -251,6 +258,16 @@ pub(crate) mod tests {
                 matches!(err, ProviderError::Status { status: 401, .. }),
                 "{err:?}"
             );
+        }
+        for (name, expected) in [
+            (
+                "rate_limit_exceeded",
+                ProviderError::RateLimited { retry_after: None },
+            ),
+            ("insufficient_quota", ProviderError::NoCredits),
+        ] {
+            let body = json!({"error": {"code": name, "message": "no"}});
+            assert_eq!(asked(200, body).await, expected);
         }
         let text = asked(200, json!({"error": "no such thing"})).await;
         let body = "no such thing".to_owned();

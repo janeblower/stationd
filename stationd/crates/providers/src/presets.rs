@@ -111,6 +111,7 @@ const fn server(
 
 pub static PRESETS: &[Preset] = &[
     Preset {
+        hint: "Модели почти всех компаний с одним ключом, есть бесплатные",
         recommended: Some("deepseek/deepseek-v4.1-flash"),
         account: Some(Account::OpenRouter),
         decisions: Some(Decisions {
@@ -150,6 +151,7 @@ pub static PRESETS: &[Preset] = &[
     },
     // Without voices: its speech API shuts down on 2027-01-06.
     Preset {
+        hint: "Модели ChatGPT",
         proto: Proto::Http(Wire::Responses),
         ..cloud(
             "openai",
@@ -160,6 +162,7 @@ pub static PRESETS: &[Preset] = &[
         )
     },
     Preset {
+        hint: "Модели Claude",
         proto: Proto::Http(Wire::Messages),
         ..cloud(
             "anthropic",

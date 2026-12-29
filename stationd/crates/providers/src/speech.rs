@@ -135,8 +135,13 @@ impl Sound {
             let pcm = (!samples.is_empty()).then_some(Pcm { rate, samples });
             return Ok(Self::Whole(pcm));
         }
-        if kind.starts_with("audio/mpeg") {
-            return Err(bad("the voice speaks only MP3"));
+        let packed = ["mpeg", "mp3", "ogg", "opus", "flac", "aac"];
+        let packed = packed.iter().any(|p| {
+            kind.strip_prefix("audio/")
+                .is_some_and(|k| k.starts_with(p))
+        });
+        if packed || kind.starts_with("text/") {
+            return Err(bad(format!("the voice sent {kind} instead of raw samples")));
         }
         Ok(Self::Raw {
             rate: told_rate(kind).unwrap_or_else(|| usual_rate(route)),

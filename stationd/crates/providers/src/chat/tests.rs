@@ -269,11 +269,12 @@ fn pieces_of_a_call_without_an_index_follow_its_id() {
         (None, "", "x", "}"),
         (None, "b", "y", "{}"),
         (Some(999), "c", "z", ""),
+        (Some(1), "d", "y", "{}"),
     ] {
         merge_call(&mut calls, index, id.into(), name, arguments);
     }
     let calls: Vec<_> = calls.iter().map(|c| (&*c.id, &*c.function.name)).collect();
-    assert_eq!(calls, [("a", "x"), ("b", "y")]);
+    assert_eq!(calls, [("a", "x"), ("b", "y"), ("d", "y")]);
 }
 
 #[tokio::test]
@@ -304,6 +305,10 @@ async fn failures_inside_an_answer_are_failures() {
     let (_, turn) = asked("openai", &server, json!({}), PATIENCE).await;
     let body = "сбой".to_owned();
     assert_eq!(turn, Err(ProviderError::Status { status: 500, body }));
+    let limited = json!({"type": "error", "code": "rate_limit_exceeded", "message": "slower"});
+    let server = answering(stream(&[limited])).await;
+    let (_, turn) = asked("openai", &server, json!({}), PATIENCE).await;
+    assert_eq!(turn, Err(ProviderError::RateLimited { retry_after: None }));
 }
 
 /// Thinking and keep-alive lines must not put the deadline off.

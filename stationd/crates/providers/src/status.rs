@@ -56,7 +56,7 @@ pub(crate) fn describe(err: &ProviderError) -> String {
         ProviderError::NoCredits => "Закончились деньги на балансе".into(),
         ProviderError::Status { status: 401, .. } => "Ключ не подходит".into(),
         ProviderError::Status { status: 404, .. } => "Модель или адрес не найдены".into(),
-        ProviderError::Status { status, body } => format!("Ошибка {status}: {body}"),
+        ProviderError::Status { status, body } => format!("Ошибка {status}: {}", message(body)),
         ProviderError::Timeout => "Не отвечает вовремя".into(),
         ProviderError::Transport(why) => format!("Нет связи: {why}"),
         ProviderError::BadResponse(why) => format!("Непонятный ответ: {why}"),
@@ -64,6 +64,15 @@ pub(crate) fn describe(err: &ProviderError) -> String {
         ProviderError::Unsure(text) => format!("Не уверен: «{text}»"),
         ProviderError::Declined(why) => format!("Отказ: {why}"),
     }
+}
+
+/// What an error's body says, without the JSON around it.
+fn message(body: &str) -> String {
+    let json: Value = serde_json::from_str(body).unwrap_or_default();
+    let error = &json["error"];
+    let said = [&error["message"], error, &json["message"], &json["detail"]];
+    let said = said.into_iter().find_map(Value::as_str);
+    said.unwrap_or(body).to_owned()
 }
 
 type Said = (RouteState, String, Option<Duration>);
@@ -164,9 +173,14 @@ impl Inner {
         if id == ALICE {
             return "Алиса".into();
         }
+        let url = self.settings.providers.get(id).and_then(|p| p.url.as_ref());
         match self.sources.get(id).and_then(|s| s.preset) {
             Some(preset) if preset.id == id => preset.title.into(),
-            Some(preset) => format!("{} ({id})", preset.title),
+            Some(preset) => {
+                let url = url.map_or(id, |u| u.split_once("://").map_or(u.as_str(), |(_, at)| at));
+                let host = url.split('/').next().unwrap_or(id);
+                format!("{} ({host})", preset.title)
+            }
             None => id.to_owned(),
         }
     }
@@ -234,4 +248,25 @@ fn preset_view(p: &Preset) -> Value {
         "stages": p.stages,
         "recommended": p.recommended,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_error_is_told_without_its_json() {
+        for body in [
+            r#"{"error": {"message": "out of memory"}}"#,
+            r#"{"error": "out of memory"}"#,
+            r#"{"detail": "out of memory"}"#,
+            "out of memory",
+        ] {
+            let err = ProviderError::Status {
+                status: 500,
+                body: body.into(),
+            };
+            assert_eq!(describe(&err), "Ошибка 500: out of memory");
+        }
+    }
 }

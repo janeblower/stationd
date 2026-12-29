@@ -33,6 +33,8 @@ const DECISION_WITHIN: Duration = Duration::from_secs(3);
 const LIST_WITHIN: Duration = Duration::from_secs(10);
 const ACCOUNT_WITHIN: Duration = Duration::from_secs(10);
 const ACCOUNTS_EVERY: Duration = Duration::from_secs(600);
+/// The same when the last word was bad: an owner who has just paid is waiting.
+const BAD_ACCOUNTS_EVERY: Duration = Duration::from_secs(60);
 /// Servers close a connection that is idle for a minute or more, and a new one
 /// costs a question three round trips.
 const WARM_EVERY: Duration = Duration::from_secs(45);
@@ -332,31 +334,23 @@ impl Engines {
             });
         }
         let fetched = timeout(LIST_WITHIN, fetch(&target, a)).await;
-        match (fetched.unwrap_or(Err(ProviderError::Timeout)), kept) {
-            (Ok(models), _) => {
+        let err = match fetched.unwrap_or(Err(ProviderError::Timeout)) {
+            Ok(models) => {
                 lists.put(key, models.clone());
-                Ok(ModelList {
+                return Ok(ModelList {
                     models,
                     stale: false,
-                })
+                });
             }
-            (Err(err), kept) => match (ask_error(&target, &err), kept) {
-                (
-                    AskError::Field {
-                        field: "key",
-                        error,
-                    },
-                    _,
-                ) => Err(AskError::Field {
-                    field: "key",
-                    error,
-                }),
-                (_, Some((models, _))) => Ok(ModelList {
-                    models,
-                    stale: true,
-                }),
-                (err, None) => Err(err),
-            },
+            Err(err) => ask_error(&target, &err),
+        };
+        let refused = matches!(err, AskError::Field { field: "key", .. });
+        match kept {
+            Some((models, _)) if !refused => Ok(ModelList {
+                models,
+                stale: true,
+            }),
+            _ => Err(err),
         }
     }
 
@@ -418,7 +412,7 @@ impl Engines {
             return;
         }
         let accounts = async {
-            let mut tick = interval(ACCOUNTS_EVERY);
+            let mut tick = interval(BAD_ACCOUNTS_EVERY);
             loop {
                 tick.tick().await;
                 self.0.check_accounts().await;
@@ -562,8 +556,17 @@ impl Inner {
             .is_some_and(|balance| balance <= 0.0)
     }
 
+    /// Whether it is time to ask about the account of `provider` again.
+    fn due(&self, provider: &str) -> bool {
+        self.checked(provider).is_none_or(|last| {
+            let bad = last.left.is_err() || self.broke(provider);
+            bad || last.at.elapsed() >= ACCOUNTS_EVERY
+        })
+    }
+
     async fn check_accounts(&self) {
-        let checks = self.sources.iter().filter_map(|(id, source)| {
+        let due = self.sources.iter().filter(|(id, _)| self.due(id));
+        let checks = due.filter_map(|(id, source)| {
             let Ok(Target::Http(api)) = &source.target else {
                 return None;
             };
