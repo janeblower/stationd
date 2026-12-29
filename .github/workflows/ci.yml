@@ -42,7 +42,6 @@ jobs:
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
       - run: cargo zigbuild --release --target aarch64-unknown-linux-musl --bin stationd
-      # The static binary starts on aarch64.
       - name: Run the aarch64 binary under qemu
         run: |
           sudo apt-get update && sudo apt-get install -y qemu-user
@@ -51,9 +50,19 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: stationd-aarch64
-          path: |
-            stationd/target/aarch64-unknown-linux-musl/release/stationd
-            dist/
+          path: dist/
+
+  scripts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: stationd/deploy
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: sudo apt-get update && sudo apt-get install -y busybox dash shellcheck
+      - run: shellcheck -s sh -S warning S70zstationd service *.sh
+      - run: sh test.sh
 
   asr-tiny:
     runs-on: ubuntu-latest
@@ -119,3 +128,27 @@ jobs:
             echo "::error::stationd/ui/dist is stale: run pnpm build and commit it"
             exit 1
           fi
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [rust, scripts, asr-tiny, deps, ui]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: stationd-aarch64
+          path: dist
+      - name: Check tag matches Cargo.toml
+        run: |
+          if [ ! -f "dist/stationd-${TAG#v}-aarch64.tar.gz" ]; then
+            echo "::error::tag $TAG does not match the version in Cargo.toml:" dist/*
+            exit 1
+          fi
+      - run: gh release create "$TAG" --verify-tag --title "stationd $TAG" --generate-notes dist/*
