@@ -428,6 +428,11 @@ impl<'a> Turn<'a> {
                 trace.over(Outcome::Ok, "");
                 return Some(listen_again);
             }
+            // Noise, or she is told to be silent: as if nothing was said.
+            TurnEvent::Failed(err @ (ProviderError::NoSpeech | ProviderError::Declined(_))) => {
+                trace.over(Outcome::Dropped, &err.to_string());
+                return Some(false);
+            }
             TurnEvent::Failed(err) => {
                 self.unavailable(&err.to_string()).await;
                 return Some(false);
@@ -610,6 +615,20 @@ mod tests {
         let (played, turned, _) = turn(&mut fakes, spot(End::Silence, true)).await;
         assert_eq!(cues(&played), [Cue::Unavailable]);
         assert_eq!(turned.unwrap().error, "нет сети");
+    }
+
+    #[tokio::test]
+    async fn noise_the_cloud_hears_no_words_in_is_no_failure() {
+        for err in [
+            ProviderError::NoSpeech,
+            ProviderError::Declined("Alice is blocked".into()),
+        ] {
+            let mut fakes = Fakes::new("turn-noise", json!({}));
+            fakes.cloud.turns = [vec![Said::Failed(err)]].into();
+            let (played, turned, _) = turn(&mut fakes, spot(End::Silence, true)).await;
+            assert_eq!(cues(&played), [Cue::Listening]);
+            assert_eq!(turned.unwrap().outcome, Outcome::Dropped);
+        }
     }
 
     #[tokio::test]
