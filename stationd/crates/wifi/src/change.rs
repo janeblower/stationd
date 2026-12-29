@@ -115,15 +115,12 @@ impl<S: System> Supplicant<S> {
                     Some(n) => n.id,
                     None => self.add().await?,
                 };
-                let password = match (password.as_deref(), target) {
-                    (None, None) => Some(""),
-                    (password, _) => password,
-                };
-                let edited = self.edit(id, target, ssid, password).await?;
-                // A new network goes first unless told otherwise.
-                let top = networks.iter().map(|n| n.priority).max().unwrap_or(0);
-                let priority = priority.or(target.is_none().then_some(top.saturating_add(1)));
-                if let Some(priority) = priority {
+                let open = target.is_none().then_some("");
+                let edited = self
+                    .edit(id, target, ssid, password.as_deref().or(open))
+                    .await?;
+                let new = || target.is_none().then(|| place(networks, *connect));
+                if let Some(priority) = priority.or_else(new) {
                     self.set(id, "priority", &priority.to_string()).await?;
                 }
                 self.ok(&format!("ENABLE_NETWORK {id} no-connect")).await?;
@@ -207,6 +204,17 @@ impl<S: System> Supplicant<S> {
     }
 }
 
+/// The priority of a new network. One that is not tried now goes last:
+/// preferred at the next boot, it could take the speaker away for good.
+fn place(known: &[Network], tried: bool) -> i32 {
+    let known = known.iter().map(|n| n.priority);
+    if tried {
+        known.max().unwrap_or(0).saturating_add(1)
+    } else {
+        known.min().unwrap_or(0).saturating_sub(1)
+    }
+}
+
 pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -246,23 +254,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_new_network_goes_first_and_may_be_hidden() {
+    async fn a_new_network_goes_first_once_tried_and_may_be_hidden() {
         let wpa = fake::wpa(&[("Old", "oldpass1")], &[("Old", "oldpass1")]);
         assert_eq!(
             apply(&wpa, &save("New", Some("newpass1"))).await,
             Trial::None
         );
-        let state = lock(&wpa.system);
-        let new = &state.held[&1];
+        let new = lock(&wpa.system).held[&1].clone();
         for (field, value) in [
             ("ssid", "4e6577"),
             ("scan_ssid", "1"),
-            ("priority", "1"),
+            ("priority", "-1"),
             ("key_mgmt", "WPA-PSK SAE"),
         ] {
             assert_eq!(new.fields[field], value);
         }
         assert!(!new.disabled);
+
+        let mut now = save("Now", Some("newpass1"));
+        if let Change::Save { connect, .. } = &mut now {
+            *connect = true;
+        }
+        assert_eq!(apply(&wpa, &now).await, Trial::Network(2));
+        assert_eq!(lock(&wpa.system).held[&2].fields["priority"], "1");
     }
 
     #[tokio::test]

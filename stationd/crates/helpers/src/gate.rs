@@ -186,6 +186,9 @@ impl Resolve for Names {
 }
 
 fn iptables(args: &[&str]) -> bool {
+    // Two at once fail on its lock: an address would stay closed.
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = lock(&ONE);
     child::command("iptables")
         .args(args)
         .stdin(Stdio::null())

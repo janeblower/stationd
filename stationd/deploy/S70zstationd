@@ -105,17 +105,17 @@ if [ -z "$trying" ]; then
 		b=$(cat "$d/boots" 2>/dev/null)
 		case $b in [0-9] | [1-9][0-9]) ;; *) b=0 ;; esac
 		b=$((b + 1))
-		if [ $b -gt 3 ]; then
-			b=0
-			if p=$(name previous) && [ "$p" != "$v" ]; then
-				v=$p
-				say "3 bad boots: $p"
-			else
-				bare=1
-				say "3 bad boots: bare"
-			fi
+		# One boot for the previous release; two bad ones must not take turns for ever.
+		if [ $b -eq 4 ] && p=$(name previous) && [ "$p" != "$v" ]; then
+			v=$p
+			say "3 bad boots: $p"
+		elif [ $b -ge 4 ]; then
+			say "$((b - 1)) bad boots: bare"
+			b=0 bare=1
 		fi
 		echo $b >"$d/boots"
+		# A panic a moment later must find it on the flash.
+		sync &
 	fi
 fi
 # Stock, or the scripts of 0.4 if they are still there.

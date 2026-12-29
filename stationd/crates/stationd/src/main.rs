@@ -14,8 +14,9 @@ use stationd_core::Profile;
 use stationd_helpers::gate::Gate;
 use stationd_helpers::journal::{self, log};
 use stationd_helpers::sysload;
-use stationd_wifi::{Ask, Wifi};
+use stationd_wifi::{Ask, Mode, State, Wifi};
 use tokio::runtime::Runtime;
+use tokio::sync::watch;
 
 const DIR: &str = "/data/opt/stationd";
 /// The service restarts a stationd that stops touching it.
@@ -83,7 +84,8 @@ async fn run(dir: &Path) {
     });
     let wifi = Wifi::start(dir, &assistant.config().speaker.wifi_country);
     tokio::spawn(switch_setup(assistant.clone(), wifi.clone()));
-    tokio::spawn(show_setup(assistant.clone(), wifi.clone()));
+    let shown = assistant.clone();
+    tokio::spawn(show_setup(wifi.state(), move |p| shown.show_setup(p)));
     tokio::spawn(follow_country(assistant.clone(), wifi.clone()));
     if let Err(err) = stationd_panel::start(dir, assistant, wifi.clone()).await {
         log(format_args!("panel off: {err:#}"));
@@ -124,11 +126,14 @@ async fn switch_setup(assistant: Arc<Assistant>, wifi: Arc<Wifi>) {
     }
 }
 
-async fn show_setup(assistant: Arc<Assistant>, wifi: Arc<Wifi>) {
-    let mut state = wifi.state();
+/// The setup network goes down for a minute now and then to try the known ones.
+/// That is not told: it would be announced aloud again each time, all night.
+async fn show_setup(mut state: watch::Receiver<State>, show: impl Fn(Option<String>)) {
     while state.changed().await.is_ok() {
-        let password = state.borrow_and_update().password.clone();
-        assistant.show_setup(password);
+        let now = state.borrow_and_update().clone();
+        if now.mode != Mode::Trying {
+            show(now.password);
+        }
     }
 }
 
@@ -151,5 +156,34 @@ async fn probe(dir: &Path) {
             Ok(found) => println!("{what}: {found}"),
             Err(err) => println!("{what}: WARNING: {err}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_setup_network_that_comes_back_is_the_same_one() {
+        let (tx, state) = watch::channel(State::default());
+        let (shown, mut heard) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(show_setup(state, move |p| drop(shown.send(p))));
+        let up = Some("12345678".to_owned());
+        for (mode, password) in [
+            (Mode::Trying, None),
+            (Mode::Setup, up.clone()),
+            (Mode::Trying, None),
+            (Mode::Setup, up.clone()),
+            (Mode::Client, None),
+        ] {
+            tx.send_modify(|s| (s.mode, s.password) = (mode, password));
+            tokio::task::yield_now().await;
+        }
+        drop(tx);
+        let mut told = Vec::new();
+        while let Some(password) = heard.recv().await {
+            told.push(password);
+        }
+        assert_eq!(told, [up.clone(), up, None]);
     }
 }

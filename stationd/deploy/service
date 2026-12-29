@@ -52,7 +52,7 @@ dns() {
 		chattr -i "$head"
 		cp "$run/unbound.head" "$head.new" && mv "$head.new" "$head"
 	fi
-	grep -q forward-addr "$conf" || return 0
+	[ -e "$conf" ] || return 0
 	{
 		cat "$run/unbound.head"
 		grep forward-addr "$conf" | grep -v -e '"77\.88\.8\.' -e '"2a02:6b8:' ||
@@ -82,7 +82,12 @@ minutely() {
 }
 
 launch() {
-	setsid "$rel/bin/stationd" "$d" </dev/null >>"$d/log/stderr.log" 2>&1 &
+	# Without a log on a flash gone read-only: a deaf boot is not even counted there.
+	(
+		err=$d/log/stderr.log
+		true >>"$err" || err=/dev/null
+		exec setsid "$rel/bin/stationd" "$d" </dev/null >>"$err" 2>&1
+	) &
 	pid=$!
 	echo "$pid" >"$run/stationd.pid"
 	born=$(up)
@@ -210,9 +215,9 @@ stop() {
 	if [ -n "$p" ] && cmdline "$p" | grep -q hostapd; then kill "$p"; fi
 	# stationd may have died between the access point and the client.
 	i=0
-	while ! pidof wpa_supplicant; do
+	while ! pidof wpa_supplicant || ! pidof dhcpcd; do
 		if [ $i -ge 10 ]; then
-			"$init/S40wifi" restart
+			pidof wpa_supplicant || "$init/S40wifi" restart
 			"$init/S41dhcpcd" restart
 			return
 		fi

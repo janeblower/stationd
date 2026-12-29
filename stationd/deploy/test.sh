@@ -196,6 +196,7 @@ root() { # a fresh speaker with the stock firmware
 	echo 'network={' >"$R/data/wpa_supplicant.conf"
 	echo account >"$R/data/quasar/account_storage.dat"
 	echo 317 >"$T/pid.wpa_supplicant"
+	echo 321 >"$T/pid.dhcpcd"
 	printf 'server:\n\tusername: "nobody"\nforward-zone:\n\tname: "."\n' >"$R/usr/share/unbound/unbound.conf.head"
 	for s in S40wifi S41dhcpcd S70unbound S97quasar; do script $s "stock $s"; done
 	script S99zdropbear dropbear
@@ -291,8 +292,10 @@ release 2
 echo 2 >"$D/current"
 echo 1 >"$D/previous"
 seen=
-for _ in 1 2 3 4 5; do boot; seen="$seen$started"; done
-ok "after 3 bad boots the previous release once" '[ "$seen" = "service 2 start;service 2 start;service 2 start;service 1 start;service 2 start;" ]'
+for _ in 1 2 3 4; do boot; seen="$seen$started"; done
+ok "after 3 bad boots the previous release once" '[ "$seen" = "service 2 start;service 2 start;service 2 start;service 1 start;" ] && [ ! -e "$run/bare" ]'
+boot
+ok "the previous one is bad too: bare, not the same circle again" '[ "$started" = "service 2 start;" ] && [ -e "$run/bare" ] && [ "$(file boots)" = 0 ]'
 rm "$D/previous"
 echo 3 >"$D/boots"
 boot
@@ -436,6 +439,7 @@ service start
 sleep 0.3
 ok "start twice: one stationd" '[ "$(calls_of "^stationd ")" = 1 ]'
 service stop
+until_true '! pkill -0 -f "$D/releases"'
 ok "stopped, with its helpers" '! service status >/dev/null && ! pkill -0 -f "$D/releases" && called "helper TERM" && [ "$(file boots)" = 0 ]'
 ok "Wi-Fi is not touched by a stop" '! grep -q S4 "$T/ran" 2>/dev/null'
 service start
@@ -485,7 +489,8 @@ ok "so the next boot is the third" '[ "$(file boots)" = 3 ]'
 
 serve hour
 echo 58 >"$T/skip"
-echo 'beat; [ "$u" -gt 3500 ] || cat "$D/boots" >"$T/early"' >"$T/tick"
+# The clock waits for the probe of the flash, or a busy computer looks like a stuck one.
+echo 'beat; [ "$u" -gt 3500 ] || cat "$D/boots" >"$T/early"; while [ -e "$R/tmp/stationd/probing" ]; do busybox sleep 0.01; done' >"$T/tick"
 echo 3900 >"$T/until"
 export D
 session
@@ -513,6 +518,18 @@ rm "$T/pid.wpa_supplicant"
 service stop
 ok "stop with no wpa_supplicant left brings Wi-Fi back" '[ "$(cat "$T/ran")" = "stock S40wifi restart
 stock S41dhcpcd restart" ]'
+echo 317 >"$T/pid.wpa_supplicant"
+rm "$T/pid.dhcpcd" "$T/ran"
+service stop
+ok "stop with no dhcpcd left brings the address back" '[ "$(cat "$T/ran")" = "stock S41dhcpcd restart" ]'
+
+serve readonly
+rm -r "$D/log"
+chmod a-w "$D"
+echo 100 >"$T/until"
+session
+chmod u+w "$D"
+ok "/data gone read-only: stationd runs without a log" 'called "^stationd " && [ ! -e "$D/log" ]'
 
 serve nofirewall
 touch "$T/no_owner_match"
@@ -537,6 +554,10 @@ session
 ok "DNS: no reload without a change" '[ ! -s "$T/ran" ] && grep -q 77.88.8.8 "$R/data/unbound.conf.head.yandex"'
 dns 2 '77.88.8.1'
 ok "DNS: a router that gives only Yandex: public servers" '[ "$servers" = "1.1.1.1 8.8.8.8 " ]'
+cp "$R/usr/share/unbound/unbound.conf.head" "$conf"
+session
+servers=$(grep -c -e '"1.1.1.1"' -e '"8.8.8.8"' "$conf")
+ok "DNS: a router that gives none: public servers" '[ "$servers" = 2 ]'
 rm "$conf"
 session
 ok "DNS: before the first lease nothing is made up" '[ ! -e "$conf" ]'
