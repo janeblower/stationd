@@ -23,9 +23,8 @@ pub(crate) const RATE: u32 = OPUS_RATE;
 pub enum Cue {
     Listening,
     Cancel,
-    /// This one and `Alarm` repeat until dropped.
+    /// Of a timer or an alarm: repeats until dropped.
     Ring,
-    Alarm,
     Volume,
     NoInternet,
     Unavailable,
@@ -39,7 +38,7 @@ pub enum Cue {
 
 impl Cue {
     pub(crate) fn repeats(self) -> bool {
-        matches!(self, Self::Ring | Self::Alarm)
+        self == Self::Ring
     }
 
     /// Without the extension, the best one first.
@@ -47,7 +46,7 @@ impl Cue {
         match self {
             Self::Listening => &["common/spotter_start"],
             Self::Cancel => &["common/spotter_cancel"],
-            Self::Ring | Self::Alarm => &["common/timer"],
+            Self::Ring => &["common/timer"],
             Self::Volume => &["common/volume_sound"],
             Self::NoInternet => &["ru-RU/no_internet"],
             Self::Unavailable => &["ru-RU/backend_unavailable"],
