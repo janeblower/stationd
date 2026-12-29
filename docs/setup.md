@@ -22,13 +22,13 @@
 2. Проверьте колонку, ничего не меняя:
 
    ```sh
-   ssh -p 2222 root@192.168.x.x 'rm -rf /data/opt/stationd/new && mkdir -p /data/opt/stationd/new && tar -xzf - -C /data/opt/stationd/new && sh /data/opt/stationd/new/install.sh --check' < stationd-X.Y.Z-aarch64.tar.gz
+   ssh -p 2222 root@192.168.x.x 'rm -rf /data/opt/stationd/new && mkdir -p /data/opt/stationd/new && gunzip | tar -xf - -C /data/opt/stationd/new && sh /data/opt/stationd/new/install.sh --check' < stationd-X.Y.Z-aarch64.tar.gz
    ```
 
 3. Установите: та же команда без `--check`.
 
    ```sh
-   ssh -p 2222 root@192.168.x.x 'rm -rf /data/opt/stationd/new && mkdir -p /data/opt/stationd/new && tar -xzf - -C /data/opt/stationd/new && sh /data/opt/stationd/new/install.sh' < stationd-X.Y.Z-aarch64.tar.gz
+   ssh -p 2222 root@192.168.x.x 'rm -rf /data/opt/stationd/new && mkdir -p /data/opt/stationd/new && gunzip | tar -xf - -C /data/opt/stationd/new && sh /data/opt/stationd/new/install.sh' < stationd-X.Y.Z-aarch64.tar.gz
    ```
 
 Установщик напечатает адрес и пароль панели и перезагрузит колонку.

@@ -166,7 +166,7 @@ echo "stationd $1" >>"$T/calls"
 while :; do /usr/bin/sleep 0.05; done
 EOF2
 sh "$here/package.sh" "$B/stationd" "$B/dist" >/dev/null || exit 1
-(cd "$B/pkg" && busybox tar -xzf "$B"/dist/*.tar.gz) || exit 1
+(cd "$B/pkg" && busybox gunzip -c "$B"/dist/*.tar.gz | busybox tar -xf -) || exit 1
 
 ok() { # what, condition; $st is the status of the command before
 	st=$?

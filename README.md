@@ -38,7 +38,7 @@
 версии 0.5.0 или новее.
 
 ```sh
-ssh -p 2222 root@192.168.x.x 'rm -rf /data/opt/stationd/new && mkdir -p /data/opt/stationd/new && tar -xzf - -C /data/opt/stationd/new && sh /data/opt/stationd/new/install.sh' < stationd-X.Y.Z-aarch64.tar.gz
+ssh -p 2222 root@192.168.x.x 'rm -rf /data/opt/stationd/new && mkdir -p /data/opt/stationd/new && gunzip | tar -xf - -C /data/opt/stationd/new && sh /data/opt/stationd/new/install.sh' < stationd-X.Y.Z-aarch64.tar.gz
 ```
 
 Установщик проверит колонку, напечатает адрес и пароль панели и перезагрузит
