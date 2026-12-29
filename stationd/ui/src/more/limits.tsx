@@ -80,16 +80,16 @@ function Limits(props: { limits: ProviderLimits | null }): JSX.Element {
     <Show when={props.limits}>
       {(l) => {
         const free = () => l().free_model_daily_requests;
-        const limit = () => l().limit;
-        const limitRemaining = () => l().limit_remaining;
+        const limit = (): number => l().limit ?? 0;
+        const remaining = (): number => l().limit_remaining ?? limit();
         return (
           <div class="gauges">
-            <Show when={l().five_hour}>{(win) => <Window label="5 ч" window={win()} />}</Show>
-            <Show when={l().weekly}>{(win) => <Window label="Неделя" window={win()} />}</Show>
+            <Show when={l().five_hour}>{(win) => <Window label="За 5 часов" window={win()} />}</Show>
+            <Show when={l().weekly}>{(win) => <Window label="За неделю" window={win()} />}</Show>
             <Show when={free()}>
               {(f) => (
                 <Meter
-                  label="Бесплатные"
+                  label="Бесплатные запросы"
                   value={f().used}
                   max={f().limit}
                   warn={freeLow(l())}
@@ -99,13 +99,13 @@ function Limits(props: { limits: ProviderLimits | null }): JSX.Element {
                 />
               )}
             </Show>
-            <Show when={typeof limit() === "number"}>
+            <Show when={limit() > 0}>
               <Meter
-                label="Бюджет"
-                value={(limit() ?? 0) - (limitRemaining() ?? limit() ?? 0)}
-                max={limit() ?? 0}
-                warn={(limitRemaining() ?? 0) / (limit() || 1) < FREE_LOW}
-                text={`${money((limit() ?? 0) - (limitRemaining() ?? limit() ?? 0))} из ${money(limit())}`}
+                label="Бюджет ключа"
+                value={limit() - remaining()}
+                max={limit()}
+                warn={remaining() / limit() < FREE_LOW}
+                text={`${money(limit() - remaining())} из ${money(limit())}`}
                 note={l().resets_at ? `сброс ${date(l().resets_at)}` : false}
                 title={`Бюджет ключа в долларах. Потрачено: за день ${money(l().usage_daily)}, за неделю ${money(l().usage_weekly)}, за месяц ${money(l().usage_monthly)}`}
               />
@@ -163,15 +163,11 @@ export function LimitsPage(): JSX.Element {
                 <button type="button" class="small" onClick={() => setReplacing(p().id)}>
                   {p().key ? "Заменить ключ" : "Задать ключ"}
                 </button>
-                <button
-                  type="button"
-                  class="small ghost danger"
-                  disabled={used(p().id)}
-                  title={used(p().id) ? "Сначала уберите его модели и голоса" : undefined}
-                  onClick={() => void remove(p())}
-                >
-                  Удалить
-                </button>
+                <Show when={!used(p().id)} fallback={<span class="hint">Используется</span>}>
+                  <button type="button" class="small ghost danger" onClick={() => void remove(p())}>
+                    Удалить
+                  </button>
+                </Show>
               </div>
             </section>
           )}

@@ -143,6 +143,15 @@ const integrations = (): Array<JsonObject> =>
     };
   });
 
+const routes = (): Array<object> =>
+  [...folders.values()].map((i) => ({
+    id: i.id,
+    about: i.about || i.title,
+    folder: i.id,
+    skills: i.skills.map((x) => x.id),
+    rules: [{ match: `^${i.title.toLowerCase()}`, route: i.id }],
+  }));
+
 function addModel(ask: JsonObject): JsonObject {
   checkKey(ask);
   const id = text(ask.provider) || (ask.preset === "openai-compatible" ? "server" : text(ask.preset));
@@ -210,7 +219,7 @@ function answer(path: string, query: URLSearchParams, ask: JsonObject): Answer {
     case "/api/models/add":
       return addModel(ask);
     case "/api/integrations":
-      return { integrations: integrations() };
+      return { integrations: integrations(), routes: routes() };
     case "/api/integrations/check":
       return Object.values(at(ask, "secrets")).some((s) => text(s).startsWith("bad"))
         ? { ok: false, text: "Home Assistant не принял токен" }

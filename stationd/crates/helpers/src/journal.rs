@@ -14,7 +14,7 @@ use crate::lock;
 
 const KEPT_LINES: usize = 300;
 /// Rotated files kept besides the current one: `.1`, `.2`, `.3`.
-pub(crate) const ROTATED: usize = 3;
+const ROTATED: usize = 3;
 const FILE_BYTES: u64 = 1024 * 1024;
 
 /// Lines waiting for the file before new ones are dropped.
@@ -24,15 +24,15 @@ const FLUSH_WAIT: Duration = Duration::from_secs(2);
 static RECENT: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
 /// The file is written on a thread of its own: a write that stalls on
 /// flash must not hold up the runtime's workers.
-pub(crate) static WRITER: OnceLock<(PathBuf, SyncSender<Entry>)> = OnceLock::new();
+static WRITER: OnceLock<(PathBuf, SyncSender<Entry>)> = OnceLock::new();
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 
-pub(crate) enum Entry {
+enum Entry {
     Line(String),
     Flushed(SyncSender<()>),
 }
 
-pub(crate) struct Sink {
+struct Sink {
     path: PathBuf,
     file: File,
     size: u64,
@@ -40,7 +40,7 @@ pub(crate) struct Sink {
 }
 
 impl Sink {
-    pub(crate) fn open(path: PathBuf, max: u64) -> std::io::Result<Self> {
+    fn open(path: PathBuf, max: u64) -> std::io::Result<Self> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
@@ -54,7 +54,7 @@ impl Sink {
         })
     }
 
-    pub(crate) fn write(&mut self, line: &str) {
+    fn write(&mut self, line: &str) {
         if self.size > 0 && self.size + line.len() as u64 + 1 > self.max {
             self.rotate();
         }
@@ -80,7 +80,7 @@ impl Sink {
     }
 }
 
-pub(crate) fn rotated(path: &Path, n: usize) -> PathBuf {
+fn rotated(path: &Path, n: usize) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push(format!(".{n}"));
     PathBuf::from(name)
@@ -94,7 +94,7 @@ pub fn init(dir: &Path) {
     }
 }
 
-pub(crate) fn open(path: PathBuf, max: u64) -> std::io::Result<()> {
+fn open(path: PathBuf, max: u64) -> std::io::Result<()> {
     let mut sink = Sink::open(path.clone(), max)?;
     let (tx, rx) = std::sync::mpsc::sync_channel(QUEUED);
     std::thread::Builder::new()

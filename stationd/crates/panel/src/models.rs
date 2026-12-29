@@ -46,9 +46,9 @@ impl Add {
         }
     }
 
-    /// The change of `config`, which `revision` names; `None` when nothing
-    /// known is asked for.
-    pub fn edit(&self, config: &Config, revision: String) -> Option<Edit> {
+    /// The change of `config`, which `revision` names, and the key of the new
+    /// route; `None` when nothing known is asked for.
+    pub fn edit(&self, config: &Config, revision: String) -> Option<(Edit, String)> {
         let ask = self.ask();
         let id = provider_id(&config.providers, &ask)?;
         let mut provider = Map::new();
@@ -66,11 +66,12 @@ impl Add {
             timeout_ms: None,
         };
         let mut models = config.models.clone();
-        models.retain(|m| m.key() != route.key());
+        let key = route.key();
+        models.retain(|m| m.key() != key);
         let place = if self.first { 0 } else { models.len() };
         models.insert(place, route);
         let providers = Map::from_iter([(id.clone(), Value::Object(provider))]);
-        Some(Edit {
+        let edit = Edit {
             patch: json!({"providers": providers, "models": models}),
             secrets: ask
                 .key
@@ -79,7 +80,8 @@ impl Add {
                 .collect(),
             revision: Some(revision),
             replace: false,
-        })
+        };
+        Some((edit, key))
     }
 }
 
@@ -111,7 +113,7 @@ mod tests {
     fn edit(config: &Value, add: Value) -> Edit {
         let config: Config = serde_json::from_value(config.clone()).unwrap();
         let add: Add = serde_json::from_value(add).unwrap();
-        add.edit(&config, "r".into()).unwrap()
+        add.edit(&config, "r".into()).unwrap().0
     }
 
     #[test]

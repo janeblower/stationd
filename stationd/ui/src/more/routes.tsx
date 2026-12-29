@@ -1,66 +1,39 @@
 import type { JSX } from "@solidjs/web";
-import { createSignal, For, onSettled, Show } from "solid-js";
-import { apiJson, parseJson } from "../api.ts";
+import { For, onSettled, Show } from "solid-js";
 import { Combo, createModelList, ModelCombo } from "../combo.tsx";
 import { Check, JsonField, SaveBar, SortableList, Text } from "../fields.tsx";
 import { providerTitle, withModel } from "../models.tsx";
 import { cfg, createDraft, guard, loadModels, loadSkills, models, patch, skills } from "../state.ts";
-import type { FilesResponse, JsonValue, ModelRoute, Rule } from "../types.ts";
-import { isObject } from "../util.ts";
-
-type RouteInfo = { id: string; about: string; rules: Array<string> };
-
-const text = (v: JsonValue | undefined): string => (typeof v === "string" ? v : "");
-
-/** The routes a folder's manifest makes; without any it is one route of its own. */
-function routesOf(id: string, manifest: JsonValue): Array<RouteInfo> {
-  if (!isObject(manifest)) {
-    return [];
-  }
-  const own = manifest.routes;
-  if (!isObject(own)) {
-    return [{ id, about: text(manifest.description) || text(manifest.title), rules: [] }];
-  }
-  return Object.entries(own).flatMap(([key, r]) =>
-    isObject(r)
-      ? [
-          {
-            id: key,
-            about: text(r.about),
-            rules: Array.isArray(r.rules)
-              ? r.rules.flatMap((x) => (isObject(x) ? [`${text(x.match)}${x.tool ? ` → ${text(x.tool)}` : ""}`] : []))
-              : [],
-          },
-        ]
-      : [],
-  );
-}
-
-async function loadRoutes(): Promise<Array<RouteInfo>> {
-  await Promise.all([loadSkills(), loadModels()]);
-  const files = await Promise.all(
-    (skills()?.integrations ?? []).map((i) => apiJson<FilesResponse>(`/api/integrations/files?id=${encodeURIComponent(i.id)}`)),
-  );
-  const seen = new Map<string, RouteInfo>();
-  for (const f of files) {
-    for (const r of routesOf(f.id, parseJson<JsonValue>(f.files["manifest.json"] ?? "{}"))) {
-      const was = seen.get(r.id);
-      seen.set(r.id, was ? { ...was, rules: [...was.rules, ...r.rules] } : r);
-    }
-  }
-  return [...seen.values()];
-}
+import type { ModelRoute, RouteInfo, Rule } from "../types.ts";
 
 type Router = { models: Array<ModelRoute> | null; rules: Array<Rule>; alice_first: Array<string> };
+
+const ruleText = (r: Rule): string => (r.tool ? `${r.match} → ${r.tool}` : r.match);
+/** Several folders may have a part of one route. */
+function routes(): Array<RouteInfo> {
+  const byId = new Map<string, RouteInfo>();
+  for (const r of skills()?.routes ?? []) {
+    const was = byId.get(r.id);
+    byId.set(r.id, was ? { ...was, rules: [...was.rules, ...r.rules] } : r);
+  }
+  return [...byId.values()];
+}
+
+const save = (router: Router): Promise<void> => {
+  // An empty expression is found in every phrase.
+  if (router.rules.some((r) => !r.match.trim())) {
+    throw new Error("В правиле не написано, что сказано. Допишите или уберите его.");
+  }
+  return patch({ router: { ...router } });
+};
 
 const tools = (): Array<string> => (skills()?.integrations ?? []).flatMap((i) => i.tools.map((t) => t.name));
 
 export function Routes(): JSX.Element {
   const draft = createDraft<Router>(() => cfg().router);
-  const [routes, setRoutes] = createSignal<Array<RouteInfo>>([]);
   onSettled(() => {
     void guard(async () => {
-      setRoutes(await loadRoutes());
+      await Promise.all([loadSkills(), loadModels()]);
     });
   });
   const set = (part: Partial<Router>): void => draft.set({ ...draft.value(), ...part });
@@ -73,7 +46,12 @@ export function Routes(): JSX.Element {
       <section class="card">
         <h2>Свои правила</h2>
         <p class="hint">Проверяются раньше встроенных, сверху вниз.</p>
-        <SortableList items={draft.value().rules} title={(r) => <code>{r.match || "пусто"}</code>} onChange={(rules) => set({ rules })}>
+        <SortableList
+          openNew
+          items={draft.value().rules}
+          title={(r) => <code>{r.match || "пусто"}</code>}
+          onChange={(rules) => set({ rules })}
+        >
           {(r, save) => (
             <>
               <Text
@@ -116,9 +94,10 @@ export function Routes(): JSX.Element {
           {(list) => (
             <>
               <SortableList
+                openNew
                 items={list()}
                 title={(r) => [r.model, providerTitle(r.provider)].filter(Boolean).join(" · ")}
-                empty="Никто: маршрут дают только правила."
+                last={list().length === 0 && "Никто: маршрут дают только правила."}
                 onChange={(next) => set({ models: next })}
               >
                 {(r, save) => <Decider route={r()} set={save} />}
@@ -126,7 +105,7 @@ export function Routes(): JSX.Element {
               <Combo
                 class="bare"
                 label="Добавить сервис"
-                placeholder="Добавить"
+                placeholder="Добавить сервис"
                 value=""
                 items={(models()?.providers ?? []).map((p) => ({ value: p.id, title: p.title }))}
                 onValue={(provider) => set({ models: [...list(), { provider, model: "" }] })}
@@ -142,25 +121,26 @@ export function Routes(): JSX.Element {
           {(r) => (
             <div class="stack tight">
               <Check
-                label={r().id}
+                label={r().about || r().id}
                 value={draft.value().alice_first.includes(r().id)}
                 onValue={(on) => {
                   const others = draft.value().alice_first.filter((x) => x !== r().id);
                   set({ alice_first: on ? [...others, r().id] : others });
                 }}
               />
-              <span class="hint">{r().about}</span>
               <Show when={r().rules.length > 0}>
                 <details class="more">
-                  <summary>Встроенные правила: {r().rules.length}</summary>
-                  <pre class="raw">{r().rules.join("\n")}</pre>
+                  <summary>
+                    Встроенные правила маршрута {r().id}: {r().rules.length}
+                  </summary>
+                  <pre class="raw">{r().rules.map(ruleText).join("\n")}</pre>
                 </details>
               </Show>
             </div>
           )}
         </For>
       </section>
-      <SaveBar draft={draft} onSave={() => patch({ router: { ...draft.value() } })} />
+      <SaveBar draft={draft} onSave={() => save(draft.value())} />
     </>
   );
 }

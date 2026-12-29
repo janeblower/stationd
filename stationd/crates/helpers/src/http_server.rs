@@ -80,6 +80,23 @@ impl Response {
 }
 
 pub async fn read_request(r: &mut (impl AsyncRead + Unpin)) -> Result<Request, HttpError> {
+    let (mut req, mut body) = read_head(r).await?;
+    let length = req.header("content-length").map(|v| v.trim().parse());
+    let length: usize = length
+        .unwrap_or(Ok(0))
+        .map_err(|_| HttpError::Malformed("content-length".into()))?;
+    if length > MAX_BODY {
+        return Err(HttpError::TooLarge);
+    }
+    let have = body.len().min(length);
+    body.resize(length, 0);
+    r.read_exact(&mut body[have..]).await?;
+    req.body = body;
+    Ok(req)
+}
+
+/// The request without its body, and what came after its head.
+async fn read_head(r: &mut (impl AsyncRead + Unpin)) -> Result<(Request, Vec<u8>), HttpError> {
     let mut buf = Vec::with_capacity(4096);
     let mut chunk = [0u8; 4096];
     loop {
@@ -93,44 +110,23 @@ pub async fn read_request(r: &mut (impl AsyncRead + Unpin)) -> Result<Request, H
         let status = parsed
             .parse(&buf)
             .map_err(|e| HttpError::Malformed(e.to_string()))?;
-        let httparse::Status::Complete(head_len) = status else {
+        let httparse::Status::Complete(length) = status else {
             if buf.len() > MAX_HEAD {
                 return Err(HttpError::TooLarge);
             }
             continue;
         };
-        let mut req = Request {
+        let headers = parsed.headers.iter().map(|h| {
+            let value = String::from_utf8_lossy(h.value).into_owned();
+            (h.name.to_owned(), value)
+        });
+        let req = Request {
             method: parsed.method.unwrap_or_default().to_owned(),
             path: parsed.path.unwrap_or_default().to_owned(),
-            headers: parsed
-                .headers
-                .iter()
-                .map(|h| {
-                    let value = String::from_utf8_lossy(h.value).into_owned();
-                    (h.name.to_owned(), value)
-                })
-                .collect(),
+            headers: headers.collect(),
             body: Vec::new(),
         };
-        let body_len = match req.header("content-length") {
-            Some(v) => v
-                .trim()
-                .parse::<usize>()
-                .map_err(|_| HttpError::Malformed("content-length".into()))?,
-            None => 0,
-        };
-        if body_len > MAX_BODY {
-            return Err(HttpError::TooLarge);
-        }
-        let mut body = buf.split_off(head_len);
-        body.truncate(body_len);
-        if body.len() < body_len {
-            let have = body.len();
-            body.resize(body_len, 0);
-            r.read_exact(&mut body[have..]).await?;
-        }
-        req.body = body;
-        return Ok(req);
+        return Ok((req, buf.split_off(length)));
     }
 }
 

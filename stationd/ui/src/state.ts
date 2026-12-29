@@ -2,7 +2,7 @@ import type { Accessor } from "solid-js";
 import { createSignal, onCleanup } from "solid-js";
 import { apiJson, errorMessage, errorStatus } from "./api.ts";
 import { say } from "./dialog.tsx";
-import type { Config, ConfigResponse, Home, Integration, JsonObject, ModelsResponse } from "./types.ts";
+import type { Config, ConfigResponse, Home, Integration, JsonObject, ModelsResponse, RouteInfo } from "./types.ts";
 import { hasList, inverse, merged } from "./util.ts";
 
 const same = (a: unknown, b: unknown): boolean => JSON.stringify(a) === JSON.stringify(b);
@@ -19,7 +19,7 @@ function remote<T extends object>(path: string): readonly [Accessor<T | undefine
 
 export const [home, loadHome] = remote<Home>("/api/home");
 export const [models, loadModels] = remote<ModelsResponse>("/api/models");
-export const [skills, loadSkills] = remote<{ integrations: Array<Integration> }>("/api/integrations");
+export const [skills, loadSkills] = remote<{ integrations: Array<Integration>; routes: Array<RouteInfo> }>("/api/integrations");
 export const [saved, loadConfig] = remote<ConfigResponse>("/api/config");
 
 /** The config with the defaults filled in; read only after `loadConfig`. */

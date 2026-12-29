@@ -1,14 +1,14 @@
 import type { JSX } from "@solidjs/web";
 import { createSignal, For, onSettled, Show } from "solid-js";
-import { apiJson, errorBody, errorMessage } from "./api.ts";
+import { apiJson } from "./api.ts";
 import { createModelList, ModelCombo } from "./combo.tsx";
-import { CancelButton, ErrorText, Menu, Modal, say } from "./dialog.tsx";
+import { CancelButton, ErrorText, Menu, Modal, say, useAction } from "./dialog.tsx";
 import { Check, Text } from "./fields.tsx";
 import { aliceDot, aliceText } from "./home.tsx";
-import { ModelAdd } from "./modeladd.tsx";
+import { KeyText, ModelAdd } from "./modeladd.tsx";
 import { go, route } from "./nav.ts";
 import { applyNow, cfg, guard, loadModels, models, patch } from "./state.ts";
-import type { Model, ModelRoute, ModelsResponse, ModelState, Provider } from "./types.ts";
+import type { Model, ModelRoute, ModelsResponse, ModelState, Preset, Provider } from "./types.ts";
 import { money } from "./util.ts";
 
 const POLL_MS = 5000;
@@ -79,7 +79,9 @@ function ModelCard(props: { route: ModelRoute; index: number }): JSX.Element {
           ...(props.index > 0
             ? [{ title: "Сделать главной", run: () => void saveModels([props.route, ...others()], `Первой теперь отвечает ${name()}.`) }]
             : []),
-          ...(props.route.provider === "alice" ? [] : [{ title: "Заменить ключ", run: () => go("models", "key", props.route.provider) }]),
+          ...(props.route.provider === "alice"
+            ? []
+            : [{ title: provider()?.url ? "Адрес и ключ" : "Заменить ключ", run: () => go("models", "key", props.route.provider) }]),
           { title: "Убрать", danger: true, run: () => void saveModels(others(), `Модель ${name()} убрана.`) },
         ]}
       />
@@ -164,17 +166,12 @@ export function ModelsPage(): JSX.Element {
 export function KeyDialog(props: { provider: string; onClose: () => void }): JSX.Element {
   const [key, setKey] = createSignal("");
   const [url, setUrl] = createSignal<string | null>(null);
-  const [error, setError] = createSignal("");
-  const [field, setField] = createSignal("");
-  const [busy, setBusy] = createSignal(false);
+  const { busy, error, field, run } = useAction();
   const provider = (): Provider | undefined => providerOf(props.provider);
   const own = (): string | undefined => cfg().providers[props.provider]?.url;
-  const preset = () => models()?.presets.find((p) => p.id === provider()?.preset);
-  const save = async (unchecked: boolean): Promise<void> => {
-    setBusy(true);
-    setError("");
-    setField("");
-    try {
+  const preset = (): Preset | undefined => models()?.presets.find((p) => p.id === provider()?.preset);
+  const save = (unchecked: boolean): Promise<void> =>
+    run(async () => {
       const address = url()?.trim();
       const secret = key().trim();
       if (!unchecked) {
@@ -191,15 +188,9 @@ export function KeyDialog(props: { provider: string; onClose: () => void }): JSX
       });
       say({ text: "Сохранено." });
       props.onClose();
-    } catch (error) {
-      setError(errorMessage(error));
-      setField(errorBody(error).field ?? "");
-    } finally {
-      setBusy(false);
-    }
-  };
+    });
   return (
-    <Modal title={`Ключ: ${provider()?.title ?? props.provider}`} class="ask" onClose={props.onClose}>
+    <Modal title={provider()?.title ?? props.provider} class="ask" onClose={props.onClose}>
       <form
         class="stack"
         onSubmit={(e) => {
@@ -208,25 +199,12 @@ export function KeyDialog(props: { provider: string; onClose: () => void }): JSX
         }}
       >
         <Show when={own() !== undefined}>
-          <Text label="Адрес" type="url" value={url() ?? own() ?? ""} error={field() === "url" && error()} onValue={setUrl} />
+          <Text label="Адрес" value={url() ?? own()} error={field() === "url" && error()} onValue={setUrl} />
         </Show>
-        <Text
-          label="Новый ключ"
-          type="password"
-          value={key()}
-          error={field() === "key" && error()}
-          help={
-            preset()?.key_url && (
-              <a href={preset()?.key_url} target="_blank" rel="noreferrer">
-                Где взять ключ
-              </a>
-            )
-          }
-          onValue={setKey}
-        />
+        <KeyText label="Новый ключ" preset={preset()} value={key()} error={field() === "key" && error()} onValue={setKey} />
         <ErrorText error={!field() && error()} />
         <div class="bar end">
-          <Show when={!field() && error()} fallback={<CancelButton onClick={props.onClose} />}>
+          <Show when={error() && field() !== "key"} fallback={<CancelButton onClick={props.onClose} />}>
             <button type="button" disabled={busy()} onClick={() => void save(true)}>
               Всё равно сохранить
             </button>

@@ -61,7 +61,11 @@ pub(super) fn events(event: &Value) -> Result<Vec<Event>, ProviderError> {
         "response.failed" => {
             return Err(reported_error(response).unwrap_or_else(|| bad("the response failed")));
         }
-        "error" => return Err(bad(event["message"].as_str().unwrap_or("stream error"))),
+        // The same fields as in an `error`, without one.
+        "error" => {
+            let err = reported_error(&json!({"error": event}));
+            return Err(err.unwrap_or_else(|| bad("stream error")));
+        }
         _ => Vec::new(),
     })
 }

@@ -42,7 +42,7 @@ export function VoicePage(): JSX.Element {
                 label={title}
                 add="Своя фраза"
                 value={v().fillers.phrases?.[kind]}
-                onValue={(list) => set({ fillers: { ...v().fillers, phrases: { ...v().fillers.phrases, [kind]: list ?? [] } } })}
+                onValue={(list) => set({ fillers: { ...v().fillers, phrases: { ...v().fillers.phrases, [kind]: list } } })}
               />
             )}
           </For>

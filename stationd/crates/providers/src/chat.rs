@@ -186,6 +186,8 @@ fn merge_call(
     arguments: &str,
 ) {
     let index = match index {
+        // Gemini has sent parallel calls whole, all of them under index 0.
+        Some(i) if starts_another(calls, i, &id, name) => calls.len(),
         Some(i) => usize::try_from(i).unwrap_or(usize::MAX),
         // Some providers leave the index out: a new id then starts a new call.
         None => calls
@@ -212,6 +214,15 @@ fn merge_call(
         call.function.name.push_str(name);
     }
     call.function.arguments.push_str(arguments);
+}
+
+/// Whether a call at `index` is there and whole already, and this is not it.
+fn starts_another(calls: &[ToolCall], index: u64, id: &str, name: &str) -> bool {
+    let there = usize::try_from(index).ok().and_then(|i| calls.get(i));
+    there.is_some_and(|call| {
+        let other = !id.is_empty() && !name.is_empty() && !call.id.is_empty() && call.id != id;
+        other && serde_json::from_str::<Value>(&call.function.arguments).is_ok()
+    })
 }
 
 fn finished(mut turn: Completion) -> Result<Completion, ProviderError> {

@@ -283,6 +283,29 @@ async fn without_money_only_free_models_are_asked() {
 }
 
 #[tokio::test]
+async fn an_account_without_money_is_asked_about_again_soon() {
+    let (server, e) = broke().await;
+    let before = asked(&server).await;
+    e.0.check_accounts().await;
+    assert_eq!(asked(&server).await, before + 2, "the key and its credits");
+
+    server.reset().await;
+    let answer = |body| ResponseTemplate::new(200).set_body_json(json!({ "data": body }));
+    let paid = answer(json!({"total_credits": 9, "total_usage": 5}));
+    Mock::given(path("/v1/credits"))
+        .respond_with(paid)
+        .mount(&server)
+        .await;
+    Mock::given(path("/v1/key"))
+        .respond_with(answer(json!({})))
+        .mount(&server)
+        .await;
+    e.0.check_accounts().await;
+    assert_eq!(e.status()[0].balance, Some(4.0));
+    assert!(!e.0.due("openrouter"), "all is well for ten minutes");
+}
+
+#[tokio::test]
 async fn the_view_tells_states_and_never_a_key() {
     let config = json!({
         "providers": {"openrouter": {}, "groq": {}, "home": {"preset": "openai-compatible",
@@ -322,7 +345,7 @@ async fn the_view_tells_states_and_never_a_key() {
     let home = &view["providers"][1];
     assert_eq!(
         (&home["title"], &home["state"]),
-        (&json!("Свой сервер (home)"), &json!("ok"))
+        (&json!("Свой сервер (nas:1)"), &json!("ok"))
     );
     assert_eq!(
         view["presets"].as_array().unwrap().len(),
