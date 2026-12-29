@@ -40,6 +40,10 @@ fn definition() {
     }
 }
 
+// Home Assistant starts a script it does not have without a word.
+if !(args.script in ha_services("script")) {
+    throw `Home Assistant has no script ${args.script}`;
+}
 let entity = "script." + args.script;
 let fields = args.fields ?? #{};
 if settings().wait_for.contains(entity) {

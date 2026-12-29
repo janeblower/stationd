@@ -14,7 +14,7 @@ let noises = noises();
 let asked = normalize(args.sound);
 let title = ();
 for name in own.keys() + noises.keys() {
-    if normalize(name) == asked {
+    if normalize(name) == asked || noises[name] == asked {
         title = name;
         break;
     }

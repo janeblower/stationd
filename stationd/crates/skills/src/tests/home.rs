@@ -137,7 +137,8 @@ async fn answer_registry(stream: TcpStream) {
                     {"ei": "light.hall_bulb"},
                     {"ei": "switch.hall_relay", "hb": true},
                     {"ei": "switch.zigbee2mqtt_bridge_permit_join", "ec": 0},
-                    {"ei": "sensor.bedroom_t_battery", "ec": 1}
+                    {"ei": "sensor.bedroom_t_battery", "ec": 1},
+                    {"ei": "todo.shopping_list"}
                 ]
             }),
             Some("homeassistant/expose_entity/list") => json!({"exposed_entities": {
@@ -355,6 +356,12 @@ async fn scripts_are_started_or_waited_for() {
         .expect(1)
         .mount(&home.rest)
         .await;
+    let scripts = json!({"movie": {}, "ask": {}, "x_permit_join": {}});
+    home.on(
+        "/api/services",
+        json!([{"domain": "script", "services": scripts}]),
+    )
+    .await;
     let bench = home
         .bench_with(TOKEN, json!({"wait_for": ["script.ask"]}))
         .await;
@@ -364,6 +371,8 @@ async fn scripts_are_started_or_waited_for() {
     let out = run(json!({"script": "ask", "fields": {"what": "x"}})).await;
     assert_eq!(out.unwrap(), json!({"ok": true, "response": {"t": 21}}));
     assert!(run(json!({"script": "x_permit_join"})).await.is_err());
+    let made_up = run(json!({"script": "moive"})).await.unwrap_err();
+    assert_eq!(made_up, "Home Assistant has no script moive");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -548,4 +557,25 @@ async fn the_phone_rings_past_silent_mode() {
         .await
         .unwrap_err();
     assert!(err.starts_with("no phone \"watch\"; known: "), "{err}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_list_does_not_take_the_tools_away() {
+    let home = Fake::start().await;
+    home.on("/api/", json!({})).await;
+    let bench = home.bench().await;
+    bench.refresh().await;
+    assert_eq!(bench.view("home_assistant")["state"], "ok");
+    for tool in ["ha_call", "todo_add", "run_script", "find_phone"] {
+        assert!(bench.names().contains(&tool.to_owned()), "{tool}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lists_need_no_exposure_to_assist() {
+    let home = Fake::start().await;
+    home.states().await;
+    let bench = home.bench().await;
+    let found = bench.run("ha_find", json!({"domain": "todo"})).await;
+    assert_eq!(found.unwrap()["found"], 1);
 }
