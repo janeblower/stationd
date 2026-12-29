@@ -522,7 +522,7 @@ pub mod tests {
         };
         let zone = SetTimezone {
             timezone: Some(Timezone {
-                name: "Asia/Krasnoyarsk".into(),
+                name: "Asia/Novosibirsk".into(),
             }),
         };
         let blocked = SetBlocked { blocked: true };
@@ -579,7 +579,7 @@ pub mod tests {
             ),
             (
                 raw("set_timezone", &zone),
-                Act::Do(Command::TimeZone("Asia/Krasnoyarsk".into())),
+                Act::Do(Command::TimeZone("Asia/Novosibirsk".into())),
             ),
         ];
         for (directive, act) in cases {
@@ -708,7 +708,7 @@ pub mod tests {
             "equalizer": {"enabled": true, "bands": [{"gain": 3}, {"gain": -20}]},
             "smart_volume": {"enabled": false},
             "alice_pro_subscription": true,
-            "timezone": {"timezone_name": "Asia/Krasnoyarsk", "offset_sec": 25200},
+            "timezone": {"timezone_name": "Asia/Novosibirsk", "offset_sec": 25200},
         });
         assert_eq!(
             settings(&config),
@@ -716,7 +716,7 @@ pub mod tests {
                 Command::Equalizer([3.0, -12.0, 0.0, 0.0, 0.0]),
                 Command::SmartVolume(false),
                 Command::AlicePro(true),
-                Command::TimeZone("Asia/Krasnoyarsk".into()),
+                Command::TimeZone("Asia/Novosibirsk".into()),
             ]
         );
         for switch in ["enabled", "active"] {

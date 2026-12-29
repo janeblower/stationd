@@ -86,11 +86,11 @@ export const config = {
   ],
   hearing: [{ provider: "groq", model: "whisper-large-v3" }],
   voices: [{ provider: "openrouter", model: "fish-audio/s3-pro", voice: "anna", rate: 44_100 }],
-  timezone: "Asia/Krasnoyarsk",
+  timezone: "Asia/Novosibirsk",
   router: { rules: [{ match: "^я дома$", tool: "ha_call", say: "С возвращением!" }] },
   integrations: {
     home_assistant: { url: "http://192.168.1.10:8123" },
-    weather: { place: { name: "Красноярск", latitude: 56, longitude: 92.9 } },
+    weather: { place: { name: "Новосибирск", latitude: 55, longitude: 82.9 } },
   },
 };
 
@@ -246,7 +246,7 @@ export function userFolder(id: string, manifest: string): Folder {
 }
 
 export const options: Array<Choice> = [
-  { value: { name: "Красноярск", latitude: 56, longitude: 92.9 }, title: "Красноярск", hint: "Россия" },
+  { value: { name: "Новосибирск", latitude: 55, longitude: 82.9 }, title: "Новосибирск", hint: "Россия" },
   { value: { name: "Москва", latitude: 55.7, longitude: 37.6 }, title: "Москва", hint: "Россия" },
 ];
 

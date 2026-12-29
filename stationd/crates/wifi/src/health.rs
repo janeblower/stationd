@@ -185,25 +185,25 @@ fn in_arp(arp: &str, ip: Ipv4Addr) -> bool {
 mod tests {
     use super::*;
 
-    const GATEWAY: Ipv4Addr = Ipv4Addr::new(192, 168, 100, 1);
+    const GATEWAY: Ipv4Addr = Ipv4Addr::new(192, 168, 1, 1);
 
     #[test]
     fn the_gateway_is_read_from_the_routes_and_looked_for_in_arp() {
         let routes = "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n\
              lo\t00000000\t0100007F\t0003\t0\t0\t0\t00000000\t0\t0\t0\n\
-             wlan0\t0064A8C0\t00000000\t0001\t0\t0\t303\t00FFFFFF\t0\t0\t0\n\
-             wlan0\t00000000\t0164A8C0\t0003\t0\t0\t303\t00000000\t0\t0\t0\n";
+             wlan0\t0001A8C0\t00000000\t0001\t0\t0\t303\t00FFFFFF\t0\t0\t0\n\
+             wlan0\t00000000\t0101A8C0\t0003\t0\t0\t303\t00000000\t0\t0\t0\n";
         assert_eq!(gateway(routes), Some(GATEWAY));
         assert_eq!(gateway("Iface\tDestination\n"), None);
         let arp = |flags| {
             format!(
                 "IP address       HW type     Flags       HW address            Mask     Device\n\
-                 192.168.100.1    0x1         {flags}         02:00:00:00:00:01     *        wlan0\n"
+                 192.168.1.1    0x1         {flags}         02:00:00:00:00:01     *        wlan0\n"
             )
         };
         assert!(in_arp(&arp("0x2"), GATEWAY));
         assert!(!in_arp(&arp("0x0"), GATEWAY), "nobody has it");
-        assert!(!in_arp(&arp("0x2"), Ipv4Addr::new(192, 168, 100, 2)));
+        assert!(!in_arp(&arp("0x2"), Ipv4Addr::new(192, 168, 1, 2)));
     }
 
     #[test]

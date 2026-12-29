@@ -26,11 +26,11 @@
     {"provider": "home", "model": "qwen3:8b"}
   ],
   "voices": [{"provider": "piper", "voice": "ru_RU-irina-medium"}],
-  "timezone": "Asia/Krasnoyarsk",
+  "timezone": "Asia/Novosibirsk",
   "skills": {"night": true, "sounds": false},
   "integrations": {
     "home_assistant": {"url": "http://192.168.1.10:8123"},
-    "weather": {"place": {"name": "Красноярск", "latitude": 56.0, "longitude": 92.9}}
+    "weather": {"place": {"name": "Новосибирск", "latitude": 55.0, "longitude": 82.9}}
   }
 }
 ```

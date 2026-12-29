@@ -392,7 +392,7 @@ mod tests {
         let edit = Edit {
             patch: json!({
                 "models": [{"provider": "p", "model": "m"}],
-                "timezone": "Asia/Krasnoyarsk",
+                "timezone": "Asia/Novosibirsk",
                 "router": {"rules": [{"match": "^эй$", "route": "chat"}]},
             }),
             secrets: [("providers/p".into(), Some(Secret::new("k3y")))].into(),
@@ -403,7 +403,7 @@ mod tests {
         let live = a.brain.live();
         assert!(before.config.models.is_empty() && before.router.rules.is_empty());
         assert_eq!((live.config.models.len(), live.router.rules.len()), (1, 1));
-        assert_eq!(live.zone, "Asia/Krasnoyarsk");
+        assert_eq!(live.zone, "Asia/Novosibirsk");
         assert_eq!(a.secrets(), ["providers/p"]);
     }
 }
