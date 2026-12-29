@@ -1,0 +1,551 @@
+//! What Alice is asked, and what is done with her answers.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use stationd_core::{Blocks, Command, MIC_RATE, Pcm, PcmTx, Phase, ProviderError, Speaker, Stream};
+use stationd_helpers::audio::{OPUS_RATE, OggReader, OggWriter};
+use stationd_helpers::journal::log;
+use tokio::sync::{mpsc, oneshot};
+use tokio::time::Instant;
+
+use crate::actions::{Act, parse};
+use crate::live::{Asked, Live};
+use crate::proto::server::{AliceResponse, Event};
+use crate::request::{self, Query};
+use crate::session::{Msg, Request};
+use crate::{Reply, TurnEvent};
+
+/// For each message once the phrase is over.
+const ANSWER_WAIT: Duration = Duration::from_secs(20);
+/// With neither a sound of the phrase nor a word of the cloud.
+const PHRASE_WAIT: Duration = Duration::from_secs(60);
+/// Weather and news come after an answer without words.
+const DEFERRED_WAIT: Duration = Duration::from_secs(3);
+const SPEECH_WAIT: Duration = Duration::from_secs(10);
+/// After it the alarm rings with the stock sound.
+const MELODY_WAIT: Duration = Duration::from_secs(8);
+const SAY_STARTS: Duration = Duration::from_secs(3);
+const SAY_ENDS: Duration = Duration::from_secs(60);
+
+/// Alice could not do it, or did something else: another model may do better.
+const DECLINES: [&str; 8] = [
+    "не умею",
+    "не могу",
+    "не знаю как",
+    "не знаю, как",
+    "у вас нет",
+    "не нашла",
+    "не получилось",
+    "пока не",
+];
+
+type HearTx = mpsc::UnboundedSender<Result<(String, bool), ProviderError>>;
+
+#[derive(Default)]
+struct Answer {
+    text: String,
+    listen: bool,
+    /// By the names of the directives; `None` for one stationd does not know.
+    acts: Vec<(String, Option<Act>)>,
+}
+
+impl Answer {
+    fn of(response: AliceResponse) -> Self {
+        let directives = response.response.iter().flat_map(|r| &r.directives);
+        Self {
+            text: response.text(),
+            listen: response
+                .voice_response
+                .as_ref()
+                .is_some_and(|v| v.should_listen),
+            acts: directives.map(|d| (d.name.clone(), parse(d))).collect(),
+        }
+    }
+
+    fn level(&self) -> Option<u8> {
+        self.acts.iter().find_map(|(_, act)| match act {
+            Some(Act::Speech { level }) => *level,
+            _ => None,
+        })
+    }
+}
+
+/// A phrase on its way to the cloud.
+struct Phrase {
+    audio: Blocks,
+    /// `None` once it is over.
+    ogg: Option<OggWriter>,
+}
+
+impl Phrase {
+    fn new(audio: Blocks, request: &Request) -> Result<Self, ProviderError> {
+        let ogg = Some(OggWriter::new(request.stream())?);
+        Ok(Self { audio, ogg })
+    }
+
+    /// Sends the phrase as it is spoken until a message comes.
+    async fn next(&mut self, request: &mut Request) -> Result<Msg, ProviderError> {
+        while let Some(ogg) = &mut self.ogg {
+            tokio::select! {
+                block = self.audio.recv() => match block {
+                    Some(pcm) => request.sound(&ogg.push(&pcm, MIC_RATE)?),
+                    None => self.end(request)?,
+                },
+                msg = request.next(Instant::now() + PHRASE_WAIT) => return msg,
+            }
+        }
+        request.next(Instant::now() + ANSWER_WAIT).await
+    }
+
+    /// The rest of the sound is not needed.
+    fn end(&mut self, request: &Request) -> Result<(), ProviderError> {
+        if let Some(ogg) = self.ogg.take() {
+            request.sound(&ogg.finish()?);
+            request.end_sound();
+        }
+        Ok(())
+    }
+}
+
+/// The speech of a turn, given on as it comes.
+struct Speech {
+    ogg: OggReader,
+    pcm: PcmTx,
+    played: oneshot::Receiver<()>,
+}
+
+/// What has come of a turn.
+struct Turn<'a> {
+    events: &'a mpsc::UnboundedSender<TurnEvent>,
+    heard: String,
+    answer: Option<Answer>,
+    speech: Option<Speech>,
+}
+
+enum After {
+    More,
+    /// All of the answer is here.
+    Whole,
+    Rejected,
+}
+
+impl Turn<'_> {
+    fn tell(&self, event: TurnEvent) {
+        let _ = self.events.send(event);
+    }
+
+    fn take(
+        &mut self,
+        msg: Msg,
+        phrase: &mut Phrase,
+        request: &Request,
+    ) -> Result<After, ProviderError> {
+        match msg {
+            Msg::Event(Event::SpotterValidation(v)) if v.result == 0 && self.answer.is_none() => {
+                return Ok(After::Rejected);
+            }
+            Msg::Event(Event::AsrResult(result)) => {
+                self.heard = result.text();
+                let (text, last) = (self.heard.clone(), result.end_of_utt);
+                self.tell(TurnEvent::Heard { text, last });
+                if last {
+                    phrase.end(request)?;
+                }
+            }
+            Msg::Event(Event::AliceResponse(response)) => {
+                phrase.end(request)?;
+                let speaks = has_speech(&response);
+                let answer = Answer::of(*response);
+                if !answer.text.is_empty() {
+                    self.tell(TurnEvent::Text(answer.text.clone()));
+                }
+                self.answer = Some(answer);
+                if !speaks && self.speech.is_none() {
+                    return Ok(After::Whole);
+                }
+            }
+            Msg::Event(Event::Deferred(deferred)) => {
+                let text = deferred.answer.unwrap_or_default().text;
+                self.tell(TurnEvent::Text(text));
+            }
+            Msg::Event(Event::TtsSpeak(_)) => {
+                let level = self.answer.as_ref().and_then(Answer::level);
+                self.speech = Some(begin_speech(self.events, level));
+            }
+            Msg::Audio(ogg) => {
+                if let Some(speech) = &mut self.speech {
+                    let samples = speech.ogg.push(&ogg)?;
+                    let _ = speech.pcm.send(pcm(samples));
+                }
+            }
+            Msg::Closed => return Ok(After::Whole),
+            Msg::Event(_) => {}
+        }
+        Ok(After::More)
+    }
+}
+
+impl Live {
+    pub fn voice_turn(self: &Arc<Self>, audio: Blocks) -> mpsc::UnboundedReceiver<TurnEvent> {
+        let (events, rx) = mpsc::unbounded_channel();
+        let live = self.clone();
+        self.runtime.spawn(async move {
+            let last = tokio::select! {
+                () = events.closed() => return,
+                ended = live.whole_turn(audio, &events) => match ended {
+                    Ok(listen_again) => TurnEvent::Done { listen_again },
+                    Err(err) => TurnEvent::Failed(err),
+                },
+            };
+            let _ = events.send(last);
+        });
+        rx
+    }
+
+    /// Whether to listen again.
+    async fn whole_turn(
+        self: &Arc<Self>,
+        audio: Blocks,
+        events: &mpsc::UnboundedSender<TurnEvent>,
+    ) -> Result<bool, ProviderError> {
+        self.allowed()?;
+        self.memory().no_follow_up = false;
+        let mut request = self.open(&Query::Voice)?;
+        let mut phrase = Phrase::new(audio, &request)?;
+        let mut turn = Turn {
+            events,
+            heard: String::new(),
+            answer: None,
+            speech: None,
+        };
+        loop {
+            let msg = match phrase.next(&mut request).await {
+                Err(err) if turn.answer.is_some() => {
+                    log(format_args!("alice: the answer broke off: {err}"));
+                    break;
+                }
+                msg => msg?,
+            };
+            match turn.take(msg, &mut phrase, &request)? {
+                After::More => {}
+                After::Whole => break,
+                After::Rejected => {
+                    turn.tell(TurnEvent::Rejected);
+                    return Ok(false);
+                }
+            }
+        }
+        let answer = turn.answer.unwrap_or_default();
+        if turn.speech.is_none() && answer.text.is_empty() && answer.acts.is_empty() {
+            return Err(match turn.heard.is_empty() {
+                true => ProviderError::NoSpeech,
+                false => no_answer(),
+            });
+        }
+        // The sender of the sound goes here, which tells its end.
+        let played = turn.speech.map(|speech| speech.played);
+        Ok(self.finish(answer, played).await)
+    }
+
+    /// Carries the directives out around the speech.
+    async fn finish(
+        self: &Arc<Self>,
+        answer: Answer,
+        mut played: Option<oneshot::Receiver<()>>,
+    ) -> bool {
+        let mut media = false;
+        for (name, act) in answer.acts {
+            media |= matches!(act, Some(Act::Play(..)));
+            match act {
+                Some(Act::Speech { .. }) => wait(&mut played).await,
+                act => self.obey(&name, act),
+            }
+        }
+        wait(&mut played).await;
+        answer.listen && !media && !self.memory().no_follow_up && !self.speaker.state().mic_off
+    }
+
+    pub fn hear(
+        self: &Arc<Self>,
+        audio: Blocks,
+    ) -> mpsc::UnboundedReceiver<Result<(String, bool), ProviderError>> {
+        let (texts, rx) = mpsc::unbounded_channel();
+        let live = self.clone();
+        self.runtime.spawn(async move {
+            tokio::select! {
+                () = texts.closed() => {}
+                heard = live.recognize(audio, &texts) => {
+                    if let Err(err) = heard {
+                        let _ = texts.send(Err(err));
+                    }
+                }
+            }
+        });
+        rx
+    }
+
+    async fn recognize(&self, audio: Blocks, texts: &HearTx) -> Result<(), ProviderError> {
+        let mut request = self.session()?.request(true, |_| request::recognize());
+        let mut phrase = Phrase::new(audio, &request)?;
+        loop {
+            let Msg::Event(Event::AsrResult(result)) = phrase.next(&mut request).await? else {
+                continue;
+            };
+            let text = result.text();
+            if result.end_of_utt {
+                request.settle();
+                phrase.end(&request)?;
+                if text.is_empty() {
+                    return Err(ProviderError::NoSpeech);
+                }
+            }
+            let _ = texts.send(Ok((text, result.end_of_utt)));
+            if result.end_of_utt {
+                return Ok(());
+            }
+        }
+    }
+
+    pub async fn speak(
+        &self,
+        text: &str,
+        voice: &str,
+        speed: f64,
+        out: &PcmTx,
+    ) -> Result<(), ProviderError> {
+        let session = self.session()?;
+        let mut request = session.request(false, |_| request::synthesize(text, voice, speed));
+        let mut ogg = OggReader::new();
+        let mut sounded = false;
+        loop {
+            match request.next(Instant::now() + SPEECH_WAIT).await? {
+                Msg::Audio(bytes) => {
+                    let samples = ogg.push(&bytes)?;
+                    if samples.is_empty() {
+                        continue;
+                    }
+                    sounded = true;
+                    if out.send(pcm(samples)).is_err() {
+                        return Ok(());
+                    }
+                }
+                Msg::Closed if sounded => return Ok(()),
+                Msg::Closed => return Err(ProviderError::BadResponse("alice: no sound".into())),
+                Msg::Event(_) => {}
+            }
+        }
+    }
+
+    pub async fn ask(
+        self: &Arc<Self>,
+        text: &str,
+        act: bool,
+        within: Duration,
+    ) -> Result<Reply, ProviderError> {
+        self.allowed()?;
+        let answer = self
+            .answer(&Query::Text(text), Instant::now() + within)
+            .await?;
+        if act {
+            return self.act_on(answer);
+        }
+        if answer.text.is_empty() {
+            return Err(no_answer());
+        }
+        Ok(Reply {
+            text: answer.text,
+            ..Reply::default()
+        })
+    }
+
+    /// Whether an answer is taken at all is settled before its first act.
+    fn act_on(self: &Arc<Self>, answer: Answer) -> Result<Reply, ProviderError> {
+        let declined = |why: String| Err(ProviderError::Declined(why));
+        let state = self.speaker.state();
+        let mut acts = Vec::new();
+        for (name, act) in answer.acts {
+            match act {
+                Some(Act::Speech { .. } | Act::Nothing) => {}
+                Some(act) if self.can(&act, &state) => acts.push(act),
+                _ => return declined(format!("the speaker cannot do {name}")),
+            }
+        }
+        if answer.text.is_empty() && acts.is_empty() {
+            return declined("no text".into());
+        }
+        let lower = answer.text.to_lowercase();
+        if let Some(phrase) = DECLINES.iter().find(|phrase| lower.contains(**phrase)) {
+            return declined(format!("she says «{phrase}»"));
+        }
+        let mut reply = Reply {
+            text: answer.text,
+            ..Reply::default()
+        };
+        let mut done = false;
+        for act in acts {
+            let plays = matches!(act, Act::Play(..) | Act::Do(Command::Resume));
+            match self.carry_out(act) {
+                Ok(()) => {
+                    done = true;
+                    reply.played |= plays;
+                }
+                Err(why) if !done => return declined(why),
+                Err(why) => reply.failed = reply.failed.or(Some(why)),
+            }
+        }
+        Ok(reply)
+    }
+
+    async fn answer(&self, query: &Query<'_>, by: Instant) -> Result<Answer, ProviderError> {
+        let mut request = self.open(query)?;
+        let mut answer: Option<Answer> = None;
+        let mut until = by;
+        loop {
+            let msg = match request.next(until).await {
+                Ok(msg) => msg,
+                Err(err) => return answer.ok_or(err),
+            };
+            match (msg, &mut answer) {
+                (Msg::Event(Event::AliceResponse(response)), _) => {
+                    let speaks = has_speech(&response);
+                    let found = Answer::of(*response);
+                    // Of an act done in silence no words are to come.
+                    let silent = !speaks && !found.acts.is_empty();
+                    if !found.text.is_empty() || silent || matches!(query, Query::Action(_)) {
+                        return Ok(found);
+                    }
+                    answer = Some(found);
+                    until = by.min(Instant::now() + DEFERRED_WAIT);
+                }
+                (Msg::Event(Event::Deferred(deferred)), Some(answer)) => {
+                    let whole = deferred.last || deferred.part == 0;
+                    let text = deferred.answer.unwrap_or_default().text;
+                    text.trim().clone_into(&mut answer.text);
+                    if whole {
+                        return Ok(std::mem::take(answer));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Asks beside the phrases; the speaker says the answer in its own voice.
+    pub async fn settle(self: &Arc<Self>, asked: Asked) {
+        let _turn = self.turn.lock().await;
+        let (query, name) = match &asked {
+            Asked::Text(text) => (Query::Text(text), text.as_str()),
+            Asked::Action(action) => (Query::Action(action), action.name.as_str()),
+        };
+        if matches!(asked, Asked::Text(_)) && self.allowed().is_err() {
+            return;
+        }
+        log(format_args!("alice: asked beside the phrases: {name}"));
+        let mut answer = match self.answer(&query, Instant::now() + ANSWER_WAIT).await {
+            Ok(answer) => answer,
+            Err(err) => return log(format_args!("alice: {name}: {err}")),
+        };
+        for (name, act) in std::mem::take(&mut answer.acts) {
+            match act {
+                Some(Act::Speech { .. }) => self.say(&mut answer.text).await,
+                act => self.obey(&name, act),
+            }
+        }
+        self.say(&mut answer.text).await;
+    }
+
+    /// Until it is said: the music comes after «Включаю».
+    async fn say(&self, text: &mut String) {
+        if text.is_empty() {
+            return;
+        }
+        if let Err(why) = self.run(Command::Say(std::mem::take(text))) {
+            return log(format_args!("alice: say: {why}"));
+        }
+        let speaker = self.speaker.as_ref();
+        if speaking(speaker, true, SAY_STARTS).await {
+            speaking(speaker, false, SAY_ENDS).await;
+        }
+    }
+
+    pub async fn alarm_melody(&self) -> Option<Stream> {
+        let melody = self.memory().melody().cloned()?;
+        let by = Instant::now() + MELODY_WAIT;
+        let answer = self.answer(&Query::Action(&melody), by).await;
+        let answer = answer
+            .inspect_err(|err| log(format_args!("alice: the melody of the alarm: {err}")))
+            .ok()?;
+        let mut found = None;
+        for (_, act) in answer.acts {
+            match act {
+                Some(Act::Play(stream, on)) => {
+                    self.expect((*stream).clone(), *on);
+                    found = Some(*stream);
+                }
+                Some(Act::Queue(next)) => self.memory().next = next,
+                _ => {}
+            }
+        }
+        found
+    }
+
+    fn allowed(&self) -> Result<(), ProviderError> {
+        if self.memory().blocked {
+            return Err(ProviderError::Declined("Alice is blocked".into()));
+        }
+        Ok(())
+    }
+}
+
+fn begin_speech(events: &mpsc::UnboundedSender<TurnEvent>, level: Option<u8>) -> Speech {
+    let (pcm, audio) = mpsc::unbounded_channel();
+    let (told, played) = oneshot::channel();
+    let _ = events.send(TurnEvent::Speech {
+        audio,
+        level,
+        played: told,
+    });
+    Speech {
+        ogg: OggReader::new(),
+        pcm,
+        played,
+    }
+}
+
+/// Whoever plays the speech may also give it up.
+async fn wait(played: &mut Option<oneshot::Receiver<()>>) {
+    if let Some(played) = played.take() {
+        let _ = played.await;
+    }
+}
+
+/// Waits until the speaker speaks, or no longer does; whether it came to
+/// that.
+async fn speaking(speaker: &dyn Speaker, on: bool, within: Duration) -> bool {
+    let mut changed = speaker.changed();
+    let wait = async {
+        while (speaker.state().phase == Phase::Speaking) != on {
+            if changed.changed().await.is_err() {
+                return;
+            }
+        }
+    };
+    tokio::time::timeout(within, wait).await.is_ok()
+}
+
+fn has_speech(response: &AliceResponse) -> bool {
+    let voice = response.voice_response.as_ref();
+    voice.is_some_and(|v| v.has_voice_response)
+}
+
+fn no_answer() -> ProviderError {
+    ProviderError::BadResponse("alice: no answer".into())
+}
+
+fn pcm(samples: Vec<i16>) -> Pcm {
+    Pcm {
+        rate: OPUS_RATE,
+        samples,
+    }
+}
