@@ -85,7 +85,10 @@ async fn run(dir: &Path) {
     let wifi = Wifi::start(dir, &assistant.config().speaker.wifi_country);
     tokio::spawn(switch_setup(assistant.clone(), wifi.clone()));
     let shown = assistant.clone();
-    tokio::spawn(show_setup(wifi.state(), move |p| shown.show_setup(p)));
+    tokio::spawn(show_wifi(wifi.state(), move |seen| match seen {
+        Shown::Joining(on) => shown.show_joining(on),
+        Shown::Setup(password) => shown.show_setup(password),
+    }));
     tokio::spawn(follow_country(assistant.clone(), wifi.clone()));
     if let Err(err) = stationd_panel::start(dir, assistant, wifi.clone()).await {
         log(format_args!("panel off: {err:#}"));
@@ -126,13 +129,22 @@ async fn switch_setup(assistant: Arc<Assistant>, wifi: Arc<Wifi>) {
     }
 }
 
+#[derive(Debug, PartialEq)]
+enum Shown {
+    Joining(bool),
+    /// With the password of the setup network while it is up.
+    Setup(Option<String>),
+}
+
 /// The setup network goes down for a minute now and then to try the known ones.
-/// That is not told: it would be announced aloud again each time, all night.
-async fn show_setup(mut state: watch::Receiver<State>, show: impl Fn(Option<String>)) {
+/// That is only lit: it would be announced aloud again each time, all night.
+async fn show_wifi(mut state: watch::Receiver<State>, show: impl Fn(Shown)) {
     while state.changed().await.is_ok() {
         let now = state.borrow_and_update().clone();
-        if now.mode != Mode::Trying {
-            show(now.password);
+        let joining = now.mode == Mode::Trying;
+        show(Shown::Joining(joining));
+        if !joining {
+            show(Shown::Setup(now.password));
         }
     }
 }
@@ -167,7 +179,7 @@ mod tests {
     async fn a_setup_network_that_comes_back_is_the_same_one() {
         let (tx, state) = watch::channel(State::default());
         let (shown, mut heard) = tokio::sync::mpsc::unbounded_channel();
-        tokio::spawn(show_setup(state, move |p| drop(shown.send(p))));
+        tokio::spawn(show_wifi(state, move |seen| drop(shown.send(seen))));
         let up = Some("12345678".to_owned());
         for (mode, password) in [
             (Mode::Trying, None),
@@ -181,9 +193,14 @@ mod tests {
         }
         drop(tx);
         let mut told = Vec::new();
-        while let Some(password) = heard.recv().await {
-            told.push(password);
+        let mut joining = Vec::new();
+        while let Some(seen) = heard.recv().await {
+            match seen {
+                Shown::Joining(on) => joining.push(on),
+                Shown::Setup(password) => told.push(password),
+            }
         }
         assert_eq!(told, [up.clone(), up, None]);
+        assert_eq!(joining, [true, false, true, false, false]);
     }
 }

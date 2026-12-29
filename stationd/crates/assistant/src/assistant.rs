@@ -261,6 +261,13 @@ impl Assistant {
             .unwrap_or_else(|| mpsc::unbounded_channel().1)
     }
 
+    /// The light of a Wi-Fi network being joined.
+    pub fn show_joining(&self, on: bool) {
+        if let Some(body) = &self.body {
+            body.station.show_joining(on);
+        }
+    }
+
     /// Lights, the clock and a phrase about the setup network while it has a
     /// password.
     pub fn show_setup(&self, password: Option<String>) {

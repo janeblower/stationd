@@ -84,7 +84,7 @@ pub(crate) struct Station {
     smart: Mutex<Smart>,
     bluetooth_on: AtomicBool,
     /// Lights that stay until they are taken back.
-    lit: Mutex<[Option<Hold>; 3]>,
+    lit: Mutex<[Option<Hold>; 4]>,
     chiming: Arc<AtomicBool>,
     rt: Handle,
 }
@@ -102,6 +102,7 @@ enum Lit {
     Bluetooth,
     Notified,
     Setup,
+    Joining,
 }
 
 impl Station {
@@ -229,6 +230,11 @@ impl Station {
             self.light(Lit::Setup, on.then_some(Show::Setup));
         }
         on && !was
+    }
+
+    /// Joining a Wi-Fi network.
+    pub fn show_joining(&self, on: bool) {
+        self.light(Lit::Joining, on.then_some(Show::Connecting));
     }
 
     /// Sets the volume by the noise in `pcm`, unless a person has just set it.
