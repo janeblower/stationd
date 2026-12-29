@@ -26,7 +26,14 @@ pub fn write_atomic(path: &Path, data: &[u8], private: bool) -> std::io::Result<
     file.write_all(data)?;
     file.sync_all()?;
     drop(file);
-    std::fs::rename(&tmp, path)
+    std::fs::rename(&tmp, path)?;
+    // Without it a power cut may bring the old file back, and with it a
+    // refresh token that was already used.
+    #[cfg(unix)]
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::File::open(dir)?.sync_all()?;
+    }
+    Ok(())
 }
 
 /// Names a version of the config file; a missing file is the empty one.
