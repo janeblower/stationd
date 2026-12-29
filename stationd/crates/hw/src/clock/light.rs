@@ -1,27 +1,24 @@
-//! Brightness by the light sensor, as maind's brightness_control does it:
+//! Brightness by the light sensor, as the stock firmware does it:
 //! the lux is read every 250 ms, smoothed (`ambient_light_estimate`) and
 //! looked up in a curve; the chips' current or the backlight then fades to
 //! the new value at 60 steps a second.
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
-use stationd_helpers::journal::log;
+use stationd_core::profile::ClockHw;
+use stationd_helpers::journal::{Edge, log};
 
 const IIO: &str = "/sys/bus/iio/devices";
-const SENSOR_NAME: &str = "ltr308als01";
-const BACKLIGHTS: [&str; 2] = [
-    "/sys/class/backlight/fb0/brightness",
-    "/sys/class/backlight/fb1/brightness",
-];
 const READ_EVERY: Duration = Duration::from_millis(250);
 const FADE_TICK: Duration = Duration::from_millis(40);
 const FADE_PER_SECOND: f32 = 60.0;
 const WINDOW: Duration = Duration::from_secs(10);
 const HOLD: Duration = Duration::from_secs(5);
 
-/// maind's built-in clock curve: lux → current.
+/// The stock clock curve: lux → current.
 const CLOCK_CURVE: [(f32, u32); 7] = [
     (0.0, 5),
     (9.0, 12),
@@ -36,7 +33,7 @@ const CLOCK_CURVE: [(f32, u32); 7] = [
 /// 2 s averages left a ±10% band around it and every sample stayed out of
 /// the band for 5 s.
 #[derive(Default)]
-pub struct Estimate {
+struct Estimate {
     samples: VecDeque<(Duration, f32)>,
     lux: f32,
     brighter: f32,
@@ -44,12 +41,8 @@ pub struct Estimate {
 }
 
 impl Estimate {
-    pub fn lux(&self) -> f32 {
-        self.lux
-    }
-
     /// Adds a reading taken `now` after an arbitrary start.
-    pub fn add(&mut self, now: Duration, lux: f32) {
+    fn add(&mut self, now: Duration, lux: f32) {
         let first = self.samples.is_empty();
         while self
             .samples
@@ -117,9 +110,9 @@ fn lookup(curve: &[(f32, u32)], lux: f32) -> u32 {
     (hi as f32 * t + lo as f32 * (1.0 - t)) as u32
 }
 
-/// maind's default curve `158.244 + 93.9729·ln(lux)` sampled from 0.2 to
-/// 4.9 lux, within quasar.cfg's `maind.brightness` 127–255.
-pub fn ring_curve() -> Vec<(f32, u32)> {
+/// The stock curve of the ring `158.244 + 93.9729·ln(lux)` sampled from 0.2 to
+/// 4.9 lux, within the 127–255 of `quasar.cfg`.
+fn ring_curve() -> Vec<(f32, u32)> {
     let mut curve = Vec::new();
     let mut lux = 0.2f32;
     while lux < 5.0 {
@@ -130,15 +123,15 @@ pub fn ring_curve() -> Vec<(f32, u32)> {
     curve
 }
 
-/// Moves toward its target at a fixed speed, like maind's brightness_animator.
-pub struct Fade {
+/// Moves toward its target at the speed of the stock firmware.
+struct Fade {
     at: f32,
     shown: u32,
     target: u32,
 }
 
 impl Fade {
-    pub fn new(shown: u32) -> Self {
+    fn new(shown: u32) -> Self {
         Self {
             at: shown as f32,
             shown,
@@ -146,19 +139,19 @@ impl Fade {
         }
     }
 
-    pub fn aim(&mut self, target: u32) {
+    fn aim(&mut self, target: u32) {
         if target != self.target {
             self.target = target;
             self.at = self.shown as f32;
         }
     }
 
-    pub fn moving(&self) -> bool {
+    fn moving(&self) -> bool {
         self.shown != self.target
     }
 
     /// The value to show `elapsed` later.
-    pub fn step(&mut self, elapsed: Duration) -> u32 {
+    fn step(&mut self, elapsed: Duration) -> u32 {
         let step = elapsed.as_secs_f32() * FADE_PER_SECOND;
         let target = self.target as f32;
         self.at = if target < self.at {
@@ -172,72 +165,60 @@ impl Fade {
 }
 
 struct Output {
-    paths: &'static [&'static str],
+    paths: Vec<String>,
     fade: Fade,
     curve: Vec<(f32, u32)>,
-    failing: bool,
+    failing: Edge,
 }
 
 impl Output {
-    fn new(paths: &'static [&'static str], shown: Option<u32>, curve: Vec<(f32, u32)>) -> Self {
-        let shown = shown
-            .or_else(|| {
-                let s = std::fs::read_to_string(paths[0]).ok()?;
-                s.trim().parse().ok()
-            })
-            .unwrap_or(255);
+    fn new(paths: Vec<String>, curve: Vec<(f32, u32)>) -> Self {
+        let shown = paths
+            .first()
+            .and_then(|path| std::fs::read_to_string(path).ok()?.trim().parse().ok());
         Self {
             paths,
-            fade: Fade::new(shown),
+            fade: Fade::new(shown.unwrap_or(255)),
             curve,
-            failing: false,
+            failing: Edge::new("clock: brightness"),
         }
     }
 
-    fn step(&mut self, elapsed: Duration) {
-        if !self.fade.moving() {
-            return;
+    fn write(&self, value: u32) {
+        let value = value.to_string();
+        let mut done = Ok(());
+        for path in &self.paths {
+            done = done.and(std::fs::write(path, &value).map_err(|err| format!("{path}: {err}")));
         }
+        self.failing.note(&done);
+    }
+
+    fn step(&mut self, elapsed: Duration) {
         let before = self.fade.shown;
         let value = self.fade.step(elapsed);
-        if value == before {
-            return;
+        if value != before {
+            self.write(value);
         }
-        let value = value.to_string();
-        let mut failed = None;
-        for path in self.paths {
-            if let Err(err) = std::fs::write(path, &value) {
-                failed = Some((path, err));
-            }
-        }
-        if let Some((path, err)) = &failed
-            && !self.failing
-        {
-            log(format_args!("clock: {path}: {err}"));
-        }
-        self.failing = failed.is_some();
     }
 }
 
 /// The sensor's lux file: its iio number can change between boots.
-fn find_sensor(iio: &Path) -> Option<PathBuf> {
+fn find_sensor(iio: &Path, name: &str) -> Option<PathBuf> {
     std::fs::read_dir(iio)
         .ok()?
         .flatten()
         .map(|entry| entry.path())
-        .find(|dir| {
-            std::fs::read_to_string(dir.join("name")).is_ok_and(|n| n.trim() == SENSOR_NAME)
-        })
+        .find(|dir| std::fs::read_to_string(dir.join("name")).is_ok_and(|n| n.trim() == name))
         .map(|dir| dir.join("in_intensity_input"))
 }
 
-fn read_lux(sensor: &mut Option<PathBuf>) -> Result<f32, String> {
+fn read_lux(name: &str, sensor: &mut Option<PathBuf>) -> Result<f32, String> {
     if sensor.is_none() {
-        *sensor = find_sensor(Path::new(IIO));
+        *sensor = find_sensor(Path::new(IIO), name);
     }
     let path = sensor
         .as_ref()
-        .ok_or_else(|| format!("no {SENSOR_NAME} in {IIO}"))?;
+        .ok_or_else(|| format!("no {name} in {IIO}"))?;
     let lux = std::fs::read_to_string(path)
         .map_err(|e| e.to_string())
         .and_then(|s| s.trim().parse::<f32>().map_err(|e| e.to_string()))
@@ -248,51 +229,55 @@ fn read_lux(sensor: &mut Option<PathBuf>) -> Result<f32, String> {
     lux
 }
 
-/// Follows the sensor forever: the ring always, the clock's currents when
-/// given, starting from the given current or the one they hold.
-pub async fn run(clock: Option<(&'static [&'static str], Option<u32>)>) {
-    let mut outputs = vec![Output::new(&BACKLIGHTS, None, ring_curve())];
-    if let Some((currents, shown)) = clock {
-        outputs.push(Output::new(currents, shown, CLOCK_CURVE.to_vec()));
+/// Follows the sensor on a thread of its own until the sender is dropped.
+/// `saved` is the current the stock firmware left the clock with.
+pub fn start(hw: &'static ClockHw, saved: Option<u32>) -> Sender<()> {
+    let (alive, ended) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name("light".into())
+        .spawn(move || follow(hw, saved, &ended));
+    if let Err(err) = spawned {
+        log(format_args!("clock: {err}"));
     }
+    alive
+}
+
+fn follow(hw: &ClockHw, saved: Option<u32>, ended: &Receiver<()>) {
+    let backlight = |name| format!("/sys/class/backlight/{name}/brightness");
+    let backlights = hw.backlights.iter().map(backlight).collect();
+    let mut clock = Output::new(hw.currents.clone(), CLOCK_CURVE.to_vec());
+    if let Some(saved) = saved {
+        clock.fade = Fade::new(saved);
+        clock.write(saved);
+    }
+    let mut outputs = [Output::new(backlights, ring_curve()), clock];
+    let failing = Edge::new("clock: light sensor");
     let start = Instant::now();
     let mut estimate = Estimate::default();
-    let mut read_at: Option<Duration> = None;
-    let mut ticked = start.elapsed();
-    let mut unreadable = false;
+    let (mut read_at, mut ticked) = (Duration::ZERO, Duration::ZERO);
     let mut sensor = None;
     loop {
         let now = start.elapsed();
-        if read_at.is_none_or(|at| now >= at + READ_EVERY) {
-            read_at = Some(now);
-            match read_lux(&mut sensor) {
-                Ok(lux) => {
-                    estimate.add(now, lux);
-                    unreadable = false;
-                }
-                Err(err) => {
-                    if !unreadable {
-                        log(format_args!("clock: {err}"));
-                    }
-                    unreadable = true;
-                }
-            }
-            if !estimate.samples.is_empty() {
+        if now >= read_at {
+            read_at = now + READ_EVERY;
+            let lux = read_lux(&hw.sensor, &mut sensor);
+            if let Ok(lux) = lux {
+                estimate.add(now, lux);
                 for out in &mut outputs {
-                    out.fade.aim(lookup(&out.curve, estimate.lux()));
+                    out.fade.aim(lookup(&out.curve, estimate.lux));
                 }
             }
+            failing.note(&lux.map(|_| ()));
         }
         for out in &mut outputs {
             out.step(now - ticked);
         }
         ticked = now;
-        let wait = if outputs.iter().any(|o| o.fade.moving()) {
-            FADE_TICK
-        } else {
-            READ_EVERY
-        };
-        tokio::time::sleep(wait).await;
+        let moving = outputs.iter().any(|out| out.fade.moving());
+        let wait = if moving { FADE_TICK } else { READ_EVERY };
+        if ended.recv_timeout(wait) == Err(RecvTimeoutError::Disconnected) {
+            return;
+        }
     }
 }
 
@@ -313,7 +298,7 @@ mod tests {
         assert_eq!(clock(0.0), 5);
         assert_eq!(clock(10.5), 30);
         assert_eq!(clock(40.0), 165);
-        // 46 lux with maind's 165–167 mA seen on the speaker.
+        // 46 lux with the stock 165–167 mA seen on the speaker.
         assert!((165..=167).contains(&clock(46.5)));
         assert_eq!(clock(1000.0), 255);
         assert_eq!(clock(-1.0), 5);
@@ -322,7 +307,7 @@ mod tests {
     #[test]
     fn the_ring_dims_only_in_the_dark() {
         let curve = ring_curve();
-        // Summed in f32 like maind, the last key lands just under 5.
+        // Summed in f32 as the stock does, the last key lands just under 5.
         assert_eq!(curve.len(), 49);
         assert_eq!(lookup(&curve, 0.0), 127);
         assert_eq!(lookup(&curve, 1.0), 158);
@@ -335,22 +320,22 @@ mod tests {
     fn the_estimate_waits_out_a_change() {
         let mut e = Estimate::default();
         e.add(at(0), 40.0);
-        assert_eq!(e.lux(), 40.0);
+        assert_eq!(e.lux, 40.0);
         // Small wobble stays inside the band.
         for i in 1..40 {
             e.add(at(i * 250), if i % 2 == 0 { 43.0 } else { 37.0 });
         }
-        assert_eq!(e.lux(), 40.0);
+        assert_eq!(e.lux, 40.0);
         // Lights off: nothing for the first seconds, then down.
         let off = 10_000;
         for i in 0..20 {
             e.add(at(off + i * 250), 0.5);
-            assert_eq!(e.lux(), 40.0, "moved at {i}");
+            assert_eq!(e.lux, 40.0, "moved at {i}");
         }
         for i in 20..=24 {
             e.add(at(off + i * 250), 0.5);
         }
-        assert!(e.lux() < 1.0, "{}", e.lux());
+        assert!(e.lux < 1.0, "{}", e.lux);
     }
 
     #[test]
@@ -363,20 +348,20 @@ mod tests {
         for i in 12..60 {
             e.add(at(i * 250), 2.0);
         }
-        assert_eq!(e.lux(), 2.0);
+        assert_eq!(e.lux, 2.0);
     }
 
     #[test]
     fn the_sensor_is_found_by_name() {
-        let iio = std::env::temp_dir().join(format!("stationd-iio-{}", uuid::Uuid::new_v4()));
+        let iio = stationd_helpers::testing::temp_dir("iio");
         for (dir, name) in [("device0", "adc\n"), ("device3", "ltr308als01\n")] {
             std::fs::create_dir_all(iio.join(dir)).unwrap();
             std::fs::write(iio.join(dir).join("name"), name).unwrap();
         }
-        let found = find_sensor(&iio);
+        let found = find_sensor(&iio, "ltr308als01");
         std::fs::remove_dir_all(&iio).unwrap();
         assert_eq!(found, Some(iio.join("device3").join("in_intensity_input")));
-        assert_eq!(find_sensor(&iio), None);
+        assert_eq!(find_sensor(&iio, "ltr308als01"), None);
     }
 
     #[test]
