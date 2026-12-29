@@ -4,6 +4,21 @@ use serde::Serialize;
 
 use crate::settings::{Stage, Wire};
 
+/// How to ask what is left on the account of a key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Account {
+    OpenRouter,
+    CommandCode,
+}
+
+/// Where a provider answers questions with a choice, and the models to ask
+/// when the user named none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Decisions {
+    pub path: &'static str,
+    pub models: &'static [&'static str],
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Need {
@@ -21,7 +36,7 @@ pub enum Proto {
     HomeAssistant,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Preset {
     pub id: &'static str,
     pub title: &'static str,
@@ -35,11 +50,16 @@ pub struct Preset {
     pub stages: &'static [Stage],
     /// The model offered first.
     pub recommended: Option<&'static str>,
+    pub account: Option<Account>,
+    pub decisions: Option<Decisions>,
+    /// Refuses a request with a field it does not know.
+    pub strict: bool,
 }
 
 const CHAT: Proto = Proto::Http(Wire::Chat);
+const MODELS: &[Stage] = &[Stage::Models];
 const SPEECH: &[Stage] = &[Stage::Hearing, Stage::Voices];
-const THREE: &[Stage] = &[Stage::Models, Stage::Hearing, Stage::Voices];
+const HEARS: &[Stage] = &[Stage::Models, Stage::Hearing];
 
 /// A cloud asked over OpenAI's chat API with a key.
 const fn cloud(
@@ -59,6 +79,9 @@ const fn cloud(
         proto: CHAT,
         stages,
         recommended: None,
+        account: None,
+        decisions: None,
+        strict: false,
     }
 }
 
@@ -80,29 +103,52 @@ const fn server(
         proto,
         stages,
         recommended: None,
+        account: None,
+        decisions: None,
+        strict: false,
     }
 }
 
 pub static PRESETS: &[Preset] = &[
-    cloud(
-        "openrouter",
-        "OpenRouter",
-        "https://openrouter.ai/api/v1",
-        "https://openrouter.ai/settings/keys",
-        &[
-            Stage::Models,
-            Stage::Hearing,
-            Stage::Voices,
-            Stage::Decisions,
-        ],
-    ),
-    cloud(
-        "commandcode",
-        "CommandCode",
-        "https://api.commandcode.ai/provider/v1",
-        "https://commandcode.ai",
-        &[Stage::Models, Stage::Decisions],
-    ),
+    Preset {
+        recommended: Some("deepseek/deepseek-v4.1-flash"),
+        account: Some(Account::OpenRouter),
+        decisions: Some(Decisions {
+            path: "decisions",
+            models: &[
+                "perplexity/pplx-decider-flash-v1.3:free",
+                "typesafe/jev-1.14",
+            ],
+        }),
+        ..cloud(
+            "openrouter",
+            "OpenRouter",
+            "https://openrouter.ai/api/v1",
+            "https://openrouter.ai/settings/keys",
+            &[
+                Stage::Models,
+                Stage::Hearing,
+                Stage::Voices,
+                Stage::Decisions,
+            ],
+        )
+    },
+    Preset {
+        recommended: Some("deepseek/deepseek-v4.1-flash-ultrafast"),
+        account: Some(Account::CommandCode),
+        decisions: Some(Decisions {
+            path: "systemone",
+            models: &["typesafe/jev", "subquadratic/subq-snap-1.3"],
+        }),
+        ..cloud(
+            "commandcode",
+            "CommandCode",
+            "https://api.commandcode.ai/provider/v1",
+            "https://commandcode.ai/settings/keys",
+            &[Stage::Models, Stage::Decisions],
+        )
+    },
+    // Without voices: its speech API shuts down on 2027-01-06.
     Preset {
         proto: Proto::Http(Wire::Responses),
         ..cloud(
@@ -110,7 +156,7 @@ pub static PRESETS: &[Preset] = &[
             "OpenAI",
             "https://api.openai.com/v1",
             "https://platform.openai.com/api-keys",
-            THREE,
+            HEARS,
         )
     },
     Preset {
@@ -119,8 +165,8 @@ pub static PRESETS: &[Preset] = &[
             "anthropic",
             "Anthropic",
             "https://api.anthropic.com/v1",
-            "https://console.anthropic.com/settings/keys",
-            &[Stage::Models],
+            "https://platform.claude.com/settings/keys",
+            MODELS,
         )
     },
     cloud(
@@ -128,63 +174,71 @@ pub static PRESETS: &[Preset] = &[
         "Google Gemini",
         "https://generativelanguage.googleapis.com/v1beta/openai",
         "https://aistudio.google.com/apikey",
-        &[Stage::Models],
+        MODELS,
     ),
-    cloud(
-        "deepseek",
-        "DeepSeek",
-        "https://api.deepseek.com",
-        "https://platform.deepseek.com/api_keys",
-        &[Stage::Models],
-    ),
+    Preset {
+        recommended: Some("deepseek-flash"),
+        ..cloud(
+            "deepseek",
+            "DeepSeek",
+            "https://api.deepseek.com",
+            "https://platform.deepseek.com/api_keys",
+            MODELS,
+        )
+    },
     cloud(
         "groq",
         "Groq",
         "https://api.groq.com/openai/v1",
         "https://console.groq.com/keys",
-        &[Stage::Models, Stage::Hearing],
+        HEARS,
     ),
-    cloud(
-        "mistral",
-        "Mistral",
-        "https://api.mistral.ai/v1",
-        "https://console.mistral.ai/api-keys",
-        &[Stage::Models, Stage::Hearing],
-    ),
+    // Its voices have an API of their own.
+    Preset {
+        strict: true,
+        ..cloud(
+            "mistral",
+            "Mistral",
+            "https://api.mistral.ai/v1",
+            "https://console.mistral.ai/api-keys",
+            HEARS,
+        )
+    },
+    // Its speech has an API of its own.
     cloud(
         "xai",
         "xAI",
         "https://api.x.ai/v1",
         "https://console.x.ai",
-        &[Stage::Models],
+        MODELS,
     ),
     cloud(
         "moonshot",
         "Moonshot (Kimi)",
         "https://api.moonshot.ai/v1",
-        "https://platform.moonshot.ai/console/api-keys",
-        &[Stage::Models],
+        "https://platform.kimi.ai/console/api-keys",
+        MODELS,
     ),
     cloud(
         "zai",
         "Z.ai (GLM)",
         "https://api.z.ai/api/paas/v4",
         "https://z.ai/manage-apikey/apikey-list",
-        &[Stage::Models],
+        MODELS,
     ),
     cloud(
         "qwen",
         "Qwen",
         "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
-        "https://modelstudio.console.alibabacloud.com",
-        &[Stage::Models],
+        "https://modelstudio.console.alibabacloud.com/ap-southeast-1/settings/api-key",
+        MODELS,
     ),
     server(
         "openai-compatible",
         "Свой сервер",
         "Ollama, LM Studio, llama.cpp, vLLM, LocalAI, speaches",
         CHAT,
-        THREE,
+        &[Stage::Models, Stage::Hearing, Stage::Voices],
     ),
     server(
         "wyoming",
@@ -214,4 +268,21 @@ pub static PRESETS: &[Preset] = &[
 
 pub fn preset(id: &str) -> Option<&'static Preset> {
     PRESETS.iter().find(|p| p.id == id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn presets_are_whole() {
+        for (i, p) in PRESETS.iter().enumerate() {
+            assert!(PRESETS[..i].iter().all(|q| q.id != p.id), "{}", p.id);
+            let key = p.needs.contains(&Need::Key);
+            assert_eq!(key, p.url.is_some(), "{}", p.id);
+            assert_eq!(key, p.key_url.starts_with("https://"), "{}", p.id);
+            let decides = p.stages.contains(&Stage::Decisions);
+            assert_eq!(decides, p.decisions.is_some(), "{}", p.id);
+        }
+    }
 }
