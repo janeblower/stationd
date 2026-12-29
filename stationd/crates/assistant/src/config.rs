@@ -1,6 +1,7 @@
 //! `config.json`: only what differs from the defaults, so an empty one works.
 
 use std::collections::BTreeMap;
+use std::io;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -12,6 +13,7 @@ use stationd_skills::{RuleSpec, Values};
 use crate::home::Problem;
 
 mod apply;
+mod check;
 mod migrate;
 
 pub use apply::{Edit, EditError, apply, revision, secrets};
@@ -181,21 +183,19 @@ impl Config {
     /// Reads `config.json` in `dir`, an old one migrated first. Never fails: a
     /// bad file gives the last good one or the defaults, and says so.
     pub fn load(dir: &Path) -> (Self, Vec<Problem>) {
-        let text = std::fs::read(dir.join("config.json")).unwrap_or_default();
-        if text.trim_ascii().is_empty() {
-            return Self::default().alone();
+        let mut problems = match migrate::run(dir) {
+            Ok(lost) => lost,
+            Err(problem) => return (Self::default(), vec![problem]),
+        };
+        let (config, broken) = match read(&dir.join(FILE)) {
+            Ok(text) => in_effect(dir, &text),
+            Err(err) => (Self::default(), Some(err.into())),
+        };
+        if let Some(err) = broken {
+            let text = format!("Настройки не прочитались, работают прежние или обычные: {err}");
+            problems.push(Problem::bad("config", text).fix("Открыть config.json", "#more/raw"));
         }
-        match serde_json::from_slice(&text) {
-            Ok(config) => (config, Vec::new()),
-            Err(err) => {
-                let text = format!("Настройки не прочитались: {err}");
-                (Self::default(), vec![Problem::bad("config", text)])
-            }
-        }
-    }
-
-    fn alone(self) -> (Self, Vec<Problem>) {
-        (self, Vec::new())
+        (config, problems)
     }
 
     pub fn engines(&self) -> Settings {
@@ -212,6 +212,56 @@ impl Config {
             integrations: self.integrations.clone(),
             skills: self.skills.clone(),
         }
+    }
+}
+
+const FILE: &str = "config.json";
+/// The file before the last change.
+const BACKUP: &str = "config.json.bak";
+
+/// A file that is not there is an empty one.
+fn read(path: &Path) -> io::Result<Vec<u8>> {
+    match std::fs::read(path) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        other => other,
+    }
+}
+
+/// What works while `config.json` is `text`: the file before it when it is bad,
+/// and why it is.
+fn in_effect(dir: &Path, text: &[u8]) -> (Config, Option<EditError>) {
+    match parse(text) {
+        Ok(config) => (config, None),
+        Err(err) => {
+            let backup = read(&dir.join(BACKUP)).unwrap_or_default();
+            (parse(&backup).unwrap_or_default(), Some(err))
+        }
+    }
+}
+
+fn parse(text: &[u8]) -> Result<Config, EditError> {
+    if text.trim_ascii().is_empty() {
+        return Ok(Config::default());
+    }
+    let value = serde_json::from_slice(text).map_err(|err| invalid(FILE, err))?;
+    from_value(value)
+}
+
+/// `value` as a config whose parts fit together.
+fn from_value(value: Value) -> Result<Config, EditError> {
+    if !value.is_object() {
+        return Err(invalid(FILE, "нужен объект JSON"));
+    }
+    let config: Config = serde_path_to_error::deserialize(value)
+        .map_err(|err| invalid(err.path().to_string(), err.inner()))?;
+    check::check(&config)?;
+    Ok(config)
+}
+
+fn invalid(path: impl Into<String>, error: impl ToString) -> EditError {
+    EditError::Invalid {
+        path: path.into(),
+        error: error.to_string(),
     }
 }
 
@@ -273,6 +323,7 @@ fn stage<R: Clone>(routes: &[R], provider: impl Fn(&R) -> &str, alice: bool) -> 
 mod tests {
     use super::*;
     use serde_json::json;
+    use stationd_helpers::testing::temp_dir;
 
     #[test]
     fn an_empty_config_is_the_default_and_writes_nothing() {
@@ -281,6 +332,35 @@ mod tests {
         let default = json!(Config::default());
         let sparse = stationd_helpers::json::sparse(json!(empty), &default);
         assert_eq!(sparse, json!({}));
+    }
+
+    #[test]
+    fn a_broken_file_does_not_stop_the_speaker() {
+        let dir = temp_dir("broken");
+        assert_eq!(Config::load(&dir), (Config::default(), Vec::new()));
+        for text in ["{\"models\":", "{\"modles\": []}", "[]"] {
+            std::fs::write(dir.join(FILE), text).unwrap();
+            let (config, problems) = Config::load(&dir);
+            assert_eq!(config, Config::default());
+            assert_eq!(problems[0].id, "config");
+        }
+        std::fs::write(dir.join(BACKUP), r#"{"record_phrases": true}"#).unwrap();
+        let (config, problems) = Config::load(&dir);
+        assert!(config.record_phrases);
+        assert_eq!(problems.len(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_zone_is_the_configs_or_the_clouds_or_moscow() {
+        let dir = temp_dir("zone");
+        let mut config = Config::default();
+        assert_eq!(timezone(&dir, &config), "Europe/Moscow");
+        std::fs::write(dir.join("timezone"), "Asia/Omsk\n").unwrap();
+        assert_eq!(timezone(&dir, &config), "Asia/Omsk");
+        config.timezone = Some("Asia/Tomsk".into());
+        assert_eq!(timezone(&dir, &config), "Asia/Tomsk");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

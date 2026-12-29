@@ -1,16 +1,17 @@
 //! Saving settings.
-#![allow(dead_code, unused_variables)]
 
 use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
+use std::sync::Mutex;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
-use stationd_helpers::{fs, json};
-use stationd_providers::Secret;
+use stationd_helpers::{fs, json, lock};
+use stationd_providers::{Secret, preset};
 
-use super::Config;
+use super::check::{is_word, preset_of};
+use super::{BACKUP, Config, FILE, from_value, in_effect, invalid, read};
 
 /// A change of the settings, as the panel sends it.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -21,7 +22,7 @@ pub struct Edit {
     pub replace: bool,
     /// By id, the path under `keys/`; `None` removes one.
     pub secrets: BTreeMap<String, Option<Secret>>,
-    /// The one the change was made on.
+    /// The one the change was made on; a change of a list and `replace` need it.
     pub revision: Option<String>,
 }
 
@@ -45,49 +46,142 @@ impl From<io::Error> for EditError {
 /// Writes the change over the file as it is now and gives the new config with
 /// its revision. Nothing is written when anything is wrong.
 pub fn apply(dir: &Path, edit: &Edit) -> Result<(Config, String), EditError> {
-    let path = dir.join("config.json");
-    let text = std::fs::read(&path).unwrap_or_default();
-    if edit
-        .revision
-        .as_ref()
-        .is_some_and(|r| *r != fs::revision(&text))
-    {
-        return Err(EditError::Stale);
+    static SAVING: Mutex<()> = Mutex::new(());
+    let _one_at_a_time = lock(&SAVING);
+
+    let text = read(&dir.join(FILE))?;
+    match &edit.revision {
+        Some(seen) if *seen != fs::revision(&text) => return Err(EditError::Stale),
+        None if edit.replace || has_list(&edit.patch) => {
+            return Err(invalid("revision", "нужна версия изменяемых настроек"));
+        }
+        _ => {}
     }
-    let mut value = if edit.replace {
-        json!({})
+    let (old, broken) = in_effect(dir, &text);
+    let mut value = if edit.replace { json!({}) } else { json!(old) };
+    if !edit.patch.is_null() {
+        json::merge(&mut value, &edit.patch);
+    }
+    let new = from_value(value)?;
+    if new.panel != old.panel {
+        return Err(invalid("panel", "меняется только в файле на колонке"));
+    }
+    check_secrets(edit)?;
+    let orphans = moved_secrets(dir, edit, &old, &new)?;
+
+    save_secrets(dir, edit, &orphans)?;
+    let kept = if broken.is_some() {
+        "config.json.bad"
     } else {
-        serde_json::from_slice(&text).unwrap_or_else(|_| json!({}))
+        BACKUP
     };
-    json::merge(&mut value, &edit.patch);
-    let config: Config =
-        serde_path_to_error::deserialize(value).map_err(|err| EditError::Invalid {
-            path: err.path().to_string(),
-            error: err.into_inner().to_string(),
-        })?;
-    if let Some(id) = edit.secrets.keys().find(|id| !is_secret(id)) {
-        return Err(EditError::Invalid {
-            path: format!("secrets.{id}"),
-            error: "нет такого ключа".into(),
-        });
+    fs::write_atomic(&dir.join(kept), &text, false)?;
+    let revision = save(dir, &new)?;
+    Ok((new, revision))
+}
+
+/// Writes what differs from the defaults; gives the revision.
+pub(super) fn save(dir: &Path, config: &Config) -> io::Result<String> {
+    let sparse = json::sparse(json!(config), &json!(Config::default()));
+    let text = format!("{sparse:#}\n");
+    fs::write_atomic(&dir.join(FILE), text.as_bytes(), false)?;
+    Ok(fs::revision(text.as_bytes()))
+}
+
+fn has_list(value: &Value) -> bool {
+    match value {
+        Value::Array(_) => true,
+        Value::Object(map) => map.values().any(has_list),
+        _ => false,
     }
+}
+
+fn check_secrets(edit: &Edit) -> Result<(), EditError> {
     for (id, secret) in &edit.secrets {
+        if !is_secret(id) {
+            return Err(invalid(format!("secrets.{id}"), "нет такого ключа"));
+        }
+        let empty = |s: &Secret| s.expose().trim().is_empty();
+        if secret.as_ref().is_some_and(empty) {
+            return Err(invalid(format!("secrets.{id}"), "ключ пустой"));
+        }
+    }
+    Ok(())
+}
+
+/// A saved secret goes only to the address it was saved for: with a new one it
+/// has to be typed again. Gives those whose address is gone, to be removed.
+fn moved_secrets(
+    dir: &Path,
+    edit: &Edit,
+    old: &Config,
+    new: &Config,
+) -> Result<Vec<String>, EditError> {
+    let mut orphans = Vec::new();
+    for id in secrets(dir) {
+        let is = addresses(new, &id);
+        if edit.secrets.contains_key(&id) || is == addresses(old, &id) {
+            continue;
+        }
+        if !is.is_empty() {
+            let error = "адрес изменился, введите ключ ещё раз";
+            return Err(invalid(format!("secrets.{id}"), error));
+        }
+        orphans.push(id);
+    }
+    Ok(orphans)
+}
+
+/// Where the secret `id` may be sent. What a folder calls its address only its
+/// manifest knows, so every URL among its values counts.
+fn addresses(config: &Config, id: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    match id.split('/').collect::<Vec<_>>()[..] {
+        ["providers", id] => {
+            let provider = config.providers.get(id);
+            let url = provider.and_then(|p| p.url.clone());
+            let own = provider.map_or_else(|| preset(id), |p| preset_of(id, p));
+            let url = url.or_else(|| own?.url.map(str::to_owned));
+            found.extend(url.map(|u| u.trim_end_matches('/').to_owned()));
+        }
+        ["integrations", folder, _] => {
+            let values = config.integrations.get(folder).into_iter();
+            values
+                .flat_map(|v| v.values())
+                .for_each(|v| urls(v, &mut found));
+        }
+        _ => {}
+    }
+    found
+}
+
+fn urls(value: &Value, found: &mut Vec<String>) {
+    match value {
+        Value::String(text) if text.contains("://") => {
+            found.push(text.trim_end_matches('/').to_owned());
+        }
+        Value::Array(items) => items.iter().for_each(|v| urls(v, found)),
+        Value::Object(map) => map.values().for_each(|v| urls(v, found)),
+        _ => {}
+    }
+}
+
+fn save_secrets(dir: &Path, edit: &Edit, orphans: &[String]) -> io::Result<()> {
+    let typed = edit.secrets.iter().map(|(id, s)| (id, s.as_ref()));
+    for (id, secret) in typed.chain(orphans.iter().map(|id| (id, None))) {
         let file = dir.join("keys").join(id);
         match secret {
-            Some(secret) => fs::write_atomic(&file, secret.expose().as_bytes(), true)?,
+            Some(secret) => fs::write_atomic(&file, secret.expose().trim().as_bytes(), true)?,
             None if file.exists() => std::fs::remove_file(file)?,
             None => {}
         }
     }
-    let sparse = json::sparse(json!(config), &json!(Config::default()));
-    let text = format!("{sparse:#}\n");
-    fs::write_atomic(&path, text.as_bytes(), false)?;
-    Ok((config, fs::revision(text.as_bytes())))
+    Ok(())
 }
 
 /// Names the config as it is on the disk now.
 pub fn revision(dir: &Path) -> String {
-    fs::revision(&std::fs::read(dir.join("config.json")).unwrap_or_default())
+    fs::revision(&std::fs::read(dir.join(FILE)).unwrap_or_default())
 }
 
 /// The ids of the secrets that are saved.
@@ -115,52 +209,165 @@ pub fn secrets(dir: &Path) -> Vec<String> {
 fn is_secret(id: &str) -> bool {
     let parts: Vec<&str> = id.split('/').collect();
     let named = matches!(parts[..], ["providers", _] | ["integrations", _, _]);
-    let word = |part: &&str| {
-        !part.is_empty()
-            && part
-                .chars()
-                .all(|c| matches!(c, 'a'..='z' | '0'..='9' | '_' | '-'))
-    };
-    named && parts.iter().all(word)
+    named && parts.iter().all(|part| is_word(part))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
+
     use stationd_helpers::testing::temp_dir;
 
-    fn edit(value: Value) -> Edit {
-        serde_json::from_value(value).unwrap()
+    struct Speaker(PathBuf);
+
+    impl Speaker {
+        fn new(name: &str) -> Self {
+            Self(temp_dir(name))
+        }
+
+        /// The change `value`, made on the settings as they are now.
+        fn apply(&self, mut value: Value) -> Result<Config, EditError> {
+            value["revision"] = revision(&self.0).into();
+            let edit: Edit = serde_json::from_value(value).unwrap();
+            apply(&self.0, &edit).map(|(config, _)| config)
+        }
+
+        fn refused(&self, value: Value) -> String {
+            let before = revision(&self.0);
+            match self.apply(value) {
+                Err(EditError::Invalid { path, .. }) => {
+                    assert_eq!(revision(&self.0), before);
+                    path
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+
+        fn text(&self, name: &str) -> String {
+            std::fs::read_to_string(self.0.join(name)).unwrap()
+        }
+    }
+
+    impl Drop for Speaker {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
     }
 
     #[test]
     fn a_change_is_laid_over_the_file_with_its_secrets() {
-        let dir = temp_dir("apply");
-        let add = edit(json!({
-            "patch": {"models": [{"provider": "openrouter", "model": "m"}], "record_phrases": false},
-            "secrets": {"providers/openrouter": "k3y"},
-        }));
-        let (config, revision) = apply(&dir, &add).unwrap();
-        assert_eq!(config.models.len(), 1);
-        assert_eq!(super::revision(&dir), revision);
-        assert_eq!(secrets(&dir), ["providers/openrouter"]);
-        let text = std::fs::read_to_string(dir.join("config.json")).unwrap();
+        let s = Speaker::new("apply");
+        let add = json!({
+            "patch": {"providers": {"openrouter": {}},
+                      "models": [{"provider": "openrouter", "model": "m"}],
+                      "record_phrases": false},
+            "secrets": {"providers/openrouter": " k3y\n"},
+        });
+        assert_eq!(s.apply(add).unwrap().models.len(), 1);
+        assert_eq!(secrets(&s.0), ["providers/openrouter"]);
+        assert_eq!(s.text("keys/providers/openrouter"), "k3y");
+        let text = s.text(FILE);
         assert!(!text.contains("record_phrases") && !text.contains("k3y"));
 
-        let stale = edit(json!({"patch": {}, "revision": "0"}));
-        assert_eq!(apply(&dir, &stale), Err(EditError::Stale));
-        let bad = edit(json!({"patch": {"models": [{"provider": "x", "model": 5}]}}));
-        let Err(EditError::Invalid { path, .. }) = apply(&dir, &bad) else {
-            panic!("taken");
-        };
-        assert_eq!(path, "models[0].model");
-        let out = edit(json!({"patch": {}, "secrets": {"providers/../x": "k3y"}}));
-        assert!(matches!(apply(&dir, &out), Err(EditError::Invalid { .. })));
+        assert_eq!(
+            s.refused(json!({"patch": {"models": [{"provider": "x", "model": 5}]}})),
+            "models[0].model"
+        );
+        let off = json!({"replace": true, "secrets": {"providers/openrouter": null}});
+        assert_eq!(s.apply(off).unwrap(), Config::default());
+        assert!(secrets(&s.0).is_empty());
+        assert_eq!(s.text(FILE), "{}\n");
+        assert_eq!(s.text(BACKUP), text);
+    }
 
-        let off =
-            edit(json!({"patch": {}, "replace": true, "secrets": {"providers/openrouter": null}}));
-        assert_eq!(apply(&dir, &off).unwrap().0, Config::default());
-        assert!(secrets(&dir).is_empty());
-        std::fs::remove_dir_all(dir).unwrap();
+    #[test]
+    fn an_older_revision_is_stale_and_a_list_needs_one() {
+        let s = Speaker::new("stale");
+        let made = |value: Value| apply(&s.0, &serde_json::from_value(value).unwrap());
+        let seen = revision(&s.0);
+        made(json!({"patch": {"record_phrases": true}})).unwrap();
+        let stale = json!({"patch": {"record_phrases": false}, "revision": seen});
+        assert_eq!(made(stale), Err(EditError::Stale));
+        for change in [
+            json!({"patch": {"router": {"alice_first": ["news"]}}}),
+            json!({"replace": true}),
+        ] {
+            let Err(EditError::Invalid { path, .. }) = made(change) else {
+                panic!("taken");
+            };
+            assert_eq!(path, "revision");
+        }
+    }
+
+    #[test]
+    fn an_edit_by_hand_is_kept() {
+        let s = Speaker::new("by-hand");
+        std::fs::write(s.0.join(FILE), r#"{"prompt": "Короче."}"#).unwrap();
+        let config = s.apply(json!({"patch": {"record_phrases": true}})).unwrap();
+        assert!(config.record_phrases);
+        assert_eq!(config.prompt, "Короче.");
+    }
+
+    #[test]
+    fn a_broken_file_is_put_aside_and_the_last_good_one_is_changed() {
+        let s = Speaker::new("broken-save");
+        std::fs::write(s.0.join(BACKUP), r#"{"prompt": "Короче."}"#).unwrap();
+        std::fs::write(s.0.join(FILE), "{oops").unwrap();
+        let config = s.apply(json!({"patch": {"record_phrases": true}})).unwrap();
+        assert_eq!(config.prompt, "Короче.");
+        assert_eq!(s.text("config.json.bad"), "{oops");
+        assert!(s.text(BACKUP).contains("Короче"));
+    }
+
+    #[test]
+    fn the_panels_own_address_and_wild_secrets_are_refused() {
+        let s = Speaker::new("refused");
+        let panel = json!({"patch": {"panel": {"listen": "0.0.0.0:80"}}});
+        assert_eq!(s.refused(panel), "panel");
+        for id in [
+            "providers/../x",
+            "ui-password",
+            "integrations/x",
+            "providers/a/b",
+        ] {
+            let path = s.refused(json!({"secrets": {id: "k3y"}}));
+            assert_eq!(path, format!("secrets.{id}"));
+        }
+        let empty = json!({"secrets": {"providers/openai": " "}});
+        assert_eq!(s.refused(empty), "secrets.providers/openai");
+    }
+
+    #[test]
+    fn a_saved_secret_does_not_go_to_a_new_address() {
+        let s = Speaker::new("moved");
+        s.apply(json!({
+            "patch": {"providers": {"home": {"preset": "openai-compatible", "url": "http://a/v1"},
+                                    "openrouter": {}},
+                      "integrations": {"music": {"url": "https://a"}, "search": {"n": 1}}},
+            "secrets": {"providers/home": "k3y", "providers/openrouter": "k3y",
+                        "integrations/music/token": "k3y", "integrations/search/key": "k3y"},
+        }))
+        .unwrap();
+
+        let home = json!({"patch": {"providers": {"home": {"url": "http://b/v1"}}}});
+        assert_eq!(s.refused(home.clone()), "secrets.providers/home");
+        let music = json!({"patch": {"integrations": {"music": {"url": "https://b"}}}});
+        assert_eq!(s.refused(music), "secrets.integrations/music/token");
+        let to_preset = json!({"patch": {"providers": {"openrouter": {"url": "http://b"}}}});
+        assert_eq!(s.refused(to_preset), "secrets.providers/openrouter");
+
+        let mut with_key = home;
+        with_key["secrets"] = json!({"providers/home": "n3w"});
+        s.apply(with_key).unwrap();
+        assert_eq!(s.text("keys/providers/home"), "n3w");
+        s.apply(json!({"patch": {"integrations": {"search": {"n": 2}}}}))
+            .unwrap();
+
+        let gone = json!({"patch": {"providers": {"home": null, "openrouter": null}}});
+        s.apply(gone).unwrap();
+        let left = secrets(&s.0);
+        assert!(!left.contains(&"providers/home".into()), "{left:?}");
+        assert!(left.contains(&"providers/openrouter".into()), "{left:?}");
     }
 }
