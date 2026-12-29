@@ -36,7 +36,8 @@ pub type Check = Arc<dyn Fn(Blocks) -> BoxFuture<'static, Result<String, String>
 
 /// Listens for ever. `words` are the wake words of the config; each message of
 /// `listen` starts a phrase without a wake word, as the button does. `dir`
-/// holds `wake-verify/`. Must run inside a tokio runtime.
+/// holds `wake-verify/`. Must run inside a tokio runtime. Gives what is heard
+/// and those of `words` that have no working model.
 pub fn start(
     dir: &Path,
     words: watch::Receiver<Vec<String>>,
@@ -45,8 +46,9 @@ pub fn start(
     mic_off: watch::Receiver<bool>,
     mut listen: mpsc::UnboundedReceiver<()>,
     check: Check,
-) -> mpsc::UnboundedReceiver<Heard> {
+) -> (mpsc::UnboundedReceiver<Heard>, watch::Receiver<Vec<String>>) {
     let (out, heard) = mpsc::unbounded_channel();
+    let (failed, deaf) = watch::channel(Vec::new());
     let live = mic.live();
     let listener = Arc::new(Listener {
         mic,
@@ -64,7 +66,7 @@ pub fn start(
     let (dir, runtime) = (dir.to_owned(), tokio::runtime::Handle::current());
     let spotters = move || {
         let _context = runtime.enter();
-        Ears::run(listener, &dir, words, live);
+        Ears::run(listener, &dir, words, live, &failed);
     };
     if let Err(err) = std::thread::Builder::new()
         .name("wake".into())
@@ -72,7 +74,7 @@ pub fn start(
     {
         log(format_args!("wake: {err}"));
     }
-    heard
+    (heard, deaf)
 }
 
 #[cfg(test)]
@@ -88,7 +90,10 @@ mod tests {
         let (button, listen) = mpsc::unbounded_channel();
         let check = testing::hears(Ok(""));
         let dir = Path::new("nowhere");
-        let mut heard = start(dir, words, mic.clone(), sounding, mic_off, listen, check);
+        let (mut heard, mut deaf) =
+            start(dir, words, mic.clone(), sounding, mic_off, listen, check);
+        let nonexistent = |words: &Vec<String>| *words == ["nonexistent"];
+        deaf.wait_for(nonexistent).await.unwrap();
         mic.push(&[1000; 512]);
         button.send(()).unwrap();
         let spot = heard.recv().await;

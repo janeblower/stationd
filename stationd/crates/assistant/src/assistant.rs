@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use stationd_cloud::Cloud;
@@ -20,11 +20,13 @@ use crate::brain::{Brain, Live, cloud_hears, replay};
 use crate::clips;
 use crate::conductor::Conductor;
 use crate::config::{self, ALICE, Config, Edit, EditError, Who};
-use crate::home::{self, Problem, Severity};
+use crate::home::{self, BodyState, Problem, Severity};
 use crate::speak::collect;
 use crate::station::{Notice, Order, Station};
 use crate::turns::{Turn, Turns};
 
+/// The capture skips its first two seconds.
+const MIC_STARTS: Duration = Duration::from_secs(15);
 const TURNS: &str = "/tmp/stationd/turns.jsonl";
 
 pub struct Parts {
@@ -52,6 +54,11 @@ struct Body {
     words: watch::Sender<Vec<String>>,
     /// The upkeep of the engines of the present config.
     upkeep: Mutex<JoinHandle<()>>,
+    mic: Mic,
+    /// Wake words without a working model.
+    deaf: watch::Receiver<Vec<String>>,
+    gate: Gate,
+    began: Instant,
     setup_held: Mutex<Option<mpsc::UnboundedReceiver<()>>>,
 }
 
@@ -68,14 +75,14 @@ pub fn start(p: Parts) -> Arc<Assistant> {
     let (station, asked) = Station::new(&dir, profile, gate, tz, color, orders);
     let station = Arc::new(station);
     let upkeep = tokio::spawn(live.engines.clone().maintain());
-    let brain = Arc::new(think_with(live, &dir, profile, p.gate, &station));
+    let brain = Arc::new(think_with(live, &dir, profile, p.gate.clone(), &station));
 
     let words = watch::channel(config.speaker.wake.clone()).0;
     let (listen, listens) = mpsc::unbounded_channel();
-    let heard = stationd_wake::start(
+    let (heard, deaf) = stationd_wake::start(
         &dir,
         words.subscribe(),
-        p.mic,
+        p.mic.clone(),
         station.sounding(),
         station.mics(),
         listens,
@@ -88,6 +95,9 @@ pub fn start(p: Parts) -> Arc<Assistant> {
     tokio::spawn(brain.skills.clone().maintain());
     tokio::spawn(clips::maintain(brain.clone()));
     tokio::spawn(stationd_hw::keep_time());
+    let gate = p.gate.clone();
+    // Told in the log at once, not when the panel is opened.
+    tokio::task::spawn_blocking(move || gate.on());
 
     let assistant = Arc::new(Assistant {
         changed: Mutex::new(watch::channel(config::revision(&dir)).0),
@@ -99,6 +109,10 @@ pub fn start(p: Parts) -> Arc<Assistant> {
             station: station.clone(),
             words,
             upkeep: Mutex::new(upkeep),
+            mic: p.mic,
+            deaf,
+            gate: p.gate,
+            began: Instant::now(),
             setup_held: Mutex::new(Some(setup_held)),
         }),
     });
@@ -280,6 +294,16 @@ impl Assistant {
 
     pub(crate) fn profile(&self) -> &'static Profile {
         self.profile
+    }
+
+    /// Runs a program: not for a thread of the runtime.
+    pub(crate) fn body_state(&self) -> Option<BodyState> {
+        let body = self.body.as_ref()?;
+        Some(BodyState {
+            firewall: body.gate.on(),
+            hears: body.mic.alive() || body.began.elapsed() < MIC_STARTS,
+            deaf: body.deaf.borrow().clone(),
+        })
     }
 
     /// What reading the config said.

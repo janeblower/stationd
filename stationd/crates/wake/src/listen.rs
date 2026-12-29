@@ -198,9 +198,15 @@ impl Ears {
         dir: &Path,
         mut words: watch::Receiver<Vec<String>>,
         mut live: broadcast::Receiver<Block>,
+        deaf: &watch::Sender<Vec<String>>,
     ) {
+        let load = |names: &[String]| {
+            let (models, failed) = load(dir, names);
+            deaf.send_replace(failed);
+            models
+        };
         let mut ears = Self {
-            models: load(dir, &words.borrow_and_update()),
+            models: load(&words.borrow_and_update()),
             commands: commands(),
             listener,
             phrase: None,
@@ -216,7 +222,7 @@ impl Ears {
                 Err(RecvError::Closed) => return,
             }
             if words.has_changed().unwrap_or(false) {
-                ears.models = load(dir, &words.borrow_and_update());
+                ears.models = load(&words.borrow_and_update());
             }
         }
     }
@@ -269,13 +275,16 @@ impl Ears {
     }
 }
 
-/// The models of `names`; what does not load is left out.
-fn load(dir: &Path, names: &[String]) -> Vec<Ear> {
-    let mut models = Vec::new();
+/// The models of `names`, and the names of those that do not load.
+fn load(dir: &Path, names: &[String]) -> (Vec<Ear>, Vec<String>) {
+    let (mut models, mut failed) = (Vec::new(), Vec::new());
     for name in names {
         match ear(dir, name) {
             Ok(ear) => models.push(ear),
-            Err(err) => log(format_args!("wake: {name}: {err:#}")),
+            Err(err) => {
+                log(format_args!("wake: {name}: {err:#}"));
+                failed.push(name.clone());
+            }
         }
     }
     let words: Vec<&str> = models
@@ -289,7 +298,7 @@ fn load(dir: &Path, names: &[String]) -> Vec<Ear> {
     } else {
         log(format_args!("wake: listening for {words:?}"));
     }
-    models
+    (models, failed)
 }
 
 /// `name` is a stock model or the folder of one.

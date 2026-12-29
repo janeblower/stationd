@@ -50,7 +50,7 @@ pub(crate) struct Checked {
 }
 
 /// An error in words for the panel.
-pub(crate) fn describe(err: &ProviderError) -> String {
+pub fn describe(err: &ProviderError) -> String {
     match err {
         ProviderError::RateLimited { .. } => "Лимит запросов исчерпан".into(),
         ProviderError::NoCredits => "Закончились деньги на балансе".into(),

@@ -24,5 +24,5 @@ pub use local::Local;
 pub use models::{AskError, ListAsk, Model, ModelList};
 pub use presets::{Account, Decisions, Need, PRESETS, Preset, Proto, preset};
 pub use settings::*;
-pub use status::{ProviderStatus, RouteState};
+pub use status::{ProviderStatus, RouteState, describe};
 pub use types::*;

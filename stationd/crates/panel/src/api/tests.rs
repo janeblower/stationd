@@ -326,6 +326,31 @@ async fn lists_of_models_tell_a_wrong_key_from_a_dead_service() {
 }
 
 #[tokio::test]
+async fn a_failed_trial_of_speech_is_told_in_words() {
+    let wrong = || stationd_core::ProviderError::Status {
+        status: 401,
+        body: "{\"error\": \"Incorrect API key\"}".into(),
+    };
+    let script = Script {
+        hear: [Err(wrong())].into(),
+        speak: [Err(wrong())].into(),
+        ..Script::default()
+    };
+    let f = Fixture::with(json!({}), script).await;
+    let route = json!({"provider": "openrouter"});
+    for (path, ask) in [
+        ("/api/speech/check", json!({"route": route})),
+        (
+            "/api/speech/preview",
+            json!({"route": route, "text": "раз"}),
+        ),
+    ] {
+        let told = json!({"error": "Ключ не подходит"});
+        assert_eq!(f.post(path, ask).await, (502, told), "{path}");
+    }
+}
+
+#[tokio::test]
 async fn a_model_is_tried_before_it_is_saved() {
     let refused = AskError::Field {
         field: "key",

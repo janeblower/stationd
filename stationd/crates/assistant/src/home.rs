@@ -65,7 +65,7 @@ impl Problem {
     }
 }
 
-/// `GET /api/home` without `wifi`.
+/// `GET /api/home` without `wifi`. Blocks, as [`Assistant::body_state`] does.
 pub(crate) fn home(a: &Assistant) -> Value {
     /// Another one after every start of the daemon.
     static BOOT: LazyLock<String> = LazyLock::new(|| Uuid::new_v4().to_string());
@@ -107,6 +107,8 @@ pub(crate) fn problems(a: &Assistant) -> Vec<Problem> {
     let engines = a.engines();
     let status = a.cloud().status().borrow().clone();
     let mut problems = a.load_problems();
+    let state = a.body_state();
+    problems.extend(state.iter().flat_map(|state| of_body(&config, state)));
     problems.extend(of_alice(&config, &status));
     problems.extend(of_stages(&config, engines.local().up(), &status));
     problems.extend(of_providers(&config, &engines.status()));
@@ -114,6 +116,37 @@ pub(crate) fn problems(a: &Assistant) -> Vec<Problem> {
     problems.extend(others.map(|text| Problem::warn(format!("engine:{text}"), text)));
     problems.extend(of_skills(&a.skills().view()["integrations"]));
     problems.sort_by_key(|p| p.level);
+    problems
+}
+
+/// What only a real speaker has.
+pub(crate) struct BodyState {
+    pub firewall: bool,
+    /// Sound comes from the microphones, switched off or not.
+    pub hears: bool,
+    /// Wake words without a working model.
+    pub deaf: Vec<String>,
+}
+
+fn of_body(config: &Config, state: &BodyState) -> Vec<Problem> {
+    let mut problems = Vec::new();
+    if !state.hears {
+        let text = "Микрофон не работает: колонка ничего не слышит";
+        problems.push(Problem::bad("mic", text));
+    }
+    if !state.firewall {
+        let text = "Защита от Яндекса не включена: перезагрузите колонку";
+        problems.push(Problem::bad("firewall", text));
+    }
+    if !state.deaf.is_empty() {
+        let words = state.deaf.join("», «");
+        let text = format!("На слово активации «{words}» колонка не откликается: нет модели");
+        let problem = match state.deaf.len() < config.speaker.wake.len() {
+            true => Problem::warn("wake", text),
+            false => Problem::bad("wake", text + ". Слушает только по кнопке"),
+        };
+        problems.push(problem.fix("Выбрать слово", "#more/system"));
+    }
     problems
 }
 
@@ -138,15 +171,16 @@ fn of_stages(config: &Config, local_up: bool, status: &Status) -> Vec<Problem> {
         return Vec::new();
     }
     let chains = chains(config, local_up, status);
+    let offline = matches!(status, Status::Offline(_));
     let stages = [
         (
             "hearing",
-            chains.hearing.is_empty(),
+            nobody(&chains.hearing, offline),
             "Некому распознавать речь",
         ),
         (
             "voices",
-            chains.voices.is_empty(),
+            nobody(&chains.voices, offline),
             "Некому озвучивать ответы",
         ),
     ];
@@ -154,6 +188,11 @@ fn of_stages(config: &Config, local_up: bool, status: &Status) -> Vec<Problem> {
     missing
         .map(|(id, _, text)| Problem::bad(id, text).fix("Выбрать", "#more/chains"))
         .collect()
+}
+
+/// Whether a chain is only Alice, who is `offline`, or empty.
+fn nobody<R>(chain: &[Who<R>], offline: bool) -> bool {
+    chain.iter().all(|who| offline && matches!(who, Who::Alice))
 }
 
 /// Of the providers something is asked of.
@@ -247,6 +286,25 @@ mod tests {
         assert_eq!(ids(deaf), ["hearing", "voices"]);
         let mute = of_stages(&own(), true, &Status::NoAccount);
         assert_eq!(ids(mute), ["voices"]);
+        let cut_off = of_stages(&own(), false, &Status::Offline("нет сети".into()));
+        assert_eq!(ids(cut_off), ["hearing", "voices"]);
+    }
+
+    #[test]
+    fn a_deaf_or_unprotected_speaker_says_so() {
+        let state = |firewall, hears, deaf: &[&str]| BodyState {
+            firewall,
+            hears,
+            deaf: deaf.iter().map(ToString::to_string).collect(),
+        };
+        let one = Config::default();
+        assert!(of_body(&one, &state(true, true, &[])).is_empty());
+        let all = of_body(&one, &state(false, false, &["alisa"]));
+        assert!(all.iter().all(|p| p.level == Severity::Bad));
+        assert_eq!(ids(all), ["mic", "firewall", "wake"]);
+        let two = config(json!({"speaker": {"wake": ["alisa", "nosuch"]}}));
+        let some = of_body(&two, &state(true, true, &["nosuch"]));
+        assert_eq!(some[0].level, Severity::Warn);
     }
 
     #[test]

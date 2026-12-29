@@ -16,7 +16,7 @@ use stationd_assistant::{Assistant, CHAT, CHECK_PHRASE, Config, Edit, EditError}
 use stationd_helpers::audio::wav;
 use stationd_helpers::http_server::{Request, Response};
 use stationd_helpers::{journal, json::sparse, sysload};
-use stationd_providers::{AskError, HearingRoute, VoiceRoute};
+use stationd_providers::{AskError, HearingRoute, VoiceRoute, describe};
 use stationd_wifi::{Ask, Change, Mode, Wifi};
 use tokio::time::Instant;
 
@@ -124,7 +124,7 @@ impl Api {
 
     async fn json(&self, endpoint: (&str, &str), query: &str, req: &Request) -> Answer {
         let answer = match endpoint {
-            ("GET", "/api/home") => self.home().await,
+            ("GET", "/api/home") => self.home().await?,
             ("GET", "/api/config") => self.config_view(),
             ("POST", "/api/config") => self.save(body(req)?).await?,
             ("GET", "/api/models") => self.models_view(),
@@ -168,12 +168,13 @@ impl Api {
         Ok(with_cookie(&format!("{token}; Max-Age={SESSION_TTL_S}")))
     }
 
-    async fn home(&self) -> Value {
-        let mut home = self.assistant.home();
+    async fn home(&self) -> Answer {
+        let assistant = self.assistant.clone();
+        let mut home = blocking(move || assistant.home()).await?;
         let wifi = tokio::time::timeout(WIFI_WAIT, self.wifi.view()).await;
         home["wifi"] = joined(&wifi.unwrap_or_default());
         home["fingerprint"] = json!(self.fingerprint);
-        home
+        Ok(home)
     }
 
     /// The config as the file has it now, which an edit is laid over, and its
@@ -302,7 +303,7 @@ impl Api {
 
     async fn check_hearing(&self, check: Hear) -> Answer {
         let heard = self.assistant.check_hearing(&check.route).await;
-        let (text, ms) = heard.map_err(|err| Response::error(502, &err.to_string()))?;
+        let (text, ms) = heard.map_err(|err| Response::error(502, &describe(&err)))?;
         Ok(json!({"text": text, "expected": CHECK_PHRASE, "ms": ms}))
     }
 
@@ -313,7 +314,7 @@ impl Api {
             return Err(refused_field("text", &error));
         }
         let spoken = self.assistant.preview(&preview.route, text).await;
-        let pcm = spoken.map_err(|err| Response::error(502, &err.to_string()))?;
+        let pcm = spoken.map_err(|err| Response::error(502, &describe(&err)))?;
         let sound = wav::write(&pcm.samples, pcm.rate);
         Ok(Response::new(200, "audio/wav", sound))
     }

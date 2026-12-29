@@ -28,7 +28,7 @@ async fn main() -> Result<()> {
     let (_button, button) = mpsc::unbounded_channel();
     let check: Check = Arc::new(|_| Box::pin(async { Err("no recognizer here".into()) }));
     let dir = Path::new(".");
-    let mut heard = start(dir, words, mic.clone(), sounding, off, button, check);
+    let (mut heard, _) = start(dir, words, mic.clone(), sounding, off, button, check);
     for file in args {
         let (rate, mut pcm) = wav::read(&std::fs::read(&file).context(file.clone())?)?;
         ensure!(rate == MIC_RATE, "{file}: {rate} Hz, not {MIC_RATE}");

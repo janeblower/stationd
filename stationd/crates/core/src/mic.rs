@@ -71,6 +71,11 @@ impl Mic {
         self.live.subscribe()
     }
 
+    /// Whether blocks come.
+    pub fn alive(&self) -> bool {
+        lock(&self.ring).fresh(Instant::now())
+    }
+
     /// Drops the kept audio, as before the device is opened again.
     pub fn reset(&self) {
         *lock(&self.ring) = Ring::default();
@@ -94,7 +99,7 @@ impl Mic {
         }
         loop {
             tokio::time::sleep(PULSE_EVERY).await;
-            if !lock(&self.ring).fresh(Instant::now()) {
+            if !self.alive() {
                 continue;
             }
             match tokio::time::timeout(PULSE_WRITE, tokio::fs::write(&file, b"")).await {
