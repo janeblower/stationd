@@ -49,7 +49,7 @@ curl -k -b jar $P/api/home
 `Turn`: `{id, at, text, answer, ms, outcome, by, error, steps[]}`. `outcome` — `ok`,
 `failed`, `cancelled`, `dropped`; `by` — `alice`, `model`, `rule`, `clip`. Шаг:
 `{stage, title, at_ms, ms, text, tokens: {in, out, cached}, failed[]}`, `stage` —
-`wake`, `hear`, `route`, `model`, `tool`, `voice`.
+`hear`, `route`, `model`, `tool`, `voice`.
 
 ## Настройки
 

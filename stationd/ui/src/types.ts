@@ -6,7 +6,7 @@ export type Level = "bad" | "warn";
 
 export type Problem = { id: string; level: Level; text: string; fix: { title: string; go: string } | null };
 
-export type StepStage = "wake" | "hear" | "route" | "model" | "tool" | "voice";
+export type StepStage = "hear" | "route" | "model" | "tool" | "voice";
 export type Step = {
   stage: StepStage;
   title: string;

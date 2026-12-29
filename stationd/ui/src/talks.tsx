@@ -12,7 +12,6 @@ const PAGE = 15;
 const LOG = "log";
 
 const STAGES: Record<StepStage, string> = {
-  wake: "Слово",
   hear: "Слух",
   route: "Маршрут",
   model: "Модель",

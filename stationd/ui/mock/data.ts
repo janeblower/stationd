@@ -262,7 +262,6 @@ export const turns = (now: number): Array<Turn> => [
     by: "model",
     error: "",
     steps: [
-      { stage: "wake", title: "Алиса", at_ms: 0, ms: 0, text: "" },
       { stage: "hear", title: "На колонке", at_ms: 40, ms: 310, text: "какая завтра погода" },
       { stage: "route", title: "weather", at_ms: 360, ms: 240, text: "" },
       {
