@@ -105,7 +105,7 @@ impl Fed {
     }
 }
 
-#[cfg_attr(test, expect(clippy::large_enum_variant))]
+#[cfg_attr(test, allow(clippy::large_enum_variant))]
 enum Aplay {
     Program(Program),
     #[cfg(test)]
