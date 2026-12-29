@@ -1827,7 +1827,6 @@ name = "stationd-core"
 version = "0.4.0"
 dependencies = [
  "anyhow",
- "futures-util",
  "jiff",
  "reqwest",
  "serde",
@@ -1835,7 +1834,6 @@ dependencies = [
  "stationd-helpers",
  "thiserror",
  "tokio",
- "uuid",
 ]
 
 [[package]]
@@ -1855,7 +1853,6 @@ dependencies = [
  "thiserror",
  "tokio",
  "unsafe-libopus",
- "uuid",
  "wiremock",
 ]
 

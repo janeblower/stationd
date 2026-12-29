@@ -10,7 +10,6 @@ testing = ["stationd-helpers/testing"]
 
 [dependencies]
 anyhow.workspace = true
-futures-util.workspace = true
 jiff.workspace = true
 reqwest.workspace = true
 serde.workspace = true
@@ -22,4 +21,3 @@ tokio.workspace = true
 [dev-dependencies]
 stationd-helpers = { workspace = true, features = ["testing"] }
 tokio = { workspace = true, features = ["test-util"] }
-uuid.workspace = true
