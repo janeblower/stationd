@@ -391,6 +391,8 @@ async fn music_plays_and_goes_on_from_where_it_was() {
     let err = bench.run("resume_music", json!({"if_paused": true})).await;
     assert_eq!(err.unwrap_err(), "the music is not paused");
     assert_eq!(bench.sent(), []);
+    // The id of a stream is the millisecond it began in.
+    tokio::time::sleep(Duration::from_millis(2)).await;
     bench.run("resume_music", json!({})).await.unwrap();
     let anew = played(&bench);
     assert_eq!(anew.offset_ms, 0);
