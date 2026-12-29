@@ -5,9 +5,7 @@
 
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::Arc;
 
-use super::Activity;
 use stationd_helpers::journal::log;
 
 const SERVER_PORT: u16 = 67;
@@ -44,7 +42,7 @@ type Mac = [u8; 6];
 
 /// Addresses given out, by hardware address.
 #[derive(Default)]
-pub struct Leases(HashMap<Mac, Ipv4Addr>);
+struct Leases(HashMap<Mac, Ipv4Addr>);
 
 impl Leases {
     fn lease(&mut self, mac: Mac, server: Ipv4Addr) -> Option<Ipv4Addr> {
@@ -157,7 +155,7 @@ fn reply(msg: &Message, kind: u8, yiaddr: Ipv4Addr, server: Ipv4Addr) -> Vec<u8>
 }
 
 /// The reply to `packet`, if it wants one from `server`.
-pub fn answer(packet: &[u8], server: Ipv4Addr, leases: &mut Leases) -> Option<Vec<u8>> {
+fn answer(packet: &[u8], server: Ipv4Addr, leases: &mut Leases) -> Option<Vec<u8>> {
     let msg = parse(packet)?;
     match msg.kind {
         DISCOVER => {
@@ -180,7 +178,7 @@ pub fn answer(packet: &[u8], server: Ipv4Addr, leases: &mut Leases) -> Option<Ve
 }
 
 /// Answers on wlan0 until aborted.
-pub async fn serve(server: Ipv4Addr, activity: Arc<Activity>) {
+pub async fn serve(server: Ipv4Addr) {
     let socket = match bind() {
         Ok(socket) => socket,
         Err(err) => return log(format_args!("wifi: dhcp: {err}")),
@@ -196,7 +194,6 @@ pub async fn serve(server: Ipv4Addr, activity: Arc<Activity>) {
         let Some(out) = answer(&buf[..n], server, &mut leases) else {
             continue;
         };
-        activity.touch();
         // A client without an address hears only broadcasts.
         if let Err(err) = socket.send_to(&out, to).await {
             log(format_args!("wifi: dhcp: {err}"));
@@ -211,7 +208,7 @@ fn bind() -> std::io::Result<tokio::net::UdpSocket> {
     socket.set_broadcast(true)?;
     // Broadcasts out of the setup network, whatever the routes say.
     #[cfg(target_os = "linux")]
-    socket.bind_device(Some(b"wlan0"))?;
+    socket.bind_device(Some(crate::system::IFACE.as_bytes()))?;
     socket.bind(&SocketAddr::from((Ipv4Addr::UNSPECIFIED, SERVER_PORT)).into())?;
     socket.set_nonblocking(true)?;
     tokio::net::UdpSocket::from_std(socket.into())

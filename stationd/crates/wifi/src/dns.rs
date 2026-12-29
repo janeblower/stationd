@@ -18,7 +18,7 @@ const RD: u8 = 0x01;
 const NAME_AT_QUESTION: [u8; 2] = [0xc0, HEADER as u8];
 
 /// The answer to `query`: `ip` for an A question, no records for any other.
-pub fn answer(query: &[u8], ip: Ipv4Addr) -> Option<Vec<u8>> {
+fn answer(query: &[u8], ip: Ipv4Addr) -> Option<Vec<u8>> {
     if query.len() < HEADER || query[2] & (QR | OPCODE) != 0 || query[4..6] != [0, 1] {
         return None;
     }

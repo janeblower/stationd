@@ -5,22 +5,25 @@
 
 use std::fmt::Write as _;
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{mpsc, watch};
 
-use super::{AP_IP, Mode, State, Wifi};
-use crate::wpa::Change;
+use crate::ap::AP_IP;
+use crate::change::Change;
+use crate::task::{Ask, Job, Mode, State};
 use stationd_helpers::http_server::{Request, Response, read_request, write_response};
 use stationd_helpers::journal::log;
 
 const PORT: u16 = 80;
 const IO_TIMEOUT: Duration = Duration::from_secs(15);
+/// For the answer to reach the phone before the setup network goes down.
+const FAREWELL: Duration = Duration::from_secs(1);
 
 /// Serves the page until aborted.
-pub async fn serve(wifi: Arc<Wifi>) {
+pub async fn serve(state: watch::Receiver<State>, jobs: mpsc::UnboundedSender<Job>) {
     let listener = match TcpListener::bind(SocketAddr::from((AP_IP, PORT))).await {
         Ok(listener) => listener,
         Err(err) => return log(format_args!("wifi: setup page: {err}")),
@@ -34,72 +37,84 @@ pub async fn serve(wifi: Arc<Wifi>) {
                 continue;
             }
         };
-        let wifi = wifi.clone();
-        tokio::spawn(async move {
-            let _ = tokio::time::timeout(IO_TIMEOUT, connection(stream, &wifi)).await;
-        });
+        let answered = connection(stream, state.clone(), jobs.clone());
+        tokio::spawn(tokio::time::timeout(IO_TIMEOUT, answered));
     }
 }
 
-async fn connection(mut stream: TcpStream, wifi: &Wifi) {
+async fn connection(
+    mut stream: TcpStream,
+    state: watch::Receiver<State>,
+    jobs: mpsc::UnboundedSender<Job>,
+) {
     let Ok(req) = read_request(&mut stream).await else {
         return;
     };
-    wifi.activity.touch();
-    let state = wifi.state.borrow().clone();
-    let resp = handle(&req, &state, |change| wifi.ask(super::Ask::Change(change)));
+    let now = state.borrow().clone();
+    let (resp, change) = handle(&req, &now);
+    // A redirect may be the phone's own check, with nobody at the page.
+    if resp.status == 200 {
+        let _ = jobs.send(Job::PageUsed);
+    }
     if write_response(&mut stream, &resp).await.is_ok() {
         let _ = stream.shutdown().await;
     }
+    if let Some(change) = change {
+        tokio::time::sleep(FAREWELL).await;
+        let _ = jobs.send(Job::Ask(Ask::Change(change)));
+    }
 }
 
-/// The page, the answer to its form, or a redirect to it for any other
-/// address a phone tries.
-pub fn handle(
-    req: &Request,
-    state: &State,
-    ask: impl FnOnce(Change) -> Result<(), String>,
-) -> Response {
-    let home = format!("http://{AP_IP}/");
+/// The page, the answer to its form with the switch to make, or a redirect
+/// to the page for any other address a phone tries.
+fn handle(req: &Request, state: &State) -> (Response, Option<Change>) {
     let ours = req
         .header("host")
         .is_some_and(|h| h.split(':').next() == Some(&AP_IP.to_string()));
     let path = req.path.split('?').next().unwrap_or_default();
     match (req.method.as_str(), path) {
-        ("GET", "/") if ours => page(state, None),
-        ("POST", "/connect") if ours => {
-            let form = form(&req.body);
-            let field = |name: &str| {
-                form.iter()
-                    .find(|(k, v)| k == name && !v.is_empty())
-                    .map(|(_, v)| v.clone())
-            };
-            let Some(ssid) = field("other").or_else(|| field("ssid")) else {
-                return page(state, Some("Выберите сеть или впишите её имя"));
-            };
-            let change = Change::Save {
-                id: None,
-                ssid,
-                password: Some(field("password").unwrap_or_default()),
-                priority: None,
-                connect: true,
-            };
-            if let Err(err) = change.check() {
-                return page(state, Some(&err));
-            }
-            let ssid = change.ssid().unwrap_or_default().to_owned();
-            match ask(change) {
-                Ok(()) => html(&format!(
-                    "<h1>Подключаюсь к «{}»</h1><p>Точка настройки сейчас выключится. Если \
-                     подключиться не выйдет, она появится снова примерно через минуту — \
-                     подключитесь к ней ещё раз и проверьте пароль.</p>",
-                    escape(&ssid)
-                )),
-                Err(err) => page(state, Some(&err)),
-            }
+        ("GET", "/") if ours => (page(state, None), None),
+        ("POST", "/connect") if ours => match chosen(&req.body) {
+            Ok((ssid, change)) => (connecting(&ssid), Some(change)),
+            Err(err) => (page(state, Some(&err)), None),
+        },
+        _ => {
+            let to = format!("http://{AP_IP}/");
+            let redirect = Response::new(302, "text/plain; charset=utf-8", "");
+            (redirect.with_header("Location", to), None)
         }
-        _ => Response::new(302, "text/plain; charset=utf-8", "").with_header("Location", home),
     }
+}
+
+/// The network filled in, by name, and the switch to it.
+fn chosen(body: &[u8]) -> Result<(String, Change), String> {
+    let form = form(body);
+    let field = |name: &str| {
+        form.iter()
+            .find(|(k, v)| k == name && !v.is_empty())
+            .map(|(_, v)| v.clone())
+    };
+    let ssid = field("other")
+        .or_else(|| field("ssid"))
+        .ok_or("Выберите сеть или впишите её имя")?;
+    let change = Change::Save {
+        id: None,
+        ssid: ssid.clone(),
+        password: Some(field("password").unwrap_or_default()),
+        priority: None,
+        connect: true,
+    };
+    change.check()?;
+    Ok((ssid, change))
+}
+
+fn connecting(ssid: &str) -> Response {
+    html(&format!(
+        "<h1>Подключаюсь к «{}»</h1><p>Точка настройки сейчас выключится. Если \
+         подключиться не выйдет, она появится снова примерно через минуту — \
+         подключитесь к ней ещё раз и проверьте пароль.</p>",
+        escape(ssid)
+    ))
 }
 
 fn html(body: &str) -> Response {
@@ -206,6 +221,8 @@ fn decode(text: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+    use tokio::io::AsyncReadExt;
+
     use super::*;
     use crate::wpa::Seen;
 
@@ -240,40 +257,31 @@ mod tests {
 
     #[test]
     fn every_other_address_is_sent_to_the_page() {
-        let none = |_| panic!("no change");
         for (path, host) in [
             ("/generate_204", "connectivitycheck.gstatic.com"),
             ("/hotspot-detect.html", "captive.apple.com"),
             ("/anything", "10.42.0.1"),
         ] {
-            let resp = handle(&req("GET", path, host, ""), &setup(), none);
-            assert_eq!(resp.status, 302, "{path}");
+            let (resp, change) = handle(&req("GET", path, host, ""), &setup());
+            assert_eq!((resp.status, change), (302, None), "{path}");
             assert!(
                 resp.headers
                     .contains(&("Location", "http://10.42.0.1/".into()))
             );
         }
-        let page = handle(&req("GET", "/", "10.42.0.1", ""), &setup(), none);
+        let (page, _) = handle(&req("GET", "/", "10.42.0.1", ""), &setup());
         assert_eq!(page.status, 200);
         assert!(body(&page).contains("&lt;Дом&gt; (-40 дБм)"), "escaped");
     }
 
     #[test]
     fn the_form_asks_for_a_switch() {
-        let mut asked = None;
         let form = "ssid=%3C%D0%94%D0%BE%D0%BC%3E&other=&password=pass+word%21";
-        let resp = handle(
-            &req("POST", "/connect", "10.42.0.1:80", form),
-            &setup(),
-            |c| {
-                asked = Some(c);
-                Ok(())
-            },
-        );
+        let (resp, change) = handle(&req("POST", "/connect", "10.42.0.1:80", form), &setup());
         assert_eq!(resp.status, 200);
         assert!(body(&resp).contains("Подключаюсь к «&lt;Дом&gt;»"));
         assert_eq!(
-            asked,
+            change,
             Some(Change::Save {
                 id: None,
                 ssid: "<Дом>".into(),
@@ -282,11 +290,37 @@ mod tests {
                 connect: true,
             })
         );
-        let short = handle(
-            &req("POST", "/connect", "10.42.0.1", "other=Cafe&password=short"),
-            &setup(),
-            |_| panic!("refused before"),
+        for (form, said) in [
+            ("other=Cafe&password=short", "от 8 до 63"),
+            ("other=&password=", "впишите её имя"),
+        ] {
+            let (resp, change) = handle(&req("POST", "/connect", "10.42.0.1", form), &setup());
+            assert_eq!(change, None);
+            assert!(body(&resp).contains(said));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_phone_gets_its_answer_before_the_switch() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut phone = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        let (_tx, state) = watch::channel(setup());
+        let (jobs, mut asked) = mpsc::unbounded_channel();
+        tokio::spawn(connection(stream, state, jobs));
+        let form = "ssid=Cafe&password=";
+        let request = format!(
+            "POST /connect HTTP/1.1\r\nHost: 10.42.0.1\r\nContent-Length: {}\r\n\r\n{form}",
+            form.len()
         );
-        assert!(body(&short).contains("от 8 до 63"));
+        phone.write_all(request.as_bytes()).await.unwrap();
+        assert!(matches!(asked.recv().await, Some(Job::PageUsed)));
+        let mut answer = String::new();
+        phone.read_to_string(&mut answer).await.unwrap();
+        assert!(answer.contains("Подключаюсь к «Cafe»"));
+        assert!(asked.try_recv().is_err(), "still up");
+        assert!(matches!(asked.recv().await, Some(Job::Ask(Ask::Change(_)))));
     }
 }
