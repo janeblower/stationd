@@ -53,14 +53,14 @@ pub(super) fn run(dir: &Path) -> Result<Vec<Problem>, Problem> {
         );
         Problem::bad("config", text)
     })?;
-    log(format_args!("config: migrated from 0.4"));
     if lost.is_empty() {
+        log(format_args!("config: migrated from 0.4"));
         return Ok(Vec::new());
     }
-    let text = format!(
-        "Настройки версии 0.4 перенесены, кроме: {}",
-        lost.join("; ")
-    );
+    let lost = lost.join("; ");
+    // The panel shows it only until the next start.
+    log(format_args!("config: migrated from 0.4 without: {lost}"));
+    let text = format!("Настройки версии 0.4 перенесены, кроме: {lost}");
     Ok(vec![Problem::warn("migration", text)])
 }
 
