@@ -1,48 +1,31 @@
-//! Embeds the built-in packages of `src/legacy/builtin` as the manifests an
-//! export would give: each `<name>.rhai` a package names is put in in place.
+//! Embeds the folders of `builtin/` as `(folder, [(file, text)])`.
 
+use std::fmt::Write;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use serde_json::Value;
-
-const PACKAGES: &str = "src/legacy/builtin";
+fn entries(dir: &Path) -> Vec<(String, PathBuf)> {
+    let mut entries: Vec<_> = fs::read_dir(dir)
+        .expect("a directory of builtin/")
+        .map(|e| e.expect("an entry of builtin/"))
+        .map(|e| (e.file_name().into_string().expect("a plain name"), e.path()))
+        .collect();
+    entries.sort();
+    entries
+}
 
 fn main() {
-    println!("cargo::rerun-if-changed={PACKAGES}");
-    let mut dirs: Vec<_> = fs::read_dir(PACKAGES)
-        .expect("the built-in packages")
-        .map(|e| e.expect("a package directory").path())
-        .filter(|p| p.join("package.json").is_file())
-        .collect();
-    dirs.sort();
-    let manifests: Vec<String> = dirs.iter().map(|dir| manifest(dir)).collect();
-    let out = Path::new(&std::env::var("OUT_DIR").expect("OUT_DIR")).join("builtin_packages.rs");
-    fs::write(out, format!("&{manifests:?}")).expect("the embedded packages");
-}
-
-fn manifest(dir: &Path) -> String {
-    let path = dir.join("package.json");
-    let text = fs::read_to_string(&path).expect("package.json");
-    let mut package: Value =
-        serde_json::from_str(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-    let tools = package["tools"].as_object_mut().into_iter().flatten();
-    for (_, tool) in tools {
-        if let Some(script) = tool.pointer_mut("/implementation/script") {
-            inline(dir, script);
+    println!("cargo::rerun-if-changed=builtin");
+    let root = Path::new(&std::env::var("CARGO_MANIFEST_DIR").expect("cargo")).join("builtin");
+    let mut out = String::from("&[");
+    for (folder, dir) in entries(&root) {
+        write!(out, "({folder:?}, &[").expect("a string");
+        for (file, path) in entries(&dir) {
+            write!(out, "({file:?}, include_str!({path:?})),").expect("a string");
         }
+        out.push_str("]),");
     }
-    if let Some(check) = package.pointer_mut("/builtin/connection/check") {
-        inline(dir, check);
-    }
-    package.to_string()
-}
-
-fn inline(dir: &Path, script: &mut Value) {
-    let Some(file) = script.as_str().filter(|f| f.ends_with(".rhai")) else {
-        return;
-    };
-    let path = dir.join(file);
-    let text = fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-    *script = Value::String(text);
+    out.push(']');
+    let to = Path::new(&std::env::var("OUT_DIR").expect("cargo")).join("builtin.rs");
+    fs::write(to, out).expect("the list of built-in folders");
 }

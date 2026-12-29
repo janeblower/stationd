@@ -52,7 +52,7 @@ impl Fake {
 
 /// Skills with these tools and nothing else; a reload changes nothing.
 pub fn skills(tools: Vec<Fake>, routes: BTreeMap<String, Route>, rules: Vec<Rule>) -> Arc<Skills> {
-    Skills::fake(ToolSet::of(tools, routes, rules))
+    Skills::with(ToolSet::of(tools, routes, rules))
 }
 
 #[cfg(test)]

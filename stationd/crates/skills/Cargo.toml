@@ -16,17 +16,14 @@ jiff.workspace = true
 regex.workspace = true
 reqwest.workspace = true
 rhai.workspace = true
-rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 stationd-cloud.workspace = true
 stationd-core.workspace = true
 stationd-helpers.workspace = true
 stationd-providers.workspace = true
-thiserror.workspace = true
 tokio-tungstenite.workspace = true
 tokio.workspace = true
-uuid.workspace = true
 
 [dev-dependencies]
 stationd-cloud = { workspace = true, features = ["testing"] }
@@ -35,6 +32,3 @@ stationd-helpers = { workspace = true, features = ["testing"] }
 stationd-providers = { workspace = true, features = ["testing"] }
 tokio = { workspace = true, features = ["test-util"] }
 wiremock.workspace = true
-
-[build-dependencies]
-serde_json.workspace = true
