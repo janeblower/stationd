@@ -1,0 +1,92 @@
+{
+  "title": "Поиск и вопросы",
+  "description": "Свежие факты из интернета и вопросы Алисе.",
+  "order": 60,
+  "fields": [
+    {
+      "key": "key",
+      "type": "secret",
+      "title": "Ключ Tavily",
+      "help": "tavily.com, 1000 запросов в месяц бесплатно"
+    },
+    {
+      "key": "sources",
+      "type": "multi",
+      "title": "Где искать, по порядку",
+      "options": [
+        {"value": "tavily", "title": "Tavily"},
+        {"value": "model", "title": "Модель с поиском"},
+        {"value": "alice", "title": "Алиса"}
+      ],
+      "default": ["tavily", "model", "alice"]
+    },
+    {
+      "key": "model",
+      "type": "model",
+      "title": "Модель с поиском",
+      "default": {"provider": "openrouter", "model": "google/gemini-2.5-flash-lite:online"}
+    }
+  ],
+  "connections": {
+    "tavily": {"base_url": "https://api.tavily.com", "auth": {"secret": "key", "scheme": "Bearer"}, "timeout_s": 7}
+  },
+  "tools": {
+    "web_search": {
+      "description": "Search the web for fresh facts: news, events, prices, results, anything after your knowledge cutoff.",
+      "parameters": {
+        "type": "object",
+        "properties": {"query": {"type": "string", "description": "What to search for, in the user's language"}},
+        "required": ["query"]
+      },
+      "may_use": ["tavily", "model", "alice"],
+      "timeout_s": 20,
+      "filler": "search"
+    },
+    "ask_alice": {
+      "description": "Ask Yandex Alice and get her spoken answer: facts, fresh news, the weather, searching the web. She does not act on anything.",
+      "parameters": {
+        "type": "object",
+        "properties": {"question": {"type": "string", "description": "The question, in Russian"}},
+        "required": ["question"]
+      },
+      "uses": ["alice"],
+      "timeout_s": 10,
+      "filler": "search"
+    }
+  },
+  "skills": {
+    "search": {
+      "title": "Поиск в интернете",
+      "description": "Ищет в интернете то, чего модель не знает: новости, события, цены, результаты матчей.",
+      "examples": [
+        "Кто выиграл вчерашний матч Спартака?",
+        "Сколько сейчас стоит биткоин?",
+        "Найди в интернете, когда выйдет новый iPhone"
+      ],
+      "tools": ["web_search"]
+    },
+    "alice": {
+      "title": "Спросить Алису",
+      "description": "Модель спрашивает Алису Яндекса о фактах, новостях и погоде и пересказывает её ответ.",
+      "examples": ["Спроси у Алисы, кто выиграл матч", "Что Алиса знает про пробки?"],
+      "tools": ["ask_alice"]
+    }
+  },
+  "routes": {
+    "search": {
+      "about": "свежие факты из интернета: цены, курсы, результаты, события, например «сколько стоит биткоин»",
+      "skills": ["search"],
+      "call": "web_search",
+      "rules": [
+        {
+          "match": "^(найди|поищи|посмотри|глянь|узнай)( мне)?,? (в интернете|в сети|в гугле|в яндексе)|^(погугли|загугли)|что (пишут|говорят) (в интернете|в сети)"
+        }
+      ]
+    },
+    "alice": {
+      "about": "спросить Алису Яндекса, например «спроси у Алисы, кто выиграл матч»",
+      "skills": ["alice"],
+      "rules": [{"match": "^(спроси|узнай|уточни)( у)? алис"}]
+    }
+  }
+}

@@ -3,73 +3,31 @@
 
 use std::time::Duration;
 
-use anyhow::bail;
-use reqwest::Client;
 use serde_json::{Value, json};
-
-use crate::legacy::config::RssConnection;
+use stationd_helpers::web::Guarded;
 
 const ITEMS_PER_FEED: usize = 8;
 const MAX_DESCRIPTION_CHARS: usize = 200;
+const MAX_FEED_BYTES: usize = 1 << 20;
 
-pub struct Rss {
-    http: Client,
-    config: RssConnection,
-    feed_timeout: Duration,
-}
-
-impl Rss {
-    /// `timeout` bounds the whole tool call; each feed gets less, so the
-    /// feeds that did answer still make it into the result.
-    pub fn new(http: Client, config: RssConnection, timeout: Duration) -> Self {
-        Self {
-            http,
-            config,
-            feed_timeout: timeout * 2 / 3,
+/// `{"feeds": […], "failures": […]}`: the headlines of the feeds that answered
+/// in two thirds of `within`, and why the others did not.
+pub async fn fetch(api: &Guarded, urls: &[String], within: Duration) -> Value {
+    let each = urls.iter().map(|url| async move {
+        let call = api.call("GET", url, &[], &[], None, MAX_FEED_BYTES);
+        match tokio::time::timeout(within * 2 / 3, call).await {
+            Err(_) => Err(format!("{url}: timed out")),
+            Ok(Err(e)) => Err(format!("{url}: {e:#}")),
+            Ok(Ok((200..=299, Value::String(text)))) => Ok(parse(&text)),
+            Ok(Ok((200..=299, _))) => Err(format!("{url}: not RSS")),
+            Ok(Ok((status, _))) => Err(format!("{url}: HTTP {status}")),
         }
-    }
-
-    /// Whether any feed answers; only the status line is read.
-    pub async fn probe(&self) -> anyhow::Result<()> {
-        let mut failures = Vec::new();
-        for url in &self.config.feeds {
-            match crate::legacy::reachable(&self.http, url).await {
-                Ok(()) => return Ok(()),
-                Err(err) => failures.push(format!("{err:#}")),
-            }
-        }
-        bail!("no feed answered: {}", failures.join("; "))
-    }
-
-    /// Every feed at once: the headlines of those that answered in time
-    /// and why the others did not.
-    pub async fn fetch_all(&self) -> (Vec<Value>, Vec<String>) {
-        let fetched =
-            futures_util::future::join_all(self.config.feeds.iter().map(|url| self.fetch(url)))
-                .await;
-        let mut feeds = Vec::new();
-        let mut failures = Vec::new();
-        for result in fetched {
-            match result {
-                Ok(feed) => feeds.push(feed),
-                Err(err) => failures.push(format!("{err:#}")),
-            }
-        }
-        (feeds, failures)
-    }
-
-    async fn fetch(&self, url: &str) -> anyhow::Result<Value> {
-        let text = self
-            .http
-            .get(url)
-            .timeout(self.feed_timeout)
-            .send()
-            .await?
-            .error_for_status()?
-            .text()
-            .await?;
-        Ok(parse(&text))
-    }
+    });
+    let done = futures_util::future::join_all(each).await;
+    let (feeds, failures): (Vec<_>, Vec<_>) = done.into_iter().partition(Result::is_ok);
+    let feeds: Vec<Value> = feeds.into_iter().flatten().collect();
+    let failures: Vec<String> = failures.into_iter().filter_map(Result::err).collect();
+    json!({ "feeds": feeds, "failures": failures })
 }
 
 /// `{"source": channel title, "items": ["headline. description", ...]}`.

@@ -1,0 +1,1 @@
+#{ items: schedule_list() }

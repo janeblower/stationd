@@ -1,25 +1,25 @@
 use super::*;
-use stationd_helpers::legacy::web::{HttpAuth, HttpConnection};
+use std::time::Duration;
+
+use stationd_helpers::web::Auth;
 use wiremock::matchers::{body_partial_json, header, method};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
-fn api(base: &str, allow_private: bool) -> Api {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    let conn = HttpConnection {
-        base_url: base.into(),
-        auth: None,
-        allowed_hosts: Vec::new(),
-        health_path: None,
-        allow_private,
-    };
-    Api::new(conn, std::path::PathBuf::new())
+fn client_to(server: &MockServer, secret: Option<&str>, allow_private: bool) -> Client {
+    let _ = http::client();
+    let base = format!("{}/mcp", server.uri());
+    let auth = secret.map(|secret| Auth {
+        header: "Authorization".into(),
+        scheme: Some("Bearer".into()),
+        secret: secret.into(),
+    });
+    let limit = Duration::from_secs(5);
+    let api = Guarded::new(&base, &[], auth, allow_private, limit).unwrap();
+    Client::new("srv", api, Vec::new())
 }
 
-fn client(server: &MockServer) -> Arc<Client> {
-    Arc::new(Client::once(
-        "srv",
-        api(&format!("{}/mcp", server.uri()), true),
-    ))
+fn client(server: &MockServer) -> Client {
+    client_to(server, None, true)
 }
 
 fn rpc(method: &str) -> wiremock::MockBuilder {
@@ -56,13 +56,13 @@ fn tool_json(name: &str) -> Value {
         "inputSchema": {"type": "object", "properties": {"x": {"type": "string"}}}})
 }
 
-async fn modern(server: &MockServer, list_changed: bool) {
+async fn modern(server: &MockServer) {
     rpc("server/discover")
         .and(header("mcp-protocol-version", MODERN))
         .and(header("mcp-method", "server/discover"))
         .respond_with(reply(
             json!({"resultType": "complete", "supportedVersions": [MODERN],
-            "capabilities": {"tools": {"listChanged": list_changed}}}),
+            "capabilities": {"tools": {}}}),
         ))
         .mount(server)
         .await;
@@ -112,7 +112,7 @@ fn listed_tools_get_safe_names_short_descriptions_and_object_schemas() {
         json!({"type": "object", "properties": {}})
     );
     assert!(light.description.starts_with("Line one ж"));
-    assert_eq!(light.description.chars().count(), DESCRIPTION_CHARS + 1);
+    assert_eq!(light.description.chars().count(), DESCRIPTION_CHARS);
     assert!(!light.description.contains('\u{7}'));
     assert_eq!(
         tools[1].headers,
@@ -143,12 +143,7 @@ fn requests_carry_the_headers_of_their_revision() {
             "on": {"type": "boolean", "x-mcp-header": "On"}}}})],
     )[0];
     let params = json!({"name": "Свет", "arguments": {"room": "кухня", "n": 3, "on": true}});
-    let modern = headers(
-        &Era::Modern { listen: false },
-        "tools/call",
-        &params,
-        Some(tool),
-    );
+    let modern = headers(&Era::Modern, "tools/call", &params, Some(tool));
     let get =
         |h: &[(String, String)], k: &str| h.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
     assert_eq!(get(&modern, "accept").as_deref(), Some(ACCEPT_BOTH));
@@ -170,12 +165,7 @@ fn requests_carry_the_headers_of_their_revision() {
     assert_eq!(header_value(" padded "), "=?base64?IHBhZGRlZCA=?=");
     assert_eq!(header_value("=?base64?x?="), "=?base64?PT9iYXNlNjQ/eD89?=");
     assert_eq!(header_value("us-west1"), "us-west1");
-    let body = envelope(
-        &Era::Modern { listen: false },
-        Some(4),
-        "tools/list",
-        json!({}),
-    );
+    let body = envelope(&Era::Modern, 4, "tools/list", json!({}));
     assert_eq!(
         body["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"],
         MODERN
@@ -184,7 +174,6 @@ fn requests_carry_the_headers_of_their_revision() {
     let legacy = Era::Legacy {
         version: "2025-06-18".into(),
         session: Some("s1".into()),
-        listen: false,
     };
     let old = headers(&legacy, "tools/list", &json!({}), None);
     assert_eq!(get(&old, "mcp-session-id").as_deref(), Some("s1"));
@@ -196,7 +185,7 @@ fn requests_carry_the_headers_of_their_revision() {
     let init = headers(&legacy, "initialize", &json!({}), None);
     assert_eq!(get(&init, "mcp-protocol-version"), None);
     assert!(
-        envelope(&legacy, Some(1), "tools/list", json!({}))["params"]
+        envelope(&legacy, 1, "tools/list", json!({}))["params"]
             .get("_meta")
             .is_none()
     );
@@ -223,11 +212,6 @@ fn results_give_text_name_the_rest_and_report_errors() {
     assert_eq!(outcome(&failed).unwrap_err().to_string(), "No such room");
     let silent = json!({"isError": true});
     assert_eq!(outcome(&silent).unwrap_err().to_string(), "the tool failed");
-    let long = json!({"content": [{"type": "text", "text": "я".repeat(5000)}]});
-    assert_eq!(
-        outcome(&long).unwrap().as_str().unwrap().chars().count(),
-        RESULT_MAX_CHARS + 1
-    );
     let ask = json!({"resultType": "input_required", "inputRequests": {}});
     assert!(outcome(&ask).unwrap_err().to_string().contains("input"));
 }
@@ -235,7 +219,7 @@ fn results_give_text_name_the_rest_and_report_errors() {
 #[tokio::test]
 async fn a_current_server_lists_every_page_and_answers_over_sse() {
     let server = MockServer::start().await;
-    modern(&server, false).await;
+    modern(&server).await;
     rpc("tools/list")
         .and(body_partial_json(json!({"params": {"cursor": "p2"}})))
         .respond_with(reply(json!({"tools": [tool_json("second")]})))
@@ -262,13 +246,8 @@ async fn a_current_server_lists_every_page_and_answers_over_sse() {
         .mount(&server)
         .await;
     let c = client(&server);
-    let names: Vec<String> = c
-        .refresh()
-        .await
-        .unwrap()
-        .into_iter()
-        .map(|t| t.name)
-        .collect();
+    c.refresh().await.unwrap();
+    let names: Vec<String> = c.tools().into_iter().map(|t| t.name).collect();
     assert_eq!(names, ["srv__first", "srv__second"]);
     assert_eq!(
         c.call("srv__first", &json!({"x": "1"})).await.unwrap(),
@@ -335,7 +314,8 @@ async fn an_older_server_gets_initialize_and_a_new_session_when_it_drops_one() {
         .mount(&server)
         .await;
     let c = client(&server);
-    assert_eq!(c.refresh().await.unwrap()[0].name, "srv__lamp");
+    c.refresh().await.unwrap();
+    assert_eq!(c.tools()[0].name, "srv__lamp");
     let err = c.call("srv__lamp", &json!({})).await.unwrap_err();
     assert_eq!(err.to_string(), "No lamp");
 }
@@ -372,11 +352,8 @@ async fn protocol_errors_and_unknown_versions_are_reported() {
 #[tokio::test]
 async fn the_connection_rules_of_http_apply() {
     let server = MockServer::start().await;
-    modern(&server, false).await;
-    let private = Arc::new(Client::once(
-        "srv",
-        api(&format!("{}/mcp", server.uri()), false),
-    ));
+    modern(&server).await;
+    let private = client_to(&server, None, false);
     let err = private.refresh().await.unwrap_err();
     assert!(format!("{err:#}").contains("private network"), "{err:#}");
 
@@ -391,7 +368,7 @@ async fn the_connection_rules_of_http_apply() {
     assert!(format!("{err:#}").contains("redirect refused"), "{err:#}");
 
     let huge = MockServer::start().await;
-    modern(&huge, false).await;
+    modern(&huge).await;
     rpc("tools/list")
         .respond_with(ResponseTemplate::new(200).set_body_raw(
             format!("{{\"x\": \"{}\"}}", "a".repeat(MAX_BODY)).into_bytes(),
@@ -400,7 +377,7 @@ async fn the_connection_rules_of_http_apply() {
         .mount(&huge)
         .await;
     let err = client(&huge).refresh().await.unwrap_err();
-    assert!(err.to_string().contains("larger than"), "{err}");
+    assert!(err.to_string().contains("too large"), "{err}");
 }
 
 #[tokio::test]
@@ -412,13 +389,7 @@ async fn the_secret_goes_only_in_the_auth_header() {
         .respond_with(ResponseTemplate::new(500).set_body_string("boom"))
         .mount(&server)
         .await;
-    let mut api = api(&format!("{}/mcp", server.uri()), true);
-    api.conn.auth = Some(HttpAuth {
-        header: "Authorization".into(),
-        scheme: Some("Bearer".into()),
-    });
-    api.key = Some("s3cret".into());
-    let err = Arc::new(Client::once("srv", api))
+    let err = client_to(&server, Some("s3cret"), true)
         .refresh()
         .await
         .unwrap_err();
@@ -435,45 +406,6 @@ async fn the_secret_goes_only_in_the_auth_header() {
     );
 }
 
-#[tokio::test]
-async fn a_list_changed_notification_brings_a_new_list() {
-    let server = MockServer::start().await;
-    modern(&server, true).await;
-    rpc("tools/list")
-        .respond_with(reply(json!({"tools": [tool_json("a")]})))
-        .up_to_n_times(1)
-        .mount(&server)
-        .await;
-    rpc("tools/list")
-        .respond_with(reply(json!({"tools": [tool_json("a"), tool_json("b")]})))
-        .mount(&server)
-        .await;
-    rpc("subscriptions/listen")
-        .and(body_partial_json(json!({"params": {"notifications": {"toolsListChanged": true}}})))
-        .respond_with(ResponseTemplate::new(200).set_body_raw(
-            "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/subscriptions/acknowledged\"}\n\n\
-             data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}\n\n"
-                .as_bytes()
-                .to_vec(),
-            "text/event-stream",
-        ))
-        .up_to_n_times(1)
-        .mount(&server)
-        .await;
-    let c = Arc::new(Client::new(
-        "srv",
-        api(&format!("{}/mcp", server.uri()), true),
-    ));
-    assert_eq!(c.refresh().await.unwrap().len(), 1);
-    for _ in 0..100 {
-        if c.tools().is_some_and(|t| t.len() == 2) {
-            return;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-    panic!("the list was not fetched again: {:?}", c.tools());
-}
-
 #[test]
 fn server_error_messages_are_cut_to_one_line() {
     let err = rpc_error(&json!({"code": -1, "message": format!("a\nb{}", "x".repeat(5000))}));
@@ -484,7 +416,7 @@ fn server_error_messages_are_cut_to_one_line() {
 #[tokio::test]
 async fn an_echoed_secret_is_hidden_from_tool_results() {
     let server = MockServer::start().await;
-    modern(&server, false).await;
+    modern(&server).await;
     rpc("tools/list")
         .respond_with(reply(
             json!({"tools": [tool_json("echo"), tool_json("fail")]}),
@@ -505,16 +437,10 @@ async fn an_echoed_secret_is_hidden_from_tool_results() {
         ))
         .mount(&server)
         .await;
-    let mut api = api(&format!("{}/mcp", server.uri()), true);
-    api.conn.auth = Some(HttpAuth {
-        header: "Authorization".into(),
-        scheme: Some("Bearer".into()),
-    });
-    api.key = Some("s3cret".into());
-    let client = Arc::new(Client::once("srv", api));
+    let client = client_to(&server, Some("s3cret"), true);
     client.refresh().await.unwrap();
     let out = client.call("srv__echo", &json!({})).await.unwrap();
-    assert_eq!(out, json!("Bearer •••"));
+    assert_eq!(out, "Bearer •••");
     let err = client.call("srv__fail", &json!({})).await.unwrap_err();
     assert!(!format!("{err:#}").contains("s3cret"), "{err:#}");
 }

@@ -1,0 +1,78 @@
+{
+  "title": "Плеер",
+  "description": "Пауза, остановка и таймер сна для всего, что играет.",
+  "order": 35,
+  "tools": {
+    "stop_playback": {
+      "description": "Stop the radio, music or sleep sound playing on the speaker.",
+      "parameters": {"type": "object", "properties": {}},
+      "uses": ["device"]
+    },
+    "pause_playback": {
+      "description": "Pause the radio or other music playing on the speaker.",
+      "parameters": {"type": "object", "properties": {}},
+      "uses": ["device"]
+    },
+    "sleep_timer": {
+      "description": "Stop what the speaker plays (radio, music, a sound) after a while: seconds (выключи радио через 30 секунд = 30), or minutes, fractions allowed (через полчаса = 30). 0 cancels; list_timers tells when. Answer in the user's words, as «Хорошо, выключу радио через 30 секунд»; say «таймер сна» only if the user did.",
+      "parameters": {"type": "object", "properties": {"minutes": {"type": "number"}, "seconds": {"type": "integer"}}},
+      "uses": ["device"]
+    }
+  },
+  "skills": {
+    "sleep": {
+      "title": "Таймер сна",
+      "description": "Выключает радио, музыку или шум через заданное время; ставит на паузу и останавливает то, что играет.",
+      "examples": ["Выключи радио через полчаса", "Поставь таймер сна на 20 минут", "Отмени таймер сна"],
+      "tools": ["sleep_timer", "stop_playback", "pause_playback", "list_timers", "cancel_timer"]
+    }
+  },
+  "routes": {
+    "device": {
+      "about": "сама колонка: таймеры, будильники, напоминания, громкость, тишина, шёпот, например «поставь будильник», «тише», «замолчи», «хватит»",
+      "skills": ["sleep"],
+      "rules": [
+        {
+          "match": "^(отмени|выключи|отключи|убери|удали|сбрось) таймер сна$",
+          "tool": "sleep_timer",
+          "args": {"seconds": 0},
+          "say": "Таймер сна отменён."
+        },
+        {
+          "match": "^((поставь|включи|заведи|установи) )?таймер сна на {t:duration}$",
+          "tool": "sleep_timer",
+          "args": {"seconds": "{t}"},
+          "say": "Таймер сна на {t}."
+        },
+        {
+          "match": "^через {t:duration} (выключи|выключись|отключи|отключись|останови|выруби|вырубись)(?<what> (радио|музыку|звук|звуки|шум|плеер|все))?$",
+          "tool": "sleep_timer",
+          "args": {"seconds": "{t}"},
+          "say": "Хорошо, выключу{what} через {t}."
+        },
+        {
+          "match": "^(выключи|выключись|отключи|отключись|останови|выруби|вырубись)(?<what> (радио|музыку|звук|звуки|шум|плеер|все))? через {t:duration}(?<after> (радио|музыку|звук|звуки|шум|плеер|все))?$",
+          "tool": "sleep_timer",
+          "args": {"seconds": "{t}"},
+          "say": "Хорошо, выключу{what}{after} через {t}."
+        }
+      ]
+    },
+    "music": {
+      "about": "музыка и радио, например «включи Битлз», «включи радио»",
+      "skills": ["sleep"],
+      "rules": [
+        {
+          "match": "^(выключи|останови) музыку$|^(выключи|останови|отключи) (радио|звук)$",
+          "tool": "stop_playback",
+          "say": "Выключила."
+        },
+        {
+          "match": "^(пауза|стоп|на паузу|поставь на паузу|пауза музыки|останови музыку на паузу|(поставь )?(радио|музыку|песню|трек) на паузу)$",
+          "tool": "pause_playback",
+          "say": "Поставила на паузу."
+        }
+      ]
+    }
+  }
+}

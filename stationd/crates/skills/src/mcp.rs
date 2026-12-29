@@ -1,39 +1,35 @@
-//! `mcp` connections: a Model Context Protocol client over Streamable HTTP.
+//! A Model Context Protocol client over Streamable HTTP.
 //!
 //! The server lists its tools and each is offered as `<connection>__<tool>`.
 //! Revision 2026-07-28 is tried first: it needs no handshake and every
 //! request carries its version. A server that does not know it gets the
 //! `initialize` handshake and session of revisions 2025-03-26..2025-11-25.
-//! Every request goes through the connection's host checks in [`web`].
 //!
 //! There is no stdio transport on purpose: it means starting programs on
-//! the speaker, and a plugin could then run anything there.
+//! the speaker, and a folder could then run anything there.
 
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, anyhow, bail};
 use base64::Engine;
-use reqwest::{Method, StatusCode, Url, header};
-use serde::Serialize;
+use reqwest::{StatusCode, header};
 use serde_json::{Value, json};
-
-use crate::legacy::web::RESULT_MAX_CHARS;
 use stationd_helpers::journal::log;
-use stationd_helpers::legacy::web::{self, Api};
+use stationd_helpers::text::cut;
+use stationd_helpers::web::Guarded;
+use stationd_helpers::{http, lock};
 
-pub const MODERN: &str = "2026-07-28";
+const MODERN: &str = "2026-07-28";
 const LEGACY: &str = "2025-11-25";
 const LEGACY_KNOWN: [&str; 3] = [LEGACY, "2025-06-18", "2025-03-26"];
-/// A JSON answer, or everything a request's stream sends, larger than this
-/// is refused; so is a single event on a listening stream.
+/// Of an answer, or of everything the stream of a request sends.
 const MAX_BODY: usize = 1 << 20;
 const MAX_PAGES: usize = 20;
 const MAX_TOOLS: usize = 128;
 /// Descriptions are the server's words sent to the model on every request.
 const DESCRIPTION_CHARS: usize = 600;
-const TITLE_CHARS: usize = 100;
 const SCHEMA_BYTES: usize = 16 << 10;
 /// The longest function name model APIs accept.
 const NAME_CHARS: usize = 64;
@@ -42,43 +38,28 @@ const SESSION: &str = "mcp-session-id";
 const ACCEPT_BOTH: &str = "application/json, text/event-stream";
 const UNSUPPORTED_VERSION: i64 = -32022;
 const HEADER_MISMATCH: i64 = -32020;
-const LIST_CHANGED: &str = "notifications/tools/list_changed";
 
 /// How the server speaks, found on first contact and kept until a request
 /// fails at the HTTP level.
 #[derive(Debug, Clone, PartialEq)]
 enum Era {
-    Modern {
-        listen: bool,
-    },
+    Modern,
     Legacy {
         version: String,
         session: Option<String>,
-        listen: bool,
     },
 }
 
-impl Era {
-    fn listen(&self) -> bool {
-        match self {
-            Self::Modern { listen } | Self::Legacy { listen, .. } => *listen,
-        }
-    }
-}
-
 /// A tool as the server lists it, ready to offer.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Tool {
     /// The name the model and skills use: `<connection>__<tool>`.
     pub name: String,
     /// The name on the server.
-    pub remote: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub title: Option<String>,
+    remote: String,
     pub description: String,
-    pub parameters: Value,
+    parameters: Value,
     /// Arguments mirrored into `Mcp-Param-*` headers: property path, header name.
-    #[serde(skip)]
     headers: Vec<(Vec<String>, String)>,
 }
 
@@ -97,107 +78,75 @@ impl Tool {
 
 pub struct Client {
     id: String,
-    pub api: Api,
+    api: Guarded,
+    /// Sent with every request.
+    extra: Vec<(String, String)>,
     era: Mutex<Option<Era>>,
-    tools: Mutex<Option<Vec<Tool>>>,
+    tools: Mutex<Vec<Tool>>,
     next_id: AtomicU64,
-    /// Set while a stream for `list_changed` is open, or for a client that
-    /// must never open one.
-    listening: AtomicBool,
-    /// The server said in a call's stream that its tools changed.
-    changed: AtomicBool,
 }
 
 struct Answer {
     status: StatusCode,
     session: Option<String>,
     message: Option<Value>,
-    list_changed: bool,
 }
 
 impl Client {
-    pub fn new(id: &str, api: Api) -> Self {
+    pub fn new(id: &str, api: Guarded, extra: Vec<(String, String)>) -> Self {
         Self {
             id: id.to_owned(),
             api,
-            era: Mutex::new(None),
-            tools: Mutex::new(None),
+            extra,
+            era: Mutex::default(),
+            tools: Mutex::default(),
             next_id: AtomicU64::new(1),
-            listening: AtomicBool::new(false),
-            changed: AtomicBool::new(false),
         }
     }
 
-    /// A client for one look from the UI: it never keeps a stream open.
-    pub fn once(id: &str, api: Api) -> Self {
-        let client = Self::new(id, api);
-        client.listening.store(true, Ordering::SeqCst);
-        client
+    /// The tools as last listed.
+    pub fn tools(&self) -> Vec<Tool> {
+        lock(&self.tools).clone()
     }
 
-    /// The tools as last listed; `None` before the first listing.
-    pub fn tools(&self) -> Option<Vec<Tool>> {
-        self.tools
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
-    }
-
-    /// A listed tool by the name the model uses.
-    pub fn tool(&self, name: &str) -> Option<Tool> {
-        let tools = self.tools.lock().unwrap_or_else(PoisonError::into_inner);
-        tools.as_ref()?.iter().find(|t| t.name == name).cloned()
+    pub fn lists(&self, name: &str) -> bool {
+        lock(&self.tools).iter().any(|t| t.name == name)
     }
 
     /// Lists the server's tools, all pages, and keeps the list. Success is
     /// what makes the connection up.
-    pub async fn refresh(self: &Arc<Self>) -> anyhow::Result<Vec<Tool>> {
+    pub async fn refresh(&self) -> anyhow::Result<()> {
         let mut raw = Vec::new();
-        let mut cursor: Option<String> = None;
+        let mut params = json!({});
         for _ in 0..MAX_PAGES {
-            let params = match &cursor {
-                Some(c) => json!({ "cursor": c }),
-                None => json!({}),
-            };
-            let page = self.request("tools/list", params, None).await?;
-            raw.extend(page["tools"].as_array().into_iter().flatten().cloned());
-            cursor = page["nextCursor"].as_str().map(str::to_owned);
-            if cursor.is_none() {
-                break;
+            let mut page = self.request("tools/list", params, None).await?;
+            if let Value::Array(tools) = page["tools"].take() {
+                raw.extend(tools);
             }
+            let Some(cursor) = page["nextCursor"].as_str() else {
+                *lock(&self.tools) = convert(&self.id, &raw);
+                return Ok(());
+            };
+            params = json!({ "cursor": cursor });
         }
-        if cursor.is_some() {
-            bail!("the tool list is longer than {MAX_PAGES} pages");
-        }
-        self.changed.store(false, Ordering::SeqCst);
-        let tools = convert(&self.id, &raw);
-        *self.tools.lock().unwrap_or_else(PoisonError::into_inner) = Some(tools.clone());
-        self.listen();
-        Ok(tools)
+        bail!("the tool list is longer than {MAX_PAGES} pages")
     }
 
     /// Calls a listed tool; the text it returns goes to the model, and a
     /// result the server marks as an error comes back as an error.
-    pub async fn call(self: &Arc<Self>, name: &str, args: &Value) -> anyhow::Result<Value> {
-        let tool = self
-            .tool(name)
-            .with_context(|| format!("{name} is no longer on the server"))?;
+    pub async fn call(&self, name: &str, args: &Value) -> anyhow::Result<String> {
+        let tool = lock(&self.tools).iter().find(|t| t.name == name).cloned();
+        let tool = tool.with_context(|| format!("{name} is no longer on the server"))?;
         let params = json!({ "name": tool.remote, "arguments": args });
-        let result = self.request("tools/call", params, Some(&tool)).await;
-        if self.changed.swap(false, Ordering::SeqCst) {
-            let me = self.clone();
-            tokio::spawn(async move { me.refresh_logged().await });
-        }
-        let hide = |text: String| web::hide_text(&self.api, text);
-        match outcome(&result?) {
-            Ok(Value::String(text)) => Ok(Value::String(hide(text)?)),
-            Ok(other) => Ok(other),
-            Err(err) => Err(anyhow!(hide(format!("{err:#}"))?)),
+        let result = self.request("tools/call", params, Some(&tool)).await?;
+        match outcome(&result) {
+            Ok(text) => Ok(self.api.hide(&text)),
+            Err(err) => Err(anyhow!(self.api.hide(&format!("{err:#}")))),
         }
     }
 
     async fn request(
-        self: &Arc<Self>,
+        &self,
         method: &str,
         params: Value,
         tool: Option<&Tool>,
@@ -211,22 +160,16 @@ impl Client {
                     return Err(err);
                 }
             };
-            if answer.list_changed {
-                self.changed.store(true, Ordering::SeqCst);
-            }
-            let expired = matches!(
-                &era,
-                Era::Legacy {
-                    session: Some(_),
-                    ..
-                }
-            );
-            if answer.status == StatusCode::NOT_FOUND && expired && !retry {
+            let had_session = matches!(&era, Era::Legacy { session, .. } if session.is_some());
+            if answer.status == StatusCode::NOT_FOUND && had_session && !retry {
                 self.forget();
                 continue;
             }
             return match answer.message {
-                Some(m) if m.get("error").is_some() => Err(rpc_error(&m["error"])),
+                Some(m) if m.get("error").is_some() => {
+                    let error = rpc_error(&m["error"]).to_string();
+                    Err(anyhow!(self.api.hide(&error)))
+                }
                 Some(m) if answer.status.is_success() => {
                     m.get("result").cloned().context("the answer has no result")
                 }
@@ -239,38 +182,25 @@ impl Client {
         bail!("the server dropped the session twice")
     }
 
-    async fn refresh_logged(self: &Arc<Self>) {
-        if let Err(err) = self.refresh().await {
-            log(format_args!("mcp {}: tool list: {err:#}", self.id));
-        }
-    }
-
     fn forget(&self) {
-        *self.era.lock().unwrap_or_else(PoisonError::into_inner) = None;
-    }
-
-    fn era_now(&self) -> Option<Era> {
-        self.era
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        *lock(&self.era) = None;
     }
 
     async fn era(&self) -> anyhow::Result<Era> {
-        if let Some(era) = self.era_now() {
+        let known = lock(&self.era).clone();
+        if let Some(era) = known {
             return Ok(era);
         }
         let era = self.connect().await?;
-        *self.era.lock().unwrap_or_else(PoisonError::into_inner) = Some(era.clone());
+        *lock(&self.era) = Some(era.clone());
         Ok(era)
     }
 
     /// Asks in the current revision first; anything but a result or an
     /// error only a current server sends means an older server.
     async fn connect(&self) -> anyhow::Result<Era> {
-        let modern = Era::Modern { listen: false };
         let answer = self
-            .post(&modern, "server/discover", json!({}), None)
+            .post(&Era::Modern, "server/discover", json!({}), None)
             .await?;
         let message = answer.message.unwrap_or_default();
         if answer.status.is_success()
@@ -280,9 +210,7 @@ impl Client {
             if versions.is_some_and(|v| !v.iter().any(|v| v == MODERN)) {
                 bail!("the server does not support MCP {MODERN}");
             }
-            return Ok(Era::Modern {
-                listen: result["capabilities"]["tools"]["listChanged"] == true,
-            });
+            return Ok(Era::Modern);
         }
         match message["error"]["code"].as_i64() {
             Some(UNSUPPORTED_VERSION) => bail!(
@@ -298,7 +226,6 @@ impl Client {
         let era = Era::Legacy {
             version: LEGACY.into(),
             session: None,
-            listen: false,
         };
         let params = json!({"protocolVersion": LEGACY, "capabilities": {},
             "clientInfo": client_info()});
@@ -315,26 +242,15 @@ impl Client {
         let era = Era::Legacy {
             version: version.to_owned(),
             session: answer.session,
-            listen: result["capabilities"]["tools"]["listChanged"] == true,
         };
-        let initialized = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
-        let headers = headers(&era, "notifications/initialized", &json!({}), None);
-        let resp = web::open(
-            &self.api,
-            Method::POST,
-            self.url()?,
-            &headers,
-            Some(initialized),
-        )
-        .await?;
-        if !resp.status().is_success() {
-            bail!("notifications/initialized: HTTP {}", resp.status());
+        let method = "notifications/initialized";
+        let headers = self.headers(&era, method, &json!({}), None);
+        let body = json!({"jsonrpc": "2.0", "method": method});
+        let done = self.api.open("POST", "", &[], &headers, Some(body)).await?;
+        if !done.status().is_success() {
+            bail!("{method}: HTTP {}", done.status());
         }
         Ok(era)
-    }
-
-    fn url(&self) -> anyhow::Result<Url> {
-        Ok(Url::parse(&self.api.conn.base_url)?)
     }
 
     async fn post(
@@ -345,74 +261,23 @@ impl Client {
         tool: Option<&Tool>,
     ) -> anyhow::Result<Answer> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let headers = headers(era, method, &params, tool);
-        let body = envelope(era, Some(id), method, params);
-        let resp = web::open(&self.api, Method::POST, self.url()?, &headers, Some(body)).await?;
-        read_answer(resp, id).await
+        let headers = self.headers(era, method, &params, tool);
+        let body = envelope(era, id, method, params);
+        let response = self.api.open("POST", "", &[], &headers, Some(body)).await?;
+        read_answer(response, id).await
     }
 
-    /// Opens a stream for `list_changed` when the server offers one and none
-    /// is open; it ends with the stream and is opened again on the next
-    /// listing.
-    fn listen(self: &Arc<Self>) {
-        let Some(era) = self.era_now().filter(Era::listen) else {
-            return;
-        };
-        if self.listening.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        let weak = Arc::downgrade(self);
-        tokio::spawn(async move {
-            let ended = watch(&weak, &era).await;
-            if let Some(me) = weak.upgrade() {
-                me.listening.store(false, Ordering::SeqCst);
-                if let Err(err) = ended {
-                    log(format_args!("mcp {}: change stream: {err:#}", me.id));
-                }
-            }
-        });
+    fn headers(
+        &self,
+        era: &Era,
+        method: &str,
+        params: &Value,
+        tool: Option<&Tool>,
+    ) -> Vec<(String, String)> {
+        let mut all = headers(era, method, params, tool);
+        all.extend(self.extra.iter().cloned());
+        all
     }
-}
-
-async fn watch(weak: &Weak<Client>, era: &Era) -> anyhow::Result<()> {
-    let mut resp = {
-        let me = weak.upgrade().context("the connection is gone")?;
-        let url = me.url()?;
-        match era {
-            Era::Modern { .. } => {
-                let id = me.next_id.fetch_add(1, Ordering::Relaxed);
-                let params = json!({"notifications": {"toolsListChanged": true}});
-                let headers = headers(era, "subscriptions/listen", &params, None);
-                let body = envelope(era, Some(id), "subscriptions/listen", params);
-                web::open(&me.api, Method::POST, url, &headers, Some(body)).await?
-            }
-            Era::Legacy { .. } => {
-                let mut headers = headers(era, "", &json!({}), None);
-                headers[0].1 = "text/event-stream".into();
-                web::open(&me.api, Method::GET, url, &headers, None).await?
-            }
-        }
-    };
-    if !resp.status().is_success() || !is_stream(&resp) {
-        return Ok(());
-    }
-    let mut sse = Sse::default();
-    while let Some(chunk) = resp.chunk().await? {
-        for data in sse.push(&chunk)? {
-            let Ok(message) = serde_json::from_str::<Value>(&data) else {
-                continue;
-            };
-            if message["method"] == LIST_CHANGED {
-                let Some(me) = weak.upgrade() else {
-                    return Ok(());
-                };
-                me.refresh_logged().await;
-            } else if message.get("id").is_some() {
-                return Ok(());
-            }
-        }
-    }
-    Ok(())
 }
 
 fn client_info() -> Value {
@@ -421,19 +286,15 @@ fn client_info() -> Value {
 
 /// The JSON-RPC message; a current server also gets the version and who
 /// asks in `_meta`.
-fn envelope(era: &Era, id: Option<u64>, method: &str, mut params: Value) -> Value {
-    if matches!(era, Era::Modern { .. }) {
+fn envelope(era: &Era, id: u64, method: &str, mut params: Value) -> Value {
+    if *era == Era::Modern {
         params["_meta"] = json!({
             "io.modelcontextprotocol/protocolVersion": MODERN,
             "io.modelcontextprotocol/clientInfo": client_info(),
             "io.modelcontextprotocol/clientCapabilities": {},
         });
     }
-    let mut body = json!({"jsonrpc": "2.0", "method": method, "params": params});
-    if let Some(id) = id {
-        body["id"] = json!(id);
-    }
-    body
+    json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
 }
 
 /// Headers for a request: the current revision mirrors the method, the tool
@@ -442,7 +303,7 @@ fn headers(era: &Era, method: &str, params: &Value, tool: Option<&Tool>) -> Vec<
     let mut out = vec![("accept".to_owned(), ACCEPT_BOTH.to_owned())];
     let mut add = |name: &str, value: String| out.push((name.to_owned(), value));
     match era {
-        Era::Modern { .. } => {
+        Era::Modern => {
             add("mcp-protocol-version", MODERN.into());
             add("mcp-method", method.into());
             if let Some(name) = params["name"].as_str() {
@@ -455,9 +316,7 @@ fn headers(era: &Era, method: &str, params: &Value, tool: Option<&Tool>) -> Vec<
                 }
             }
         }
-        Era::Legacy {
-            version, session, ..
-        } => {
+        Era::Legacy { version, session } => {
             if method != "initialize" {
                 add("mcp-protocol-version", version.clone());
             }
@@ -502,7 +361,7 @@ fn is_stream(resp: &reqwest::Response) -> bool {
 }
 
 /// The answer to request `id`, from a JSON body or from the request's own
-/// event stream, noting a `list_changed` seen on the way.
+/// event stream.
 async fn read_answer(mut resp: reqwest::Response, id: u64) -> anyhow::Result<Answer> {
     let status = resp.status();
     let session = resp
@@ -514,13 +373,9 @@ async fn read_answer(mut resp: reqwest::Response, id: u64) -> anyhow::Result<Ans
         status,
         session,
         message: None,
-        list_changed: false,
     };
     if !(status.is_success() && is_stream(&resp)) {
-        let (bytes, cut) = web::read_limited(resp, MAX_BODY as u64).await?;
-        if cut {
-            bail!("the answer is larger than {MAX_BODY} bytes");
-        }
+        let bytes = http::body(resp, MAX_BODY).await?;
         answer.message = serde_json::from_slice(&bytes).ok();
         return Ok(answer);
     }
@@ -535,7 +390,6 @@ async fn read_answer(mut resp: reqwest::Response, id: u64) -> anyhow::Result<Ans
             let Ok(message) = serde_json::from_str::<Value>(&data) else {
                 continue;
             };
-            answer.list_changed |= message["method"] == LIST_CHANGED;
             let reply = message.get("result").is_some() || message.get("error").is_some();
             if reply && message["id"] == json!(id) {
                 answer.message = Some(message);
@@ -555,8 +409,8 @@ fn rpc_error(error: &Value) -> anyhow::Error {
 }
 
 /// What the model gets from a tool result: its text, with other content
-/// named but left out, cut to [`RESULT_MAX_CHARS`].
-pub fn outcome(result: &Value) -> anyhow::Result<Value> {
+/// named but left out.
+fn outcome(result: &Value) -> anyhow::Result<String> {
     if result["resultType"] == "input_required" {
         bail!("the tool asks for input the speaker cannot give");
     }
@@ -572,18 +426,15 @@ pub fn outcome(result: &Value) -> anyhow::Result<Value> {
     {
         text = structured.to_string();
     }
-    let text = cut(&text, RESULT_MAX_CHARS);
     if result["isError"] == true {
-        bail!(
-            "{}",
-            if text.is_empty() {
-                "the tool failed"
-            } else {
-                &text
-            }
-        );
+        let why = if text.is_empty() {
+            "the tool failed"
+        } else {
+            &text
+        };
+        bail!("{why}");
     }
-    Ok(Value::String(text))
+    Ok(text)
 }
 
 fn content_text(item: &Value) -> Option<String> {
@@ -609,7 +460,7 @@ fn content_text(item: &Value) -> Option<String> {
 
 /// Listed tools made safe to offer; a tool that cannot be is left out and
 /// logged, so one bad definition does not take the others down.
-pub fn convert(connection: &str, raw: &[Value]) -> Vec<Tool> {
+fn convert(connection: &str, raw: &[Value]) -> Vec<Tool> {
     let mut names = BTreeSet::new();
     let mut out = Vec::new();
     for item in raw {
@@ -672,7 +523,6 @@ fn listed(connection: &str, item: &Value) -> Result<Tool, String> {
     Ok(Tool {
         name: format!("{connection}__{local}"),
         remote: remote.to_owned(),
-        title: item["title"].as_str().map(|t| clean(t, TITLE_CHARS)),
         description: clean(
             item["description"].as_str().unwrap_or_default(),
             DESCRIPTION_CHARS,
@@ -746,19 +596,11 @@ fn clean(text: &str, max: usize) -> String {
     cut(flat.trim(), max)
 }
 
-fn cut(text: &str, max: usize) -> String {
-    if text.chars().count() <= max {
-        return text.to_owned();
-    }
-    let head: String = text.chars().take(max).collect();
-    format!("{head}…")
-}
-
 /// Server-sent events, split from a byte stream fed in pieces; only the
 /// `data` of each event is kept. Lines end with LF or CRLF; a lone CR is
 /// not taken as a line end, which no MCP server is known to send.
 #[derive(Debug, Default)]
-pub struct Sse {
+struct Sse {
     line: Vec<u8>,
     data: String,
     has_data: bool,
@@ -766,7 +608,7 @@ pub struct Sse {
 
 impl Sse {
     /// The data of every event that `chunk` completes.
-    pub fn push(&mut self, chunk: &[u8]) -> anyhow::Result<Vec<String>> {
+    fn push(&mut self, chunk: &[u8]) -> anyhow::Result<Vec<String>> {
         let mut events = Vec::new();
         for &b in chunk {
             if b != b'\n' {
