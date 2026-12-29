@@ -1,35 +1,20 @@
+//! Sounds to sleep to, made here.
+
 use std::f32::consts::TAU;
 
-pub const RATE: u32 = 22_050;
+use stationd_core::Noise;
+
+/// Of the samples, mono.
+pub(crate) const RATE: u32 = 22_050;
 /// Well below full scale: it is played to fall asleep to.
 const LEVEL: f32 = 0.25;
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum Kind {
-    Rain,
-    Sea,
-    White,
-    Pink,
-    Brown,
-}
+const SEED: u64 = 0x2545_F491_4F6C_DD1D;
 
-impl Kind {
-    pub fn from_key(key: &str) -> Option<Self> {
-        Some(match key {
-            "rain" => Self::Rain,
-            "sea" => Self::Sea,
-            "white" => Self::White,
-            "pink" => Self::Pink,
-            "brown" => Self::Brown,
-            _ => return None,
-        })
-    }
-}
-
-/// Noise generators: Paul Kellet's pink filter, a leaky integrator for
-/// brown, random drops over pink for rain, and slow swells of brown for sea.
-pub struct Noise {
-    kind: Kind,
+/// Paul Kellet's pink filter, a leaky integrator for brown, random drops over
+/// pink for rain, and slow swells of brown for sea.
+pub(crate) struct Generator {
+    kind: Noise,
     rng: u64,
     pink: [f32; 3],
     brown: f32,
@@ -37,11 +22,11 @@ pub struct Noise {
     t: u64,
 }
 
-impl Noise {
-    pub fn new(kind: Kind, seed: u64) -> Self {
+impl Generator {
+    pub fn new(kind: Noise) -> Self {
         Self {
             kind,
-            rng: seed,
+            rng: SEED,
             pink: [0.0; 3],
             brown: 0.0,
             drop: 0.0,
@@ -73,10 +58,10 @@ impl Noise {
         let w = self.white();
         self.t += 1;
         match self.kind {
-            Kind::White => w * 0.5,
-            Kind::Pink => self.pink(w),
-            Kind::Brown => self.brown(w),
-            Kind::Rain => {
+            Noise::White => w * 0.5,
+            Noise::Pink => self.pink(w),
+            Noise::Brown => self.brown(w),
+            Noise::Rain => {
                 let bed = self.pink(w) * 0.6;
                 if self.white() > 0.998 {
                     self.drop = 0.3 + 0.4 * self.white().abs();
@@ -84,7 +69,7 @@ impl Noise {
                 self.drop *= 0.996;
                 bed + w * self.drop
             }
-            Kind::Sea => {
+            Noise::Sea => {
                 let wave_s = 9.0;
                 let phase = self.t as f32 / (RATE as f32 * wave_s);
                 let swell = 0.2 + 0.8 * (0.5 - 0.5 * (TAU * phase).cos());
@@ -106,8 +91,6 @@ impl Noise {
 
 #[cfg(test)]
 mod tests {
-    use stationd_core::legacy::NOISES;
-
     use super::*;
 
     fn rms(x: &[i16]) -> f64 {
@@ -116,24 +99,29 @@ mod tests {
 
     #[test]
     fn every_noise_is_audible_but_soft() {
-        for (key, _) in NOISES {
-            let kind = Kind::from_key(key).unwrap();
-            let pcm = Noise::new(kind, 12345).chunk(RATE as usize * 20);
+        for kind in [
+            Noise::White,
+            Noise::Pink,
+            Noise::Brown,
+            Noise::Rain,
+            Noise::Sea,
+        ] {
+            let pcm = Generator::new(kind).chunk(RATE as usize * 20);
             let level = rms(&pcm);
-            assert!((300.0..8000.0).contains(&level), "{key}: rms {level}");
+            assert!((300.0..8000.0).contains(&level), "{kind:?}: rms {level}");
             let peak = pcm.iter().map(|s| s.unsigned_abs()).max().unwrap();
-            assert!(peak < i16::MAX as u16, "{key} clips");
+            assert!(peak < i16::MAX as u16, "{kind:?} clips");
         }
     }
 
     #[test]
     fn brown_noise_is_darker_than_white() {
         let diff = |kind| {
-            let pcm = Noise::new(kind, 7).chunk(RATE as usize);
+            let pcm = Generator::new(kind).chunk(RATE as usize);
             let d: Vec<i16> = pcm.windows(2).map(|w| w[1].saturating_sub(w[0])).collect();
             rms(&d) / rms(&pcm)
         };
-        assert!(diff(Kind::Brown) < diff(Kind::Pink));
-        assert!(diff(Kind::Pink) < diff(Kind::White));
+        assert!(diff(Noise::Brown) < diff(Noise::Pink));
+        assert!(diff(Noise::Pink) < diff(Noise::White));
     }
 }

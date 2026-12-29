@@ -8,17 +8,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use aes::cipher::{BlockModeDecrypt, KeyIvInit, block_padding::Pkcs7};
-use anyhow::{Context, bail};
+use anyhow::{Context, Result, bail};
 use mpeg2ts::pes::{PesPacketReader, ReadPesPacket};
 use mpeg2ts::ts::TsPacketReader;
 use quick_m3u8::config::ParsingOptionsBuilder;
 use quick_m3u8::tag::KnownTag;
-use quick_m3u8::tag::hls::{EnumeratedString, Method, Tag};
+use quick_m3u8::tag::hls::{EnumeratedString, Key as KeyTag, Method, Tag};
 use quick_m3u8::{HlsLine, Reader};
-use reqwest::{Url, header};
-use tokio::sync::mpsc;
-
+use reqwest::{Client, Url, header};
+use stationd_helpers::http;
 use stationd_helpers::journal::log;
+use tokio::sync::mpsc;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// Segments from a live playlist's end to start at, as the HLS spec asks.
@@ -26,15 +26,17 @@ const LIVE_EDGE: usize = 3;
 /// Playlist or segment failures in a row that end a station.
 const FAILURES: u32 = 5;
 const SEEN: usize = 64;
+/// Of a playlist or a segment, which holds some seconds of sound.
+const MAX_BYTES: usize = 32 << 20;
 
 /// The audio of the HLS stream at `url`, segment by segment, until the
 /// playlist ends; `live` is set if it has no end yet.
 pub async fn audio(
-    client: reqwest::Client,
+    client: Client,
     url: Url,
     tx: mpsc::Sender<Vec<u8>>,
     live: &AtomicBool,
-) -> anyhow::Result<()> {
+) -> Result<()> {
     let (mut url, mut playlist) = fetch_playlist(&client, url).await?;
     if !playlist.variants.is_empty() {
         let variant = pick_variant(&playlist.variants).context("no audio variant")?;
@@ -42,57 +44,19 @@ pub async fn audio(
         (url, playlist) = fetch_playlist(&client, url).await?;
     }
     live.store(!playlist.end, Ordering::Relaxed);
+    let mut reader = SegmentReader::new(client.clone());
+    let mut patience = Patience::default();
     let mut seen = VecDeque::new();
     let mut first = true;
-    let mut failures = 0;
-    let mut init_sent = None;
-    let mut last_key: Option<(Url, [u8; 16])> = None;
     loop {
         if let Some(why) = playlist.unsupported {
-            bail!("{url}: {why}");
+            bail!(why);
         }
         for segment in new_segments(&playlist, &mut seen, first) {
-            let init = segment.init.filter(|init| init_sent.as_ref() != Some(init));
-            let fetched = async {
-                let mut audio = match &init {
-                    Some(init) => fetch(&client, url.join(&init.uri)?, init.range).await?,
-                    None => Vec::new(),
-                };
-                let part = &segment.part;
-                let mut media = fetch(&client, url.join(&part.uri)?, part.range).await?;
-                if let Some(key) = &segment.key {
-                    let at = url.join(&key.uri)?;
-                    let bytes = match &last_key {
-                        Some((cached, bytes)) if *cached == at => *bytes,
-                        _ => {
-                            let raw = fetch(&client, at.clone(), None).await?;
-                            let bytes: [u8; 16] = raw
-                                .try_into()
-                                .map_err(|_| anyhow::anyhow!("{at}: not an AES-128 key"))?;
-                            last_key = Some((at, bytes));
-                            bytes
-                        }
-                    };
-                    let iv = key.iv.unwrap_or(u128::from(segment.sequence).to_be_bytes());
-                    media = decrypt(&bytes, &iv, &media)?;
-                }
-                audio.extend(media);
-                anyhow::Ok(audio)
+            let Some(audio) = patience.try_on(reader.read(&url, segment).await)? else {
+                continue;
             };
-            let segment = match fetched.await {
-                Ok(segment) => segment,
-                Err(err) if failures < FAILURES => {
-                    failures += 1;
-                    log(format_args!("player: {err:#}"));
-                    continue;
-                }
-                Err(err) => return Err(err),
-            };
-            failures = 0;
-            if init.is_some() {
-                init_sent = init;
-            }
-            if tx.send(audio_of(segment)?).await.is_err() {
+            if tx.send(audio).await.is_err() {
                 return Ok(());
             }
         }
@@ -101,58 +65,112 @@ pub async fn audio(
             return Ok(());
         }
         tokio::time::sleep(Duration::from_secs(playlist.target.max(1)) / 2).await;
-        match fetch_playlist(&client, url.clone()).await {
-            Ok((_, next)) => {
-                failures = 0;
-                playlist = next;
-            }
-            Err(err) if failures < FAILURES => {
-                failures += 1;
-                log(format_args!("player: {err:#}"));
-            }
-            Err(err) => return Err(err),
+        if let Some((_, next)) = patience.try_on(fetch_playlist(&client, url.clone()).await)? {
+            playlist = next;
         }
     }
 }
 
-/// `url`, or the `(offset, length)` of it.
-async fn fetch(
-    client: &reqwest::Client,
-    url: Url,
-    range: Option<(u64, u64)>,
-) -> anyhow::Result<Vec<u8>> {
-    let mut request = client.get(url.clone()).timeout(REQUEST_TIMEOUT);
+/// Lets a few failures in a row pass.
+#[derive(Default)]
+struct Patience(u32);
+
+impl Patience {
+    fn try_on<T>(&mut self, result: Result<T>) -> Result<Option<T>> {
+        match result {
+            Ok(value) => {
+                self.0 = 0;
+                Ok(Some(value))
+            }
+            Err(err) if self.0 < FAILURES => {
+                self.0 += 1;
+                log(format_args!("player: {err:#}"));
+                Ok(None)
+            }
+            Err(err) => Err(err),
+        }
+    }
+}
+
+/// Fetches segments and keeps what the next ones share.
+struct SegmentReader {
+    client: Client,
+    key: Option<(Url, [u8; 16])>,
+    /// The init section the decoder has.
+    init: Option<Part>,
+}
+
+impl SegmentReader {
+    fn new(client: Client) -> Self {
+        Self {
+            client,
+            key: None,
+            init: None,
+        }
+    }
+
+    /// The segment's audio, its init section first if the decoder lacks it.
+    async fn read(&mut self, base: &Url, segment: Segment) -> Result<Vec<u8>> {
+        let mut audio = Vec::new();
+        let new_init = segment.init.filter(|init| self.init.as_ref() != Some(init));
+        if let Some(init) = &new_init {
+            audio = self.part(base, init).await?;
+        }
+        let mut media = self.part(base, &segment.part).await?;
+        if let Some(key) = &segment.key {
+            let iv = key.iv.unwrap_or(u128::from(segment.sequence).to_be_bytes());
+            media = decrypt(&self.key(base.join(&key.uri)?).await?, &iv, &media)?;
+        }
+        audio.extend(audio_of(media)?);
+        if new_init.is_some() {
+            self.init = new_init;
+        }
+        Ok(audio)
+    }
+
+    async fn part(&self, base: &Url, part: &Part) -> Result<Vec<u8>> {
+        Ok(fetch(&self.client, base.join(&part.uri)?, part.range)
+            .await?
+            .1)
+    }
+
+    async fn key(&mut self, url: Url) -> Result<[u8; 16]> {
+        if let Some((_, key)) = self.key.as_ref().filter(|(at, _)| *at == url) {
+            return Ok(*key);
+        }
+        let (_, bytes) = fetch(&self.client, url.clone(), None).await?;
+        let Ok(key) = <[u8; 16]>::try_from(bytes) else {
+            bail!("not an AES-128 key");
+        };
+        self.key = Some((url, key));
+        Ok(key)
+    }
+}
+
+/// `url` or the `(offset, length)` of it, and where it was found, past
+/// redirects.
+async fn fetch(client: &Client, url: Url, range: Option<(u64, u64)>) -> Result<(Url, Vec<u8>)> {
+    let mut request = client.get(url).timeout(REQUEST_TIMEOUT);
     if let Some((offset, length)) = range {
         let last = offset + length.max(1) - 1;
         request = request.header(header::RANGE, format!("bytes={offset}-{last}"));
     }
-    let answer = request.send().await?.error_for_status()?;
-    Ok(answer
-        .bytes()
-        .await
-        .with_context(|| url.to_string())?
-        .into())
+    let answer = http::send(request).await?;
+    let url = answer.url().clone();
+    Ok((url, http::body(answer, MAX_BYTES).await?))
 }
 
 /// An AES-128-CBC segment, PKCS#7-padded.
-fn decrypt(key: &[u8; 16], iv: &[u8; 16], data: &[u8]) -> anyhow::Result<Vec<u8>> {
+fn decrypt(key: &[u8; 16], iv: &[u8; 16], data: &[u8]) -> Result<Vec<u8>> {
     cbc::Decryptor::<aes::Aes128>::new(key.into(), iv.into())
         .decrypt_padded_vec::<Pkcs7>(data)
         .map_err(|_| anyhow::anyhow!("AES-128: bad padding, a wrong key?"))
 }
 
-/// The playlist and where it was found, past redirects, which its links
-/// are relative to.
-async fn fetch_playlist(client: &reqwest::Client, url: Url) -> anyhow::Result<(Url, Playlist)> {
-    let answer = client
-        .get(url)
-        .timeout(REQUEST_TIMEOUT)
-        .send()
-        .await?
-        .error_for_status()?;
-    let url = answer.url().clone();
-    let text = answer.text().await?;
-    let playlist = Playlist::parse(&text).with_context(|| format!("{url}: not a playlist"))?;
+/// The playlist and the address its links are relative to.
+async fn fetch_playlist(client: &Client, url: Url) -> Result<(Url, Playlist)> {
+    let (url, bytes) = fetch(client, url, None).await?;
+    let playlist = Playlist::parse(&String::from_utf8_lossy(&bytes)).context("not a playlist")?;
     Ok((url, playlist))
 }
 
@@ -202,104 +220,114 @@ struct Variant {
 
 impl Playlist {
     fn parse(text: &str) -> Option<Self> {
-        let text = text.trim_start_matches('\u{feff}');
-        let mut lines = Reader::from_str(
-            text,
-            ParsingOptionsBuilder::new()
-                .with_parsing_for_m3u()
-                .with_parsing_for_stream_inf()
-                .with_parsing_for_targetduration()
-                .with_parsing_for_endlist()
-                .with_parsing_for_key()
-                .with_parsing_for_map()
-                .with_parsing_for_byterange()
-                .with_parsing_for_media_sequence()
-                .build(),
-        );
+        let options = ParsingOptionsBuilder::new()
+            .with_parsing_for_m3u()
+            .with_parsing_for_stream_inf()
+            .with_parsing_for_targetduration()
+            .with_parsing_for_endlist()
+            .with_parsing_for_key()
+            .with_parsing_for_map()
+            .with_parsing_for_byterange()
+            .with_parsing_for_media_sequence()
+            .build();
+        let mut lines = Reader::from_str(text.trim_start_matches('\u{feff}'), options);
         let Ok(Some(HlsLine::KnownTag(KnownTag::Hls(Tag::M3u(_))))) = lines.read_line() else {
             return None;
         };
-        let mut p = Self::default();
-        let mut variant = None;
-        let mut init = None;
-        let (mut key, mut sequence) = (None, 0);
-        // `EXT-X-BYTERANGE` for the next URI, and where the last one ended.
-        let mut range: Option<(Option<u64>, u64)> = None;
-        let mut end: Option<(String, u64)> = None;
-        // A malformed line is skipped, as unknown tags are.
+        let mut parser = Parser::default();
         while let Some(line) = lines.read_line().transpose() {
             match line {
-                Ok(HlsLine::KnownTag(KnownTag::Hls(tag))) => match tag {
-                    Tag::StreamInf(inf) => {
-                        variant = Some(Variant {
-                            uri: String::new(),
-                            bandwidth: inf.bandwidth(),
-                            lc: inf.codecs().is_some_and(|c| c.contains("mp4a.40.2")),
-                        });
-                    }
-                    Tag::Targetduration(t) => p.target = t.target_duration(),
-                    Tag::Endlist(_) => p.end = true,
-                    Tag::Key(tag) => {
-                        key = None;
-                        match tag.method() {
-                            EnumeratedString::Known(Method::None) => {}
-                            EnumeratedString::Known(Method::Aes128) => {
-                                let iv = tag.iv().map(|iv| {
-                                    let hex = iv.trim_start_matches("0x").trim_start_matches("0X");
-                                    u128::from_str_radix(hex, 16).map(u128::to_be_bytes)
-                                });
-                                match (tag.uri(), iv.transpose()) {
-                                    (Some(uri), Ok(iv)) => {
-                                        key = Some(Key {
-                                            uri: uri.to_owned(),
-                                            iv,
-                                        });
-                                    }
-                                    _ => p.unsupported = Some("a malformed AES-128 key"),
-                                }
-                            }
-                            _ => p.unsupported = Some("SAMPLE-AES encrypted HLS"),
-                        }
-                    }
-                    Tag::MediaSequence(m) => sequence = m.media_sequence(),
-                    Tag::Map(map) => {
-                        init = Some(Part {
-                            uri: map.uri().to_owned(),
-                            range: map.byterange().map(|r| (r.offset, r.length)),
-                        });
-                    }
-                    Tag::Byterange(r) => range = Some((r.offset(), r.length())),
-                    _ => {}
-                },
-                Ok(HlsLine::Uri(uri)) => {
-                    let uri = uri.trim().to_owned();
-                    match variant.take() {
-                        Some(mut v) => {
-                            v.uri = uri;
-                            p.variants.push(v);
-                        }
-                        None => {
-                            let range = range.take().map(|(offset, length)| {
-                                let follows = end.as_ref().filter(|(u, _)| *u == uri);
-                                let offset = offset.or(follows.map(|(_, at)| *at)).unwrap_or(0);
-                                end = Some((uri.clone(), offset + length));
-                                (offset, length)
-                            });
-                            // shortcut: an init section under a key is not decrypted; rare.
-                            p.segments.push(Segment {
-                                part: Part { uri, range },
-                                init: init.clone(),
-                                key: key.clone(),
-                                sequence,
-                            });
-                            sequence += 1;
-                        }
-                    }
-                }
+                Ok(HlsLine::KnownTag(KnownTag::Hls(tag))) => parser.tag(&tag),
+                Ok(HlsLine::Uri(uri)) => parser.uri(uri.trim()),
+                // A malformed line is skipped, as unknown tags are.
                 _ => {}
             }
         }
-        Some(p)
+        Some(parser.playlist)
+    }
+}
+
+/// What the tags so far say of the next URIs.
+#[derive(Default)]
+struct Parser {
+    playlist: Playlist,
+    variant: Option<Variant>,
+    init: Option<Part>,
+    key: Option<Key>,
+    sequence: u64,
+    /// The offset, if told, and the length of the next part.
+    range: Option<(Option<u64>, u64)>,
+    /// Where the last part of a URI ended.
+    end: Option<(String, u64)>,
+}
+
+impl Parser {
+    fn tag(&mut self, tag: &Tag) {
+        match tag {
+            Tag::StreamInf(inf) => {
+                self.variant = Some(Variant {
+                    uri: String::new(),
+                    bandwidth: inf.bandwidth(),
+                    lc: inf.codecs().is_some_and(|c| c.contains("mp4a.40.2")),
+                });
+            }
+            Tag::Targetduration(t) => self.playlist.target = t.target_duration(),
+            Tag::Endlist(_) => self.playlist.end = true,
+            Tag::Key(tag) => match key(tag) {
+                Ok(key) => self.key = key,
+                Err(why) => self.playlist.unsupported = Some(why),
+            },
+            Tag::MediaSequence(m) => self.sequence = m.media_sequence(),
+            Tag::Map(map) => {
+                self.init = Some(Part {
+                    uri: map.uri().to_owned(),
+                    range: map.byterange().map(|r| (r.offset, r.length)),
+                });
+            }
+            Tag::Byterange(r) => self.range = Some((r.offset(), r.length())),
+            _ => {}
+        }
+    }
+
+    fn uri(&mut self, uri: &str) {
+        let uri = uri.to_owned();
+        if let Some(variant) = self.variant.take() {
+            self.playlist.variants.push(Variant { uri, ..variant });
+            return;
+        }
+        let range = self.range.take().map(|(offset, length)| {
+            let follows = self.end.as_ref().filter(|(last, _)| *last == uri);
+            let offset = offset.or(follows.map(|(_, end)| *end)).unwrap_or(0);
+            self.end = Some((uri.clone(), offset + length));
+            (offset, length)
+        });
+        // shortcut: an init section under a key is not decrypted; rare.
+        self.playlist.segments.push(Segment {
+            part: Part { uri, range },
+            init: self.init.clone(),
+            key: self.key.clone(),
+            sequence: self.sequence,
+        });
+        self.sequence += 1;
+    }
+}
+
+fn key(tag: &KeyTag) -> Result<Option<Key>, &'static str> {
+    match tag.method() {
+        EnumeratedString::Known(Method::None) => return Ok(None),
+        EnumeratedString::Known(Method::Aes128) => {}
+        _ => return Err("SAMPLE-AES encrypted HLS"),
+    }
+    let iv = tag.iv().map(|iv| {
+        let hex = iv.trim_start_matches("0x").trim_start_matches("0X");
+        u128::from_str_radix(hex, 16).map(u128::to_be_bytes)
+    });
+    match (tag.uri(), iv.transpose()) {
+        (Some(uri), Ok(iv)) => Ok(Some(Key {
+            uri: uri.to_owned(),
+            iv,
+        })),
+        _ => Err("a malformed AES-128 key"),
     }
 }
 
@@ -339,7 +367,7 @@ fn new_segments(playlist: &Playlist, seen: &mut VecDeque<Part>, first: bool) -> 
 
 /// The audio elementary stream of an MPEG-TS segment; any other segment
 /// as it is (ADTS or MP3).
-pub fn audio_of(segment: Vec<u8>) -> anyhow::Result<Vec<u8>> {
+fn audio_of(segment: Vec<u8>) -> Result<Vec<u8>> {
     const TS_SYNC: u8 = 0x47;
     if segment.first() != Some(&TS_SYNC) {
         return Ok(segment);
@@ -381,6 +409,22 @@ mod tests {
 
     fn parse(text: &str) -> Playlist {
         Playlist::parse(text).unwrap()
+    }
+
+    /// All the audio of a stream that ends.
+    async fn all(url: Url) -> Vec<u8> {
+        let (tx, mut rx) = mpsc::channel(4);
+        let live = AtomicBool::new(false);
+        let draining = async {
+            let mut all = Vec::new();
+            while let Some(piece) = rx.recv().await {
+                all.extend(piece);
+            }
+            all
+        };
+        let (fetched, got) = tokio::join!(audio(http::client(), url, tx, &live), draining);
+        fetched.unwrap();
+        got
     }
 
     #[test]
@@ -461,19 +505,7 @@ s6.aac
                 .await;
         }
         let url = format!("{}/enc/a.m3u8", server.uri()).parse().unwrap();
-        let (tx, mut rx) = mpsc::channel(4);
-        let _ = rustls::crypto::ring::default_provider().install_default();
-        let live = AtomicBool::new(false);
-        let fetching = audio(reqwest::Client::new(), url, tx, &live);
-        let draining = async {
-            let mut all = Vec::new();
-            while let Some(piece) = rx.recv().await {
-                all.extend(piece);
-            }
-            all
-        };
-        let (fetched, got) = tokio::join!(fetching, draining);
-        fetched.unwrap();
+        let got = all(url).await;
         assert_eq!(got, b"first segmentsecond");
     }
 
@@ -521,19 +553,7 @@ main.mp4
             .mount(&server)
             .await;
         let url = format!("{}/fmp4/a.m3u8", server.uri()).parse().unwrap();
-        let (tx, mut rx) = mpsc::channel(4);
-        let _ = rustls::crypto::ring::default_provider().install_default();
-        let live = AtomicBool::new(false);
-        let fetching = audio(reqwest::Client::new(), url, tx, &live);
-        let draining = async {
-            let mut all = Vec::new();
-            while let Some(piece) = rx.recv().await {
-                all.extend(piece);
-            }
-            all
-        };
-        let (fetched, got) = tokio::join!(fetching, draining);
-        fetched.unwrap();
+        let got = all(url).await;
         assert_eq!(got, b"INITs1s22");
     }
 
@@ -558,19 +578,7 @@ main.mp4
         let url = format!("{}/live/playlist.m3u8", server.uri())
             .parse()
             .unwrap();
-        let (tx, mut rx) = mpsc::channel(4);
-        let _ = rustls::crypto::ring::default_provider().install_default();
-        let live = AtomicBool::new(false);
-        let fetching = audio(reqwest::Client::new(), url, tx, &live);
-        let draining = async {
-            let mut all = Vec::new();
-            while let Some(piece) = rx.recv().await {
-                all.extend(piece);
-            }
-            all
-        };
-        let (fetched, got) = tokio::join!(fetching, draining);
-        fetched.unwrap();
+        let got = all(url).await;
         assert_eq!(got, b"s1s2");
     }
 }
