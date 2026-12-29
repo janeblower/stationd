@@ -71,24 +71,20 @@ impl Answer {
     }
 }
 
-/// A phrase on its way to the cloud.
-struct Phrase {
-    audio: Blocks,
-    /// `None` once it is over.
-    ogg: Option<OggWriter>,
-}
+/// A phrase on its way to the cloud; `None` once it is over. Whoever records
+/// it listens on for as long as its blocks are held.
+struct Phrase(Option<(Blocks, OggWriter)>);
 
 impl Phrase {
     fn new(audio: Blocks, request: &Request) -> Result<Self, ProviderError> {
-        let ogg = Some(OggWriter::new(request.stream())?);
-        Ok(Self { audio, ogg })
+        Ok(Self(Some((audio, OggWriter::new(request.stream())?))))
     }
 
     /// Sends the phrase as it is spoken until a message comes.
     async fn next(&mut self, request: &mut Request) -> Result<Msg, ProviderError> {
-        while let Some(ogg) = &mut self.ogg {
+        while let Some((audio, ogg)) = &mut self.0 {
             tokio::select! {
-                block = self.audio.recv() => match block {
+                block = audio.recv() => match block {
                     Some(pcm) => request.sound(&ogg.push(&pcm, MIC_RATE)?),
                     None => self.end(request)?,
                 },
@@ -100,7 +96,7 @@ impl Phrase {
 
     /// The rest of the sound is not needed.
     fn end(&mut self, request: &Request) -> Result<(), ProviderError> {
-        if let Some(ogg) = self.ogg.take() {
+        if let Some((_, ogg)) = self.0.take() {
             request.sound(&ogg.finish()?);
             request.end_sound();
         }
