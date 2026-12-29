@@ -9,7 +9,7 @@ const TERMINATORS: [char; 4] = ['.', '!', '?', '…'];
 /// Cuts streamed text into trimmed, non-empty sentences. A sentence ends
 /// after `.`, `!`, `?` or `…` followed by whitespace.
 #[derive(Debug, Default)]
-pub struct Splitter {
+pub(crate) struct Splitter {
     unsplit: String,
     short: String,
 }

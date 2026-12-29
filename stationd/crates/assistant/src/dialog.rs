@@ -5,11 +5,12 @@ use std::time::Duration;
 
 use jiff::ZonedDateTime;
 use jiff::civil::Weekday;
+use stationd_helpers::text::cut;
+use stationd_providers::{ChatMessage, Role};
 use tokio::time::Instant;
-use uuid::Uuid;
 
-use stationd_providers::legacy::providers::{ChatMessage, Role};
-
+const MAX_TURNS: usize = 6;
+const TTL: Duration = Duration::from_secs(300);
 /// A remembered tool result is cut to this, so history stays small.
 const STEP_RESULT_CHARS: usize = 300;
 
@@ -33,62 +34,32 @@ struct Turn {
     at: Instant,
 }
 
-/// The last few exchanges, forgotten once they are older than the TTL.
-pub struct Dialog {
-    turns: VecDeque<Turn>,
-    max_turns: usize,
-    ttl: Duration,
-    session: String,
-}
+/// The last few exchanges, forgotten once they are old.
+#[derive(Default)]
+pub(crate) struct Dialog(VecDeque<Turn>);
 
 impl Dialog {
-    pub fn new(max_turns: usize, ttl: Duration) -> Self {
-        Self {
-            turns: VecDeque::new(),
-            max_turns,
-            ttl,
-            session: String::new(),
-        }
-    }
-
-    /// Builds the chat request for `user`, dropping expired turns first.
+    /// The chat request for `user`.
     pub fn messages(&mut self, system: String, user: &str, now: Instant) -> Vec<ChatMessage> {
-        if self.is_fresh(now) {
-            self.session = Uuid::new_v4().to_string();
-        }
-        let history = self.turns.iter().flat_map(|t| {
-            std::iter::once(ChatMessage::new(Role::User, t.user.clone()))
+        self.0.retain(|t| now.duration_since(t.at) <= TTL);
+        let history = self.0.iter().flat_map(|t| {
+            let user = ChatMessage::new(Role::User, t.user.clone());
+            let assistant = ChatMessage::new(Role::Assistant, t.assistant.clone());
+            std::iter::once(user)
                 .chain(t.steps.iter().cloned())
-                .chain(std::iter::once(ChatMessage::new(
-                    Role::Assistant,
-                    t.assistant.clone(),
-                )))
+                .chain([assistant])
         });
         std::iter::once(ChatMessage::new(Role::System, system))
             .chain(history)
-            .chain(std::iter::once(ChatMessage::new(Role::User, user)))
+            .chain([ChatMessage::new(Role::User, user)])
             .collect()
-    }
-
-    /// Identifies the conversation of the last [`Self::messages`] to providers.
-    pub fn session(&self) -> &str {
-        &self.session
-    }
-
-    /// True when no earlier turn is still remembered: a new conversation.
-    pub fn is_fresh(&mut self, now: Instant) -> bool {
-        self.forget_expired(now);
-        self.turns.is_empty()
     }
 
     /// `steps` are the turn's tool calls and results; anything else in them
     /// is left out, and long results are cut.
     pub fn remember(&mut self, user: &str, steps: &[ChatMessage], assistant: &str, now: Instant) {
-        if self.max_turns == 0 {
-            return;
-        }
-        while self.turns.len() >= self.max_turns {
-            self.turns.pop_front();
+        while self.0.len() >= MAX_TURNS {
+            self.0.pop_front();
         }
         let steps = steps
             .iter()
@@ -98,29 +69,12 @@ impl Dialog {
                 ..m.clone()
             })
             .collect();
-        self.turns.push_back(Turn {
+        self.0.push_back(Turn {
             user: user.to_owned(),
             steps,
             assistant: assistant.to_owned(),
             at: now,
         });
-    }
-
-    fn forget_expired(&mut self, now: Instant) {
-        while self
-            .turns
-            .front()
-            .is_some_and(|t| now.duration_since(t.at) > self.ttl)
-        {
-            self.turns.pop_front();
-        }
-    }
-}
-
-fn cut(text: &str, max: usize) -> String {
-    match text.char_indices().nth(max) {
-        Some((at, _)) => format!("{}…", &text[..at]),
-        None => text.to_owned(),
     }
 }
 
@@ -128,7 +82,7 @@ fn cut(text: &str, max: usize) -> String {
 /// otherwise, with tomorrow's so it need not count weekdays. The time is left
 /// to [`time_note`]: changing every minute, it would keep the provider from
 /// caching the prompt and the tools after it.
-pub fn system_prompt(base: &str, now: &ZonedDateTime) -> String {
+pub(crate) fn system_prompt(base: &str, now: &ZonedDateTime) -> String {
     let tomorrow = match now.date().tomorrow() {
         Ok(d) => format!(
             " Завтра {}, {}.",
@@ -147,7 +101,7 @@ pub fn system_prompt(base: &str, now: &ZonedDateTime) -> String {
 
 /// Put after the user's words, where the model looks last, so it does not
 /// repeat a time from an earlier answer.
-pub fn time_note(now: &ZonedDateTime) -> String {
+pub(crate) fn time_note(now: &ZonedDateTime) -> String {
     format!(
         "\n\n(Сейчас {}, {}, {}.)",
         now.strftime("%H:%M"),
@@ -169,7 +123,7 @@ fn weekday_ru(day: Weekday) -> &'static str {
 }
 
 /// Strips Markdown that a speech engine would read out loud.
-pub fn speakable(text: &str) -> String {
+pub(crate) fn speakable(text: &str) -> String {
     text.lines()
         .map(|line| {
             line.trim_start()
@@ -193,7 +147,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn history_is_sent_in_order() {
-        let mut d = Dialog::new(4, Duration::from_secs(300));
+        let mut d = Dialog::default();
         d.remember("привет", &[], "здравствуй", Instant::now());
         let msgs = d.messages("sys".into(), "как дела", Instant::now());
         assert_eq!(
@@ -208,42 +162,18 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn the_session_lasts_as_long_as_the_history() {
-        let mut d = Dialog::new(2, Duration::from_secs(60));
-        let mut ask = |remember: bool| {
-            d.messages("s".into(), "x", Instant::now());
-            if remember {
-                d.remember("x", &[], "y", Instant::now());
-            }
-            d.session().to_owned()
-        };
-        let first = ask(true);
-        assert_eq!(ask(false), first);
-        tokio::time::advance(Duration::from_secs(61)).await;
-        assert_ne!(ask(false), first);
-    }
-
-    #[tokio::test(start_paused = true)]
     async fn old_turns_expire_and_count_is_capped() {
-        let mut d = Dialog::new(2, Duration::from_secs(60));
+        let mut d = Dialog::default();
+        let ask = |d: &mut Dialog| d.messages("s".into(), "x", Instant::now()).len();
         d.remember("a", &[], "1", Instant::now());
-        tokio::time::advance(Duration::from_secs(50)).await;
-        d.remember("b", &[], "2", Instant::now());
-        d.remember("c", &[], "3", Instant::now());
-        let msgs = d.messages("s".into(), "d", Instant::now());
-        assert_eq!(msgs.len(), 6, "only the last two turns are kept");
-        assert!(!d.is_fresh(Instant::now()));
-        tokio::time::advance(Duration::from_secs(61)).await;
-        assert!(d.is_fresh(Instant::now()));
-        assert_eq!(d.messages("s".into(), "e", Instant::now()).len(), 2);
-    }
-
-    #[test]
-    fn zero_turns_disables_memory() {
-        let mut d = Dialog::new(0, Duration::from_secs(60));
-        let now = Instant::now();
-        d.remember("a", &[], "1", now);
-        assert_eq!(d.messages("s".into(), "b", now).len(), 2);
+        tokio::time::advance(TTL - Duration::from_secs(10)).await;
+        assert_eq!(ask(&mut d), 4);
+        for _ in 0..MAX_TURNS + 1 {
+            d.remember("b", &[], "2", Instant::now());
+        }
+        assert_eq!(ask(&mut d), 2 + 2 * MAX_TURNS);
+        tokio::time::advance(TTL + Duration::from_secs(1)).await;
+        assert_eq!(ask(&mut d), 2);
     }
 
     #[test]
@@ -268,8 +198,8 @@ mod tests {
 
     #[test]
     fn tool_steps_are_remembered_cut_and_replayed() {
-        use stationd_providers::legacy::providers::{FunctionCall, ToolCall};
-        let mut d = Dialog::new(4, Duration::from_secs(300));
+        use stationd_providers::{FunctionCall, ToolCall};
+        let mut d = Dialog::default();
         let now = Instant::now();
         let call = ToolCall {
             id: "call_1".into(),
@@ -299,7 +229,7 @@ mod tests {
             ]
         );
         assert_eq!(msgs[2].tool_calls[0].function.name, "set_alarm");
-        assert_eq!(msgs[3].content.chars().count(), STEP_RESULT_CHARS + 1);
+        assert_eq!(msgs[3].content.chars().count(), STEP_RESULT_CHARS);
     }
 
     #[test]
