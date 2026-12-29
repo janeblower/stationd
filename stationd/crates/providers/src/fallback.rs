@@ -46,40 +46,58 @@ pub fn cooldown_for(err: &ProviderError) -> Option<Duration> {
     }
 }
 
-/// Cooldown deadlines per route label, shared between requests.
+/// How each route answered last and how long it rests, shared between requests.
 #[derive(Debug, Default)]
 pub struct Cooldowns {
-    until: Mutex<HashMap<Key, Instant>>,
+    last: Mutex<HashMap<Key, Last>>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Last {
+    pub(crate) error: Option<ProviderError>,
+    until: Instant,
+}
+
+impl Last {
+    pub(crate) fn rests(&self, now: Instant) -> Option<Duration> {
+        self.until
+            .checked_duration_since(now)
+            .filter(|rest| !rest.is_zero())
+    }
 }
 
 impl Cooldowns {
     pub fn is_cooling(&self, route: &str, now: Instant) -> bool {
-        lock(&self.until)
-            .get(route)
-            .is_some_and(|until| *until > now)
+        self.last(route).is_some_and(|l| l.rests(now).is_some())
+    }
+
+    pub(crate) fn last(&self, route: &str) -> Option<Last> {
+        lock(&self.last).get(route).cloned()
     }
 
     /// Remaining cooldown per route, for status reporting.
     pub fn snapshot(&self, now: Instant) -> Vec<(Key, Duration)> {
-        let mut out: Vec<_> = lock(&self.until)
+        let mut out: Vec<_> = lock(&self.last)
             .iter()
-            .filter(|(_, until)| **until > now)
-            .map(|(route, until)| (route.clone(), *until - now))
+            .filter_map(|(route, last)| Some((route.clone(), last.rests(now)?)))
             .collect();
         out.sort();
         out
     }
 
     pub fn record(&self, route: &str, outcome: Result<(), &ProviderError>, now: Instant) {
-        let mut until = lock(&self.until);
-        match outcome.err().and_then(cooldown_for) {
-            Some(rest) => {
-                until.insert(route.to_owned(), now + rest);
-            }
-            None => {
-                until.remove(route);
-            }
-        }
+        let error = outcome.err().cloned();
+        let rest = error.as_ref().and_then(cooldown_for).unwrap_or_default();
+        let until = now + rest;
+        lock(&self.last).insert(route.to_owned(), Last { error, until });
+    }
+
+    /// The routes of `provider` start anew: it has another key or address.
+    pub(crate) fn forget(&self, provider: &str) {
+        lock(&self.last).retain(|route, _| {
+            let rest = route.strip_prefix(provider);
+            !rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        });
     }
 }
 
@@ -259,5 +277,19 @@ mod tests {
             said
         });
         assert_eq!(task.await.unwrap(), "да");
+    }
+
+    #[test]
+    fn a_provider_that_changed_starts_anew() {
+        let cool = Cooldowns::default();
+        let now = Instant::now();
+        for route in ["home/a", "home", "home2/a"] {
+            cool.record(route, Err(&status(401)), now);
+        }
+        cool.forget("home");
+        assert_eq!(cool.snapshot(now).len(), 1);
+        assert!(cool.is_cooling("home2/a", now));
+        cool.record("home2/a", Ok(()), now);
+        assert!(cool.last("home2/a").unwrap().error.is_none());
     }
 }
