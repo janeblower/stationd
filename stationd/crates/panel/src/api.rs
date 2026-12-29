@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -18,6 +18,7 @@ use stationd_helpers::http_server::{Request, Response};
 use stationd_helpers::{journal, json::sparse, sysload};
 use stationd_providers::{AskError, HearingRoute, VoiceRoute};
 use stationd_wifi::{Ask, Change, Mode, Wifi};
+use tokio::time::Instant;
 
 use crate::auth::{Auth, SESSION_TTL_S};
 use crate::models::Add;
@@ -45,8 +46,6 @@ pub struct Api {
     fingerprint: String,
     /// Serializes logins so that failed ones are rate limited by their delay.
     login_gate: tokio::sync::Mutex<()>,
-    /// Makes the revision check and the write one step.
-    save_gate: tokio::sync::Mutex<()>,
 }
 
 #[derive(Deserialize)]
@@ -92,7 +91,6 @@ impl Api {
             auth,
             fingerprint,
             login_gate: tokio::sync::Mutex::default(),
-            save_gate: tokio::sync::Mutex::default(),
         }
     }
 
@@ -217,14 +215,10 @@ impl Api {
         if edit.replace {
             patch.insert("panel".into(), json!(self.config().0.panel));
         }
-        if edit.revision.is_none() && (edit.replace || holds_list(&edit.patch)) {
-            return Err(refused_at("revision", "Нужна версия изменённых настроек"));
-        }
         Ok(json!({"revision": self.apply(edit).await?}))
     }
 
     async fn apply(&self, edit: Edit) -> Answer<String> {
-        let _gate = self.save_gate.lock().await;
         let assistant = self.assistant.clone();
         blocking(move || assistant.apply(edit))
             .await?
@@ -257,10 +251,15 @@ impl Api {
         };
         let ms = started.elapsed().as_millis();
         let (config, revision) = self.config();
-        let edit = add
+        let (edit, route) = add
             .edit(&config, revision)
             .ok_or_else(|| refused_field("preset", "Неизвестный сервис"))?;
-        Ok(json!({"revision": self.apply(edit).await?, "said": said, "ms": ms}))
+        let revision = self.apply(edit).await?;
+        if !add.unchecked {
+            let engines = self.assistant.engines();
+            engines.cooldowns().record(&route, Ok(()), Instant::now());
+        }
+        Ok(json!({"revision": revision, "said": said, "ms": ms}))
     }
 
     fn integrations(&self) -> Value {
@@ -372,16 +371,6 @@ fn ask_error(err: AskError) -> Response {
     match err {
         AskError::Field { field, error } => refused_field(field, &error),
         AskError::Remote(why) => Response::error(502, &why),
-    }
-}
-
-/// Whether `patch` replaces a list, which only makes sense for the one it was
-/// made from.
-fn holds_list(patch: &Value) -> bool {
-    match patch {
-        Value::Array(_) => true,
-        Value::Object(patch) => patch.values().any(holds_list),
-        _ => false,
     }
 }
 

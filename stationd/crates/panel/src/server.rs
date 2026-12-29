@@ -16,6 +16,7 @@ use stationd_helpers::lock;
 use stationd_wifi::Wifi;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Semaphore;
 use tokio_rustls::TlsAcceptor;
 
 use crate::api::Api;
@@ -24,6 +25,10 @@ use crate::tls;
 
 const IO_TIMEOUT: Duration = Duration::from_secs(15);
 const ACCEPT_PAUSE: Duration = Duration::from_secs(1);
+const BIND_PAUSE: Duration = Duration::from_secs(5);
+/// Connections at a time: nobody in the network may take the speaker's memory
+/// and file descriptors without a password.
+const MAX_CONNECTIONS: usize = 64;
 /// A browser that refuses the certificate retries every poll; the same error
 /// from a peer is logged again only after this long without it.
 const REPEAT_QUIET: Duration = Duration::from_secs(60);
@@ -31,27 +36,51 @@ const REPEAT_QUIET: Duration = Duration::from_secs(60);
 const TLS_HANDSHAKE: u8 = 0x16;
 
 /// Serves the panel at `panel.listen` of the config until the process ends;
-/// the certificate and the password in `dir` are made at the first start.
+/// the certificate and the password in `dir` are made at the first start. An
+/// address the speaker does not have yet, as before Wi-Fi is up, is tried again
+/// until it does.
 pub async fn start(dir: &Path, a: Arc<Assistant>, w: Arc<Wifi>) -> Result<SocketAddr> {
     let listen = a.config().panel.listen.clone();
     let auth = Auth::load(dir)?;
     let tls = tls::load(dir, &listen).context("tls")?;
-    let listener = TcpListener::bind(&listen)
-        .await
-        .with_context(|| format!("bind {listen}"))?;
-    let address = listener.local_addr()?;
+    let bound = TcpListener::bind(&listen).await;
+    let address = match &bound {
+        Ok(listener) => listener.local_addr()?,
+        Err(err) => {
+            log(format_args!("panel: {listen}: {err}"));
+            listen.parse().with_context(|| listen.clone())?
+        }
+    };
     log(format_args!(
         "panel: https://{address}, certificate SHA-256 {}",
         tls.fingerprint
     ));
     let api = Api::new(dir, a, w, auth, tls.fingerprint);
-    tokio::spawn(serve(listener, Arc::new(api), tls.acceptor));
+    tokio::spawn(async move {
+        let listener = match bound {
+            Ok(listener) => listener,
+            Err(_) => bind(address).await,
+        };
+        serve(listener, Arc::new(api), tls.acceptor).await;
+    });
     Ok(address)
+}
+
+async fn bind(address: SocketAddr) -> TcpListener {
+    loop {
+        tokio::time::sleep(BIND_PAUSE).await;
+        if let Ok(listener) = TcpListener::bind(address).await {
+            log(format_args!("panel: {address} is there now"));
+            return listener;
+        }
+    }
 }
 
 async fn serve(listener: TcpListener, api: Arc<Api>, tls: TlsAcceptor) {
     let repeats = Arc::new(Repeats::default());
+    let places = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     loop {
+        let place = places.clone().acquire_owned().await;
         let (stream, peer) = match listener.accept().await {
             Ok(accepted) => accepted,
             Err(err) => {
@@ -62,15 +91,24 @@ async fn serve(listener: TcpListener, api: Arc<Api>, tls: TlsAcceptor) {
         };
         let (api, tls, repeats) = (api.clone(), tls.clone(), repeats.clone());
         tokio::spawn(async move {
+            let _place = place;
             let Err(err) = connection(stream, &api, &tls).await else {
                 return;
             };
             let text = err.to_string();
-            if !matches!(err, HttpError::Closed) && repeats.fresh(peer.ip(), &text, Instant::now())
-            {
+            if !left(&err) && repeats.fresh(peer.ip(), &text, Instant::now()) {
                 log(format_args!("panel: {peer}: {text}"));
             }
         });
+    }
+}
+
+/// Browsers open connections ahead and drop those they do not need.
+fn left(err: &HttpError) -> bool {
+    match err {
+        HttpError::Closed => true,
+        HttpError::Io(err) => err.kind() == io::ErrorKind::UnexpectedEof,
+        _ => false,
     }
 }
 
@@ -141,6 +179,17 @@ impl Repeats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn an_address_that_is_not_there_yet_is_waited_for() {
+        let busy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = busy.local_addr().unwrap();
+        let waiting = tokio::spawn(bind(address));
+        tokio::time::sleep(BIND_PAUSE * 3).await;
+        assert!(!waiting.is_finished());
+        drop(busy);
+        assert_eq!(waiting.await.unwrap().local_addr().unwrap(), address);
+    }
 
     #[test]
     fn a_repeated_connection_error_is_logged_once_until_quiet() {

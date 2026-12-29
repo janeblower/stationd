@@ -341,10 +341,15 @@ async fn a_model_is_tried_before_it_is_saved() {
     assert_eq!((status, &answer["field"]), (422, &json!("key")));
     assert_eq!(f.config_text(), "{}");
 
+    let engines = f.api.assistant.engines();
+    let rests = engines.cooldowns();
+    let failed = stationd_core::ProviderError::Timeout;
+    rests.record("groq/m", Err(&failed), Instant::now());
     let (status, answer) = f.post("/api/models/add", add).await;
     assert_eq!((status, &answer["said"]), (200, &json!("Привет!")));
     assert!(answer["ms"].is_u64());
     assert_eq!(answer["revision"], f.get("/api/config").await["revision"]);
+    assert!(!rests.is_cooling("groq/m", Instant::now()), "it answers");
 
     // The script has no answer left: this one is not tried.
     let more = json!({"provider": "groq", "model": {"id": "n"}, "first": false, "unchecked": true});
