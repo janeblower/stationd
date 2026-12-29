@@ -45,6 +45,8 @@ type HearTx = mpsc::UnboundedSender<Result<(String, bool), ProviderError>>;
 #[derive(Default)]
 struct Answer {
     text: String,
+    /// The text is meant for the ear, not only for a screen.
+    aloud: bool,
     listen: bool,
     /// By the names of the directives; `None` for one stationd does not know.
     acts: Vec<(String, Option<Act>)>,
@@ -53,12 +55,12 @@ struct Answer {
 impl Answer {
     fn of(response: AliceResponse) -> Self {
         let directives = response.response.iter().flat_map(|r| &r.directives);
+        let voice = response.voice_response.as_ref();
+        let words = voice.and_then(|v| v.output_speech.as_ref());
         Self {
             text: response.text(),
-            listen: response
-                .voice_response
-                .as_ref()
-                .is_some_and(|v| v.should_listen),
+            aloud: has_speech(&response) || words.is_some_and(|w| !w.text.is_empty()),
+            listen: voice.is_some_and(|v| v.should_listen),
             acts: directives.map(|d| (d.name.clone(), parse(d))).collect(),
         }
     }
@@ -71,24 +73,20 @@ impl Answer {
     }
 }
 
-/// A phrase on its way to the cloud.
-struct Phrase {
-    audio: Blocks,
-    /// `None` once it is over.
-    ogg: Option<OggWriter>,
-}
+/// A phrase on its way to the cloud; `None` once it is over. Whoever records
+/// it listens on for as long as its blocks are held.
+struct Phrase(Option<(Blocks, OggWriter)>);
 
 impl Phrase {
     fn new(audio: Blocks, request: &Request) -> Result<Self, ProviderError> {
-        let ogg = Some(OggWriter::new(request.stream())?);
-        Ok(Self { audio, ogg })
+        Ok(Self(Some((audio, OggWriter::new(request.stream())?))))
     }
 
     /// Sends the phrase as it is spoken until a message comes.
     async fn next(&mut self, request: &mut Request) -> Result<Msg, ProviderError> {
-        while let Some(ogg) = &mut self.ogg {
+        while let Some((audio, ogg)) = &mut self.0 {
             tokio::select! {
-                block = self.audio.recv() => match block {
+                block = audio.recv() => match block {
                     Some(pcm) => request.sound(&ogg.push(&pcm, MIC_RATE)?),
                     None => self.end(request)?,
                 },
@@ -100,7 +98,7 @@ impl Phrase {
 
     /// The rest of the sound is not needed.
     fn end(&mut self, request: &Request) -> Result<(), ProviderError> {
-        if let Some(ogg) = self.ogg.take() {
+        if let Some((_, ogg)) = self.0.take() {
             request.sound(&ogg.finish()?);
             request.end_sound();
         }
@@ -446,6 +444,9 @@ impl Live {
             Ok(answer) => answer,
             Err(err) => return log(format_args!("alice: {name}: {err}")),
         };
+        if !answer.aloud {
+            answer.text.clear();
+        }
         for (name, act) in std::mem::take(&mut answer.acts) {
             match act {
                 Some(Act::Speech { .. }) => self.say(&mut answer.text).await,

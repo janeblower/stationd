@@ -31,6 +31,8 @@ const RECONNECT_MAX: Duration = Duration::from_secs(30);
 const SETTLED: Duration = Duration::from_secs(60);
 /// Further in than this, «previous» starts the track over.
 const RESTART_AFTER_MS: u64 = 5_000;
+/// One dead track is skipped; so many in a row are a dead network.
+const MAX_FAILURES: u32 = 3;
 
 /// What the cloud is asked beside the phrases.
 pub enum Asked {
@@ -55,7 +57,7 @@ pub struct Live {
     pub identity: Arc<Identity>,
     broken: Option<String>,
     net: Net,
-    pub auth: Auth,
+    pub auth: Arc<Auth>,
     pub backend: Backend,
     pub speaker: Arc<dyn Speaker>,
     memory: Mutex<Memory>,
@@ -76,7 +78,11 @@ impl Live {
         let identity = Arc::new(parts.identity);
         Arc::new(Self {
             broken: parts.broken,
-            auth: Auth::new(parts.net.clone(), identity.clone(), parts.account),
+            auth: Arc::new(Auth::new(
+                parts.net.clone(),
+                identity.clone(),
+                parts.account,
+            )),
             backend: Backend::new(parts.net.clone(), identity.clone()),
             identity,
             net: parts.net,
@@ -194,9 +200,13 @@ impl Live {
             .memory()
             .device_state(&self.identity.device_id, &tz, &state);
         let sounds = matches!(query, Query::Voice);
-        Ok(session.request(sounds, |request_id| {
+        let request = session.request(sounds, |request_id| {
             request::alice(&self.identity, token, &tz, device, query, request_id)
-        }))
+        });
+        if matches!(query, Query::Text(_)) {
+            request.go_on();
+        }
+        Ok(request)
     }
 
     /// Tells the cloud what became of its stream; no answer is waited for.
@@ -363,6 +373,7 @@ impl Live {
     async fn follow(self: Arc<Self>) {
         let mut events = self.speaker.events();
         let mut changed = self.speaker.changed();
+        self.forget_gone();
         loop {
             tokio::select! {
                 event = events.recv() => match event {
@@ -373,12 +384,17 @@ impl Live {
                     }
                     Err(broadcast::error::RecvError::Closed) => return,
                 },
-                Ok(()) = changed.changed() => {
-                    let entries = self.speaker.state().entries;
-                    self.memory().forget_gone(&entries);
-                }
+                Ok(()) = changed.changed() => self.forget_gone(),
             }
         }
+    }
+
+    /// The memory is locked first: an entry named after the look at them would
+    /// be taken for a gone one.
+    fn forget_gone(&self) {
+        let mut memory = self.memory();
+        let entries = self.speaker.state().entries;
+        memory.forget_gone(&entries);
     }
 
     fn heed(self: &Arc<Self>, event: PlayerEvent) {
@@ -403,8 +419,11 @@ impl Live {
         match event.what {
             What::Started | What::Paused => {
                 memory.current = Some(current);
-                drop(memory);
                 let started = event.what == What::Started;
+                if started {
+                    memory.failures = 0;
+                }
+                drop(memory);
                 self.tell(if started { on.started } else { on.stopped });
             }
             What::Stopped => {
@@ -431,9 +450,14 @@ impl Live {
                 }
             }
             What::Failed(why) => {
+                memory.failures = (memory.failures + 1) % MAX_FAILURES;
+                let next = memory.next.take().filter(|_| memory.failures != 0);
                 drop(memory);
                 log(format_args!("alice: the stream failed: {why}"));
                 self.tell(on.failed);
+                if let Some(next) = next {
+                    self.ask_later(Asked::Action(next));
+                }
             }
             What::NextAsked | What::PreviousAsked => {}
         }

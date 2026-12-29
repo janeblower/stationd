@@ -744,6 +744,95 @@ async fn a_question_given_up_is_taken_back() {
     assert_eq!(next(&mut frames).await, id);
 }
 
+#[tokio::test]
+async fn a_typed_question_is_followed_by_the_word_to_go_on() {
+    let mut asked = String::new();
+    // As Uniproxy, which waits for that word before it answers.
+    let f = alice(move |frame| {
+        Some(match frame {
+            In::Event(header, C::TextInput(_)) => {
+                asked = header.message_id;
+                vec![]
+            }
+            In::Event(_, C::Continue(request)) => {
+                assert_eq!(request.request_message_id, asked);
+                vec![silent(&asked, "Привет!", vec![])]
+            }
+            _ => vec![],
+        })
+    })
+    .await;
+    let reply = f.alice.ask("привет", true, SOON).await.unwrap();
+    assert_eq!(reply.text, "Привет!");
+}
+
+#[tokio::test]
+async fn the_microphone_is_let_go_when_the_cloud_has_heard_enough() {
+    let f = alice(|told| {
+        Some(match told {
+            In::Event(header, C::VoiceInput(_)) => {
+                let id = &header.message_id;
+                let mut frames = vec![
+                    recognized(id, "привет", true),
+                    spoken(id, "Привет!", vec![]),
+                ];
+                frames.extend(speech(id));
+                frames
+            }
+            _ => vec![],
+        })
+    })
+    .await;
+    let (still_open, audio) = phrase();
+    let mut events = f.alice.voice_turn(audio);
+    let _speech = loop {
+        if let TurnEvent::Speech { audio, played, .. } = next(&mut events).await {
+            break (audio, played);
+        }
+    };
+    assert!(still_open.is_closed());
+}
+
+#[tokio::test]
+async fn only_words_for_the_ear_are_said() {
+    let f = asked(|_, id| vec![silent(id, "Играет «Песня»", vec![track("song")])]).await;
+    let action = json!({"command": "serverAction", "name": "next"});
+    f.live.command(crate::remote::parse(&action).unwrap());
+    assert_eq!(sent(&f.speaker, 1).await, [Command::Play(stream("song"))]);
+}
+
+#[tokio::test]
+async fn a_dead_track_is_skipped_but_not_for_ever() {
+    let (told, mut actions) = mpsc::unbounded_channel();
+    let f = asked(move |what, id| {
+        told.send(what.to_owned()).unwrap();
+        let next = json!({
+            "stream": {"id": "dead", "url": "https://music/dead"},
+            "callbacks": {
+                "on_finished": {"name": "next", "payload": {}},
+                "on_failed": {"name": "failed", "payload": {}},
+            },
+        });
+        match what {
+            "failed" => vec![],
+            _ => vec![silent(id, "", vec![directive("audio_play", next)])],
+        }
+    })
+    .await;
+    f.live.command(Remote::Text("музыка".into()));
+    assert_eq!(next(&mut actions).await, "музыка");
+    for skipped in [true, true, false] {
+        sent(&f.speaker, 1).await;
+        player(&f, "dead", What::Failed("404".into()));
+        assert_eq!(next(&mut actions).await, "failed");
+        if skipped {
+            assert_eq!(next(&mut actions).await, "next");
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(actions.try_recv().is_err());
+}
+
 fn player(f: &Fixture, id: &str, what: What) {
     f.speaker.emit(PlayerEvent {
         id: id.into(),

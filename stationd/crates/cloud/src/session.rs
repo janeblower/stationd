@@ -161,6 +161,17 @@ impl Request {
         }
     }
 
+    /// Uniproxy starts on a typed question only after this.
+    pub fn go_on(&self) {
+        self.send(client::event(client::Event::Continue(self.reference())));
+    }
+
+    fn reference(&self) -> RequestRef {
+        RequestRef {
+            request_message_id: self.id.clone(),
+        }
+    }
+
     /// The link is lost if nobody takes it, and [`Self::next`] tells so.
     pub fn send(&self, frame: Vec<u8>) {
         let _ = self.out.send(Out::Frame(frame));
@@ -174,10 +185,7 @@ impl Request {
 impl Drop for Request {
     fn drop(&mut self) {
         if !self.answered {
-            let request = RequestRef {
-                request_message_id: self.id.clone(),
-            };
-            self.send(client::event(client::Event::Cancel(request)));
+            self.send(client::event(client::Event::Cancel(self.reference())));
         }
     }
 }

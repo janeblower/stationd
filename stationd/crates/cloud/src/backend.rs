@@ -26,19 +26,9 @@ struct SyncInfo {
 
 #[derive(Deserialize)]
 struct Devices {
+    /// Those of the whole household, of every kind.
     #[serde(default)]
-    devices: Vec<Device>,
-}
-
-#[derive(Deserialize)]
-struct Device {
-    id: String,
-    glagol: Option<Glagol>,
-}
-
-#[derive(Deserialize)]
-struct Glagol {
-    security: Option<Certificate>,
+    devices: Vec<Value>,
 }
 
 /// What the app and Home Assistant know this speaker by. PEM.
@@ -70,12 +60,7 @@ impl Backend {
     /// `None` if the cloud has none for this speaker.
     pub async fn certificate(&self, token: &str) -> Result<Option<Certificate>> {
         let list: Devices = self.get("/glagol/device_list", token).await?;
-        let ours = list
-            .devices
-            .into_iter()
-            .find(|d| d.id == self.identity.device_id);
-        let found = ours.and_then(|d| d.glagol).and_then(|g| g.security);
-        Ok(found.filter(|c| !c.cert.is_empty() && !c.key.is_empty()))
+        Ok(ours(&list, &self.identity.device_id))
     }
 
     /// Whether a client on the LAN may command the speaker.
@@ -154,6 +139,12 @@ impl Backend {
     }
 }
 
+fn ours(list: &Devices, id: &str) -> Option<Certificate> {
+    let ours = list.devices.iter().find(|d| d["id"] == id)?;
+    let found = Certificate::deserialize(&ours["glagol"]["security"]).ok();
+    found.filter(|c| !c.cert.is_empty() && !c.key.is_empty())
+}
+
 #[cfg(test)]
 mod tests {
     use wiremock::matchers::{header, method, path, query_param};
@@ -162,6 +153,19 @@ mod tests {
     use super::*;
     use stationd_core::testing::profile;
     use stationd_helpers::gate::Gate;
+
+    #[test]
+    fn another_device_of_the_household_may_have_no_certificate() {
+        let whole = json!({"server_certificate": "CERT", "server_private_key": "KEY"});
+        let list = json!({"devices": [
+            {"id": "tv", "glagol": {"security": {"server_certificate": null}}},
+            {"id": 7},
+            {"id": "ours", "glagol": {"security": whole}},
+        ]});
+        let list = serde_json::from_value(list).unwrap();
+        assert_eq!(ours(&list, "ours").unwrap().key, "KEY");
+        assert!(ours(&list, "tv").is_none() && ours(&list, "gone").is_none());
+    }
 
     #[tokio::test]
     async fn requests_are_signed_and_a_refused_token_is_told_apart() {

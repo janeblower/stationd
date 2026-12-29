@@ -2,6 +2,7 @@
 
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -191,6 +192,8 @@ pub struct Auth {
     path: PathBuf,
     /// `None` until an account is found.
     storage: Mutex<Option<Storage>>,
+    /// The file is older than `storage`.
+    unsaved: AtomicBool,
     refresh: tokio::sync::Mutex<Refresh>,
 }
 
@@ -201,6 +204,7 @@ impl Auth {
             identity,
             path,
             storage: Mutex::default(),
+            unsaved: AtomicBool::new(false),
             refresh: tokio::sync::Mutex::default(),
         }
     }
@@ -213,8 +217,21 @@ impl Auth {
     /// The credentials for a new connection, refreshed first when they are
     /// missing or were refused. While the refresh fails, the stored ones are
     /// given. The error is what to show.
-    pub async fn fresh(&self) -> Result<Credentials, Status> {
+    pub async fn fresh(self: &Arc<Self>) -> Result<Credentials, Status> {
+        // Switching Alice off aborts who asks. A new refresh token on its way
+        // would be lost then, and the old one is dead already.
+        let auth = self.clone();
+        let refreshed = tokio::spawn(async move { auth.refreshed().await }).await;
+        refreshed.unwrap_or_else(|err| Err(Status::Offline(err.to_string())))
+    }
+
+    async fn refreshed(&self) -> Result<Credentials, Status> {
         let mut refresh = self.refresh.lock().await;
+        if self.unsaved.load(Ordering::Relaxed)
+            && let Err(err) = self.save()
+        {
+            log(format_args!("alice: {err:#}"));
+        }
         let account = self.account().ok_or(Status::NoAccount)?;
         let stale =
             account.auth_token.is_empty() || refresh.refused.as_ref() == Some(&account.auth_token);
@@ -318,13 +335,19 @@ impl Auth {
     }
 
     fn update(&self, id: u64, change: impl FnOnce(&mut Account)) -> Result<()> {
-        let mut storage = lock(&self.storage);
-        let storage = storage.as_mut().context("no account")?;
-        if let Some(account) = storage.accounts.iter_mut().find(|a| a.id == id) {
+        if let Some(storage) = lock(&self.storage).as_mut()
+            && let Some(account) = storage.accounts.iter_mut().find(|a| a.id == id)
+        {
             change(account);
         }
-        write_atomic(&self.path, &storage.encode_to_vec(), true)
-            .with_context(|| format!("write {}", self.path.display()))
+        self.save()
+    }
+
+    fn save(&self) -> Result<()> {
+        let bytes = lock(&self.storage).as_ref().map(Message::encode_to_vec);
+        let saved = write_atomic(&self.path, &bytes.context("no account")?, true);
+        self.unsaved.store(saved.is_err(), Ordering::Relaxed);
+        saved.with_context(|| format!("write {}", self.path.display()))
     }
 }
 
@@ -355,7 +378,7 @@ mod tests {
             self.dir.join("account_storage.dat")
         }
 
-        fn auth(&self) -> Auth {
+        fn auth(&self) -> Arc<Auth> {
             let account = Account {
                 id: 42,
                 auth_token: "auth-1".into(),
@@ -382,7 +405,7 @@ mod tests {
                 ..Net::new(Gate::new())
             };
             let identity = Identity::new(profile("yandexmicro"), "L00TEST0000001".into());
-            Auth::new(net, Arc::new(identity), self.file())
+            Arc::new(Auth::new(net, Arc::new(identity), self.file()))
         }
 
         async fn answer(&self, grant: &str, token: &str, with: ResponseTemplate, times: u64) {
@@ -469,6 +492,49 @@ mod tests {
         assert_eq!(x.refresh_token.as_deref(), Some("refresh-2"));
         assert!((1_700_000_000..100_000_000_000).contains(&x.expires_at.unwrap()));
         assert_eq!(Storage::load(&cloud.file()).unwrap().active, Some(42));
+    }
+
+    #[tokio::test]
+    async fn a_new_refresh_token_is_kept_whoever_asked_for_it_is_gone() {
+        let cloud = Cloud::new().await;
+        let slow = tokens("x-2").set_delay(Duration::from_millis(200));
+        cloud
+            .answer("x-token", "x-1", ResponseTemplate::new(400), 1)
+            .await;
+        cloud.answer("refresh_token", "refresh-1", slow, 1).await;
+        cloud.answer("x-token", "x-2", tokens("auth-2"), 1).await;
+        let auth = cloud.auth();
+        auth.fresh().await.unwrap();
+        auth.refused("auth-1".into()).await;
+        let switched_off = Duration::from_millis(100);
+        assert!(
+            tokio::time::timeout(switched_off, auth.fresh())
+                .await
+                .is_err()
+        );
+        assert_eq!(auth.fresh().await.unwrap().token, "auth-2");
+        assert_eq!(cloud.stored().refresh_token, "refresh-2");
+    }
+
+    #[tokio::test]
+    async fn tokens_that_could_not_be_written_are_written_later() {
+        let cloud = Cloud::new().await;
+        cloud
+            .answer("x-token", "x-1", ResponseTemplate::new(400), 1)
+            .await;
+        cloud
+            .answer("refresh_token", "refresh-1", tokens("x-2"), 1)
+            .await;
+        let auth = cloud.auth();
+        auth.fresh().await.unwrap();
+        auth.refused("auth-1".into()).await;
+        // A file cannot take the place of a folder.
+        std::fs::remove_file(cloud.file()).unwrap();
+        std::fs::create_dir(cloud.file()).unwrap();
+        assert_eq!(auth.fresh().await.unwrap().token, "auth-1");
+        std::fs::remove_dir(cloud.file()).unwrap();
+        auth.fresh().await.unwrap();
+        assert_eq!(cloud.stored().refresh_token, "refresh-2");
     }
 
     #[tokio::test]
