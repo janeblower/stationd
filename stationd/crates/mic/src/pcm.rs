@@ -1,23 +1,13 @@
 //! Raw ALSA capture read straight from the kernel: the speaker's libasound is
-//! 32-bit, stationd can be static musl or armhf. The layouts are those of
+//! 32-bit, stationd is static musl. The layouts are those of
 //! `<sound/asound.h>`.
 
 use std::fs::File;
 use std::io;
+use std::path::Path;
 
-use super::Preset;
-#[cfg(test)]
-use super::{CHANNELS, IN_RATE};
-
-pub const PATH: &str = "/dev/snd/pcmC0D2c";
-pub const MICRO_MICS_PATH: &str = "/dev/snd/pcmC0D1c";
-pub const MICRO_LOOPBACK_PATH: &str = "/dev/snd/pcmC0D0c";
-/// maind's period and buffer on Station Midi (`cucumber`).
-const PERIOD: u32 = 4096;
-const BUFFER: u32 = 16384;
-/// maind's period and buffer on Station Lite (`yandexmicro`, 48 kHz).
-const MICRO_PERIOD: u32 = 512;
-const MICRO_BUFFER: u32 = 2048;
+use stationd_core::profile::{MicHw, MicStream};
+use stationd_helpers::journal::log;
 
 const ACCESS_RW_INTERLEAVED: u32 = 3;
 const FORMAT_S16_LE: u32 = 2;
@@ -40,13 +30,13 @@ const fn ioc(dir: u32, nr: u32, size: usize) -> u32 {
 }
 const READ: u32 = 2;
 const WRITE: u32 = 1;
-pub const HW_PARAMS: u32 = ioc(READ | WRITE, 0x11, size_of::<HwParams>());
-pub const SW_PARAMS: u32 = ioc(READ | WRITE, 0x13, size_of::<SwParams>());
-pub const PREPARE: u32 = ioc(0, 0x40, 0);
-pub const START: u32 = ioc(0, 0x42, 0);
-pub const READI_FRAMES: u32 = ioc(READ, 0x51, size_of::<XferI>());
+const HW_PARAMS: u32 = ioc(READ | WRITE, 0x11, size_of::<HwParams>());
+const SW_PARAMS: u32 = ioc(READ | WRITE, 0x13, size_of::<SwParams>());
+const PREPARE: u32 = ioc(0, 0x40, 0);
+const START: u32 = ioc(0, 0x42, 0);
+const READI_FRAMES: u32 = ioc(READ, 0x51, size_of::<XferI>());
 #[cfg(target_os = "linux")]
-pub const LINK: u32 = ioc(WRITE, 0x60, size_of::<i32>());
+const LINK: u32 = ioc(WRITE, 0x60, size_of::<i32>());
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -58,7 +48,7 @@ struct Interval {
 }
 
 #[repr(C)]
-pub struct HwParams {
+struct HwParams {
     flags: u32,
     masks: [[u32; 8]; 3],
     mres: [[u32; 8]; 5],
@@ -76,7 +66,7 @@ pub struct HwParams {
 
 #[repr(C)]
 #[derive(Default)]
-pub struct SwParams {
+struct SwParams {
     tstamp_mode: i32,
     period_step: u32,
     sleep_min: u32,
@@ -95,19 +85,13 @@ pub struct SwParams {
 #[repr(C)]
 struct XferI {
     result: isize,
-    buf: *mut u8,
+    buf: *mut i16,
     frames: usize,
 }
 
 impl HwParams {
-    /// LOOPBACK-A's format with maind's period and buffer, everything else
-    /// left to the driver.
-    #[cfg(test)]
-    pub fn new() -> Self {
-        Self::for_stream(CHANNELS as u32, IN_RATE, PERIOD, BUFFER)
-    }
-
-    pub fn for_stream(channels: u32, rate: u32, period: u32, buffer: u32) -> Self {
+    /// What is not given is left to the driver.
+    fn new(channels: u32, rate: u32, period: u32, buffer: u32) -> Self {
         let any = Interval {
             min: 0,
             max: u32::MAX,
@@ -134,7 +118,7 @@ impl HwParams {
             (PARAM_SUBFORMAT, SUBFORMAT_STD),
         ] {
             p.masks[param] = [0; 8];
-            p.masks[param][bit as usize / 32] = 1 << (bit % 32);
+            p.masks[param][0] = 1 << bit;
         }
         for (param, value) in [
             (PARAM_SAMPLE_BITS, 16),
@@ -152,10 +136,6 @@ impl HwParams {
         }
         p
     }
-
-    fn frames(&self, param: usize) -> usize {
-        self.intervals[param - FIRST_INTERVAL].min as usize
-    }
 }
 
 impl SwParams {
@@ -165,7 +145,7 @@ impl SwParams {
     fn new(chunk: usize, buffer: usize) -> Self {
         Self {
             period_step: 1,
-            avail_min: chunk,
+            avail_min: chunk.min(buffer),
             start_threshold: 1,
             stop_threshold: buffer,
             ..Default::default()
@@ -173,52 +153,46 @@ impl SwParams {
     }
 }
 
-/// One open raw ALSA capture stream.
-struct RawPcm {
-    path: String,
+/// One open device.
+struct Raw {
     file: File,
     channels: usize,
+    take: Vec<usize>,
+    /// The last chunk of it.
+    chunk: Vec<i16>,
 }
 
-impl RawPcm {
-    fn open(
-        path: &str,
-        channels: usize,
-        rate: u32,
-        period: u32,
-        buffer: u32,
-        chunk: usize,
-    ) -> io::Result<Self> {
-        let file = File::options().read(true).write(true).open(path)?;
-        let pcm = Self {
-            path: path.to_owned(),
-            file,
-            channels,
+impl Raw {
+    fn open(hw: &MicHw, stream: &MicStream, rate: u32, frames: usize) -> io::Result<Self> {
+        let path = Path::new("/dev/snd").join(&stream.node);
+        let raw = Self {
+            file: File::options().read(true).write(true).open(path)?,
+            channels: stream.channels,
+            take: stream.take.clone(),
+            chunk: vec![0; frames * stream.channels],
         };
-        let mut hw = HwParams::for_stream(channels as u32, rate, period, buffer);
-        pcm.ioctl(HW_PARAMS, (&raw mut hw).cast())?;
-        let actual_buf = hw.frames(PARAM_BUFFER_SIZE);
-        let mut sw = SwParams::new(chunk.min(actual_buf), actual_buf);
-        pcm.ioctl(SW_PARAMS, (&raw mut sw).cast())?;
-        stationd_helpers::journal::log(format_args!(
-            "capture: {path}: {channels}ch @ {rate} Hz, period {}, buffer {actual_buf} frames",
-            hw.frames(PARAM_PERIOD_SIZE)
+        let mut params = HwParams::new(stream.channels as u32, rate, hw.period, hw.buffer);
+        raw.ioctl(HW_PARAMS, (&raw mut params).cast())?;
+        let mut params = SwParams::new(frames, hw.buffer as usize);
+        raw.ioctl(SW_PARAMS, (&raw mut params).cast())?;
+        log(format_args!(
+            "capture: {}: {} channels at {rate} Hz, period {}, buffer {}",
+            stream.node, stream.channels, hw.period, hw.buffer
         ));
-        Ok(pcm)
+        Ok(raw)
     }
 
-    fn read_exact(&self, buf: &mut [u8]) -> io::Result<()> {
-        let frame = 2 * self.channels;
+    fn read(&mut self) -> io::Result<()> {
         let mut done = 0;
-        while done < buf.len() {
-            let rest = &mut buf[done..];
+        while done < self.chunk.len() {
+            let rest = &mut self.chunk[done..];
             let mut x = XferI {
                 result: 0,
                 buf: rest.as_mut_ptr(),
-                frames: rest.len() / frame,
+                frames: rest.len() / self.channels,
             };
             match self.ioctl(READI_FRAMES, (&raw mut x).cast()) {
-                Ok(()) => done += x.result as usize * frame,
+                Ok(()) => done += x.result as usize * self.channels,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 Err(e) => return Err(e),
             }
@@ -226,19 +200,20 @@ impl RawPcm {
         Ok(())
     }
 
-    fn prepare(&self) -> io::Result<()> {
-        self.ioctl(PREPARE, std::ptr::null_mut())
-    }
-
-    fn start(&self) -> io::Result<()> {
-        self.ioctl(START, std::ptr::null_mut())
+    /// Makes `other` start, stop and prepare with this one.
+    #[cfg(target_os = "linux")]
+    fn link(&self, other: &Self) -> io::Result<()> {
+        use std::os::fd::AsRawFd;
+        let fd = other.file.as_raw_fd() as usize;
+        self.ioctl(LINK, std::ptr::without_provenance_mut(fd))
     }
 
     #[cfg(target_os = "linux")]
-    fn link_to(&self, other: &Self) -> io::Result<()> {
+    fn ioctl(&self, request: u32, arg: *mut u8) -> io::Result<()> {
         use std::os::fd::AsRawFd;
-        // Linux ALSA `SNDRV_PCM_IOCTL_LINK` takes the target fd directly as the ioctl arg.
-        let r = unsafe { libc::ioctl(self.file.as_raw_fd(), LINK as _, other.file.as_raw_fd()) };
+        // SAFETY: the fd is open, and `arg` is what `request` takes: nothing,
+        // a descriptor, or the structure it names, alive for the call.
+        let r = unsafe { libc::ioctl(self.file.as_raw_fd(), request as _, arg) };
         if r < 0 {
             return Err(io::Error::last_os_error());
         }
@@ -246,20 +221,8 @@ impl RawPcm {
     }
 
     #[cfg(not(target_os = "linux"))]
-    fn link_to(&self, _other: &Self) -> io::Result<()> {
+    fn link(&self, _: &Self) -> io::Result<()> {
         Err(io::ErrorKind::Unsupported.into())
-    }
-
-    #[cfg(target_os = "linux")]
-    fn ioctl(&self, request: u32, arg: *mut u8) -> io::Result<()> {
-        use std::os::fd::AsRawFd;
-        // SAFETY: the fd is open, and `arg` is null or points to the
-        // structure `request` names, alive for the call.
-        let r = unsafe { libc::ioctl(self.file.as_raw_fd(), request as _, arg) };
-        if r < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -269,166 +232,84 @@ impl RawPcm {
     }
 }
 
-enum PcmInner {
-    /// Single interleaved capture stream (e.g. Station Midi LOOPBACK-A `hw:0,2`).
-    Single(RawPcm),
-    /// Station Lite (`yandexmicro` / `yandexmini_2` / `blackthorn`): linked
-    /// 8-ch PDM mics (`hw:0,1`, even slots `0,2,4,6`) + 2-ch hardware loopback
-    /// (`hw:0,0`) at 48 kHz -> 6-ch interleaved.
-    LinkedMicro {
-        mics: RawPcm,
-        loopback: RawPcm,
-        mic_buf: Vec<u8>,
-        spk_buf: Vec<u8>,
-    },
-}
-
-/// The capture device, open and running.
-pub struct Pcm(PcmInner);
-
-fn is_linked_micro_preset(preset: &Preset) -> bool {
-    matches!(preset.name, "yandexmicro" | "yandexmini_2" | "blackthorn")
-}
+/// The capture devices of the speaker, open and running together.
+pub struct Pcm(Vec<Raw>);
 
 impl Pcm {
-    pub fn display_path(preset: &Preset) -> &'static str {
-        if is_linked_micro_preset(preset) {
-            "pcmC0D1c+pcmC0D0c"
-        } else {
-            PATH
+    /// Reading `frames` at a time.
+    pub fn open(hw: &MicHw, rate: u32, frames: usize) -> io::Result<Self> {
+        let raws = hw
+            .streams
+            .iter()
+            .map(|s| Raw::open(hw, s, rate, frames))
+            .collect::<io::Result<Vec<_>>>()?;
+        for other in &raws[1..] {
+            raws[0].link(other)?;
         }
+        let pcm = Self(raws);
+        pcm.start()?;
+        Ok(pcm)
     }
 
-    /// Opens the capture device for `preset`, reading `chunk` frames per call.
-    pub fn open_preset(preset: &Preset, chunk: usize) -> io::Result<Self> {
-        if is_linked_micro_preset(preset) {
-            let mics = RawPcm::open(
-                MICRO_MICS_PATH,
-                8,
-                preset.in_rate,
-                MICRO_PERIOD,
-                MICRO_BUFFER,
-                chunk,
-            )?;
-            let loopback = RawPcm::open(
-                MICRO_LOOPBACK_PATH,
-                2,
-                preset.in_rate,
-                MICRO_PERIOD,
-                MICRO_BUFFER,
-                chunk,
-            )?;
-            mics.link_to(&loopback)?;
-            mics.prepare()?;
-            mics.start()?;
-            return Ok(Self(PcmInner::LinkedMicro {
-                mics,
-                loopback,
-                mic_buf: vec![0u8; chunk * 8 * 2],
-                spk_buf: vec![0u8; chunk * 2 * 2],
-            }));
-        }
-        let (period, buffer) = if preset.in_rate == 96_000 {
-            (PERIOD, BUFFER)
-        } else {
-            (MICRO_PERIOD, MICRO_BUFFER)
-        };
-        let raw = RawPcm::open(
-            PATH,
-            preset.channels(),
-            preset.in_rate,
-            period,
-            buffer,
-            chunk,
-        )?;
-        raw.prepare()?;
-        raw.start()?;
-        Ok(Self(PcmInner::Single(raw)))
+    /// Starts the devices linked to the first one too.
+    fn start(&self) -> io::Result<()> {
+        self.0[0].ioctl(PREPARE, std::ptr::null_mut())?;
+        self.0[0].ioctl(START, std::ptr::null_mut())
     }
 
-    /// Fills `buf` with whole interleaved frames. An overrun or suspend loses
-    /// what the buffer held: the device is started again and reading goes on.
-    pub fn read(&mut self, buf: &mut [u8]) -> io::Result<()> {
-        match &mut self.0 {
-            PcmInner::Single(raw) => loop {
-                match raw.read_exact(buf) {
-                    Ok(()) => return Ok(()),
-                    Err(e) if recoverable(&e) => {
-                        stationd_helpers::journal::log(format_args!(
-                            "capture: {}: {e}, restarting",
-                            raw.path
-                        ));
-                        raw.prepare()?;
-                        raw.start()?;
-                    }
-                    Err(e) => return Err(e),
-                }
-            },
-            PcmInner::LinkedMicro {
-                mics,
-                loopback,
-                mic_buf,
-                spk_buf,
-            } => {
-                let frames = buf.len() / (6 * 2);
-                mic_buf.resize(frames * 8 * 2, 0);
-                spk_buf.resize(frames * 2 * 2, 0);
-                loop {
-                    let r1 = mics.read_exact(mic_buf);
-                    let r2 = match r1 {
-                        Ok(()) => loopback.read_exact(spk_buf),
-                        Err(e) => Err(e),
-                    };
-                    match r2 {
-                        Ok(()) => {
-                            pack_micro_frames(mic_buf, spk_buf, buf);
-                            return Ok(());
-                        }
-                        Err(e) if recoverable(&e) => {
-                            stationd_helpers::journal::log(format_args!(
-                                "capture: micro linked: {e}, restarting"
-                            ));
-                            mics.prepare()?;
-                            mics.start()?;
-                        }
-                        Err(e) => return Err(e),
-                    }
-                }
-            }
+    /// Fills `out` with whole frames of the taken channels. An overrun or a
+    /// suspend loses what the buffer held.
+    pub fn read(&mut self, out: &mut [i16]) -> io::Result<()> {
+        let fill = |pcm: &mut Self| pcm.0.iter_mut().try_for_each(Raw::read);
+        read_or_restart(self, fill, Self::start)?;
+        let width = self.0.iter().map(|r| r.take.len()).sum();
+        let mut at = 0;
+        for raw in &self.0 {
+            pick(&raw.chunk, raw.channels, &raw.take, &mut out[at..], width);
+            at += raw.take.len();
         }
+        Ok(())
     }
 }
 
-/// Packs Station Lite `hw:0,1` (8ch, even slots `0,2,4,6`) + `hw:0,0` (2ch)
-/// into 6-channel interleaved S16_LE frames matching `asound.conf` `multi_capture`.
-fn pack_micro_frames(mic_8ch: &[u8], spk_2ch: &[u8], out_6ch: &mut [u8]) {
-    for ((m, s), dst) in mic_8ch
-        .as_chunks::<16>()
-        .0
-        .iter()
-        .zip(spk_2ch.as_chunks::<4>().0.iter())
-        .zip(out_6ch.as_chunks_mut::<12>().0.iter_mut())
-    {
-        // Even PDM slots 0, 2, 4, 6 -> output channels 0, 1, 2, 3
-        dst[0..2].copy_from_slice(&m[0..2]);
-        dst[2..4].copy_from_slice(&m[4..6]);
-        dst[4..6].copy_from_slice(&m[8..10]);
-        dst[6..8].copy_from_slice(&m[12..14]);
-        // Hardware loopback channels 0, 1 -> output channels 4, 5
-        dst[8..12].copy_from_slice(s);
+/// Restarts a stopped device once: one that stops again at once is broken, and
+/// a real-time thread that keeps trying would hold the processor.
+fn read_or_restart<T>(
+    device: &mut T,
+    read: impl Fn(&mut T) -> io::Result<()>,
+    restart: impl Fn(&T) -> io::Result<()>,
+) -> io::Result<()> {
+    match read(device) {
+        Err(e) if stopped(&e) => {
+            log(format_args!("capture: {e}, restarting"));
+            restart(device)?;
+            read(device)
+        }
+        result => result,
     }
 }
 
 /// EPIPE is an overrun, ESTRPIPE a suspend, EBADFD a device not running.
-fn recoverable(e: &io::Error) -> bool {
+fn stopped(e: &io::Error) -> bool {
     matches!(e.raw_os_error(), Some(32 | 86 | 77))
 }
 
-#[cfg(all(test, target_pointer_width = "64"))]
+/// Copies the channels `take` of every frame to the start of a frame of `to`,
+/// `width` samples each.
+fn pick(from: &[i16], channels: usize, take: &[usize], to: &mut [i16], width: usize) {
+    for (from, to) in from.chunks_exact(channels).zip(to.chunks_mut(width)) {
+        for (to, c) in to.iter_mut().zip(take) {
+            *to = from[*c];
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     /// The values of the 64-bit `<sound/asound.h>`.
+    #[cfg(target_pointer_width = "64")]
     #[test]
     fn requests_are_the_kernels() {
         assert_eq!(size_of::<HwParams>(), 608);
@@ -447,8 +328,8 @@ mod tests {
     }
 
     #[test]
-    fn asks_for_loopback_a_with_mainds_buffer() {
-        let p = HwParams::new();
+    fn asks_for_the_given_format_only() {
+        let p = HwParams::new(8, 96_000, 4096, 16_384);
         assert_eq!(p.masks[PARAM_ACCESS][0], 1 << 3);
         assert_eq!(p.masks[PARAM_FORMAT][0], 1 << 2);
         assert_eq!(p.masks[PARAM_SUBFORMAT][0], 1);
@@ -468,13 +349,15 @@ mod tests {
     }
 
     #[test]
-    fn packs_the_even_slots_and_the_loopback() {
-        let bytes = |s: &[i16]| -> Vec<u8> { s.iter().flat_map(|v| v.to_le_bytes()).collect() };
+    fn frames_are_put_together_from_the_taken_channels() {
         let mics: Vec<i16> = (100..116).collect();
-        let mut out = vec![0; 2 * 12];
-        pack_micro_frames(&bytes(&mics), &bytes(&[-1, -2, -3, -4]), &mut out);
-        let expected = [100, 102, 104, 106, -1, -2, 108, 110, 112, 114, -3, -4];
-        assert_eq!(out, bytes(&expected));
+        let mut out = [0; 12];
+        pick(&mics, 8, &[0, 2, 4, 6], &mut out, 6);
+        pick(&[-1, -2, -3, -4], 2, &[0, 1], &mut out[4..], 6);
+        assert_eq!(
+            out,
+            [100, 102, 104, 106, -1, -2, 108, 110, 112, 114, -3, -4]
+        );
     }
 
     #[test]
@@ -482,6 +365,23 @@ mod tests {
         let sw = SwParams::new(1536, 16384);
         assert!(sw.start_threshold <= 1536);
         assert_eq!(sw.stop_threshold, 16384);
-        assert!(sw.avail_min > 0);
+        assert_eq!(sw.avail_min, 1536);
+        assert_eq!(SwParams::new(1536, 1024).avail_min, 1024);
+    }
+
+    #[test]
+    fn a_device_that_stops_at_once_again_is_given_up() {
+        let read = |fails: &mut i32| {
+            *fails -= 1;
+            if *fails < 0 {
+                return Ok(());
+            }
+            Err(io::Error::from_raw_os_error(32))
+        };
+        let mut fails = 1;
+        assert!(read_or_restart(&mut fails, read, |_| Ok(())).is_ok());
+        let mut fails = i32::MAX;
+        assert!(read_or_restart(&mut fails, read, |_| Ok(())).is_err());
+        assert_eq!(fails, i32::MAX - 2);
     }
 }
