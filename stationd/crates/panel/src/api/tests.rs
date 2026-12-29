@@ -213,7 +213,8 @@ async fn the_config_is_shown_as_its_file_is_now() {
     let (status, saved) = f
         .post(
             "/api/config",
-            json!({"patch": {"models": [model("m")]}, "revision": view["revision"]}),
+            json!({"patch": {"providers": {"openrouter": {}}, "models": [model("m")]},
+                   "revision": view["revision"]}),
         )
         .await;
     assert_eq!(status, 200, "{saved}");
