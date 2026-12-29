@@ -21,7 +21,7 @@ use crate::brain::{Ctx, keyed, words};
 use crate::clips::{all_fillers, fillers};
 use crate::config::Who;
 use crate::dialog::{speakable, system_prompt, time_note};
-use crate::router::{CHAT, decide};
+use crate::router::{self, CHAT, decide};
 use crate::sentences::Splitter;
 use crate::speak::{answering, signature, voices};
 use crate::tone::Style;
@@ -107,7 +107,8 @@ enum Ruled {
 /// fails, the next one is tried.
 async fn by_rule(c: Ctx<'_>, set: &Arc<ToolSet>, user: &str, mouth: &Mouth<'_>) -> Ruled {
     let words = normalize(user);
-    let rules = c.live.router.rules.iter().chain(set.rules());
+    let own = c.live.router.rules.iter();
+    let rules = own.chain(set.rules()).chain([&*router::TIME]);
     let mut route = None;
     for hit in rules.filter_map(|r| r.hit(&words)) {
         let Hit {

@@ -11,8 +11,8 @@ use stationd_core::ProviderError;
 use stationd_helpers::journal::log;
 use stationd_helpers::text::normalize;
 use stationd_providers::fallback::{Chain, ChainError, Success};
-use stationd_providers::{Answer, DecisionRoute, ProviderStatus};
-use stationd_skills::{Route, Rule, ToolSet};
+use stationd_providers::{Answer, DecisionRoute, PRESETS, ProviderStatus};
+use stationd_skills::{Route, Rule, RuleSpec, ToolSet};
 use tokio::time::{Instant, timeout_at};
 
 use crate::brain::Ctx;
@@ -40,12 +40,20 @@ const SHARE: usize = 2;
 /// The share of a day's free requests under which free models go last.
 const FREE_LOW: f64 = 0.1;
 
-/// Decision models by the preset of a provider, asked in this order.
-const DECIDERS: [(&str, &str); 3] = [
-    ("openrouter", "perplexity/pplx-decider-flash-v1.3:free"),
-    ("commandcode", "typesafe/jev"),
-    ("openrouter", "typesafe/jev-1.14"),
-];
+/// The time and the date are in the prompt, so no folder has a rule for them. It
+/// is tried after those of the folders.
+pub(crate) static TIME: LazyLock<Rule> = LazyLock::new(|| {
+    let pattern = "^(сколько (сейчас )?времени|сколько время|который (сейчас )?час|\
+                   какое сегодня число|какой сегодня день( недели)?)( сейчас)?$";
+    let spec = RuleSpec {
+        pattern: pattern.into(),
+        tool: None,
+        args: Map::new(),
+        say: None,
+        route: Some(CHAT.0.into()),
+    };
+    Rule::compile(&spec, None).expect("a valid pattern")
+});
 
 /// What the config says of routes.
 pub(crate) struct Router {
@@ -76,19 +84,28 @@ impl Router {
     }
 }
 
+/// The first model of each provider there is, then the second of each.
 fn built_in(config: &Config) -> Vec<DecisionRoute> {
     let with = |preset: &str| {
         let mut providers = config.providers.iter();
         let (id, _) = providers.find(|(id, p)| p.preset.as_ref().unwrap_or(id) == preset)?;
         Some(id.clone())
     };
-    let routes = DECIDERS.iter().filter_map(|(preset, model)| {
-        Some(DecisionRoute {
-            provider: with(preset)?,
-            model: (*model).to_owned(),
+    let known = PRESETS
+        .iter()
+        .filter_map(|p| Some((p.id, p.decisions?.models)));
+    let mut routes: Vec<(usize, DecisionRoute)> = known
+        .filter_map(|(preset, models)| Some((with(preset)?, models)))
+        .flat_map(|(provider, models)| {
+            let route = move |model: &&str| DecisionRoute {
+                provider: provider.clone(),
+                model: (*model).to_owned(),
+            };
+            models.iter().map(route).enumerate()
         })
-    });
-    routes.collect()
+        .collect();
+    routes.sort_by_key(|(place, _)| *place);
+    routes.into_iter().map(|(_, route)| route).collect()
 }
 
 /// The routes `user` may mean, most likely first; none, when nobody is sure and
@@ -254,6 +271,15 @@ mod tests {
                 "mine/typesafe/jev-1.14"
             ]
         );
+        let both = json!({"providers": {"openrouter": {}, "commandcode": {}}});
+        assert_eq!(
+            models(both)[..3],
+            [
+                "openrouter/perplexity/pplx-decider-flash-v1.3:free",
+                "commandcode/typesafe/jev",
+                "openrouter/typesafe/jev-1.14"
+            ]
+        );
         let none = json!({"providers": {"openrouter": {}}, "router": {"models": []}});
         assert!(models(none).is_empty());
         assert!(models(json!({})).is_empty());
@@ -276,6 +302,23 @@ mod tests {
         assert_eq!(by_limits(&deciders, &left(4))[0].model, "b");
         assert_eq!(by_limits(&deciders, &left(5))[0].model, "a:free");
         assert_eq!(by_limits(&deciders, &[])[0].model, "a:free");
+    }
+
+    #[test]
+    fn the_time_is_asked_of_the_model_alone() {
+        let hit = |text: &str| TIME.hit(&normalize(text)).and_then(|hit| hit.route);
+        for text in [
+            "Сколько времени?",
+            "который сейчас час",
+            "какой сегодня день недели",
+            "сколько времени сейчас",
+        ] {
+            assert_eq!(hit(text).as_deref(), Some("chat"), "{text}");
+        }
+        for text in ["сколько времени осталось на таймере", "какой сегодня курс"]
+        {
+            assert_eq!(hit(text), None, "{text}");
+        }
     }
 
     #[test]
