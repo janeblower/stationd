@@ -174,7 +174,7 @@ impl Profile {
     /// not fit is left out, a model nobody described gets the generic one.
     pub fn load(dir: &Path) -> &'static Self {
         let stock = read_json(Path::new(QUASAR_CFG));
-        let own = read_json(&dir.join("profile.json"));
+        let own = read_json(&dir.join("profile.json")).or_else(|| forced_by_old_config(dir));
         Box::leak(Box::new(Self::of_layers(
             model(),
             stock.as_ref(),
@@ -243,6 +243,14 @@ fn compose(
             .map_err(|_| serde_json::Error::custom("a field of `stock` has a wrong type"))?,
         ..serde_json::from_value(profile)?
     })
+}
+
+/// 0.4 kept a forced model in its config, which becomes `profile.json` only
+/// after the profile is loaded: too late for the trial boot of an upgrade.
+fn forced_by_old_config(dir: &Path) -> Option<Value> {
+    let config = read_json(&dir.join("config.json"))?;
+    let id = config.pointer("/platform/model")?.as_str()?;
+    (id != "auto").then(|| json!({"id": id}))
 }
 
 fn read_json(path: &Path) -> Option<Value> {
@@ -348,6 +356,21 @@ mod tests {
         let secret = json!({"stock": {"x_client": "s3cret"}});
         let err = compose("cucumber", None, Some(&secret)).unwrap_err();
         assert!(!err.to_string().contains("s3cret"));
+    }
+
+    #[test]
+    fn a_model_forced_in_an_old_config_counts_until_there_is_a_profile() {
+        let dir = stationd_helpers::testing::temp_dir("old-model");
+        let id = |file: &str, text: &str| {
+            std::fs::write(dir.join(file), text).unwrap();
+            Profile::load(&dir).id.clone()
+        };
+        let auto = id("config.json", r#"{"platform": {"model": "auto"}}"#);
+        assert_ne!(auto, "auto");
+        let old = r#"{"platform": {"model": "yandexmicro"}}"#;
+        assert_eq!(id("config.json", old), "yandexmicro");
+        assert_eq!(id("profile.json", r#"{"id": "cucumber"}"#), "cucumber");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
