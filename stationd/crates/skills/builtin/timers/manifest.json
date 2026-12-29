@@ -1,0 +1,101 @@
+{
+  "title": "Таймеры и будильники",
+  "description": "Таймеры, будильники и напоминания; звенят и без интернета.",
+  "order": 40,
+  "tools": {
+    "set_timer": {
+      "description": "Start a timer; it rings when done.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "seconds": {"description": "Up to 86400", "type": "integer"},
+          "title": {"description": "What for, if said", "type": "string"}
+        },
+        "required": ["seconds"]
+      },
+      "uses": ["device"]
+    },
+    "set_alarm": {
+      "description": "Alarm at a local time: once (next such time, or on date) or weekly on days. Rings even offline.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "date": {"description": "YYYY-MM-DD, one-time on another day", "type": "string"},
+          "days": {
+            "description": "1 = Mon … 7 = Sun; по будням = [1,2,3,4,5]",
+            "items": {"type": "integer"},
+            "type": "array"
+          },
+          "time": {"description": "HH:MM", "type": "string"},
+          "title": {"description": "What for, if said", "type": "string"}
+        },
+        "required": ["time"]
+      },
+      "uses": ["device"]
+    },
+    "set_reminder": {
+      "description": "Say a reminder aloud at a local time.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "at": {"description": "YYYY-MM-DDTHH:MM", "type": "string"},
+          "text": {"description": "What to remind", "type": "string"}
+        },
+        "required": ["at", "text"]
+      },
+      "uses": ["device"]
+    },
+    "list_timers": {
+      "description": "Running timers, alarms, reminders and the sleep timer.",
+      "parameters": {"type": "object", "properties": {}},
+      "uses": ["device"]
+    },
+    "cancel_timer": {
+      "description": "Cancel a timer, alarm, reminder or sleep timer by id from list_timers.",
+      "parameters": {"type": "object", "properties": {"id": {"type": "integer"}}, "required": ["id"]},
+      "uses": ["device"]
+    },
+    "pause_timer": {
+      "description": "Pause a timer by id from list_timers.",
+      "parameters": {"type": "object", "properties": {"id": {"type": "integer"}}, "required": ["id"]},
+      "uses": ["device"]
+    },
+    "resume_timer": {
+      "description": "Resume a paused timer by id.",
+      "parameters": {"type": "object", "properties": {"id": {"type": "integer"}}, "required": ["id"]},
+      "uses": ["device"]
+    }
+  },
+  "skills": {
+    "timers": {
+      "title": "Таймеры",
+      "description": "Таймеры до 24 часов; звенят и после перезапуска колонки.",
+      "examples": ["Поставь таймер на 5 минут", "Какие у меня таймеры?", "Отмени таймер", "Поставь таймер на паузу"],
+      "tools": ["set_timer", "list_timers", "cancel_timer", "pause_timer", "resume_timer"]
+    },
+    "alarms": {
+      "title": "Будильники",
+      "description": "Будильник, разовый или по дням недели: звенит без сети и сам плавно прибавляет громкость.",
+      "examples": [
+        "Разбуди меня в 7 утра",
+        "Поставь будильник на 6:30 по будням",
+        "Какие у меня будильники?",
+        "Удали будильник на 7"
+      ],
+      "tools": ["set_alarm", "list_timers", "cancel_timer"]
+    },
+    "reminders": {
+      "title": "Напоминания",
+      "description": "В назначенное время колонка говорит «Напоминаю: …».",
+      "examples": ["Напомни через 2 минуты проверить чайник", "Напомни завтра в 9 позвонить маме"],
+      "tools": ["set_reminder", "list_timers", "cancel_timer"]
+    }
+  },
+  "routes": {
+    "device": {
+      "about": "сама колонка: таймеры, будильники, напоминания, громкость, тишина, шёпот, например «поставь будильник», «тише», «замолчи», «хватит»",
+      "skills": ["timers", "alarms", "reminders"],
+      "rules": [{"match": "^(поставь |заведи |установи )?(таймер|будильник)|^(разбуди|напомни)"}]
+    }
+  }
+}

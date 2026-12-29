@@ -1,0 +1,78 @@
+{
+  "title": "Музыка",
+  "description": "Песни и исполнители с YouTube Music через ваш сервис yt-resolver.",
+  "order": 20,
+  "fields": [
+    {"key": "url", "type": "url", "title": "Адрес yt-resolver", "required": true},
+    {"key": "token", "type": "secret", "title": "Токен сервиса", "required": true}
+  ],
+  "connections": {
+    "yt_resolver": {
+      "base_url": "{url}",
+      "auth": {"secret": "token", "scheme": "Bearer"},
+      "health": {"path": "/resolve", "status": 400},
+      "allow_private": true,
+      "timeout_s": 20
+    }
+  },
+  "tools": {
+    "play_music": {
+      "description": "Find a song, an artist or music for a mood on YouTube Music and play it on the speaker.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "description": "Song and artist as the user said them; for a mood, a concrete search such as «спокойная фортепианная музыка»",
+            "type": "string"
+          }
+        },
+        "required": ["query"]
+      },
+      "uses": ["yt_resolver", "device"],
+      "timeout_s": 20,
+      "filler": "music"
+    },
+    "resume_music": {
+      "description": "Resume the music, also after the speaker's own pause or stop.",
+      "parameters": {"type": "object", "properties": {}},
+      "uses": ["yt_resolver", "device"],
+      "timeout_s": 20,
+      "filler": "music"
+    },
+    "now_playing": {
+      "description": "The music started last: title, artist, and its state on the speaker: playing, paused, stopped or unknown.",
+      "parameters": {"type": "object", "properties": {}},
+      "uses": ["device"]
+    }
+  },
+  "skills": {
+    "music": {
+      "title": "Музыка",
+      "description": "Включает песню, исполнителя или музыку под настроение, ставит на паузу, продолжает и называет, что играет.",
+      "examples": [
+        "Включи Битлз Yesterday",
+        "Включи что-нибудь спокойное",
+        "Поставь музыку на паузу",
+        "Продолжи музыку",
+        "Что сейчас играет?",
+        "Выключи музыку"
+      ],
+      "tools": ["play_music", "resume_music", "now_playing", "stop_playback", "pause_playback"]
+    }
+  },
+  "routes": {
+    "music": {
+      "about": "музыка и радио, например «включи Битлз», «включи радио»",
+      "skills": ["music"],
+      "rules": [
+        {"match": "^(продолжи|продолжить|включи снова) музыку$", "tool": "resume_music", "say": "Продолжаю."},
+        {
+          "match": "^(продолжи|продолжить|продолжай|продолжи играть|играй дальше|сними с паузы)$",
+          "tool": "resume_music",
+          "args": {"if_paused": true},
+          "say": "Продолжаю."
+        }
+      ]
+    }
+  }
+}

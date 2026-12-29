@@ -1,0 +1,28 @@
+{
+  "title": "Ночной режим",
+  "description": "Ночью колонка говорит и играет тише.",
+  "order": 55,
+  "fields": [
+    {"key": "start", "type": "time", "title": "Начало", "default": "23:00"},
+    {"key": "end", "type": "time", "title": "Конец", "default": "07:00"},
+    {"key": "max_level", "type": "number", "title": "Громкость не выше", "default": 3, "min": 0, "max": 10},
+    {
+      "key": "tts_percent",
+      "type": "number",
+      "title": "Громкость речи, %",
+      "default": 60,
+      "min": 10,
+      "max": 100
+    },
+    {"key": "whisper", "type": "bool", "title": "Отвечать шёпотом", "default": false}
+  ],
+  "skills": {
+    "night": {
+      "title": "Ночной режим",
+      "description": "В заданные часы не даёт громкости подняться выше потолка и говорит тише.",
+      "tools": [],
+      "enabled": false,
+      "timer": {"every_s": 60, "script": "night.rhai"}
+    }
+  }
+}

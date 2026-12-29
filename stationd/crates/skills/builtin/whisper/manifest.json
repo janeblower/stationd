@@ -1,0 +1,44 @@
+{
+  "title": "Шёпот",
+  "description": "Ответы шёпотом, по просьбе.",
+  "order": 50,
+  "tools": {
+    "whisper_mode": {
+      "description": "Whisper all replies (говори шёпотом) or stop (говори нормально); then answer in a few words. For one «скажи шёпотом …» pass once: true and answer the request.",
+      "parameters": {
+        "type": "object",
+        "properties": {"on": {"type": "boolean"}, "once": {"description": "This reply only", "type": "boolean"}},
+        "required": ["on"]
+      },
+      "uses": ["device"]
+    }
+  },
+  "skills": {
+    "whisper": {
+      "title": "Шёпот",
+      "description": "Отвечает шёпотом, пока режим не выключат. Шёпот пользователя колонка узнаёт и сама.",
+      "examples": ["Говори шёпотом", "Выключи шёпот"],
+      "tools": ["whisper_mode"]
+    }
+  },
+  "routes": {
+    "device": {
+      "about": "сама колонка: таймеры, будильники, напоминания, громкость, тишина, шёпот, например «поставь будильник», «тише», «замолчи», «хватит»",
+      "skills": ["whisper"],
+      "rules": [
+        {
+          "match": "^(говори|отвечай|разговаривай) шепотом$|^включи (режим )?шепот",
+          "tool": "whisper_mode",
+          "args": {"on": true},
+          "say": "Хорошо, буду говорить шёпотом."
+        },
+        {
+          "match": "^(выключи|отключи) (режим )?шепот|^(говори|отвечай) (нормально|обычно|вслух)$|^(перестань|хватит) (говорить )?шепотом",
+          "tool": "whisper_mode",
+          "args": {"on": false},
+          "say": "Хорошо, говорю обычным голосом."
+        }
+      ]
+    }
+  }
+}

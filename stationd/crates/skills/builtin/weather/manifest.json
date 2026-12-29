@@ -1,0 +1,44 @@
+{
+  "title": "Погода",
+  "description": "Прогноз Open-Meteo, без ключа.",
+  "order": 10,
+  "fields": [
+    {
+      "key": "place",
+      "type": "place",
+      "title": "Где колонка",
+      "options_from": "places",
+      "help": "Без места спрашивайте с городом: «погода в Туле»."
+    }
+  ],
+  "connections": {"open_meteo": {"base_url": "https://api.open-meteo.com", "hosts": ["geocoding-api.open-meteo.com"]}},
+  "tools": {
+    "get_weather": {
+      "description": "Current weather and daily forecast (today first).",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "city": {"description": "City name, if not home", "type": "string"},
+          "days": {"description": "Forecast days, 1-7, default 3", "type": "integer"}
+        }
+      },
+      "uses": ["open_meteo"],
+      "filler": "none"
+    }
+  },
+  "skills": {
+    "weather": {
+      "title": "Погода",
+      "description": "Текущая погода и прогноз до 7 дней, дома или в названном городе.",
+      "examples": ["Какая погода?", "Погода в Москве на выходные"],
+      "tools": ["get_weather"]
+    }
+  },
+  "routes": {
+    "weather": {
+      "about": "погода, например «какая погода завтра»",
+      "skills": ["weather"],
+      "rules": [{"match": "^(какая )?погода|^что с погодой"}]
+    }
+  }
+}
