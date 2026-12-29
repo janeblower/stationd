@@ -165,6 +165,9 @@ fn search(plugin: &Value, new: &mut New) {
         }
         let default = json!(["tavily", "model", "alice"]);
         new.integration("search", "sources", unless(&json!(sources), default));
+    } else if settings["fallback_model"] == "" {
+        // An empty name turned the model with search off.
+        new.integration("search", "sources", json!(["tavily", "alice"]));
     }
     let model = set([
         ("provider", settings["fallback_provider"].clone()),

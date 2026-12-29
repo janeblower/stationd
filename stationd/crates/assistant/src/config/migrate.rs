@@ -8,7 +8,7 @@ use serde_json::{Map, Value, json};
 use stationd_helpers::fs::write_atomic;
 use stationd_helpers::journal::log;
 
-use super::{FILE, apply, from_value};
+use super::{Config, EditError, FILE, apply, from_value};
 use crate::home::Problem;
 
 mod package;
@@ -81,14 +81,56 @@ fn migrate(dir: &Path) -> Result<Vec<String>> {
     let text = std::fs::read(&source).with_context(|| source.display().to_string())?;
     write_atomic(&dir.join("config.json.v1"), &text, false)?;
     let old: Value = serde_json::from_slice(&text)?;
-    let new = convert(&old, dir, source.parent().unwrap_or(dir));
-    let config = from_value(Value::Object(new.config))?;
+    let mut new = convert(&old, dir, source.parent().unwrap_or(dir));
+    let config = fitting(Value::Object(new.config), &mut new.lost)?;
     copy_keys(dir, &new.keys)?;
     for (name, text) in &new.files {
         write_atomic(&dir.join(name), text.as_bytes(), false)?;
     }
     apply::save(dir, &config)?;
     Ok(new.lost)
+}
+
+/// `value` as a config, without what 0.4 let pass and today's does not: one odd
+/// value must not cost all the others.
+fn fitting(mut value: Value, lost: &mut Vec<String>) -> Result<Config> {
+    loop {
+        match from_value(value.clone()) {
+            Err(EditError::Invalid { path, error }) if remove(&mut value, &path) => {
+                lost.push(format!("{path} ({error})"));
+            }
+            done => return Ok(done?),
+        }
+    }
+}
+
+/// Takes out what `path` leads to, such as `voices[0].model`, or if that is not
+/// there the nearest thing around it; and a list with nothing left.
+fn remove(value: &mut Value, path: &str) -> bool {
+    let keys = path.split(['.', '[', ']']).filter(|key| !key.is_empty());
+    remove_at(value, &keys.collect::<Vec<_>>())
+}
+
+fn remove_at(value: &mut Value, keys: &[&str]) -> bool {
+    let Some((key, rest)) = keys.split_first() else {
+        return false;
+    };
+    let inner = match &mut *value {
+        Value::Array(items) => key.parse().ok().and_then(|n: usize| items.get_mut(n)),
+        other => other.get_mut(key),
+    };
+    let Some(inner) = inner else { return false };
+    if remove_at(inner, rest) && *inner != json!([]) {
+        return true;
+    }
+    match value {
+        Value::Object(map) => map.remove(*key).is_some(),
+        Value::Array(items) => key.parse().is_ok_and(|n| {
+            items.remove(n);
+            true
+        }),
+        _ => false,
+    }
 }
 
 fn copy_keys(dir: &Path, keys: &[(String, Vec<PathBuf>)]) -> Result<()> {
