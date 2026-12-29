@@ -55,7 +55,7 @@ pub struct Live {
     pub identity: Arc<Identity>,
     broken: Option<String>,
     net: Net,
-    pub auth: Auth,
+    pub auth: Arc<Auth>,
     pub backend: Backend,
     pub speaker: Arc<dyn Speaker>,
     memory: Mutex<Memory>,
@@ -76,7 +76,11 @@ impl Live {
         let identity = Arc::new(parts.identity);
         Arc::new(Self {
             broken: parts.broken,
-            auth: Auth::new(parts.net.clone(), identity.clone(), parts.account),
+            auth: Arc::new(Auth::new(
+                parts.net.clone(),
+                identity.clone(),
+                parts.account,
+            )),
             backend: Backend::new(parts.net.clone(), identity.clone()),
             identity,
             net: parts.net,
