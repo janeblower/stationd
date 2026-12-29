@@ -224,7 +224,8 @@ fn master(p: &Profile, l: &Levels) -> u8 {
         return 0;
     }
     let value = alsa(&p.volume_map, l.level);
-    if l.ducks == 0 || value == 0 {
+    // With no way past the softvol the answer would be lowered, too.
+    if l.ducks == 0 || value == 0 || p.speaker.direct.is_none() {
         return value;
     }
     let steps = (DUCK_DB * ALSA_MAX / -p.speaker.softvol_min_db).round() as u8;
@@ -368,6 +369,18 @@ mod tests {
         assert_eq!(next(&set), 60);
         let _duck = volume.duck();
         assert_eq!(next(&set), 1, "never to silence");
+    }
+
+    #[test]
+    fn a_duck_leaves_a_speaker_with_one_way_out_alone() {
+        let ducked = Levels {
+            level: 5,
+            muted: false,
+            cap: None,
+            ducks: 1,
+        };
+        assert_eq!(master(profile("plum"), &ducked), 128);
+        assert_eq!(master(profile(LITE), &ducked), 53);
     }
 
     #[test]
