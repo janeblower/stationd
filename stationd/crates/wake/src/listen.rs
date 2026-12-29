@@ -10,7 +10,7 @@ use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::AbortHandle;
 
-use stationd_core::{Block, Cut, Heeding, Mic, Phrase, Sounding, Spot, Word};
+use stationd_core::{Block, Cut, End, Heeding, Mic, Phrase, Sounding, Spot, Word};
 use stationd_helpers::journal::log;
 
 use crate::check::{self, Suspect};
@@ -128,7 +128,8 @@ fn setting(sounding: Sounding) -> Setting {
 }
 
 /// `pcm`, the audio just before the phrase, and `live` up to the end of
-/// speech, each block passed on to `audio` too.
+/// speech, each block passed on to `audio` too. Whoever closes `audio` has
+/// heard enough, and the phrase ends: command words wait for its end.
 async fn utterance(
     mut pcm: Vec<i16>,
     mut eou: eou::Detector,
@@ -136,7 +137,6 @@ async fn utterance(
     audio: mpsc::UnboundedSender<Block>,
     mic_off: watch::Receiver<bool>,
 ) -> Result<Phrase, String> {
-    // Whoever needs only the whole phrase does not listen.
     let _ = audio.send(pcm.as_slice().into());
     loop {
         let block = next(&mut live).await?;
@@ -145,8 +145,8 @@ async fn utterance(
         }
         pcm.extend_from_slice(&block);
         let end = eou.push(&block);
-        let _ = audio.send(block);
-        if let Some(end) = end {
+        let closed = audio.send(block).is_err();
+        if let Some(end) = end.or(closed.then_some(End::Silence)) {
             return Ok(Phrase {
                 pcm,
                 end,
@@ -344,7 +344,7 @@ fn command(word: &str) -> Option<Word> {
 
 #[cfg(test)]
 mod tests {
-    use stationd_core::{End, KEEP, Phase};
+    use stationd_core::{KEEP, Phase};
     use tokio::sync::mpsc::error::TryRecvError;
 
     use super::*;
@@ -516,6 +516,17 @@ mod tests {
         room.mic_off.send_replace(true);
         room.sound(1000, 1).await;
         assert_eq!(spot.phrase.await.unwrap().unwrap_err(), "microphones off");
+    }
+
+    #[tokio::test]
+    async fn a_phrase_nobody_hears_ends() {
+        let mut room = room(MUSIC, Some("стоп"), hears(Ok("алиса")));
+        room.mic.push(&[1000; 512]);
+        room.ears.listener.take(None).unwrap();
+        let Spot { audio, phrase, .. } = room.spot();
+        drop(audio);
+        room.sound(1000, 1).await;
+        assert_eq!(phrase.await.unwrap().unwrap().end, End::Silence);
     }
 
     #[tokio::test]
