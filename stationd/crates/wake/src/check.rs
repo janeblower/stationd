@@ -1,0 +1,237 @@
+//! Whether the wake word was really said.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use stationd_core::Block;
+use stationd_helpers::journal::log;
+use tokio::sync::{broadcast, mpsc};
+
+use crate::Check;
+use crate::eou::samples;
+use crate::listen::next;
+use crate::verify::Verifier;
+
+/// The audio around a wake word that [`Check`] must find it in: the hit comes
+/// about as the word ends. Measured best on Golos farfield (75/76 hits kept,
+/// none of 34 false ones) over [-2 s, +0.5 s] (71/76).
+const BEFORE: Duration = Duration::from_millis(1200);
+const AFTER: Duration = Duration::from_millis(300);
+/// A verdict later than this keeps the user waiting for no use.
+const WITHIN: Duration = Duration::from_secs(3);
+
+/// A wake word the first stage has heard.
+pub struct Suspect {
+    pub word: String,
+    /// The stock second stage, asked before [`Check`].
+    pub verifier: Option<Arc<Verifier>>,
+    /// Kept back until the verdict even while the speaker is silent.
+    pub doubtful: bool,
+}
+
+/// Whether the word is there: the audio up to the hit is `before`, and `live`
+/// goes on from it. Yes when nobody could tell: better a false wake than a
+/// deaf speaker.
+pub async fn said(
+    suspect: Suspect,
+    before: Vec<i16>,
+    live: broadcast::Receiver<Block>,
+    check: Check,
+) -> bool {
+    let Suspect { word, verifier, .. } = suspect;
+    let verdict = judge(&word, verifier, before, live, check);
+    tokio::time::timeout(WITHIN, verdict)
+        .await
+        .unwrap_or_else(|_| {
+            log(format_args!("wake: «{word}» not checked in {WITHIN:?}"));
+            true
+        })
+}
+
+/// The verifier's yes is enough. Its no is not: alone it loses one word of
+/// eight, so [`Check`] may still find the word.
+async fn judge(
+    word: &str,
+    mut verifier: Option<Arc<Verifier>>,
+    before: Vec<i16>,
+    mut live: broadcast::Receiver<Block>,
+    check: Check,
+) -> bool {
+    let hit = before.len();
+    let (clip, heard) = mpsc::unbounded_channel();
+    let _ = clip.send(before[hit.saturating_sub(samples(BEFORE))..].into());
+    let text = tokio::spawn(check(heard));
+    let mut pcm = before;
+    let mut denied = false;
+    while pcm.len() - hit < samples(AFTER) {
+        let Ok(block) = next(&mut live).await else {
+            break;
+        };
+        pcm.extend_from_slice(&block);
+        // The recognizer may be gone already.
+        let _ = clip.send(block);
+        if let Some(v) = verifier.take_if(|v| pcm.len() - hit >= v.after()) {
+            match verified(word, v, &pcm, hit).await {
+                Some(true) => {
+                    text.abort();
+                    return true;
+                }
+                no => denied = no.is_some(),
+            }
+        }
+    }
+    drop(clip);
+    match text.await.unwrap_or_else(|err| Err(err.to_string())) {
+        Ok(text) if confirms(&text, word) => {
+            log(format_args!("wake: «{word}» confirmed: [{text}]"));
+            true
+        }
+        Ok(text) => {
+            log(format_args!("wake: «{word}» not confirmed: [{text}]"));
+            false
+        }
+        Err(err) => {
+            log(format_args!("wake: «{word}» not checked: {err}"));
+            !denied
+        }
+    }
+}
+
+/// What the stock verifier says of the hit at `hit` in `pcm`; `None` when it
+/// cannot tell.
+async fn verified(word: &str, v: Arc<Verifier>, pcm: &[i16], hit: usize) -> Option<bool> {
+    let Some(start) = hit.checked_sub(v.before()) else {
+        log(format_args!("wake: «{word}» too little audio to verify"));
+        return None;
+    };
+    let window = pcm[start..hit + v.after()].to_vec();
+    let scored = tokio::task::spawn_blocking(move || v.score(&window).map(|s| (s, v.passes(s))));
+    match scored.await.unwrap_or_else(|err| Err(err.into())) {
+        Ok((score, passes)) => {
+            let not = if passes { "" } else { "not " };
+            log(format_args!(
+                "wake: «{word}» {not}verified, score {score:.2}"
+            ));
+            Some(passes)
+        }
+        Err(err) => {
+            log(format_args!("wake: «{word}» not verified: {err:#}"));
+            None
+        }
+    }
+}
+
+/// Whether `text` holds `word`: one of its words is at most a third of the
+/// letters away from it.
+fn confirms(text: &str, word: &str) -> bool {
+    let plain = |s: &str| s.to_lowercase().replace('ё', "е");
+    let word: Vec<char> = plain(word).chars().collect();
+    plain(text)
+        .split(|c: char| !c.is_alphabetic())
+        .any(|w| distance(&w.chars().collect::<Vec<_>>(), &word) <= word.len() / 3)
+}
+
+/// Levenshtein distance.
+fn distance(a: &[char], b: &[char]) -> usize {
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.iter().enumerate() {
+        let mut diag = row[0];
+        row[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let next = (diag + usize::from(ca != cb))
+                .min(row[j] + 1)
+                .min(row[j + 1] + 1);
+            diag = row[j + 1];
+            row[j + 1] = next;
+        }
+    }
+    row[b.len()]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::hears;
+
+    #[test]
+    fn a_word_is_confirmed_by_its_forms_not_by_its_lookalikes() {
+        for text in ["алиса", "алисе включи радио", "ну Алиса"] {
+            assert!(confirms(text, "алиса"), "{text}");
+        }
+        assert!(confirms("яндекс", "яндекс"));
+        for text in ["джарвис", "шарвис", "жарвис", "джаровис", "шавис", ""]
+        {
+            assert!(!confirms(text, "яндекс"), "{text}");
+        }
+        assert!(!confirms("харис харис", "алиса"));
+    }
+
+    /// The verdict on «алиса» with a second of audio around it.
+    async fn verdict(verifier: Option<Verifier>, check: Check) -> bool {
+        let suspect = Suspect {
+            word: "алиса".into(),
+            verifier: verifier.map(Arc::new),
+            doubtful: false,
+        };
+        let (tx, live) = broadcast::channel(64);
+        for _ in 0..20 {
+            tx.send(Arc::from([0i16; 512])).unwrap();
+        }
+        said(suspect, vec![0; 32_000], live, check).await
+    }
+
+    #[tokio::test]
+    async fn the_check_decides_and_its_silence_is_a_yes() {
+        assert!(verdict(None, hears(Ok("алиса"))).await);
+        assert!(!verdict(None, hears(Ok("радио"))).await);
+        assert!(verdict(None, hears(Err("nobody runs"))).await);
+        // A verifier that does not start has not told either.
+        let broken = Some(Verifier::stock("/nonexistent/wake-verify"));
+        assert!(verdict(broken, hears(Err("nobody runs"))).await);
+    }
+
+    #[tokio::test]
+    async fn the_check_hears_the_word_and_a_little_after_it() {
+        let (tx, mut lengths) = mpsc::unbounded_channel();
+        let check: Check = Arc::new(move |mut clip| {
+            let tx = tx.clone();
+            Box::pin(async move {
+                let mut n = 0;
+                while let Some(block) = clip.recv().await {
+                    n += block.len();
+                }
+                let _ = tx.send(n);
+                Ok("алиса".into())
+            })
+        });
+        assert!(verdict(None, check).await);
+        let want = samples(BEFORE + AFTER);
+        assert!((want..want + 512).contains(&lengths.recv().await.unwrap()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_check_that_never_answers_is_a_yes() {
+        let stuck: Check = Arc::new(|_| Box::pin(std::future::pending()));
+        assert!(verdict(None, stuck).await);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_verifiers_yes_is_enough_and_its_no_is_not() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = stationd_helpers::testing::temp_dir("verdict");
+        let answers = |name: &str, bytes: &str| {
+            let helper = dir.join(name);
+            let script = format!("#!/bin/sh\nhead -c 33280 >/dev/null\nprintf '{bytes}'\n");
+            std::fs::write(&helper, script).unwrap();
+            std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+            Some(Verifier::stock(helper))
+        };
+        let (yes, no) = ("\\000\\000\\000\\100", "\\000\\000\\000\\000");
+        assert!(verdict(answers("a", yes), hears(Ok("радио"))).await);
+        assert!(verdict(answers("b", no), hears(Ok("алиса"))).await);
+        assert!(!verdict(answers("c", no), hears(Ok("радио"))).await);
+        assert!(!verdict(answers("d", no), hears(Err("nobody runs"))).await);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

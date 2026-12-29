@@ -8,7 +8,6 @@ publish.workspace = true
 [dependencies]
 anyhow.workspace = true
 futures-util.workspace = true
-jiff.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 stationd-core.workspace = true
@@ -19,4 +18,3 @@ tokio.workspace = true
 stationd-core = { workspace = true, features = ["testing"] }
 stationd-helpers = { workspace = true, features = ["testing"] }
 tokio = { workspace = true, features = ["test-util"] }
-uuid.workspace = true

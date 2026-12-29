@@ -1,22 +1,20 @@
 // The part of Amlogic NNSDK (libnnsdk.so) that stationd's NPU helpers use.
 //
-// Two builds of the library, two layouts. 32-bit helpers load the
-// speaker's own /usr/lib/libnnsdk.so (v2.3.0), laid out as maind calls it.
-// 64-bit helpers load v1.9.4 from Khadas aml-npu 6.4.8.7.7.1.1 (fetched by
+// The speaker's own library is 32-bit. The helpers are aarch64 and load
+// v1.9.4 from Khadas aml-npu 6.4.8.7.7.1.1 (fetched by
 // stationd/deploy/fetch-lib64.sh into /data/opt/stationd/lib64), laid out
 // as its nn_sdk.h; that header is not redistributable, so the fields are
 // declared here.
 #ifndef STATIOND_NNSDK_H
 #define STATIOND_NNSDK_H
 
-#define NN_NBG_MEMORY 1
-#define TENSOR_RAW_DATA 1  // float32 input, quantized by the library
-#define AML_OUTDATA_FLOAT32 0
-
-#ifdef __aarch64__
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+
+#define NN_NBG_MEMORY 1
+#define TENSOR_RAW_DATA 1  // float32 input, quantized by the library
+#define AML_OUTDATA_FLOAT32 0
 
 #define LIB64 "/data/opt/stationd/lib64"
 #define LIBNNSDK "libnnsdk.so"
@@ -76,34 +74,5 @@ typedef struct {
   unsigned valid, num;
   tensor_attr *info;
 } tensor_info;
-#else
-#define LIBNNSDK "/usr/lib/libnnsdk.so"
-// Newer SDKs append fields, kept zero.
-typedef struct {
-  int typeSize, length;
-  const char *path, *pdata;
-  int modelType, nbgType;
-  char rest[4096];
-} aml_config;
-typedef struct {
-  int typeSize, input_index, size;
-  unsigned char *input;
-  int input_type;
-  int info[8];
-} nn_input;
-typedef struct { int typeSize, mdType, perfMode, format, order; } aml_output_config_t;
-typedef struct {
-  unsigned size;
-  char name[64];
-  unsigned char *buf;
-  void *param;
-  int out_format;
-} outBuf_t;
-typedef struct {
-  int typeSize;
-  unsigned num;
-  outBuf_t out[64];
-} nn_output;
-#endif
 
 #endif
