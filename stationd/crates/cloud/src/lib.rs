@@ -137,12 +137,6 @@ pub struct Report {
     pub checks: Vec<(String, Result<String, String>)>,
 }
 
-impl Report {
-    pub fn ok(&self) -> bool {
-        self.checks.iter().all(|(_, result)| result.is_ok())
-    }
-}
-
 impl Cloud {
     /// Never fails: what is wrong is in [`Cloud::status`]. Must run inside a
     /// tokio runtime.

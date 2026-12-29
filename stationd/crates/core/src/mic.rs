@@ -34,6 +34,7 @@ pub struct Mic {
 
 /// The microphone at one moment: the live blocks go on where `tail` ends.
 pub struct Cut {
+    /// How much audio up to now is kept; none after a pause of the stream.
     pub available: Duration,
     pub tail: Vec<i16>,
     pub live: [broadcast::Receiver<Block>; 2],
@@ -78,11 +79,6 @@ impl Mic {
     /// The last `span` of kept audio, or all of it if less is kept.
     pub fn tail(&self, span: Duration) -> Vec<i16> {
         lock(&self.ring).tail(span)
-    }
-
-    /// How much audio up to now is kept; none after a pause of the stream.
-    pub fn available(&self) -> Duration {
-        lock(&self.ring).available(Instant::now())
     }
 
     /// The kept audio and the stream after it, no block lost or twice, as a
@@ -188,9 +184,9 @@ mod tests {
         let mic = Mic::new();
         mic.push(&[1; 4]);
         assert_eq!(mic.tail(KEEP), [1; 4]);
-        assert!(!mic.available().is_zero());
+        assert!(!mic.cut().available.is_zero());
         mic.reset();
-        assert!(mic.tail(KEEP).is_empty() && mic.available().is_zero());
+        assert!(mic.tail(KEEP).is_empty() && mic.cut().available.is_zero());
     }
 
     #[test]

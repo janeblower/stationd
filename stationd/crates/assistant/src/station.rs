@@ -363,9 +363,6 @@ impl Station {
     fn told_volume(&self, level: u8) -> Done {
         lock(&self.smart).by_hand = Some(Instant::now());
         self.leds.flash(Flash::Volume(level));
-        if let Some(clock) = &self.clock {
-            clock.number(u32::from(level) * 10);
-        }
         // A held button does not pile its sounds up.
         if !self.chiming.swap(true, Ordering::Relaxed) {
             let (output, chiming) = (self.output.clone(), self.chiming.clone());

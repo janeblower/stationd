@@ -87,7 +87,6 @@ fn setup(password: &str) -> Vec<Face> {
 #[derive(Debug, Clone)]
 struct Wish {
     tz: TimeZone,
-    number: Option<(u32, Instant)>,
     password: Option<String>,
 }
 
@@ -103,11 +102,7 @@ impl Clock {
     pub fn start(p: &'static Profile, tz: TimeZone, leds: &Leds) -> Option<Self> {
         let hw = p.clock.as_ref()?;
         let saved = Saved::read(Path::new(SETTINGS));
-        let wish = watch::Sender::new(Wish {
-            tz,
-            number: None,
-            password: None,
-        });
+        let wish = watch::Sender::new(Wish { tz, password: None });
         if saved.clock_enabled {
             let drawn = draw(
                 Screen::new(&hw.segments),
@@ -128,12 +123,6 @@ impl Clock {
 
     pub fn set_tz(&self, tz: TimeZone) {
         self.wish.send_modify(|wish| wish.tz = tz);
-    }
-
-    /// Shows `n` for two seconds.
-    pub fn number(&self, n: u32) {
-        let number = Some((n, Instant::now() + NUMBER_HOLD));
-        self.wish.send_modify(|wish| wish.number = number);
     }
 
     /// While there is a password: `SEt`, then its digits four at a time.
@@ -227,11 +216,7 @@ fn pick(wish: &Wish, ringing: bool, volume: Option<(u32, Instant)>, now: Instant
     if ringing {
         return Picture::Ringing;
     }
-    let numbers = [volume, wish.number].into_iter().flatten();
-    let newest = numbers
-        .filter(|(_, until)| *until > now)
-        .max_by_key(|(_, until)| *until);
-    match (newest, &wish.password) {
+    match (volume.filter(|(_, until)| *until > now), &wish.password) {
         (Some((n, until)), _) => Picture::Number(n, until),
         (None, Some(password)) => Picture::Setup(password.clone()),
         (None, None) => Picture::Time,
@@ -304,14 +289,13 @@ mod tests {
         let at = |ms| now + Duration::from_millis(ms);
         let mut wish = Wish {
             tz: TimeZone::UTC,
-            number: Some((7, at(100))),
             password: Some("1".into()),
         };
         let volume = Some((40, at(50)));
         assert_eq!(pick(&wish, true, volume, now), Picture::Ringing);
-        assert_eq!(pick(&wish, false, volume, now), Picture::Number(7, at(100)));
+        assert_eq!(pick(&wish, false, volume, now), Picture::Number(40, at(50)));
         assert_eq!(
-            pick(&wish, false, volume, at(100)),
+            pick(&wish, false, volume, at(50)),
             Picture::Setup("1".into())
         );
         wish.password = None;
@@ -331,7 +315,6 @@ mod tests {
         let leds = Leds::start(profile("generic"), None);
         let wish = watch::Sender::new(Wish {
             tz: TimeZone::UTC,
-            number: None,
             password: None,
         });
         let animation = vec![(frame, Duration::from_millis(20))];

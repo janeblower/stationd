@@ -30,9 +30,8 @@ const MONOTONIC_TIME: &str = "/data/quasar/data/monotonic_time";
 const SAVE_EVERY: Duration = Duration::from_secs(3600);
 
 /// For ever: sets the clock from an HTTP `Date` when NTP is dead, and keeps
-/// the file the clock starts from after a reboot. That file has one place,
-/// whatever `_dir` is.
-pub async fn keep_time(_dir: &Path) {
+/// the file the clock starts from after a reboot.
+pub async fn keep_time() {
     tokio::join!(set_without_ntp(), save_for_ever());
 }
 

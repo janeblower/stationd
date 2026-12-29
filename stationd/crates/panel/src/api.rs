@@ -12,7 +12,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use stationd_assistant::{Assistant, CHECK_PHRASE, Config, Edit, EditError};
+use stationd_assistant::{Assistant, CHAT, CHECK_PHRASE, Config, Edit, EditError};
 use stationd_helpers::audio::wav;
 use stationd_helpers::http_server::{Request, Response};
 use stationd_helpers::{journal, json::sparse, sysload};
@@ -33,11 +33,6 @@ const WIFI_WAIT: Duration = Duration::from_secs(2);
 const TALKS: usize = 15;
 const TALKS_MAX: usize = 200;
 const LOG_KB: u64 = 256;
-/// The route of questions no skill is needed for.
-const CHAT: (&str, &str) = (
-    "chat",
-    "разговор и знания без интернета, например «расскажи анекдот», «что такое фотосинтез»",
-);
 
 /// The error is an answer too.
 type Answer<T = Value> = Result<T, Response>;

@@ -232,7 +232,6 @@ mod tests {
             path: path.into(),
             headers: vec![("Host".into(), host.into())],
             body: body.as_bytes().to_vec(),
-            ..Request::default()
         }
     }
 

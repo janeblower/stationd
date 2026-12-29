@@ -75,16 +75,6 @@ impl Cooldowns {
         lock(&self.last).get(route).cloned()
     }
 
-    /// Remaining cooldown per route, for status reporting.
-    pub fn snapshot(&self, now: Instant) -> Vec<(Key, Duration)> {
-        let mut out: Vec<_> = lock(&self.last)
-            .iter()
-            .filter_map(|(route, last)| Some((route.clone(), last.rests(now)?)))
-            .collect();
-        out.sort();
-        out
-    }
-
     pub fn record(&self, route: &str, outcome: Result<(), &ProviderError>, now: Instant) {
         let error = outcome.err().cloned();
         let rest = error.as_ref().and_then(cooldown_for).unwrap_or_default();
@@ -287,7 +277,7 @@ mod tests {
             cool.record(route, Err(&status(401)), now);
         }
         cool.forget("home");
-        assert_eq!(cool.snapshot(now).len(), 1);
+        assert!(!cool.is_cooling("home/a", now) && !cool.is_cooling("home", now));
         assert!(cool.is_cooling("home2/a", now));
         cool.record("home2/a", Ok(()), now);
         assert!(cool.last("home2/a").unwrap().error.is_none());

@@ -25,18 +25,9 @@ pub struct Request {
     pub path: String,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
-    /// Came over TLS.
-    pub tls: bool,
-    pub peer: Option<std::net::IpAddr>,
 }
 
 impl Request {
-    /// Whether nobody on the network could have read or changed it: it came
-    /// over TLS or from the speaker itself, as through `ssh -L`.
-    pub fn private(&self) -> bool {
-        self.tls || self.peer.is_some_and(|ip| ip.to_canonical().is_loopback())
-    }
-
     pub fn header(&self, name: &str) -> Option<&str> {
         self.headers
             .iter()
@@ -59,8 +50,6 @@ pub struct Response {
     pub content_type: &'static str,
     pub headers: Vec<(&'static str, String)>,
     pub body: Vec<u8>,
-    /// Restart the daemon once this response is sent.
-    pub restart: bool,
 }
 
 impl Response {
@@ -70,7 +59,6 @@ impl Response {
             content_type,
             headers: Vec::new(),
             body: body.into(),
-            restart: false,
         }
     }
 
@@ -123,8 +111,6 @@ pub async fn read_request(r: &mut (impl AsyncRead + Unpin)) -> Result<Request, H
                 })
                 .collect(),
             body: Vec::new(),
-            tls: false,
-            peer: None,
         };
         let body_len = match req.header("content-length") {
             Some(v) => v

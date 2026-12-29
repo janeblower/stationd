@@ -182,7 +182,7 @@ pub fn log(msg: std::fmt::Arguments<'_>) {
 }
 
 /// The latest log lines, oldest first.
-pub fn recent() -> Vec<String> {
+fn recent() -> Vec<String> {
     lock(&RECENT).iter().cloned().collect()
 }
 

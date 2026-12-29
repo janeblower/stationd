@@ -14,7 +14,7 @@ mod device_id;
 mod models;
 mod quasar_cfg;
 
-pub use models::model;
+use models::model;
 
 const GENERIC: &str = "generic";
 const QUASAR_CFG: &str = "/system/vendor/quasar/quasar.cfg";

@@ -87,7 +87,7 @@ pub fn start(p: Parts) -> Arc<Assistant> {
     tokio::spawn(station.clone().follow(asked, setup));
     tokio::spawn(brain.skills.clone().maintain());
     tokio::spawn(clips::maintain(brain.clone()));
-    tokio::spawn(keep_time(dir.clone()));
+    tokio::spawn(stationd_hw::keep_time());
 
     let assistant = Arc::new(Assistant {
         changed: Mutex::new(watch::channel(config::revision(&dir)).0),
@@ -130,10 +130,6 @@ fn check(brain: Arc<Brain>) -> stationd_wake::Check {
         let engines = brain.live().engines.clone();
         Box::pin(async move { engines.local().confirm(audio).await })
     })
-}
-
-async fn keep_time(dir: PathBuf) {
-    stationd_hw::keep_time(&dir).await;
 }
 
 /// The zone the cloud tells counts while the config names none.
@@ -369,6 +365,7 @@ mod tests {
                 "router": {"rules": [{"match": "^эй$", "route": "chat"}]},
             }),
             secrets: [("providers/p".into(), Some(Secret::new("k3y")))].into(),
+            revision: Some(a.revision()),
             ..Edit::default()
         };
         a.apply(edit).unwrap();
