@@ -19,6 +19,8 @@ trap 'pkill -KILL -f "$B/" 2>/dev/null; rm -rf "$B"' EXIT
 
 mkdir "$B/bb" "$B/stub" "$B/pkg"
 busybox --install -s "$B/bb"
+# Not every build links itself.
+ln -sf "$(command -v busybox)" "$B/bb/busybox"
 if [ "$kind" = ash ]; then
 	# ash prefers its applets to PATH, but not to functions.
 	cat >"$B/stub/sh" <<-'EOT'
