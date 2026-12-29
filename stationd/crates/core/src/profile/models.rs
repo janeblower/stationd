@@ -1,5 +1,7 @@
 //! The models of the speakers, by the name their device tree gives.
 
+use std::path::Path;
+
 /// Every model the stock firmware has a microphone preset for.
 const MODELS: [&str; 63] = [
     "yandexstation",
@@ -67,9 +69,17 @@ const MODELS: [&str; 63] = [
     "yandexstation_2_rev5_hdmi_yandexTv",
 ];
 
+/// The model of the speaker this runs on, if its name is known.
+pub fn model() -> Option<&'static str> {
+    if Path::new("/sys/class/leds/micro:red:ring1").exists() {
+        return Some("yandexmicro");
+    }
+    named_in(&std::fs::read("/proc/device-tree/compatible").ok()?)
+}
+
 /// The model named in a device tree's `compatible`: NUL-separated strings,
 /// the most specific first, like `yandex,cucumber-dvt2`.
-pub(super) fn named_in(compatible: &[u8]) -> Option<&'static str> {
+fn named_in(compatible: &[u8]) -> Option<&'static str> {
     compatible.split(|b| *b == 0).find_map(|entry| {
         let entry = String::from_utf8_lossy(entry).to_ascii_lowercase();
         // `yandexstation_2` is not a `yandexstation`: the name must end there.

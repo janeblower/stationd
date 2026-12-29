@@ -14,7 +14,7 @@ mod device_id;
 mod models;
 mod quasar_cfg;
 
-use models::named_in;
+pub use models::model;
 
 const GENERIC: &str = "generic";
 const QUASAR_CFG: &str = "/system/vendor/quasar/quasar.cfg";
@@ -25,7 +25,7 @@ const BUILT_IN: [&str; 2] = [
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct Profile {
-    /// `cucumber`, `yandexmicro`, …; `generic` for a model nobody described.
+    /// As the firmware names the model; `generic` when nothing names it.
     pub id: String,
     /// For people: «Станция Миди».
     pub title: String,
@@ -250,14 +250,6 @@ fn read_json(path: &Path) -> Option<Value> {
     serde_json::from_slice(&text)
         .inspect_err(|err| log(format_args!("{}: {err}", path.display())))
         .ok()
-}
-
-/// The model of the speaker this runs on, if its name is known.
-pub fn model() -> Option<&'static str> {
-    if Path::new("/sys/class/leds/micro:red:ring1").exists() {
-        return Some("yandexmicro");
-    }
-    named_in(&std::fs::read("/proc/device-tree/compatible").ok()?)
 }
 
 #[cfg(test)]
