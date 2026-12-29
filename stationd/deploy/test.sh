@@ -438,6 +438,7 @@ service start
 sleep 0.3
 ok "start twice: one stationd" '[ "$(calls_of "^stationd ")" = 1 ]'
 service stop
+until_true '! pkill -0 -f "$D/releases"'
 ok "stopped, with its helpers" '! service status >/dev/null && ! pkill -0 -f "$D/releases" && called "helper TERM" && [ "$(file boots)" = 0 ]'
 ok "Wi-Fi is not touched by a stop" '! grep -q S4 "$T/ran" 2>/dev/null'
 service start
@@ -487,7 +488,8 @@ ok "so the next boot is the third" '[ "$(file boots)" = 3 ]'
 
 serve hour
 echo 58 >"$T/skip"
-echo 'beat; [ "$u" -gt 3500 ] || cat "$D/boots" >"$T/early"' >"$T/tick"
+# The clock waits for the probe of the flash, or a busy computer looks like a stuck one.
+echo 'beat; [ "$u" -gt 3500 ] || cat "$D/boots" >"$T/early"; while [ -e "$R/tmp/stationd/probing" ]; do busybox sleep 0.01; done' >"$T/tick"
 echo 3900 >"$T/until"
 export D
 session
