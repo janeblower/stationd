@@ -8,7 +8,7 @@ use std::time::SystemTime;
 
 use stationd_helpers::journal::log;
 
-use crate::folder::{CAPABILITIES, Folder, Texts, builtin, file_limit, in_manifest, is_id};
+use crate::folder::{CAPABILITIES, Folder, MANIFEST, Texts, builtin, file_limit};
 use crate::{FileError, Origin};
 
 const MAX_FOLDERS: usize = 64;
@@ -44,15 +44,8 @@ impl Catalog {
         let mut errors: BTreeMap<String, Vec<FileError>> = BTreeMap::new();
         let mut accepted: BTreeMap<&str, Arc<Folder>> = BTreeMap::new();
         for (id, texts) in &user {
-            let shipped = builtin().contains_key(id);
-            let origin = if shipped {
-                Origin::Override
-            } else {
-                Origin::User
-            };
-            let parsed = texts
-                .clone()
-                .and_then(|texts| Folder::parse(id, origin, texts));
+            let texts = texts.clone();
+            let parsed = texts.and_then(|texts| Folder::parse(id, users(id), texts));
             let parsed = parsed.and_then(|folder| {
                 let others = builtin().iter().filter(|(other, _)| *other != id);
                 let others = others.map(|(_, folder)| folder).chain(accepted.values());
@@ -117,6 +110,15 @@ impl Catalog {
         self.user.contains_key(id)
     }
 
+    /// Whose the folder is, also when the user's own one does not load.
+    pub fn source(&self, id: &str) -> Origin {
+        if self.is_users(id) {
+            users(id)
+        } else {
+            Origin::Builtin
+        }
+    }
+
     /// The files of the user's folder, else of the built-in one.
     pub fn texts(&self, id: &str) -> Option<&Texts> {
         match self.user.get(id) {
@@ -134,6 +136,14 @@ impl Catalog {
     }
 }
 
+fn users(id: &str) -> Origin {
+    if builtin().contains_key(id) {
+        Origin::Override
+    } else {
+        Origin::User
+    }
+}
+
 fn taken<'a>(folder: &Folder, others: impl Iterator<Item = &'a Arc<Folder>>) -> Vec<FileError> {
     others
         .flat_map(|other| {
@@ -141,7 +151,7 @@ fn taken<'a>(folder: &Folder, others: impl Iterator<Item = &'a Arc<Folder>>) -> 
             let ids = folder.ids().filter(move |id| same(*id));
             ids.map(|(what, id)| {
                 let error = format!("{what} {id}: имя занято папкой {}", other.id);
-                in_manifest(None, error)
+                FileError::new(MANIFEST, error)
             })
             .collect::<Vec<_>>()
         })
@@ -172,7 +182,7 @@ fn unknown_names(folder: &Folder, all: &[Arc<Folder>]) -> Vec<FileError> {
                 .filter(|name| !tool(name))
                 .map(|name| format!("нет инструмента {name}")),
         );
-    lost.map(|error| in_manifest(None, error)).collect()
+    lost.map(|error| FileError::new(MANIFEST, error)).collect()
 }
 
 fn subfolders(dir: &Path) -> Vec<String> {
@@ -188,7 +198,7 @@ fn subfolders(dir: &Path) -> Vec<String> {
         .filter_map(Result::ok)
         .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
         .filter_map(|e| e.file_name().into_string().ok())
-        .filter(|name| is_id(name))
+        .filter(|name| !name.starts_with('.'))
         .collect();
     ids.sort();
     ids.truncate(MAX_FOLDERS);
@@ -198,13 +208,7 @@ fn subfolders(dir: &Path) -> Vec<String> {
 /// The files of a folder; other people's names, such as `README.md`, are passed
 /// over.
 fn read(dir: &Path) -> Read {
-    let failed = |file: &str, error: String| {
-        vec![FileError {
-            file: file.to_owned(),
-            line: None,
-            error,
-        }]
-    };
+    let failed = |file: &str, error: String| vec![FileError::new(file, error)];
     let entries = std::fs::read_dir(dir).map_err(|e| failed("", e.to_string()))?;
     let mut texts = Texts::new();
     for entry in entries.filter_map(Result::ok) {

@@ -103,7 +103,7 @@ impl Folder {
         check_tools(&manifest, &files, &mut wrong);
         check_skills(&manifest, &files, &mut wrong);
         let (routes, rules) = read_routes(id, &manifest, &mut wrong);
-        errors.extend(wrong.0.into_iter().map(|error| in_manifest(None, error)));
+        errors.extend(wrong.0.into_iter().map(|e| FileError::new(MANIFEST, e)));
         if !errors.is_empty() {
             return Err(errors);
         }
@@ -142,14 +142,6 @@ impl Folder {
     }
 }
 
-pub fn in_manifest(line: Option<usize>, error: String) -> FileError {
-    FileError {
-        file: MANIFEST.into(),
-        line,
-        error,
-    }
-}
-
 /// Of a folder, a tool, a skill, a connection or a route.
 pub fn is_id(id: &str) -> bool {
     static ID: LazyLock<Regex> =
@@ -173,32 +165,27 @@ pub fn file_limit(name: &str) -> Option<usize> {
 }
 
 fn check_files(id: &str, files: &Texts) -> Vec<FileError> {
-    let of = |file: &str, error: String| FileError {
-        file: file.to_owned(),
-        line: None,
-        error,
-    };
     let mut errors: Vec<FileError> = files
         .iter()
         .filter_map(|(name, text)| match file_limit(name) {
-            None => Some(of(
+            None => Some(FileError::new(
                 name,
-                "имя файла: a-z, 0-9, _ и .json, .rhai или .md".into(),
+                "имя файла: a-z, 0-9, _ и .json, .rhai или .md",
             )),
             Some(limit) if text.len() > limit => {
-                Some(of(name, format!("больше {} КиБ", limit >> 10)))
+                Some(FileError::new(name, format!("больше {} КиБ", limit >> 10)))
             }
             Some(_) => None,
         })
         .collect();
     if files.values().map(String::len).sum::<usize>() > MAX_FOLDER_BYTES {
-        errors.push(of(
+        errors.push(FileError::new(
             "",
             format!("папка больше {} КиБ", MAX_FOLDER_BYTES >> 10),
         ));
     }
     if !is_id(id) {
-        errors.push(of(
+        errors.push(FileError::new(
             "",
             format!("имя папки {id:?}: a-z, 0-9, _, до 32 знаков"),
         ));
@@ -209,8 +196,11 @@ fn check_files(id: &str, files: &Texts) -> Vec<FileError> {
 fn read_manifest(files: &Texts) -> Result<Manifest, FileError> {
     let text = files
         .get(MANIFEST)
-        .ok_or_else(|| in_manifest(None, "файла нет".into()))?;
-    serde_json::from_str(text).map_err(|e| in_manifest(Some(e.line()), e.to_string()))
+        .ok_or_else(|| FileError::new(MANIFEST, "файла нет"))?;
+    serde_json::from_str(text).map_err(|e| FileError {
+        line: Some(e.line()),
+        ..FileError::new(MANIFEST, e.to_string())
+    })
 }
 
 /// What is wrong in the manifest.
@@ -405,10 +395,6 @@ fn unclaimed(m: &Manifest, files: &Texts) -> Vec<FileError> {
     files
         .keys()
         .filter(|name| !claimed.contains(*name))
-        .map(|name| FileError {
-            file: name.clone(),
-            line: None,
-            error: "файл не используется: его нет в manifest.json".into(),
-        })
+        .map(|name| FileError::new(name, "файл не используется: его нет в manifest.json"))
         .collect()
 }

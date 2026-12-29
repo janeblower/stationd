@@ -54,17 +54,13 @@ fn integration(set: &ToolSet, folder: &Folder) -> Value {
     });
     let skills: Vec<Value> = skills.collect();
     let (state, text) = state(set, folder);
-    let users = set.catalog.is_users(id);
-    let source = match folder.origin {
-        Origin::Builtin if users => Origin::Override,
-        origin => origin,
-    };
-    let newer = folder.origin == Origin::Override && m.copied_from != builtin_revision(id);
+    let copied = m.copied_from.as_ref();
+    let newer = copied.is_some_and(|from| builtin_revision(id).is_some_and(|now| now != *from));
     json!({
         "id": id,
         "title": m.title,
         "about": m.description,
-        "source": source,
+        "source": set.catalog.source(id),
         "newer_builtin": newer,
         "state": state,
         "text": text,
@@ -125,9 +121,5 @@ pub fn state(set: &ToolSet, folder: &Folder) -> (&'static str, String) {
 }
 
 fn first(errors: &[FileError]) -> String {
-    let first = errors.first();
-    first.map_or_else(String::new, |e| match e.file.as_str() {
-        "" => e.error.clone(),
-        file => format!("{file}: {}", e.error),
-    })
+    errors.first().map(FileError::to_string).unwrap_or_default()
 }

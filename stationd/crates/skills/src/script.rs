@@ -76,9 +76,8 @@ impl Script {
 
     pub fn compile(file: &str, text: &str, lib: Option<&Self>) -> Result<Self, FileError> {
         let own = ENGINE.compile(text).map_err(|e| FileError {
-            file: file.to_owned(),
             line: e.position().line(),
-            error: e.err_type().to_string(),
+            ..FileError::new(file, e.err_type().to_string())
         })?;
         let Some(lib) = lib else {
             return Ok(Self {
