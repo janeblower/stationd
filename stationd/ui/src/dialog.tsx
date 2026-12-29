@@ -1,21 +1,15 @@
 import type { JSX } from "@solidjs/web";
-import type { Accessor, Setter } from "solid-js";
-import { createSignal, createUniqueId, onCleanup, onSettled, Show, snapshot } from "solid-js";
-import { api, errorMessage, isAuthError } from "./api.ts";
-import { Text } from "./fields.tsx";
-import { cfg } from "./state.ts";
-import type { GuardFn, StationConfig } from "./types.ts";
+import type { Accessor } from "solid-js";
+import { createSignal, createUniqueId, For, onCleanup, onSettled, Show } from "solid-js";
+import { errorBody, errorMessage } from "./api.ts";
 
-export type ToastMessage = {
-  text: string;
-  bad?: boolean;
-};
+export type ToastMessage = { text: string; bad?: boolean; undo?: () => void };
 
 const TOAST_MS = 6000;
-export const [message, setMessage] = createSignal<ToastMessage | null>(null);
+const [message, setMessage] = createSignal<ToastMessage | null>(null);
 let toastTimer: ReturnType<typeof setTimeout> | undefined;
 
-/** Shows `{text, bad?}` in the toast; an error stays until it is dismissed. */
+/** Shows a message in the toast; an error stays until it is dismissed. */
 export function say(m: ToastMessage | null): void {
   setMessage(m);
   clearTimeout(toastTimer);
@@ -24,89 +18,31 @@ export function say(m: ToastMessage | null): void {
   }
 }
 
-const FOCUSABLE = "button, [href], input, select, textarea, summary, [tabindex]:not([tabindex='-1'])";
+type ModalProps = { title: string; class?: string; onClose: () => void; children: JSX.Element };
 
-function isDisabled(el: Element): boolean {
-  return "disabled" in el && Boolean(el.disabled);
-}
-
-type FocusableElement = Element & { focus: () => void };
-
-function isFocusable(el: Element): el is FocusableElement {
-  return "focus" in el && typeof el.focus === "function";
-}
-
-export function focusElement(el: Element | null | undefined): void {
-  if (el && isFocusable(el)) {
-    el.focus();
-  }
-}
-
-const focusable = (root: ParentNode): Array<Element> =>
-  [...root.querySelectorAll(FOCUSABLE)].filter((el) => !isDisabled(el) && !el.closest("[inert]") && el.getClientRects().length > 0);
-
-type ModalProps = {
-  title: string;
-  class?: string;
-  onClose: () => void;
-  children: JSX.Element;
-};
-
-/**
- * A modal dialog in the page style. Esc, the backdrop and × call `onClose`;
- * the parent closes it by unmounting, and focus goes back to the trigger.
- */
+/** A modal dialog. Esc, the backdrop and × call `onClose`; the parent closes it by unmounting. */
 export function Modal(props: ModalProps): JSX.Element {
   let dialog: HTMLDialogElement | undefined;
   let downOnBackdrop = false;
   let closing = false;
   const id = createUniqueId();
-  const opener = document.activeElement;
   onSettled(() => {
-    if (!dialog) {
-      return;
-    }
-    dialog.showModal();
-    const body = dialog.querySelector(".mbody");
-    if (!body) {
-      return;
-    }
-    const first = body.querySelector("[autofocus]") ?? body.querySelector("input, select, textarea") ?? focusable(body)[0];
-    focusElement(first);
+    dialog?.showModal();
+    // Left alone, the focus goes to × in the header.
+    const body = dialog?.querySelector(".mbody");
+    const first = (...from: Array<string>) => from.map((s) => body?.querySelector<HTMLElement>(s)).find(Boolean);
+    first("[autofocus]", "input, select, textarea", "button, a")?.focus();
   });
-  // While the dialog is open the page is inert and refuses focus, so close it first.
   onCleanup(() => {
     closing = true;
-    if (dialog?.open) {
-      dialog.close();
-    }
-    if (opener?.isConnected) {
-      focusElement(opener);
-    }
+    dialog?.close();
   });
-  // showModal makes the page inert, but Tab would still leave for the browser's own controls.
-  const trap = (e: KeyboardEvent): void => {
-    if (e.key !== "Tab" || !dialog) {
-      return;
-    }
-    const items = focusable(dialog);
-    const first = items[0];
-    const last = items.at(-1);
-    if (e.shiftKey && document.activeElement === first) {
-      e.preventDefault();
-      focusElement(last);
-    } else if (!e.shiftKey && document.activeElement === last) {
-      e.preventDefault();
-      focusElement(first);
-    }
-  };
   return (
     <dialog
       ref={dialog}
       class={["modal", props.class]}
       aria-modal="true"
       aria-labelledby={id}
-      onKeyDown={trap}
       onCancel={(e) => {
         e.preventDefault();
         props.onClose();
@@ -136,16 +72,8 @@ export function Modal(props: ModalProps): JSX.Element {
   );
 }
 
-export type AskOptions = {
-  title: string;
-  text?: string;
-  action: string;
-  safe?: boolean;
-};
-
-type AskRequest = AskOptions & {
-  resolve: (yes: boolean) => void;
-};
+export type AskOptions = { title: string; text?: string; action: string };
+type AskRequest = AskOptions & { resolve: (yes: boolean) => void };
 
 const [asking, setAsking] = createSignal<AskRequest | null>(null);
 
@@ -169,11 +97,10 @@ export function AskHost(): JSX.Element {
               <p>{a.text}</p>
             </Show>
             <div class="bar end">
-              <span class="grow" />
               <button type="button" autofocus onClick={() => answer(false)}>
                 Отменить
               </button>
-              <button type="button" class={a.safe ? "primary" : "destructive"} onClick={() => answer(true)}>
+              <button type="button" class="destructive" onClick={() => answer(true)}>
                 {a.action}
               </button>
             </div>
@@ -184,34 +111,118 @@ export function AskHost(): JSX.Element {
   );
 }
 
-export type ActionState = {
+type Action = {
   busy: Accessor<boolean>;
   error: Accessor<string>;
-  setError: Setter<string>;
+  /** The field of the form the error is about. */
+  field: Accessor<string>;
   run: (fn: () => Promise<void>) => Promise<void>;
 };
 
 /** Runs a dialog's action; errors stay in the dialog, since the toast is behind it. */
-export function useAction(guard: GuardFn): ActionState {
+export function useAction(): Action {
   const [busy, setBusy] = createSignal(false);
   const [error, setError] = createSignal("");
+  const [field, setField] = createSignal("");
   const run = async (fn: () => Promise<void>): Promise<void> => {
     setBusy(true);
     setError("");
+    setField("");
     try {
       await fn();
     } catch (error) {
-      if (isAuthError(error)) {
-        void guard(() => Promise.reject(error));
-      } else {
-        setError(errorMessage(error));
-      }
+      setError(errorMessage(error));
+      setField(errorBody(error).field ?? "");
     } finally {
       setBusy(false);
     }
   };
-  return { busy, error, setError, run };
+  return { busy, error, field, run };
 }
+
+export function Toast(): JSX.Element {
+  return (
+    <Show when={message()}>
+      {(m) => (
+        <div class={["toast", { bad: m().bad }]} role={m().bad ? "alert" : "status"}>
+          <span class="grow">{m().text}</span>
+          <Show when={m().undo}>
+            <button
+              type="button"
+              class="small"
+              onClick={() => {
+                const { undo } = m();
+                say(null);
+                undo?.();
+              }}
+            >
+              Отменить
+            </button>
+          </Show>
+          <button type="button" class="x" aria-label="Закрыть" onClick={() => say(null)}>
+            ×
+          </button>
+        </div>
+      )}
+    </Show>
+  );
+}
+
+export type MenuItem = { title: string; danger?: boolean; run: () => void };
+
+/** A «⋯» button with actions; a click elsewhere and Esc close the list. */
+export function Menu(props: { label: string; items: ReadonlyArray<MenuItem> }): JSX.Element {
+  let list: HTMLDivElement | undefined;
+  let button: HTMLButtonElement | undefined;
+  const place = (e: ToggleEvent): void => {
+    if (e.newState !== "open" || !list || !button) {
+      return;
+    }
+    const r = button.getBoundingClientRect();
+    const below = r.bottom + list.offsetHeight + 8 < innerHeight;
+    list.style.top = `${below ? r.bottom + 4 : r.top - list.offsetHeight - 4}px`;
+    list.style.right = `${Math.max(8, document.documentElement.clientWidth - r.right)}px`;
+    // Fixed to the window, it would be left behind by a scroll.
+    addEventListener("scroll", () => list?.hidePopover(), { once: true, capture: true });
+    list.querySelector("button")?.focus();
+  };
+  return (
+    <>
+      <button
+        type="button"
+        class="ghost icon-btn"
+        ref={button}
+        aria-label={props.label}
+        title={props.label}
+        onClick={() => list?.togglePopover()}
+      >
+        ⋯
+      </button>
+      <div class="menu" popover ref={list} onToggle={place}>
+        <For each={props.items}>
+          {(item) => (
+            <button
+              type="button"
+              class={["ghost", { danger: item.danger }]}
+              onClick={() => {
+                list?.hidePopover();
+                item.run();
+              }}
+            >
+              {item.title}
+            </button>
+          )}
+        </For>
+      </div>
+    </>
+  );
+}
+
+export const CancelButton = (props: { onClick: () => void }): JSX.Element => (
+  <button type="button" onClick={props.onClick}>
+    Отменить
+  </button>
+);
 
 export function ErrorText(props: { error?: string | false }): JSX.Element {
   return (
@@ -221,107 +232,4 @@ export function ErrorText(props: { error?: string | false }): JSX.Element {
       </p>
     </Show>
   );
-}
-
-const LATIN: Record<string, string> = {
-  а: "a",
-  б: "b",
-  в: "v",
-  г: "g",
-  д: "d",
-  е: "e",
-  ё: "e",
-  ж: "zh",
-  з: "z",
-  и: "i",
-  й: "y",
-  к: "k",
-  л: "l",
-  м: "m",
-  н: "n",
-  о: "o",
-  п: "p",
-  р: "r",
-  с: "s",
-  т: "t",
-  у: "u",
-  ф: "f",
-  х: "h",
-  ц: "ts",
-  ч: "ch",
-  ш: "sh",
-  щ: "sch",
-  ъ: "",
-  ы: "y",
-  ь: "",
-  э: "e",
-  ю: "yu",
-  я: "ya",
-};
-
-/** An id for config keys: Latin lowercase, digits and single underscores. */
-export const slug = (text: string | undefined): string =>
-  Array.from((text ?? "").toLowerCase(), (ch) => LATIN[ch] ?? ch)
-    .join("")
-    .replaceAll(/[^a-z0-9]+/g, "_")
-    .slice(0, 40)
-    .replaceAll(/^_+|_+$/g, "");
-
-export function idProblem(id: string, taken: ReadonlyArray<string>): string {
-  if (!id) {
-    return "Нужен id.";
-  }
-  if (!/^[a-z0-9_]+$/.test(id) || id.includes("__")) {
-    return "Id — латинские строчные буквы, цифры и одиночные _.";
-  }
-  if (taken.includes(id)) {
-    return `Id «${id}» уже занят.`;
-  }
-  return "";
-}
-
-export type NamedState = {
-  title: Accessor<string>;
-  setTitle: Setter<string>;
-  shown: () => string;
-  id: () => string;
-  setId: Setter<string | null>;
-};
-
-/** A title and an id made from it; the id follows the title until edited by hand. */
-export function createNamed(fallback?: () => string): NamedState {
-  const [title, setTitle] = createSignal("");
-  const [own, setOwn] = createSignal<string | null>(null);
-  const shown = (): string => title() || fallback?.() || "";
-  return { title, setTitle, shown, id: () => own() ?? slug(shown()), setId: setOwn };
-}
-
-type TitleIdProps = {
-  named: NamedState;
-  label?: string;
-  idLabel?: string;
-  placeholder?: string;
-  error?: string | false;
-};
-
-export function TitleId(props: TitleIdProps): JSX.Element {
-  const n = props.named;
-  return (
-    <>
-      <Text label={props.label ?? "Название"} placeholder={props.placeholder} value={n.title()} onValue={n.setTitle} />
-      <Text label={props.idLabel ?? "Id (латиница)"} value={n.id()} error={props.error} onValue={(v) => n.setId(v.trim())} />
-    </>
-  );
-}
-
-/** The config with `apply` done to a copy; nothing is changed. */
-export function merged(apply: (c: StationConfig) => void): StationConfig {
-  const c = structuredClone(snapshot(cfg));
-  apply(c);
-  return c;
-}
-
-/** Lets stationd validate plugin `id` as `apply` would leave it; throws its error. */
-export async function checkPlugin(apply: (c: StationConfig) => void, id: string): Promise<void> {
-  await api("/api/plugins/check", { config: snapshot(cfg), plugin: { id, ...merged(apply).plugins?.[id] } });
 }

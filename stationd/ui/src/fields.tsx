@@ -1,237 +1,211 @@
 import type { JSX } from "@solidjs/web";
-import { createSignal, For, Show, snapshot } from "solid-js";
+import type { Accessor } from "solid-js";
+import { createEffect, createSignal, For, Show } from "solid-js";
 import { errorMessage, parseJson } from "./api.ts";
-import type { JsonSchemaObject, JsonSchemaProperty, JsonValue } from "./types.ts";
+import { CancelButton, ErrorText, say, useAction } from "./dialog.tsx";
+import { highlight } from "./rhai.ts";
+import type { Draft } from "./state.ts";
+import type { JsonObject, JsonValue } from "./types.ts";
+import { isObject } from "./util.ts";
 
-type MoreProps = {
-  class?: string;
-  label?: string;
-  children: JSX.Element;
-};
+export const Ico = (props: { d: string }): JSX.Element => (
+  <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+    <path d={props.d} />
+  </svg>
+);
 
-/** A long explanation, folded behind «Подробнее» so the form stays short. */
-export function More(props: MoreProps): JSX.Element {
-  return (
-    <details class={["more", props.class]}>
-      <summary>{props.label ?? "Подробнее"}</summary>
-      <div class="hint">{props.children}</div>
-    </details>
-  );
-}
+type IconButtonProps = { class?: string; label: string; d: string; disabled?: boolean; open?: boolean; onClick: () => void };
 
-type TextProps = {
-  class?: string;
-  label: string;
-  type?: string;
-  value?: string;
-  placeholder?: string;
-  readOnly?: boolean;
-  error?: string | false;
-  onValue: (value: string) => void;
-};
+export const IconButton = (props: IconButtonProps): JSX.Element => (
+  <button
+    type="button"
+    class={["ghost icon-btn", props.class]}
+    aria-label={props.label}
+    title={props.label}
+    aria-expanded={props.open === undefined ? undefined : props.open ? "true" : "false"}
+    disabled={props.disabled}
+    onClick={props.onClick}
+  >
+    <Ico d={props.d} />
+  </button>
+);
 
-export function Text(props: TextProps): JSX.Element {
+type About = { class?: string; label: string; help?: JSX.Element; error?: string | false };
+
+function Labelled(props: About & { children: JSX.Element }): JSX.Element {
   return (
     <label class={["f", props.class]}>
       <span>{props.label}</span>
-      <input
-        type={props.type ?? "text"}
-        value={props.value ?? ""}
-        placeholder={props.placeholder ?? ""}
-        readonly={props.readOnly}
-        autocomplete="off"
-        aria-invalid={props.error ? "true" : undefined}
-        onInput={(e) => props.onValue(e.currentTarget.value)}
-      />
+      {props.children}
       <Show when={props.error}>
         <em class="bad">{props.error}</em>
+      </Show>
+      <Show when={props.help}>
+        <small class="hint">{props.help}</small>
       </Show>
     </label>
   );
 }
 
-type NumProps = {
-  class?: string;
-  label: string;
+type TextProps = About & { type?: string; value?: string; placeholder?: string; onValue: (value: string) => void };
+
+/** One line; a `url` gets its `http://` when it is left out. */
+export function Text(props: TextProps): JSX.Element {
+  const url = (): boolean => props.type === "url";
+  return (
+    <Labelled {...props}>
+      <input
+        type={url() ? "text" : (props.type ?? "text")}
+        inputmode={url() ? "url" : undefined}
+        value={props.value ?? ""}
+        placeholder={props.placeholder ?? ""}
+        autocomplete={props.type === "password" ? "new-password" : "off"}
+        aria-invalid={props.error ? "true" : undefined}
+        onInput={(e) => props.onValue(e.currentTarget.value)}
+        onChange={(e) => {
+          const typed = e.currentTarget.value.trim();
+          if (url() && typed && !typed.includes("://")) {
+            props.onValue(`http://${typed}`);
+          }
+        }}
+      />
+    </Labelled>
+  );
+}
+
+type NumProps = About & {
   value?: number;
   placeholder?: string;
+  min?: number;
+  max?: number;
   onValue: (value: number | undefined) => void;
 };
 
 // Empty means "not set": the server then applies its default.
-export function Num(props: NumProps): JSX.Element {
-  return (
-    <label class={["f", "num", props.class]}>
-      <span>{props.label}</span>
-      <input
-        type="number"
-        step="any"
-        value={props.value ?? ""}
-        placeholder={props.placeholder ?? ""}
-        onInput={(e) => {
-          const v = e.currentTarget.value.trim();
-          props.onValue(v === "" ? undefined : Number(v));
-        }}
-      />
-    </label>
-  );
-}
-
-type AreaProps = {
-  class?: string;
-  label: string;
-  mono?: boolean;
-  rows?: number;
-  value?: string;
-  placeholder?: string;
-  error?: string | false;
-  onValue: (value: string) => void;
-  onCommit?: (value: string) => void;
-};
-
-export function Area(props: AreaProps): JSX.Element {
-  return (
-    <label class={["f", "wide", props.class]}>
-      <span>{props.label}</span>
-      <textarea
-        class={{ mono: props.mono }}
-        rows={props.rows ?? 3}
-        value={props.value ?? ""}
-        placeholder={props.placeholder ?? ""}
-        onInput={(e) => props.onValue(e.currentTarget.value)}
-        onChange={(e) => props.onCommit?.(e.currentTarget.value)}
-      />
-      <Show when={props.error}>
-        <em class="bad">{props.error}</em>
-      </Show>
-    </label>
-  );
-}
-
-type LinesProps = {
-  class?: string;
-  label: string;
-  rows?: number;
-  placeholder?: string;
-  value?: Array<string>;
-  onValue: (value: Array<string> | undefined) => void;
-};
-
-/** One item per line, taken when the field loses focus; an empty list means "not set". */
-export function Lines(props: LinesProps): JSX.Element {
-  const [text, setText] = createSignal(() => (props.value ?? []).join("\n"));
-  return (
-    <Area
-      mono
-      class={props.class}
-      label={props.label}
-      rows={props.rows ?? 4}
-      placeholder={props.placeholder}
-      value={text()}
-      onValue={setText}
-      onCommit={(v) => {
-        const items = v.split("\n").flatMap((s) => {
-          const trimmed = s.trim();
-          return trimmed ? [trimmed] : [];
-        });
-        props.onValue(items.length > 0 ? items : undefined);
+export const Num = (props: NumProps): JSX.Element => (
+  <Labelled {...props}>
+    <input
+      type="number"
+      inputmode="decimal"
+      step="any"
+      min={props.min}
+      max={props.max}
+      value={props.value ?? ""}
+      placeholder={props.placeholder ?? ""}
+      onInput={(e) => {
+        const v = e.currentTarget.value.trim();
+        props.onValue(v === "" ? undefined : Number(v));
       }}
     />
-  );
-}
+  </Labelled>
+);
 
-type PairsProps = {
-  class?: string;
+type AreaProps = About & { mono?: boolean; rows?: number; value?: string; placeholder?: string; onValue: (value: string) => void };
+
+export const Area = (props: AreaProps): JSX.Element => (
+  <Labelled {...props} class="wide">
+    <textarea
+      class={{ mono: props.mono }}
+      rows={props.rows ?? 3}
+      value={props.value ?? ""}
+      placeholder={props.placeholder ?? ""}
+      aria-invalid={props.error ? "true" : undefined}
+      onInput={(e) => props.onValue(e.currentTarget.value)}
+    />
+  </Labelled>
+);
+
+type ParsedProps<T> = {
   label: string;
   rows?: number;
   placeholder?: string;
-  what?: string;
-  value?: Record<string, string>;
-  onValue: (value: Record<string, string> | undefined) => void;
+  value: T | undefined;
+  format: (value: T | undefined) => string;
+  /** Throws an `Error` that says what is wrong with the text. */
+  parse: (text: string) => T | undefined;
+  onValue: (value: T | undefined) => void;
 };
 
-/** "name = value" per line, taken when the field loses focus; an empty map means "not set". */
-export function Pairs(props: PairsProps): JSX.Element {
-  const [text, setText] = createSignal(() =>
-    Object.entries(props.value ?? {})
-      .map(([k, v]) => `${k} = ${v}`)
-      .join("\n"),
-  );
+/** A value edited as text; text that does not parse is marked and never becomes the value. */
+function Parsed<T>(props: ParsedProps<T>): JSX.Element {
+  const [text, setText] = createSignal<string | null>(null);
   const [error, setError] = createSignal("");
   return (
     <Area
       mono
-      class={props.class}
       label={props.label}
       rows={props.rows ?? 4}
       placeholder={props.placeholder}
-      value={text()}
+      value={text() ?? props.format(props.value)}
       error={error()}
-      onValue={setText}
-      onCommit={(v) => {
-        const pairs = v.split("\n").flatMap((l): Array<readonly [string, string]> => {
-          if (!l.trim()) {
-            return [];
-          }
-          const at = l.indexOf("=");
-          return [at < 0 ? [l.trim(), ""] : [l.slice(0, at).trim(), l.slice(at + 1).trim()]];
-        });
-        const bad = pairs.find(([name, value]) => !name || !value);
-        setError(bad ? `Нужно «${props.what ?? "название = адрес"}»: ${bad.join(" = ")}` : "");
-        if (!bad) {
-          props.onValue(pairs.length > 0 ? Object.fromEntries(pairs) : undefined);
-        }
-      }}
-    />
-  );
-}
-
-type JsonProps = {
-  class?: string;
-  label: string;
-  rows?: number;
-  placeholder?: string;
-  value?: JsonValue;
-  onValue: (value: JsonValue | undefined) => void;
-};
-
-/** JSON text, taken when the field loses focus and parses; empty means "not set". */
-export function Json(props: JsonProps): JSX.Element {
-  const [text, setText] = createSignal(() => (props.value === undefined ? "" : JSON.stringify(props.value, null, 2)));
-  const [error, setError] = createSignal("");
-  return (
-    <Area
-      mono
-      class={props.class}
-      label={props.label}
-      rows={props.rows ?? 6}
-      placeholder={props.placeholder}
-      value={text()}
-      error={error()}
-      onValue={setText}
-      onCommit={(v) => {
-        if (!v.trim()) {
-          setError("");
-          props.onValue(undefined);
-          return;
-        }
+      onValue={(v) => {
+        setText(v);
         try {
-          props.onValue(parseJson<JsonValue>(v));
+          const parsed = props.parse(v);
           setError("");
+          props.onValue(parsed);
         } catch (error) {
-          setError(`Не JSON: ${errorMessage(error)}`);
+          setError(errorMessage(error));
         }
       }}
     />
   );
 }
+
+type JsonFieldProps = Pick<ParsedProps<JsonObject>, "label" | "placeholder" | "value" | "onValue">;
+
+const parseObject = (text: string): JsonObject | undefined => {
+  if (!text.trim()) {
+    return undefined;
+  }
+  let value: JsonValue;
+  try {
+    value = parseJson<JsonValue>(text);
+  } catch {
+    throw new Error("Это не JSON");
+  }
+  if (!isObject(value)) {
+    throw new Error("Нужен объект в фигурных скобках");
+  }
+  return value;
+};
+
+export const JsonField = (props: JsonFieldProps): JSX.Element => (
+  <Parsed<JsonObject> rows={2} {...props} format={(v) => (v ? JSON.stringify(v) : "")} parse={parseObject} />
+);
+
+type PairsProps = Pick<ParsedProps<Record<string, string>>, "label" | "value" | "onValue">;
+
+const parsePairs = (text: string): Record<string, string> | undefined => {
+  const lines = text.split("\n").filter((line) => line.trim());
+  const pairs = lines.map((line): [string, string] => {
+    const at = line.indexOf("=");
+    const name = line.slice(0, Math.max(0, at)).trim();
+    const value = line.slice(at + 1).trim();
+    if (!name || !value) {
+      throw new Error(`Нужно «название = значение»: ${line.trim()}`);
+    }
+    return [name, value];
+  });
+  return pairs.length > 0 ? Object.fromEntries(pairs) : undefined;
+};
+
+const formatPairs = (v: Record<string, string> | undefined): string =>
+  Object.entries(v ?? {})
+    .map((pair) => pair.join(" = "))
+    .join("\n");
+
+/** "name = value" per line. */
+export const Pairs = (props: PairsProps): JSX.Element => (
+  <Parsed<Record<string, string>> {...props} placeholder="название = значение" format={formatPairs} parse={parsePairs} />
+);
 
 type CheckProps = {
   class?: string;
   label: string;
   value?: boolean;
-  disabled?: boolean;
-  onValue: (value: boolean) => void;
+  /** Resolves to false when the change was refused: the switch goes back. */
+  onValue: (value: boolean) => void | Promise<boolean>;
 };
 
 export function Check(props: CheckProps): JSX.Element {
@@ -241,40 +215,34 @@ export function Check(props: CheckProps): JSX.Element {
         type="checkbox"
         role="switch"
         checked={Boolean(props.value)}
-        disabled={props.disabled}
-        onChange={(e) => props.onValue(e.currentTarget.checked)}
+        onChange={(e) => {
+          const box = e.currentTarget;
+          void Promise.resolve(props.onValue(box.checked)).then((done) => {
+            if (done === false) {
+              box.checked = Boolean(props.value);
+            }
+          });
+        }}
       />
       <span>{props.label}</span>
     </label>
   );
 }
 
-type PickProps<T extends string = string> = {
-  class?: string;
+type SelectProps<T extends string> = {
   label: string;
   options: ReadonlyArray<T>;
-  labels?: Partial<Record<T, string>>;
+  labels: Partial<Record<T, string>>;
+  /** The choice of nothing, if there is one. */
   empty?: string;
   value?: T | "";
-  onValue: (value: T) => void;
+  onValue: (value: T | "") => void;
 };
 
-export function Pick<T extends string = string>(props: PickProps<T>): JSX.Element {
+export function Select<T extends string>(props: SelectProps<T>): JSX.Element {
   return (
-    <label class={["f", props.class]}>
-      <span>{props.label}</span>
-      <select
-        onChange={(e) => {
-          const val = e.currentTarget.value;
-          const matched = props.options.find((o) => o === val);
-          if (matched !== undefined) {
-            props.onValue(matched);
-          } else if (val === "") {
-            // oxlint-disable-next-line typescript/no-unsafe-type-assertion
-            props.onValue("" as T);
-          }
-        }}
-      >
+    <Labelled label={props.label}>
+      <select onChange={(e) => props.onValue(props.options.find((o) => o === e.currentTarget.value) ?? "")}>
         <Show when={props.empty}>
           <option value="" selected={!props.value}>
             {props.empty}
@@ -283,46 +251,30 @@ export function Pick<T extends string = string>(props: PickProps<T>): JSX.Elemen
         <For each={props.options}>
           {(o) => (
             <option value={o} selected={o === props.value}>
-              {props.labels?.[o] ?? o}
+              {props.labels[o] ?? o}
             </option>
           )}
         </For>
       </select>
-    </label>
+    </Labelled>
   );
 }
 
-type ListEditorProps = {
-  class?: string;
-  label: string;
-  placeholder?: string;
-  add?: string;
-  value?: Array<string>;
-  onValue: (value: Array<string> | undefined) => void;
-};
+const isNode = (target: EventTarget | null): target is Node => target !== null && "nodeType" in target;
 
-function isNode(target: EventTarget | null): target is Node {
-  return target !== null && "nodeType" in target;
-}
+type ListEditorProps = { label: string; add?: string; value?: Array<string>; onValue: (value: Array<string>) => void };
 
-/** Short texts, one field each, such as example phrases; an empty list means "not set". */
+/** Short texts, one field each, such as example phrases. */
 export function ListEditor(props: ListEditorProps): JSX.Element {
   let box: HTMLDivElement | undefined;
   const items = (): Array<string> => props.value ?? [];
-  const write = (next: Array<string>): void => props.onValue(next.length > 0 ? next : undefined);
+  const without = (i: number): void => props.onValue(items().filter((_, j) => j !== i));
   const add = (): void => {
-    write([...items(), ""]);
-    queueMicrotask(() =>
-      requestAnimationFrame(() => {
-        if (!box) {
-          return;
-        }
-        [...box.querySelectorAll("input")].at(-1)?.focus();
-      }),
-    );
+    props.onValue([...items(), ""]);
+    requestAnimationFrame(() => [...(box?.querySelectorAll("input") ?? [])].at(-1)?.focus());
   };
   return (
-    <div class={["f", "wide", props.class]} role="group" aria-label={props.label}>
+    <div class="f wide" role="group" aria-label={props.label}>
       <span>{props.label}</span>
       <div class="items" ref={box}>
         <For each={items()} keyed={false}>
@@ -330,14 +282,12 @@ export function ListEditor(props: ListEditorProps): JSX.Element {
             <div class="item">
               <input
                 value={item()}
-                placeholder={props.placeholder ?? ""}
                 aria-label={`${props.label}: ${i + 1}`}
-                onInput={(e) => write(items().map((x, j) => (j === i ? e.currentTarget.value : x)))}
+                onInput={(e) => props.onValue(items().map((x, j) => (j === i ? e.currentTarget.value : x)))}
                 onBlur={(e) => {
-                  const parent = e.currentTarget.parentElement;
-                  const inside = isNode(e.relatedTarget) && parent !== null && parent.contains(e.relatedTarget);
+                  const inside = isNode(e.relatedTarget) && e.currentTarget.parentElement?.contains(e.relatedTarget);
                   if (!e.currentTarget.value.trim() && !inside) {
-                    write(items().filter((_, j) => j !== i));
+                    without(i);
                   }
                 }}
                 onKeyDown={(e) => {
@@ -347,146 +297,159 @@ export function ListEditor(props: ListEditorProps): JSX.Element {
                   }
                 }}
               />
-              <button
-                type="button"
-                class="x"
-                aria-label={`Убрать ${i + 1}`}
-                title="Убрать"
-                onClick={() => write(items().filter((_, j) => j !== i))}
-              >
+              <button type="button" class="x" aria-label={`Убрать ${i + 1}`} title="Убрать" onClick={() => without(i)}>
                 ×
               </button>
             </div>
           )}
         </For>
       </div>
-      <button type="button" class="small add-item" onClick={add}>
+      <button type="button" class="small add" onClick={add}>
         + {props.add ?? "Добавить"}
       </button>
     </div>
   );
 }
 
-const PARAM_TYPES: Record<string, string> = { string: "строка", integer: "целое", number: "число", boolean: "да/нет" };
-
-function plain<T>(v: T | undefined): T | undefined {
-  return v === undefined ? undefined : structuredClone(snapshot(v));
-}
-
-type ParamRow = {
-  name: string;
-  p: JsonSchemaProperty;
-  req: boolean;
+type SortableListProps<T> = {
+  items: ReadonlyArray<T>;
+  title: (item: T) => JSX.Element;
+  /** What always stands after the items. */
+  last?: string | false;
+  /** An added row still has to be filled in, so it opens at once. */
+  openNew?: boolean;
+  onChange: (items: Array<T>) => void;
+  extra?: (item: Accessor<T>) => JSX.Element;
+  /** The row's form, opened by a button; without it a row can only be moved and removed. */
+  children?: (item: Accessor<T>, set: (next: T) => void) => JSX.Element;
 };
 
-type ParamsEditorProps = {
-  class?: string;
-  label?: string;
-  value?: JsonSchemaObject;
-  onValue: (value: JsonSchemaObject) => void;
-};
-
-function toParamRows(s: JsonSchemaObject | undefined): Array<ParamRow> {
-  return Object.entries(s?.properties ?? {}).map(([name, p]) => ({ name, p, req: (s?.required ?? []).includes(name) }));
-}
-
-/** Tool parameters as rows; other keys of a parameter's schema (enum, format…) are kept. */
-export function ParamsEditor(props: ParamsEditorProps): JSX.Element {
-  const [rows, setRows] = createSignal<Array<ParamRow>>(toParamRows(plain(props.value)));
-  const problem = (): string => {
-    const names = rows().flatMap((r) => {
-      const trimmed = r.name.trim();
-      return trimmed ? [trimmed] : [];
-    });
-    const bad = names.find((n) => !/^[A-Za-z_][A-Za-z0-9_]*$/.test(n));
-    if (bad) {
-      return `Имя «${bad}»: латиница, цифры и _, не с цифры.`;
-    }
-    const dup = names.find((n, i) => names.indexOf(n) !== i);
-    return dup ? `Параметр «${dup}» повторяется.` : "";
+/** An ordered list: the first is tried first. */
+export function SortableList<T>(props: SortableListProps<T>): JSX.Element {
+  const [open, setOpen] = createSignal(-1);
+  createEffect(
+    () => props.items.length,
+    (now, was) => {
+      if (props.openNew && was !== undefined && now > was) {
+        setOpen(now - 1);
+      }
+    },
+  );
+  const move = (i: number, by: number): void => {
+    const next = [...props.items];
+    next.splice(i + by, 0, ...next.splice(i, 1));
+    setOpen(open() === i ? i + by : -1);
+    props.onChange(next);
   };
-  const update = (next: Array<ParamRow>): void => {
-    setRows(next);
-    const named = next.filter((r) => Boolean(r.name.trim()));
-    const schema: JsonSchemaObject = {
-      ...plain(props.value),
-      type: "object",
-      properties: Object.fromEntries(named.map((r) => [r.name.trim(), r.p])),
-    };
-    const req = named.flatMap((r) => (r.req ? [r.name.trim()] : []));
-    if (req.length > 0) {
-      schema.required = req;
-    } else {
-      delete schema.required;
-    }
-    props.onValue(schema);
-  };
-  const change = (i: number, patch: Partial<ParamRow>): void => update(rows().map((r, j) => (j === i ? { ...r, ...patch } : r)));
-  const setProp = (i: number, k: "type" | "description", v: string | undefined): void => {
-    const row = rows()[i];
-    if (!row) {
-      return;
-    }
-    const p: JsonSchemaProperty = { ...row.p };
-    if (v === "" || v === undefined) {
-      delete p[k];
-    } else {
-      p[k] = v;
-    }
-    change(i, { p });
+  const remove = (i: number): void => {
+    setOpen(-1);
+    props.onChange(props.items.filter((_, j) => j !== i));
   };
   return (
-    <div class={["f", "wide", props.class]} role="group" aria-label={props.label ?? "Параметры"}>
-      <span>{props.label ?? "Параметры"}</span>
-      <div class="items">
-        <For each={rows()} keyed={false} fallback={<p class="hint">Без параметров.</p>}>
-          {(r, i) => (
-            <div class="prow">
-              <input
-                value={r().name}
-                placeholder="имя"
-                aria-label={`Имя параметра ${i + 1}`}
-                onInput={(e) => change(i, { name: e.currentTarget.value })}
-              />
-              <select aria-label={`Тип параметра ${i + 1}`} onChange={(e) => setProp(i, "type", e.currentTarget.value)}>
-                <For each={[...new Set([...Object.keys(PARAM_TYPES), String(r().p.type ?? "string")])]}>
-                  {(t) => (
-                    <option value={t} selected={String(r().p.type ?? "string") === t}>
-                      {PARAM_TYPES[t] ?? t}
-                    </option>
-                  )}
-                </For>
-              </select>
-              <label class="req">
-                <input type="checkbox" checked={r().req} onChange={(e) => change(i, { req: e.currentTarget.checked })} />
-                обязательный
-              </label>
-              <button
-                type="button"
-                class="x"
-                aria-label={`Убрать параметр ${i + 1}`}
-                title="Убрать"
-                onClick={() => update(rows().filter((_, j) => j !== i))}
-              >
+    <ol class="sortable">
+      <For each={props.items} keyed={false}>
+        {(item, i) => (
+          <li>
+            <div class="bar row">
+              <span class="grow">{props.title(item())}</span>
+              {props.extra?.(item)}
+              <Show when={props.children}>
+                <IconButton
+                  label="Настроить"
+                  open={open() === i}
+                  d={open() === i ? "M6 15l6-6 6 6" : "M6 9l6 6 6-6"}
+                  onClick={() => setOpen(open() === i ? -1 : i)}
+                />
+              </Show>
+              <IconButton label="Выше" d="M12 19V5M6 11l6-6 6 6" disabled={i === 0} onClick={() => move(i, -1)} />
+              <IconButton label="Ниже" d="M12 5v14M6 13l6 6 6-6" disabled={i >= props.items.length - 1} onClick={() => move(i, 1)} />
+              <button type="button" class="x" aria-label="Убрать" title="Убрать" onClick={() => remove(i)}>
                 ×
               </button>
-              <input
-                class="d"
-                value={r().p.description ?? ""}
-                placeholder="описание для модели"
-                aria-label={`Описание параметра ${i + 1}`}
-                onInput={(e) => setProp(i, "description", e.currentTarget.value)}
-              />
             </div>
-          )}
-        </For>
-      </div>
-      <Show when={problem()}>
-        <em class="bad">{problem()}</em>
+            <Show when={open() === i}>
+              <div class="grid sub">
+                {props.children?.(item, (next) => props.onChange(props.items.map((x, j) => (j === i ? next : x))))}
+              </div>
+            </Show>
+          </li>
+        )}
+      </For>
+      <Show when={props.last}>
+        <li class="hint row">{props.last}</li>
       </Show>
-      <button type="button" class="small add-item" onClick={() => update([...rows(), { name: "", p: { type: "string" }, req: false }])}>
-        + Параметр
-      </button>
+    </ol>
+  );
+}
+
+/** «Сохранить» for a form of «Дополнительно», shown once something is edited. */
+export function SaveBar(props: { draft: Omit<Draft<object>, "value" | "set">; onSave: () => Promise<void> }): JSX.Element {
+  let bar: HTMLDivElement | undefined;
+  const { busy, error, run } = useAction();
+  const save = (): Promise<void> =>
+    run(async () => {
+      say(null);
+      if (bar?.closest("section")?.querySelector("[aria-invalid='true']")) {
+        throw new Error("Сначала исправьте отмеченные поля.");
+      }
+      await props.onSave();
+      props.draft.reset();
+      say({ text: "Сохранено и уже действует." });
+    });
+  return (
+    <Show when={props.draft.dirty()}>
+      <div class="savebar" ref={bar} role="region" aria-label="Несохранённые правки">
+        <ErrorText error={error()} />
+        <span class="grow">Не сохранено</span>
+        <CancelButton onClick={props.draft.reset} />
+        <button type="button" class="primary" disabled={busy()} onClick={() => void save()}>
+          {busy() ? "Сохраняю…" : "Сохранить"}
+        </button>
+      </div>
+    </Show>
+  );
+}
+
+type CodeAreaProps = {
+  label: string;
+  value: string;
+  rows: number;
+  error?: string;
+  errorLine?: number;
+  onValue: (value: string) => void;
+};
+
+/** A monospace editor with line numbers; `errorLine` is marked in the gutter. */
+export function CodeArea(props: CodeAreaProps): JSX.Element {
+  let gutter: HTMLPreElement | undefined;
+  let layer: HTMLPreElement | undefined;
+  return (
+    <div class="f wide">
+      <span>{props.label}</span>
+      <div class="code">
+        <pre class="gutter" ref={gutter} aria-hidden="true">
+          <For each={props.value.split("\n").map((_, i) => i + 1)}>{(n) => <span class={{ bad: n === props.errorLine }}>{n}</span>}</For>
+        </pre>
+        <div class="ed">
+          <pre class="hl" ref={layer} aria-hidden="true" innerHTML={highlight(props.value)} />
+          <textarea
+            aria-label={props.label}
+            spellcheck={false}
+            wrap="off"
+            rows={props.rows}
+            value={props.value}
+            onInput={(e) => props.onValue(e.currentTarget.value)}
+            onScroll={(e) => {
+              const { scrollTop, scrollLeft } = e.currentTarget;
+              gutter?.scrollTo(0, scrollTop);
+              layer?.scrollTo(scrollLeft, scrollTop);
+            }}
+          />
+        </div>
+      </div>
+      <Show when={props.error}>
+        <em class="bad">{props.error}</em>
+      </Show>
     </div>
   );
 }

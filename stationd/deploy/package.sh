@@ -1,50 +1,76 @@
 #!/bin/sh
 # Usage: sh package.sh <aarch64 stationd binary> <out dir>
-# Writes the release assets: stationd-<ver>-aarch64.yap (yse package),
-# stationd-<ver>-aarch64.tar.gz, the bare binary with its .sha256,
-# install-stationd.sh and SHA256SUMS; <ver> comes from Cargo.toml.
+# Writes stationd-<ver>-aarch64.tar.gz, the same files as a yse package (.yap),
+# its registry index.json and SHA256SUMS; <ver> comes from Cargo.toml.
 set -eu
-d=$(cd "$(dirname "$0")" && pwd)
+deploy=$(cd "$(dirname "$0")" && pwd)
 bin=$1
-out=$2
-ver=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$d/../Cargo.toml" | head -n 1)
+mkdir -p "$2"
+out=$(cd "$2" && pwd)
+ver=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$deploy/../Cargo.toml" | head -n 1)
 name=stationd-$ver-aarch64
-stage=$(mktemp -d)
-trap 'rm -rf "$stage"' EXIT
-p=$stage/$name
-mkdir -p "$p/bin" "$p/deploy" "$out"
-cp "$bin" "$p/bin/stationd"
-cp "$d/stationd-setup" "$p/bin/"
-cp "$d/install.sh" "$d/S71netblock" "$d/S95nomaind" "$d/S96stationd" "$d/S98watchdog" "$d/yandex-nets" "$d/README.md" "$p/deploy/"
-cp -r "$d/regdb" "$p/deploy/"
-chmod 755 "$p/bin/stationd" "$p/bin/stationd-setup" "$p/deploy/install.sh" "$p/deploy/S71netblock" "$p/deploy/S95nomaind" "$p/deploy/S96stationd" "$p/deploy/S98watchdog"
-cat >"$p/plugin.toml" <<EOF
+p=$(mktemp -d)
+trap 'rm -rf "$p"' EXIT
+
+mkdir "$p/bin" "$p/regdb"
+install -m 755 "$bin" "$p/bin/stationd"
+for f in service install.sh stock.sh S70zstationd; do install -m 755 "$deploy/$f" "$p/$f"; done
+install -m 644 "$deploy/block.v4" "$p/"
+install -m 644 "$deploy"/regdb/* "$p/regdb/"
+echo "$ver" >"$p/VERSION"
+cd "$p"
+find . -type f ! -name SHA256SUMS | sed 's|^\./||' | LC_ALL=C sort | xargs sha256sum >SHA256SUMS
+tarc() { tar --sort=name --owner=0 --group=0 --numeric-owner -cf - "$@" | gzip -n -9; }
+tarc -- * >"$out/$name.tar.gz"
+
+cat >plugin.toml <<EOT
 id = "stationd"
 name = "stationd"
 version = "$ver"
-entry = "bin/stationd-setup"
+entry = "install.sh"
 description = "Голосовой ассистент без облака Яндекса"
 permissions = ["exec"]
 
 [launch]
 kind = "binary"
 mode = "oneshot"
-path = "bin/stationd-setup"
+path = "install.sh"
 
 [compatibility]
-models = ["yandexmidi"]
+models = ["yandexmidi", "yandexmicro"]
 features = ["arch.aarch64"]
-EOF
-tarc() { tar --sort=name --owner=0 --group=0 --numeric-owner -cf - "$@" | gzip -n -9; }
+EOT
 # yse wants plugin.toml at the archive root, without a "./" prefix.
-(cd "$p" && tarc plugin.toml bin deploy) >"$out/$name.yap"
-rm "$p/plugin.toml"
-cp "$d/../../README.md" "$p/"
-(cd "$stage" && tarc "$name") >"$out/$name.tar.gz"
-cp "$bin" "$out/$name-linux-musl"
-cp "$d/install-stationd.sh" "$out/"
+tarc -- * >"$out/$name.yap"
+
 cd "$out"
-sha256sum "$name-linux-musl" >"$name-linux-musl.sha256"
-sha256sum "$name.yap" "$name.tar.gz" "$name-linux-musl" install-stationd.sh >SHA256SUMS
-cd - >/dev/null
-echo "$out/$name.yap"
+sha=$(sha256sum "$name.yap" | cut -d' ' -f1)
+# yse reads this line by line: one key per line.
+cat >index.json <<EOT
+{
+  "format": 3,
+  "packages": [
+    {
+      "id": "stationd",
+      "version": "$ver",
+      "name": "stationd",
+      "description": "Голосовой ассистент без облака Яндекса",
+      "sha256": "$sha",
+      "models": [
+        "yandexmidi",
+        "yandexmicro"
+      ],
+      "features": [
+        "arch.aarch64"
+      ],
+      "target": "any",
+      "url": "https://github.com/${GITHUB_REPOSITORY:-janeblower/stationd}/releases/download/v$ver/$name.yap"
+    }
+  ],
+  "latest": {
+    "stationd": "$ver"
+  }
+}
+EOT
+sha256sum "$name.tar.gz" "$name.yap" >SHA256SUMS
+echo "$out/$name.tar.gz"

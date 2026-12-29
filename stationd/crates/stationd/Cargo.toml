@@ -1,0 +1,23 @@
+[package]
+name = "stationd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+stationd-assistant.workspace = true
+stationd-cloud.workspace = true
+stationd-core.workspace = true
+stationd-helpers.workspace = true
+stationd-mic.workspace = true
+stationd-panel.workspace = true
+stationd-wifi.workspace = true
+tokio.workspace = true
+
+[target.'cfg(target_env = "musl")'.dependencies]
+dlmalloc.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true

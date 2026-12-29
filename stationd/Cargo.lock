@@ -3,6 +3,12 @@
 version = 4
 
 [[package]]
+name = "adler2"
+version = "2.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
+
+[[package]]
 name = "aes"
 version = "0.9.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -315,6 +321,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "crc32fast"
+version = "1.5.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fd9ae8fcb3ea71b0b26338b4ffb13006bb175de8fd07921089a906ce7e5e6945"
+dependencies = [
+ "cfg-if",
+]
+
+[[package]]
 name = "crunchy"
 version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -439,6 +454,16 @@ name = "find-msvc-tools"
 version = "0.1.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3e44f110d1777dc6559a51e7d45083945ded4f1bf3305494350f693b6d20b9c8"
+
+[[package]]
+name = "flate2"
+version = "1.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "975a0ab832310b6b56696e262b2e54af2f39ef6bdf51a5b82a2f559d5e3986c7"
+dependencies = [
+ "crc32fast",
+ "miniz_oxide",
+]
 
 [[package]]
 name = "fnv"
@@ -1020,6 +1045,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "68354c5c6bd36d73ff3feceb05efa59b6acb7626617f4962be322a825e61f79a"
 
 [[package]]
+name = "miniz_oxide"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b63fbc4a50860e98e7b2aa7804ded1db5cbc3aff9193adaff57a6931bf7c4b4c"
+dependencies = [
+ "adler2",
+ "simd-adler32",
+]
+
+[[package]]
 name = "mio"
 version = "1.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1035,21 +1070,6 @@ name = "mpeg2ts"
 version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "83c1d679004305ea6e44eb53526da5816934a05b4b5b3b9a470e708a41d70a18"
-
-[[package]]
-name = "nanomp3"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "acd9a8d0592a17ee5211aae2f976e6dc2f6846135d1f49665b3f19a7afd23435"
-dependencies = [
- "nanomp3-core",
-]
-
-[[package]]
-name = "nanomp3-core"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "63fa2238e662d3d3c1a71168b3278f23422cf9bf76f6943ee6b1c2581d74eb5c"
 
 [[package]]
 name = "no-std-compat"
@@ -1619,6 +1639,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "serde_path_to_error"
+version = "0.1.20"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "10a9ff822e371bb5403e391ecd83e182e0e77ba7f6fe0160b795797109d1b457"
+dependencies = [
+ "itoa",
+ "serde",
+ "serde_core",
+]
+
+[[package]]
 name = "sha1"
 version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1644,6 +1675,12 @@ dependencies = [
  "errno",
  "libc",
 ]
+
+[[package]]
+name = "simd-adler32"
+version = "0.3.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
 
 [[package]]
 name = "simd_cesu8"
@@ -1717,43 +1754,239 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
 name = "stationd"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
- "aes",
  "anyhow",
- "base64 0.23.1",
- "cbc",
  "dlmalloc",
- "futures-util",
- "hex",
- "httparse",
- "jiff",
  "libc",
- "mpeg2ts",
- "nanomp3",
- "num-complex",
- "ogg",
- "prost",
- "prost-types",
- "quick-m3u8",
- "rcgen",
+ "stationd-assistant",
+ "stationd-cloud",
+ "stationd-core",
+ "stationd-helpers",
+ "stationd-mic",
+ "stationd-panel",
+ "stationd-wifi",
+ "tokio",
+]
+
+[[package]]
+name = "stationd-assistant"
+version = "0.5.0"
+dependencies = [
+ "anyhow",
+ "futures-util",
+ "jiff",
  "regex",
  "reqwest",
- "rhai",
+ "serde",
+ "serde_json",
+ "serde_path_to_error",
+ "stationd-cloud",
+ "stationd-core",
+ "stationd-helpers",
+ "stationd-hw",
+ "stationd-player",
+ "stationd-providers",
+ "stationd-skills",
+ "stationd-wake",
+ "thiserror",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "stationd-cloud"
+version = "0.5.0"
+dependencies = [
+ "anyhow",
+ "base64 0.23.1",
+ "futures-util",
+ "hex",
+ "jiff",
+ "prost",
+ "prost-types",
+ "rcgen",
+ "reqwest",
  "ring",
  "rustls",
- "ruzstd",
  "serde",
  "serde_json",
  "socket2",
- "symphonia",
+ "stationd-core",
+ "stationd-helpers",
  "thiserror",
  "tokio",
  "tokio-rustls",
  "tokio-tungstenite",
- "unsafe-libopus",
  "uuid",
  "wiremock",
+]
+
+[[package]]
+name = "stationd-core"
+version = "0.5.0"
+dependencies = [
+ "anyhow",
+ "jiff",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "stationd-helpers",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "stationd-helpers"
+version = "0.5.0"
+dependencies = [
+ "anyhow",
+ "httparse",
+ "jiff",
+ "libc",
+ "ogg",
+ "reqwest",
+ "ring",
+ "rustls",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "unsafe-libopus",
+ "wiremock",
+]
+
+[[package]]
+name = "stationd-hw"
+version = "0.5.0"
+dependencies = [
+ "jiff",
+ "libc",
+ "reqwest",
+ "ruzstd",
+ "serde",
+ "serde_json",
+ "stationd-core",
+ "stationd-helpers",
+ "tokio",
+ "wiremock",
+]
+
+[[package]]
+name = "stationd-mic"
+version = "0.5.0"
+dependencies = [
+ "anyhow",
+ "libc",
+ "num-complex",
+ "stationd-core",
+ "stationd-helpers",
+]
+
+[[package]]
+name = "stationd-panel"
+version = "0.5.0"
+dependencies = [
+ "anyhow",
+ "base64 0.23.1",
+ "flate2",
+ "jiff",
+ "rcgen",
+ "reqwest",
+ "ring",
+ "rustls",
+ "serde",
+ "serde_json",
+ "stationd-assistant",
+ "stationd-cloud",
+ "stationd-core",
+ "stationd-helpers",
+ "stationd-providers",
+ "stationd-skills",
+ "stationd-wifi",
+ "tokio",
+ "tokio-rustls",
+]
+
+[[package]]
+name = "stationd-player"
+version = "0.5.0"
+dependencies = [
+ "aes",
+ "anyhow",
+ "cbc",
+ "mpeg2ts",
+ "quick-m3u8",
+ "reqwest",
+ "stationd-core",
+ "stationd-helpers",
+ "symphonia",
+ "tokio",
+ "wiremock",
+]
+
+[[package]]
+name = "stationd-providers"
+version = "0.5.0"
+dependencies = [
+ "futures-util",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "stationd-core",
+ "stationd-helpers",
+ "thiserror",
+ "tokio",
+ "tokio-tungstenite",
+ "wiremock",
+]
+
+[[package]]
+name = "stationd-skills"
+version = "0.5.0"
+dependencies = [
+ "anyhow",
+ "base64 0.23.1",
+ "futures-util",
+ "jiff",
+ "regex",
+ "reqwest",
+ "rhai",
+ "serde",
+ "serde_json",
+ "stationd-cloud",
+ "stationd-core",
+ "stationd-helpers",
+ "stationd-providers",
+ "tokio",
+ "tokio-tungstenite",
+ "wiremock",
+]
+
+[[package]]
+name = "stationd-wake"
+version = "0.5.0"
+dependencies = [
+ "anyhow",
+ "futures-util",
+ "serde",
+ "serde_json",
+ "stationd-core",
+ "stationd-helpers",
+ "tokio",
+]
+
+[[package]]
+name = "stationd-wifi"
+version = "0.5.0"
+dependencies = [
+ "anyhow",
+ "ring",
+ "serde",
+ "serde_json",
+ "socket2",
+ "stationd-helpers",
+ "tokio",
 ]
 
 [[package]]

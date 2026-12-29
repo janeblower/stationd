@@ -1,0 +1,18 @@
+[package]
+name = "stationd-mic"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+num-complex.workspace = true
+stationd-core.workspace = true
+stationd-helpers.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+anyhow.workspace = true
+stationd-core = { workspace = true, features = ["testing"] }

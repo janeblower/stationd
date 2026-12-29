@@ -1,0 +1,32 @@
+{
+  "title": "Звуки для сна",
+  "description": "Шум дождя, моря, белый, розовый и коричневый шум и свои записи.",
+  "order": 45,
+  "fields": [{"key": "sounds", "type": "map", "title": "Свои звуки", "help": "Название и ссылка на запись."}],
+  "tools": {
+    "play_sound": {
+      "description": "Play a sleep sound until stopped or for minutes. шум = белый шум.",
+      "parameters": {
+        "type": "object",
+        "properties": {"sound": {"type": "string"}, "minutes": {"type": "integer", "description": "If said"}},
+        "required": ["sound"]
+      },
+      "uses": ["device"]
+    }
+  },
+  "skills": {
+    "sounds": {
+      "title": "Звуки для сна",
+      "description": "Шум дождя, моря, белый, розовый и коричневый шум и свои записи по ссылкам.",
+      "examples": ["Включи шум дождя", "Включи белый шум на 30 минут", "Выключи звуки"],
+      "tools": ["play_sound", "stop_playback", "pause_playback"]
+    }
+  },
+  "routes": {
+    "music": {"about": "музыка и радио, например «включи Битлз», «включи радио»", "skills": ["sounds"]},
+    "device": {
+      "about": "сама колонка: таймеры, будильники, напоминания, громкость, тишина, шёпот, например «поставь будильник», «тише», «замолчи», «хватит»",
+      "skills": ["sounds"]
+    }
+  }
+}

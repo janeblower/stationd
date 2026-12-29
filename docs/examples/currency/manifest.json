@@ -1,0 +1,43 @@
+{
+  "title": "Курсы валют",
+  "description": "Курс любой валюты к любой другой. Источник open.er-api.com, ключ не нужен, обновление раз в сутки.",
+  "fields": [
+    {"key": "home", "type": "text", "title": "Своя валюта", "help": "Код из трёх букв. В ней называется курс, если другая валюта не сказана.", "default": "RUB"}
+  ],
+  "connections": {
+    "exchange_rates": {
+      "base_url": "https://open.er-api.com",
+      "health": {"path": "/v6/latest/USD"}
+    }
+  },
+  "tools": {
+    "exchange_rate": {
+      "description": "Exchange rate: how much an amount of one currency is worth in another. Rates are updated once a day.",
+      "parameters": {
+        "type": "object",
+        "required": ["from"],
+        "properties": {
+          "from": {"type": "string", "description": "ISO 4217 code of the currency asked about, e.g. USD, EUR, CNY"},
+          "to": {"type": "string", "description": "ISO 4217 code to convert into; leave out if the user named none"},
+          "amount": {"type": "number", "minimum": 0, "description": "How much of it, 1 by default"}
+        }
+      },
+      "uses": ["exchange_rates"],
+      "filler": "search"
+    }
+  },
+  "skills": {
+    "currency": {
+      "title": "Курсы валют",
+      "description": "Называет курс и пересчитывает суммы.",
+      "examples": ["Какой курс евро?", "Сколько будет сто юаней в рублях?"],
+      "tools": ["exchange_rate"]
+    }
+  },
+  "routes": {
+    "currency": {
+      "about": "курсы валют и пересчёт денег, например «какой курс евро»",
+      "rules": [{"match": "^(какой |какой сейчас )?курс "}]
+    }
+  }
+}

@@ -1,0 +1,312 @@
+#!/bin/sh
+# Runs stationd. The hook binds this file over S97quasar, so rcS starts it and
+# rcK stops it there; by hand it is /data/opt/stationd/ctl (deploy/README.md).
+# A prefix for the paths below, for tests.
+root=${STATIOND_ROOT:-}
+d=$root/data/opt/stationd
+init=$root/etc/init.d
+run=$root/tmp/stationd
+quasar=$root/system/vendor/quasar
+sysrq=$root/proc/sysrq-trigger
+PATH=$PATH:/usr/sbin:/sbin
+# $0 is S97quasar under the bind mount and says nothing about the release.
+v=$(cat "$run/release" 2>/dev/null)
+if [ -n "$v" ]; then rel=$d/releases/$v; else rel=$(dirname "$(readlink -f "$0")"); fi
+
+up() { read -r u _ <"$root/proc/uptime"; echo "${u%.*}"; }
+say() { echo "$(up)s $*" >>"$d/boot.log"; }
+cmdline() { tr '\0' ' ' 2>/dev/null <"/proc/$1/cmdline"; }
+running() {
+	p=$(cat "$run/service.pid" 2>/dev/null)
+	[ -n "$p" ] && kill -0 "$p" 2>/dev/null && cmdline "$p" | grep -q 'service run'
+}
+
+set_clock() {
+	t=$(cat "$root/data/quasar/data/monotonic_time" 2>/dev/null)
+	case $t in '' | *[!0-9]*) return ;; esac
+	[ "$(date +%s)" -ge "$t" ] || date -s "@$t"
+}
+
+firewall() {
+	iptables-restore --noflush <"$rel/block.v4" &&
+		{ iptables -C OUTPUT -j netblock || iptables -I OUTPUT 1 -j netblock; } ||
+		say "firewall: IPv4 rules failed"
+	{ ip6tables -N netblock || ip6tables -F netblock; } &&
+		ip6tables -A netblock -d 2a02:6b8::/29 -j REJECT &&
+		{ ip6tables -C OUTPUT -j netblock || ip6tables -I OUTPUT 1 -j netblock; } ||
+		say "firewall: IPv6 rules failed"
+}
+
+# The dhcpcd hook builds unbound.conf from this head plus the router's servers.
+# maind keeps Yandex DNS in the head, and the firewall makes that dead.
+dns() {
+	stock=$root/usr/share/unbound/unbound.conf.head
+	head=$root/data/unbound.conf.head
+	conf=$root/etc/unbound/unbound.conf
+	[ -s "$stock" ] && [ ! -e "$d/stock" ] || return 0
+	grep -v forward-addr "$stock" >"$run/unbound.head"
+	grep -q forward-zone "$run/unbound.head" || return 0
+	if ! cmp -s "$run/unbound.head" "$head"; then
+		[ -e "$head.yandex" ] || [ ! -e "$head" ] || cp -p "$head" "$head.yandex"
+		# 0.4 made it immutable.
+		chattr -i "$head"
+		cp "$run/unbound.head" "$head.new" && mv "$head.new" "$head"
+	fi
+	[ -e "$conf" ] || return 0
+	{
+		cat "$run/unbound.head"
+		grep forward-addr "$conf" | grep -v -e '"77\.88\.8\.' -e '"2a02:6b8:' ||
+			printf '\tforward-addr: "%s"\n' 1.1.1.1 8.8.8.8
+	} >"$run/unbound.conf"
+	cmp -s "$run/unbound.conf" "$conf" && return
+	cat "$run/unbound.conf" >"$conf"
+	"$init/S70unbound" reload
+}
+
+# Copy and truncate: the writers keep their O_APPEND descriptors.
+rotate() {
+	[ -e "$1" ] && [ "$(wc -c <"$1")" -gt 262144 ] || return 0
+	cp "$1" "$1.1"
+	: >"$1"
+}
+
+# Everything here writes to the flash and may never end: always in the background.
+minutely() {
+	echo "$1" | dd of="$d/.probe" conv=fsync
+	rm -f "$run/probing"
+	dns
+	rotate "$d/log/stderr.log"
+	rotate "$d/boot.log"
+	log=$root/data/opt/etc/dropbear/dropbear.log
+	if [ -e "$log" ] && [ "$(wc -c <"$log")" -gt 1048576 ]; then : >"$log"; fi
+}
+
+launch() {
+	# Without a log on a flash gone read-only: a deaf boot is not even counted there.
+	(
+		err=$d/log/stderr.log
+		true >>"$err" || err=/dev/null
+		exec setsid "$rel/bin/stationd" "$d" </dev/null >>"$err" 2>&1
+	) &
+	pid=$!
+	echo "$pid" >"$run/stationd.pid"
+	born=$(up)
+}
+
+# Its helpers keep ports 2700-2702 and would stop the next one's.
+ended() {
+	wait "$pid"
+	rc=$?
+	kill -TERM "-$pid"
+	[ $(($(up) - born)) -lt 60 ] || delay=1
+	echo "service: stationd exited ($rc), again in ${delay}s" >>"$d/log/stderr.log" &
+	sleep $delay
+	delay=$((delay * 2))
+	[ $delay -le 60 ] || delay=60
+}
+
+# Killed first, logged after: the flash may be what stalls.
+hung() {
+	kill -TERM "$pid"
+	sleep 5
+	kill -KILL "$pid"
+	{
+		date
+		cat /proc/loadavg
+		grep -E '^(MemAvailable|Dirty|Writeback):' /proc/meminfo
+		top -b -n 1 | head -n 25
+		dmesg | tail -n 40
+	} >"$d/log/hang.txt" &
+	born=$(up)
+}
+
+loop() {
+	delay=1 last='' next=0 settled=''
+	heard=$(up)
+	since=$heard
+	rm -f "$run/probing"
+	launch
+	while sleep 2; do
+		if ! kill -0 "$pid"; then
+			ended
+			launch
+		fi
+		t=$(up)
+		# Any change of the pulse counts: the clock may be stepped either way.
+		m=$(date -r "$run/alive" +%s)
+		if [ -n "$m" ] && [ "$m" != "$last" ]; then
+			[ $((t - heard)) -lt 120 ] || since=$t
+			last=$m heard=$t
+		fi
+		silent=$((t - heard))
+		if [ $silent -ge 600 ]; then
+			# This boot counts as a bad one; `stop` must not reset the number.
+			echo 1 >"$run/bad"
+			setsid sh -c 'sleep 120; echo b >"$0"' "$sysrq" &
+			reboot
+			return
+		fi
+		if [ $silent -ge 120 ] && [ $((t - born)) -ge 120 ]; then hung; fi
+		if [ -z "$settled" ] && [ $silent -lt 120 ] && [ $((heard - since)) -ge 3600 ]; then
+			settled=1
+			echo 0 >"$d/boots" &
+		fi
+		if [ -e "$run/probing" ]; then
+			# A panic needs no flash, a reboot would wait for it.
+			[ $((t - probed)) -lt 120 ] || echo c >"$sysrq"
+		elif [ "$t" -ge "$next" ]; then
+			echo 1 >"$run/probing"
+			probed=$t next=$((t + 60))
+			minutely "$t" &
+		fi
+	done
+}
+
+run() {
+	mkdir -p "$d/log"
+	cd "$d" || exit 1
+	set_clock
+	echo 1 >"$root/proc/sys/vm/overcommit_memory"
+	echo bbr >"$root/proc/sys/net/ipv4/tcp_congestion_control"
+	firewall
+	# USB is the way in without Wi-Fi.
+	setsid "$quasar/activate_adb.sh" check &
+	dns
+	[ -e "$root/data/chrony_is_enabled" ] || yandex-chrony enable
+	chronyc add pool ru.pool.ntp.org iburst
+	# Later: rcS must not meet a script of 0.4 between its umount and its rm.
+	{
+		sleep 60
+		[ -e "$d/finished" ] || [ -e "$d/trial" ] || sh "$rel/service" finish
+	} &
+	[ -e "$run/bare" ] || loop
+}
+
+start() {
+	if [ -z "$v" ]; then
+		echo "stationd: not the system of this boot; reboot first" >&2
+		return 1
+	fi
+	running && return
+	setsid sh "$rel/service" run </dev/null >/dev/null 2>&1 &
+	echo $! >"$run/service.pid"
+}
+
+# Signals the group only if its number was not given to somebody else since.
+stop_group() {
+	case $(cmdline "$1") in '' | *bin/stationd*) ;; *) return ;; esac
+	kill -TERM "-$1" || return
+	i=0
+	while kill -0 "-$1" && [ $i -lt 10 ]; do
+		sleep 1
+		i=$((i + 1))
+	done
+	kill -KILL "-$1"
+}
+
+stop() {
+	if running; then kill "$p"; fi
+	rm -f "$run/service.pid"
+	[ -e "$run/bad" ] || echo 0 >"$d/boots"
+	p=$(cat "$run/stationd.pid")
+	[ -z "$p" ] || stop_group "$p"
+	rm -f "$run/stationd.pid"
+	p=$(cat "$root/tmp/stationd-hostapd.pid")
+	if [ -n "$p" ] && cmdline "$p" | grep -q hostapd; then kill "$p"; fi
+	# stationd may have died between the access point and the client.
+	i=0
+	while ! pidof wpa_supplicant || ! pidof dhcpcd; do
+		if [ $i -ge 10 ]; then
+			pidof wpa_supplicant || "$init/S40wifi" restart
+			"$init/S41dhcpcd" restart
+			return
+		fi
+		sleep 1
+		i=$((i + 1))
+	done
+}
+
+# The first backup made before stationd or Quasar Bridge, else the address itself.
+repair_cfg() {
+	cfg=$quasar/quasar.cfg
+	ours='"uniProxyUrl"[[:space:]]*:[[:space:]]*"[^"]*127\.0\.0\.1:8443'
+	grep -q "$ours" "$cfg" || return 0
+	cp -p "$cfg" "$cfg.new" || return
+	for b in "$root/data/opt/backup/quasar.cfg.pre-quasar-bridge" "$root/data/opt/backup/quasar.cfg.orig" ''; do
+		grep -q '"uniProxyUrl"' "$b" && ! grep -q "$ours" "$b" && break
+	done
+	if [ -n "$b" ]; then
+		cat "$b" >"$cfg.new"
+	else
+		sed 's#\("uniProxyUrl"[[:space:]]*:[[:space:]]*\)"[^"]*"#\1"wss://uniproxy.alice.yandex.net/uni.ws"#' "$cfg" >"$cfg.new"
+	fi && sync && mv "$cfg.new" "$cfg"
+}
+
+# Clears what 0.4 left, after the first confirmed boot. May be repeated.
+finish() {
+	failed=
+	trap 'sync; mount -o remount,ro /' EXIT
+	trap 'exit 1' HUP INT TERM
+	mount -o remount,rw / || exit 1
+	for s in S71netblock S72alice-net S95nomaind S95nomaind-lite S96stationd S96stationd-lite S98watchdog quasar-bridge; do
+		[ -e "$init/$s" ] || continue
+		# The hook's mask: a mounted file cannot be deleted.
+		umount "$init/$s"
+		rm -f "$init/$s" || failed=1
+	done
+	repair_cfg || failed=1
+	rm -f "$quasar/quasar.cfg.new"
+	sync
+	mount -o remount,ro /
+	trap - EXIT
+
+	mkdir -p "$root/data/firmware"
+	for f in regulatory.db regulatory.db.p7s; do
+		cmp -s "$rel/regdb/$f" "$root/data/firmware/$f" || cp "$rel/regdb/$f" "$root/data/firmware/$f"
+	done
+	for f in vqe-capture bin mic-own npu32; do rm -rf "${d:?}/$f"; done
+	rm -f "$d"/watchdog.*
+	for f in "$d"/nomaind/*; do
+		[ "$f" = "$d/nomaind/config.json" ] || rm -rf "$f"
+	done
+	c=$(cat "$d/current")
+	[ -n "$c" ] || exit 0
+	for r in "$d"/releases/*; do
+		case ${r##*/} in
+		"$c" | "$v" | "$(cat "$d/previous")" | "$(cat "$d/trial")") ;;
+		*) rm -rf "$r" ;;
+		esac
+	done
+	ln -sfn "releases/$c/service" "$d/ctl"
+	[ -n "$failed" ] || echo 1 >"$d/finished"
+}
+
+status() {
+	rc=3
+	if running; then rc=0; fi
+	p=$(cat "$run/stationd.pid" 2>/dev/null)
+	if [ $rc = 0 ] && [ -n "$p" ] && kill -0 "$p" 2>/dev/null; then echo "stationd running ($p)"; else echo "stationd stopped"; fi
+	echo "this boot: ${v:-not ours}"
+	for f in current previous trial boots; do
+		[ ! -e "$d/$f" ] || echo "$f: $(cat "$d/$f")"
+	done
+	ip=$(ip -4 addr show dev wlan0 | sed -n 's/.*inet \([0-9.]*\).*/\1/p' | head -n 1)
+	echo "panel: https://$ip:8080"
+	if [ -s "$d/ui-tls.crt" ]; then
+		echo "panel certificate SHA-256: $(sed '/-----/d' "$d/ui-tls.crt" | base64 -d | sha256sum | cut -d' ' -f1)"
+	else
+		echo "panel certificate: made at the first start, then see $d/ctl status"
+	fi
+	return $rc
+}
+
+case "$1" in
+start) start ;;
+# A lost SSH session must not leave the speaker half stopped.
+stop) trap '' HUP; stop </dev/null >/dev/null 2>&1 ;;
+restart) trap '' HUP; stop </dev/null >/dev/null 2>&1; start ;;
+status) status ;;
+finish) finish >/dev/null 2>&1 ;;
+run) run ;;
+*) echo "usage: $0 start|stop|restart|status" >&2; exit 1 ;;
+esac

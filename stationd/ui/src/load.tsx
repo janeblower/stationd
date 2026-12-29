@@ -16,27 +16,17 @@ const clock = (ms: number): string => new Date(ms).toLocaleTimeString("ru-RU", {
 function paths(values: ReadonlyArray<number | null>, kept: number, max: number): { line: string; area: string } {
   const x = (i: number): string => (((kept - values.length + i) / (kept - 1)) * W).toFixed(1);
   const y = (v: number): string => (H - (Math.min(v, max) / max) * H).toFixed(1);
-  const runs: Array<Array<readonly [string, string]>> = [];
+  let line = "";
+  let area = "";
   values.forEach((v, i) => {
     if (v === null) {
       return;
     }
-    if (i === 0 || values[i - 1] === null) {
-      runs.push([]);
-    }
-    runs.at(-1)?.push([x(i), y(v)]);
+    const starts = (values[i - 1] ?? null) === null;
+    const ends = (values[i + 1] ?? null) === null;
+    line += `${starts ? "M" : "L"}${x(i)},${y(v)}`;
+    area += `${starts ? `M${x(i)},${H}` : ""}L${x(i)},${y(v)}${ends ? `L${x(i)},${H}Z` : ""}`;
   });
-  const line = runs.map((r) => `M${r.map((p) => p.join(",")).join("L")}`).join("");
-  const area = runs
-    .map((r) => {
-      const first = r[0];
-      const last = r.at(-1);
-      if (!first || !last) {
-        return "";
-      }
-      return `M${first[0]},${H}L${r.map((p) => p.join(",")).join("L")}L${last[0]},${H}Z`;
-    })
-    .join("");
   return { line, area };
 }
 
@@ -74,15 +64,6 @@ const CHARTS: ReadonlyArray<ChartDef> = [
   },
 ];
 
-type HoverInfo = {
-  x: string;
-  y: string;
-  left: boolean;
-  off: string;
-  time: string;
-  value: string;
-};
-
 function Chart(props: ChartDef & { load: TimedLoad }): JSX.Element {
   const values = (): Array<number | null> => props.values(props.load);
   const max = (): number => props.max(props.load);
@@ -98,25 +79,21 @@ function Chart(props: ChartDef & { load: TimedLoad }): JSX.Element {
     }
   };
   // The hovered sample, or nothing where the history has not reached yet.
-  const hover = (): HoverInfo | null => {
+  const hover = () => {
     const s = slot();
-    if (s === null) {
-      return null;
-    }
-    const n = values().length;
-    const i = s - (kept() - n);
+    const i = (s ?? 0) - (kept() - values().length);
     const v = values()[i];
-    if (v === null || v === undefined) {
+    if (s === null || v === null || v === undefined) {
       return null;
     }
     const x = (s / (kept() - 1)) * 100;
-    const left = s < kept() / 2;
+    const left = x < 50;
     return {
       x: `${x}%`,
       y: `${(1 - Math.min(v, max()) / max()) * 100}%`,
-      left,
-      off: `calc(${left ? x : 100 - x}% + 8px)`,
-      time: clock(props.load.at - (n - 1 - i) * props.load.interval_s * 1000),
+      // The tip opens to the side with more room.
+      tip: { [left ? "left" : "right"]: `calc(${left ? x : 100 - x}% + 8px)` },
+      time: clock(props.load.at - (values().length - 1 - i) * props.load.interval_s * 1000),
       value: `${num(v)} ${props.unit}`,
     };
   };
@@ -152,7 +129,7 @@ function Chart(props: ChartDef & { load: TimedLoad }): JSX.Element {
               <>
                 <div class="cursor" style={{ left: h().x }} />
                 <div class="point" style={{ left: h().x, top: h().y }} />
-                <div class="tip" style={h().left ? { left: h().off } : { right: h().off }}>
+                <div class="tip" style={h().tip}>
                   <span>{h().time}</span>
                   <b>{h().value}</b>
                 </div>
@@ -163,7 +140,7 @@ function Chart(props: ChartDef & { load: TimedLoad }): JSX.Element {
         <div />
         <div class="x">
           <span>−{span()}м</span>
-          <span>−{span() / 2}м</span>
+          <span>−{num(span() / 2)}м</span>
           <span>сейчас</span>
         </div>
       </div>

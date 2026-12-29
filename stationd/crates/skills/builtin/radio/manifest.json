@@ -1,0 +1,59 @@
+{
+  "title": "Радио",
+  "description": "Интернет-радио по названию станции.",
+  "order": 25,
+  "fields": [
+    {
+      "key": "stations",
+      "type": "map",
+      "title": "Станции",
+      "help": "Название и ссылка на поток.",
+      "default": {
+        "Радио Рекорд": "https://hls-01-radiorecord.hostingradio.ru/record/112/playlist.m3u8",
+        "Рекорд Рок": "https://hls-01-radiorecord.hostingradio.ru/record-rock/112/playlist.m3u8",
+        "Максимум": "https://hls-01-maximum.hostingradio.ru/maximum/112/playlist.m3u8",
+        "Русское радио": "https://hls-01-rusradio.hostingradio.ru/rusradio/112/playlist.m3u8",
+        "DFM": "https://hls-01-dfm.hostingradio.ru/dfm/112/playlist.m3u8",
+        "Шансон": "https://hls-01-chanson.hostingradio.ru/chanson/112/playlist.m3u8"
+      }
+    },
+    {"key": "default", "type": "choice", "title": "Станция по умолчанию", "options_from": "station_names"}
+  ],
+  "tools": {
+    "play_radio": {
+      "description": "Play an internet radio station on the speaker.",
+      "parameters": {"type": "object", "properties": {"station": {"type": "string"}}},
+      "uses": ["device"]
+    },
+    "resume_radio": {
+      "description": "Play the radio station paused or stopped on the speaker again.",
+      "parameters": {"type": "object", "properties": {}},
+      "uses": ["device"]
+    }
+  },
+  "skills": {
+    "radio": {
+      "title": "Радио",
+      "description": "Включает интернет-радио на плеере колонки по названию станции.",
+      "examples": ["Включи радио Максимум", "Включи радио", "Выключи радио", "Пауза", "Продолжи"],
+      "tools": ["play_radio", "resume_radio", "stop_playback", "pause_playback"]
+    }
+  },
+  "routes": {
+    "music": {
+      "about": "музыка и радио, например «включи Битлз», «включи радио»",
+      "skills": ["radio"],
+      "rules": [
+        {
+          "match": "^(продолжи|продолжить|продолжай|продолжи играть|играй дальше|сними с паузы)$",
+          "tool": "resume_radio",
+          "args": {"if_paused": true},
+          "say": "Продолжаю."
+        },
+        {"match": "^(продолжи|продолжить|включи снова) радио$", "tool": "resume_radio", "say": "Продолжаю."},
+        {"match": "^(включи|поставь|запусти) радио$", "tool": "resume_radio", "say": "Включаю радио."},
+        {"match": "^(включи|поставь|запусти) радио$", "tool": "play_radio", "say": "Включаю радио."}
+      ]
+    }
+  }
+}

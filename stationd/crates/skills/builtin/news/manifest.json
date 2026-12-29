@@ -1,0 +1,42 @@
+{
+  "title": "Новости",
+  "description": "Свежие заголовки из лент RSS.",
+  "order": 15,
+  "fields": [
+    {
+      "key": "feeds",
+      "type": "list",
+      "title": "Ленты RSS",
+      "default": [
+        "https://rssexport.rbc.ru/rbcnews/news/30/full.rss",
+        "https://tass.ru/rss/v2.xml",
+        "https://ria.ru/export/rss2/archive/index.xml"
+      ]
+    }
+  ],
+  "connections": {"rss": {"base_url": "{feeds}", "hosts": ["{feeds}"], "health": {"path": ""}, "allow_private": true}},
+  "tools": {
+    "get_news": {
+      "description": "Latest news headlines with short descriptions from Russian news agencies. Retell the few most important ones briefly.",
+      "parameters": {"type": "object", "properties": {}},
+      "may_use": ["rss"],
+      "filler": "none"
+    }
+  },
+  "skills": {
+    "news": {
+      "title": "Новости",
+      "description": "Пересказывает свежие заголовки из лент RSS.",
+      "examples": ["Что нового?", "Расскажи новости"],
+      "tools": ["get_news"]
+    }
+  },
+  "routes": {
+    "news": {
+      "about": "сводка новостей, например «что нового», «расскажи новости»",
+      "skills": ["news"],
+      "call": "get_news",
+      "rules": [{"match": "^(расскажи |какие |свежие |главные )?(последние |свежие |главные )?новости|^что нового"}]
+    }
+  }
+}

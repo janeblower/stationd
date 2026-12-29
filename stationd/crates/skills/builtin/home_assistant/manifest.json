@@ -1,0 +1,211 @@
+{
+  "title": "Home Assistant",
+  "description": "Умный дом: свет, розетки, сцены и другие устройства из Home Assistant.",
+  "order": 5,
+  "fields": [
+    {
+      "key": "url",
+      "type": "url",
+      "title": "Адрес",
+      "required": true,
+      "help": "Например http://192.168.1.10:8123. Имени homeassistant.local колонка не найдёт, нужен IP-адрес."
+    },
+    {
+      "key": "token",
+      "type": "secret",
+      "title": "Токен доступа",
+      "required": true,
+      "help": "Профиль в Home Assistant → Безопасность → Долгосрочные токены доступа."
+    },
+    {
+      "key": "domains",
+      "type": "list",
+      "title": "Другие устройства, домены",
+      "help": "Чем управляет навык «Другие устройства».",
+      "default": ["cover", "climate", "media_player", "fan"]
+    },
+    {
+      "key": "todo_entity",
+      "type": "choice",
+      "title": "Список покупок",
+      "options_from": "lists",
+      "default": "todo.shopping_list"
+    },
+    {
+      "key": "wait_for",
+      "type": "multi",
+      "title": "Скрипты, которые отвечают",
+      "options_from": "scripts",
+      "help": "Их завершения колонка дождётся и перескажет ответ."
+    }
+  ],
+  "connections": {
+    "home_assistant": {
+      "type": "home_assistant",
+      "base_url": "{url}",
+      "auth": {"secret": "token", "scheme": "Bearer"},
+      "allow_private": true
+    }
+  },
+  "tools": {
+    "ha_find": {
+      "description": "Find smart home devices and sensors by room or name words and/or domain. Returns entity_id | name | state | area.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "domain": {"description": "e.g. light, switch, sensor", "type": "string"},
+          "query": {"description": "Room or device words, Russian", "type": "string"}
+        }
+      },
+      "uses": ["home_assistant"],
+      "filler": "none"
+    },
+    "ha_state": {
+      "description": "Full state and attributes of one entity.",
+      "parameters": {
+        "type": "object",
+        "properties": {"entity_id": {"description": "e.g. light.kitchen", "type": "string"}},
+        "required": ["entity_id"]
+      },
+      "uses": ["home_assistant"],
+      "filler": "none"
+    },
+    "ha_call": {
+      "description": "Call a Home Assistant service, e.g. light turn_on with data {\"brightness_pct\": 50}, climate set_temperature with {\"temperature\": 22}. Put every target of one command into a single call's entity_id list, e.g. all lights at once. Scenes and scripts are the user's presets: run them with scene turn_on or script turn_on.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "data": {"description": "Extra service fields", "type": "object"},
+          "domain": {"type": "string"},
+          "entity_id": {
+            "description": "e.g. [\"light.kitchen\", \"light.hall\"]",
+            "items": {"type": "string"},
+            "type": "array"
+          },
+          "service": {"description": "e.g. turn_on, turn_off, toggle", "type": "string"}
+        },
+        "required": ["domain", "service", "entity_id"]
+      },
+      "uses": ["home_assistant"],
+      "filler": "none",
+      "settles": true
+    },
+    "run_script": {
+      "description": "Run a Home Assistant script, a preset the user made.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "script": {"type": "string", "description": "The script's id"},
+          "fields": {"type": "object", "description": "Its fields, if it has any"}
+        },
+        "required": ["script"]
+      },
+      "uses": ["home_assistant"],
+      "timeout_s": 20,
+      "filler": "none"
+    },
+    "todo_list": {
+      "description": "Read the open items of a list.",
+      "parameters": {"type": "object", "properties": {"entity": {"type": "string", "description": "A todo.* list"}}},
+      "uses": ["home_assistant"],
+      "filler": "none"
+    },
+    "todo_add": {
+      "description": "Add an item to a list; call once per item.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "entity": {"type": "string", "description": "A todo.* list"},
+          "item": {"description": "One item, as said", "type": "string"}
+        },
+        "required": ["item"]
+      },
+      "uses": ["home_assistant"],
+      "filler": "none"
+    },
+    "todo_remove": {
+      "description": "Remove an item from a list by its name; call once per item.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "entity": {"type": "string", "description": "A todo.* list"},
+          "item": {"description": "One item, as said", "type": "string"}
+        },
+        "required": ["item"]
+      },
+      "uses": ["home_assistant"],
+      "filler": "none"
+    },
+    "find_phone": {
+      "description": "Ring the user's phone loudly, even when it is silenced, to find it. Without a phone named, rings the only one or asks which.",
+      "parameters": {"type": "object", "properties": {"phone": {"type": "string"}}},
+      "uses": ["home_assistant"],
+      "filler": "none"
+    }
+  },
+  "skills": {
+    "light": {
+      "title": "Свет",
+      "description": "Включает и выключает свет, меняет яркость и цвет.",
+      "examples": ["Включи свет в коридоре", "Поставь всем светильникам красный", "Сделай свет на кухне на 30 процентов"],
+      "tools": ["ha_find", "ha_state", "ha_call"],
+      "ha_domains": ["light"]
+    },
+    "switch": {
+      "title": "Розетки и выключатели",
+      "description": "Включает и выключает умные розетки и реле.",
+      "examples": ["Включи чайник", "Выключи розетку в спальне"],
+      "tools": ["ha_find", "ha_state", "ha_call"],
+      "ha_domains": ["switch"]
+    },
+    "scene": {
+      "title": "Сцены и скрипты",
+      "description": "Запускает сцены и скрипты Home Assistant как готовые пресеты.",
+      "examples": ["Включи сцену кино", "Запусти скрипт «ухожу»"],
+      "tools": ["ha_find", "ha_state", "ha_call", "run_script"],
+      "ha_domains": ["scene", "script"]
+    },
+    "devices": {
+      "title": "Другие устройства",
+      "description": "Шторы, климат, медиаплееры и вентиляторы; список доменов настраивается.",
+      "examples": ["Закрой шторы в спальне", "Поставь кондиционер на 22 градуса"],
+      "tools": ["ha_find", "ha_state", "ha_call"],
+      "ha_domains": ["{domains}"]
+    },
+    "lists": {
+      "title": "Списки",
+      "description": "Добавляет, читает и вычёркивает пункты списка покупок или другого списка дел Home Assistant (todo).",
+      "examples": ["Добавь молоко в список покупок", "Что в списке покупок?", "Удали хлеб из списка"],
+      "tools": ["todo_list", "todo_add", "todo_remove"],
+      "ha_domains": ["todo"]
+    },
+    "phone": {
+      "title": "Найди телефон",
+      "description": "Звонит на телефон с приложением Home Assistant: критическое уведомление со звуком даже в беззвучном режиме.",
+      "examples": ["Найди телефон", "Где мой телефон?"],
+      "tools": ["find_phone"],
+      "ha_domains": ["notify"]
+    }
+  },
+  "routes": {
+    "home": {
+      "about": "умный дом: свет, выключатели, розетки, датчики, сценарии, например «включи свет в зале», «яркость 50», «какая температура в спальне»",
+      "skills": ["light", "switch", "scene", "devices"],
+      "rules": [{"match": "^(включи|выключи|зажги|погаси) (свет|лампу|люстру|торшер|ночник)"}]
+    },
+    "lists": {
+      "about": "списки покупок и дел, например «добавь молоко в список», «что в списке»",
+      "skills": ["lists"],
+      "rules": [
+        {
+          "match": "^(добавь|запиши|внеси|убери|удали|вычеркни) .*списо?к|^(что (у меня )?в списке|прочитай список)"
+        }
+      ]
+    },
+    "phone": {
+      "about": "найти потерянный телефон: позвонить на него, например «найди телефон», «где мой телефон»",
+      "skills": ["phone"],
+      "rules": [{"match": "^(найди|позвони на|где) (мой )?телефон"}]
+    }
+  }
+}
