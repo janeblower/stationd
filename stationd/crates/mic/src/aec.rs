@@ -5,15 +5,14 @@
 use std::f32::consts::PI;
 
 use num_complex::Complex32;
+use stationd_helpers::dsp::bessel_i0;
 
-use super::Preset;
+use crate::presets::Preset;
 
 /// New samples a block; a transform spans two.
 pub const BLOCK: usize = 256;
 const N: usize = 2 * BLOCK;
 const BINS: usize = BLOCK + 1;
-/// Default number of references (Station Midi's woofer+left and right tweeter).
-pub const REFS: usize = 2;
 /// Blocks of echo the filter spans: 160 ms.
 const PARTS: usize = 10;
 /// Share of a weight's power that drifts away each block.
@@ -26,36 +25,26 @@ const FLOOR: f32 = 0.1;
 /// Weight of the previous frame in the decision-directed SNR.
 const DECISION: f32 = 0.9;
 
-/// Kaiser-Bessel Derived (`KBD_beta`) analysis/synthesis window of the
-/// stock `libyandex_evil.so` presets (`beta = 4.0`). Satisfies Princen-Bradley
-/// perfect reconstruction (`w[i]^2 + w[i + n/2]^2 == 1`).
-pub fn kbd_window(n: usize, beta: f64) -> Vec<f32> {
-    let half = n / 2;
-    let bessel = |v: f64| {
-        let (mut sum, mut term) = (1.0, 1.0);
-        for k in 1..30 {
-            term *= (v / 2.0 / f64::from(k)).powi(2);
-            sum += term;
-        }
-        sum
-    };
-    let denom = bessel(std::f64::consts::PI * beta);
-    let mut cum = Vec::with_capacity(half + 1);
-    let mut acc = 0.0;
-    for i in 0..=half {
-        let x = 2.0 * i as f64 / half as f64 - 1.0;
-        let k = bessel(std::f64::consts::PI * beta * (1.0 - x * x).max(0.0).sqrt()) / denom;
-        acc += k;
-        cum.push(acc);
-    }
-    let total = cum[half];
-    let mut w = vec![0.0f32; n];
-    for i in 0..half {
-        let v = (cum[i] / total).sqrt() as f32;
-        w[i] = v;
-        w[n - 1 - i] = v;
-    }
-    w
+/// The Kaiser-Bessel derived window of the stock library's presets, its
+/// squares half a window apart add up to one.
+fn kbd_window() -> Vec<f32> {
+    const BETA: f64 = 4.0;
+    let mut total = 0.0;
+    let sums: Vec<f64> = (0..=BLOCK)
+        .map(|i| {
+            let x = 2.0 * i as f64 / BLOCK as f64 - 1.0;
+            total += bessel_i0(std::f64::consts::PI * BETA * (1.0 - x * x).sqrt());
+            total
+        })
+        .collect();
+    let rise = sums[..BLOCK].iter().map(|s| (s / total).sqrt() as f32);
+    rise.clone().chain(rise.rev()).collect()
+}
+
+fn sine_window() -> Vec<f32> {
+    (0..N)
+        .map(|i| (PI * (i as f32 + 0.5) / N as f32).sin())
+        .collect()
 }
 
 struct Fft {
@@ -120,6 +109,63 @@ impl Fft {
     }
 }
 
+/// What the postfilter remembers of one frequency.
+#[derive(Clone)]
+struct Bin {
+    smooth: f32,
+    echo_smooth: f32,
+    /// What the linear filter leaves of the echo: the amplifier and the
+    /// drivers are not linear.
+    share: f32,
+    late: f32,
+    noise: f32,
+    clean: f32,
+}
+
+impl Bin {
+    fn new() -> Self {
+        Self {
+            smooth: 0.0,
+            echo_smooth: 0.0,
+            share: 0.05,
+            late: 0.0,
+            noise: 1e-12,
+            clean: 0.0,
+        }
+    }
+
+    /// The Wiener gain by the powers of the canceller's output, of the echo it
+    /// took out and of the echo it expects to have left.
+    fn gain(&mut self, power: f32, echo_power: f32, residual: f32) -> f32 {
+        self.smooth = 0.8 * self.smooth + 0.2 * power;
+        self.echo_smooth = 0.8 * self.echo_smooth + 0.2 * echo_power;
+        if self.echo_smooth > 30.0 * self.noise {
+            let ratio = (self.smooth - self.noise).max(0.0) / self.echo_smooth;
+            // Speech over the echo only raises the ratio: down fast, up
+            // by 1.5 dB a second.
+            self.share = if ratio < self.share {
+                0.7 * self.share + 0.3 * ratio
+            } else {
+                self.share * 1.0055
+            }
+            .clamp(1e-4, 1.0);
+        }
+        self.late = (self.share * echo_power).max(ECHO_TAIL * self.late);
+        // The noise floor follows the minimum: down at once, up by 3 dB a second.
+        self.noise = if self.smooth < self.noise {
+            self.smooth
+        } else {
+            self.noise * 1.011
+        };
+        let unwanted = residual + self.late + self.noise + 1e-14;
+        let snr =
+            DECISION * self.clean / unwanted + (1.0 - DECISION) * (power / unwanted - 1.0).max(0.0);
+        let gain = (snr / (1.0 + snr)).max(FLOOR);
+        self.clean = gain * gain * power;
+        gain
+    }
+}
+
 pub struct Aec {
     fft: Fft,
     refs: usize,
@@ -136,145 +182,122 @@ pub struct Aec {
     /// The next partition to cut back to one block of impulse response.
     constrained: usize,
     window: Vec<f32>,
-    error_frame: Vec<f32>,
-    echo_frame: Vec<f32>,
-    smooth: Vec<f32>,
-    echo_smooth: Vec<f32>,
-    /// What the linear filter leaves of the echo, per bin: the amplifier
-    /// and the drivers are not linear.
-    share: Vec<f32>,
-    late: Vec<f32>,
-    noise: Vec<f32>,
-    clean: Vec<f32>,
+    /// The last two blocks of the microphone without the echo, and of the echo.
+    error: Vec<f32>,
+    echo: Vec<f32>,
+    /// The variance of the echo left in this block, per bin.
+    residual: Vec<f32>,
+    bins: Vec<Bin>,
     overlap: Vec<f32>,
-    /// Minimum speaker RMS required to adapt filter weights (`feedbackThreshold`).
     feedback_threshold: f32,
-    /// Innovation variance stabilization (`useNewKalman` in `libyandex_evil.so`).
-    use_new_kalman: bool,
-}
-
-impl Default for Aec {
-    fn default() -> Self {
-        Self::new()
-    }
+    new_kalman: bool,
+    // Scratch, to not allocate for every block.
+    time: Vec<f32>,
+    spectrum: Vec<Complex32>,
+    echo_spectrum: Vec<Complex32>,
 }
 
 impl Aec {
-    pub fn new() -> Self {
-        Self::with_refs(REFS)
-    }
-
-    pub fn with_refs(refs: usize) -> Self {
-        let refs = refs.max(1);
+    pub fn new(preset: &Preset) -> Self {
+        let refs = preset.refs();
         let taps = refs * PARTS;
-        let bins = |v: f32| vec![v; BINS];
+        let spectrum = vec![Complex32::ZERO; BINS];
         Self {
             fft: Fft::new(),
             refs,
-            weights: vec![vec![Complex32::ZERO; BINS]; taps],
-            variance: vec![bins(1.0); taps],
-            far: vec![vec![Complex32::ZERO; BINS]; taps],
+            weights: vec![spectrum.clone(); taps],
+            variance: vec![vec![1.0; BINS]; taps],
+            far: vec![spectrum.clone(); taps],
             head: 0,
             far_time: vec![vec![0.0; N]; refs],
-            error_power: bins(0.0),
+            error_power: vec![0.0; BINS],
             constrained: 0,
-            window: (0..N)
-                .map(|i| (PI * (i as f32 + 0.5) / N as f32).sin())
-                .collect(),
-            error_frame: vec![0.0; N],
-            echo_frame: vec![0.0; N],
-            smooth: bins(0.0),
-            echo_smooth: bins(0.0),
-            share: bins(0.05),
-            late: bins(0.0),
-            noise: bins(1e-12),
-            clean: bins(0.0),
+            window: if preset.library_dsp {
+                kbd_window()
+            } else {
+                sine_window()
+            },
+            error: vec![0.0; N],
+            echo: vec![0.0; N],
+            residual: vec![0.0; BINS],
+            bins: vec![Bin::new(); BINS],
             overlap: vec![0.0; BLOCK],
-            feedback_threshold: 0.0,
-            use_new_kalman: false,
+            feedback_threshold: preset.feedback_threshold,
+            new_kalman: preset.new_kalman,
+            time: vec![0.0; N],
+            spectrum: spectrum.clone(),
+            echo_spectrum: spectrum,
         }
-    }
-
-    pub fn for_preset(preset: &Preset, refs: usize) -> Self {
-        let mut aec = Self::with_refs(refs);
-        if preset.library_dsp {
-            aec.window = kbd_window(N, 4.0);
-        }
-        aec.feedback_threshold = preset.aec.feedback_threshold;
-        aec.use_new_kalman = preset.aec.use_new_kalman;
-        aec
     }
 
     fn slot(&self, reference: usize, part: usize) -> usize {
         reference * PARTS + (self.head + part) % PARTS
     }
 
-    /// One block of the microphone without the echo of `refs`, a block late.
-    pub fn process(&mut self, mic: &[f32], refs: [&[f32]; REFS]) -> [f32; BLOCK] {
-        self.process_refs(mic, &refs)
-    }
-
-    /// Same as [`Self::process`] for any number of speaker reference streams
-    /// matching `self.refs`.
-    pub fn process_refs(&mut self, mic: &[f32], refs: &[&[f32]]) -> [f32; BLOCK] {
+    /// The first block of the microphone, `signals[0]`, without the echo of
+    /// the references after it; a block late.
+    pub fn process(&mut self, signals: &[Vec<f32>]) -> [f32; BLOCK] {
+        let (mic, refs) = (&signals[0][..BLOCK], &signals[1..]);
         debug_assert_eq!(refs.len(), self.refs);
-        let (echo, error, residual, ref_rms) = self.cancel(mic, refs);
-        if ref_rms >= self.feedback_threshold {
-            self.adapt(&error, &residual);
+        let loudest = self.listen(refs);
+        self.cancel(mic);
+        if loudest >= self.feedback_threshold {
+            self.adapt();
         }
-        self.postfilter(&echo, &error, &residual)
+        self.postfilter()
     }
 
-    /// The echo estimate, the microphone without it, per-bin residual echo
-    /// variance, and maximum reference RMS.
-    fn cancel(&mut self, mic: &[f32], refs: &[&[f32]]) -> ([f32; BLOCK], Vec<f32>, Vec<f32>, f32) {
+    /// Takes a block of the references; the RMS of the loudest.
+    fn listen(&mut self, refs: &[Vec<f32>]) -> f32 {
         self.head = (self.head + PARTS - 1) % PARTS;
-        let mut max_ref_sq = 0.0f32;
+        let mut loudest = 0f32;
         for (c, x) in refs.iter().enumerate() {
-            let energy = x.iter().map(|s| s * s).sum::<f32>() / x.len().max(1) as f32;
-            max_ref_sq = max_ref_sq.max(energy);
-            self.far_time[c].copy_within(BLOCK.., 0);
-            self.far_time[c][BLOCK..].copy_from_slice(x);
+            let x = &x[..BLOCK];
+            loudest = loudest.max(x.iter().map(|s| s * s).sum::<f32>() / BLOCK as f32);
             let slot = self.slot(c, 0);
+            shift_in(&mut self.far_time[c], x);
             self.fft.forward(&self.far_time[c], &mut self.far[slot]);
         }
-        let mut spectrum = vec![Complex32::ZERO; BINS];
-        let mut residual = vec![0.0; BINS];
+        loudest.sqrt()
+    }
+
+    fn cancel(&mut self, mic: &[f32]) {
+        self.spectrum.fill(Complex32::ZERO);
+        self.residual.fill(0.0);
         for c in 0..self.refs {
             for part in 0..PARTS {
                 let i = c * PARTS + part;
                 let x = &self.far[self.slot(c, part)];
                 for b in 0..BINS {
-                    spectrum[b] += self.weights[i][b] * x[b];
-                    residual[b] += 0.5 * self.variance[i][b] * x[b].norm_sqr();
+                    self.spectrum[b] += self.weights[i][b] * x[b];
+                    self.residual[b] += 0.5 * self.variance[i][b] * x[b].norm_sqr();
                 }
             }
         }
-        let mut time = vec![0.0; N];
-        self.fft.inverse(&spectrum, &mut time);
-        let mut echo = [0.0; BLOCK];
-        echo.copy_from_slice(&time[BLOCK..]);
-        let mut error = vec![0.0; N];
-        for i in 0..BLOCK {
-            error[BLOCK + i] = mic[i] - echo[i];
+        self.fft.inverse(&self.spectrum, &mut self.time);
+        shift_in(&mut self.echo, &self.time[BLOCK..]);
+        shift_in(&mut self.error, mic);
+        for (error, echo) in self.error[BLOCK..].iter_mut().zip(&self.echo[BLOCK..]) {
+            *error -= echo;
         }
-        (echo, error, residual, max_ref_sq.sqrt())
     }
 
-    fn adapt(&mut self, error: &[f32], residual: &[f32]) {
-        let mut spectrum = vec![Complex32::ZERO; BINS];
-        self.fft.forward(error, &mut spectrum);
-        let mut step = vec![0.0; BINS];
+    fn adapt(&mut self) {
+        self.time[..BLOCK].fill(0.0);
+        self.time[BLOCK..].copy_from_slice(&self.error[BLOCK..]);
+        self.fft.forward(&self.time, &mut self.spectrum);
+        let mut step = [0.0; BINS];
         for b in 0..BINS {
-            let innov = if self.use_new_kalman {
-                spectrum[b].norm_sqr() + residual[b]
+            let expected = if self.new_kalman {
+                self.residual[b]
             } else {
-                spectrum[b].norm_sqr()
+                0.0
             };
-            self.error_power[b] = ERROR_SMOOTH * self.error_power[b] + (1.0 - ERROR_SMOOTH) * innov;
-            step[b] = 1.0 / (residual[b] + self.error_power[b] + 1e-10);
+            let innovation = self.spectrum[b].norm_sqr() + expected;
+            self.error_power[b] =
+                ERROR_SMOOTH * self.error_power[b] + (1.0 - ERROR_SMOOTH) * innovation;
+            step[b] = 1.0 / (self.residual[b] + self.error_power[b] + 1e-10);
         }
-        let taps = self.refs * PARTS;
         for c in 0..self.refs {
             for part in 0..PARTS {
                 let i = c * PARTS + part;
@@ -282,76 +305,51 @@ impl Aec {
                 let (w, p) = (&mut self.weights[i], &mut self.variance[i]);
                 for b in 0..BINS {
                     let mu = p[b] * step[b];
-                    w[b] += x[b].conj() * spectrum[b] * mu;
+                    w[b] += x[b].conj() * self.spectrum[b] * mu;
                     let kept = p[b] * (1.0 - 0.5 * mu * x[b].norm_sqr());
                     p[b] = (1.0 - DRIFT) * kept + DRIFT * w[b].norm_sqr();
                 }
             }
         }
         // Each cut costs two transforms: one partition of each reference a block.
-        let mut time = vec![0.0; N];
         for _ in 0..self.refs {
             let i = self.constrained;
-            self.constrained = (i + 1) % taps;
-            self.fft.inverse(&self.weights[i], &mut time);
-            time[BLOCK..].fill(0.0);
-            self.fft.forward(&time, &mut self.weights[i]);
+            self.constrained = (i + 1) % self.weights.len();
+            self.fft.inverse(&self.weights[i], &mut self.time);
+            self.time[BLOCK..].fill(0.0);
+            self.fft.forward(&self.time, &mut self.weights[i]);
         }
     }
 
     /// Wiener gains on frames of two blocks, half overlapped.
-    fn postfilter(&mut self, echo: &[f32], error: &[f32], residual: &[f32]) -> [f32; BLOCK] {
-        self.error_frame.copy_within(BLOCK.., 0);
-        self.error_frame[BLOCK..].copy_from_slice(&error[BLOCK..]);
-        self.echo_frame.copy_within(BLOCK.., 0);
-        self.echo_frame[BLOCK..].copy_from_slice(echo);
-        let windowed = |frame: &[f32]| -> Vec<f32> {
-            frame.iter().zip(&self.window).map(|(a, b)| a * b).collect()
-        };
-        let (error_time, echo_time) = (windowed(&self.error_frame), windowed(&self.echo_frame));
-        let mut spectrum = vec![Complex32::ZERO; BINS];
-        let mut echo_spectrum = vec![Complex32::ZERO; BINS];
-        self.fft.forward(&error_time, &mut spectrum);
-        self.fft.forward(&echo_time, &mut echo_spectrum);
-        for b in 0..BINS {
-            let power = spectrum[b].norm_sqr();
-            let echo_power = echo_spectrum[b].norm_sqr();
-            self.smooth[b] = 0.8 * self.smooth[b] + 0.2 * power;
-            self.echo_smooth[b] = 0.8 * self.echo_smooth[b] + 0.2 * echo_power;
-            if self.echo_smooth[b] > 30.0 * self.noise[b] {
-                let ratio = (self.smooth[b] - self.noise[b]).max(0.0) / self.echo_smooth[b];
-                // Speech over the echo only raises the ratio: down fast, up
-                // by 1.5 dB a second.
-                self.share[b] = if ratio < self.share[b] {
-                    0.7 * self.share[b] + 0.3 * ratio
-                } else {
-                    self.share[b] * 1.0055
-                }
-                .clamp(1e-4, 1.0);
+    fn postfilter(&mut self) -> [f32; BLOCK] {
+        for (frame, spectrum) in [
+            (&self.error, &mut self.spectrum),
+            (&self.echo, &mut self.echo_spectrum),
+        ] {
+            for ((t, x), w) in self.time.iter_mut().zip(frame).zip(&self.window) {
+                *t = x * w;
             }
-            self.late[b] = (self.share[b] * echo_power).max(ECHO_TAIL * self.late[b]);
-            // The noise floor follows the minimum: down at once, up by 3 dB a second.
-            self.noise[b] = if self.smooth[b] < self.noise[b] {
-                self.smooth[b]
-            } else {
-                self.noise[b] * 1.011
-            };
-            let unwanted = residual[b] + self.late[b] + self.noise[b] + 1e-14;
-            let snr = DECISION * self.clean[b] / unwanted
-                + (1.0 - DECISION) * (power / unwanted - 1.0).max(0.0);
-            let gain = (snr / (1.0 + snr)).max(FLOOR);
-            self.clean[b] = gain * gain * power;
-            spectrum[b] *= gain;
+            self.fft.forward(&self.time, spectrum);
         }
-        let mut frame = vec![0.0; N];
-        self.fft.inverse(&spectrum, &mut frame);
-        let mut out = [0.0; BLOCK];
-        for i in 0..BLOCK {
-            out[i] = self.overlap[i] + frame[i] * self.window[i];
-            self.overlap[i] = frame[BLOCK + i] * self.window[BLOCK + i];
+        for (b, bin) in self.bins.iter_mut().enumerate() {
+            let power = self.spectrum[b].norm_sqr();
+            let echo_power = self.echo_spectrum[b].norm_sqr();
+            self.spectrum[b] *= bin.gain(power, echo_power, self.residual[b]);
         }
-        out
+        self.fft.inverse(&self.spectrum, &mut self.time);
+        std::array::from_fn(|i| {
+            let out = self.overlap[i] + self.time[i] * self.window[i];
+            self.overlap[i] = self.time[BLOCK + i] * self.window[BLOCK + i];
+            out
+        })
     }
+}
+
+/// Drops the older of the two blocks `frame` holds for a new one.
+fn shift_in(frame: &mut [f32], block: &[f32]) {
+    frame.copy_within(BLOCK.., 0);
+    frame[BLOCK..].copy_from_slice(block);
 }
 
 #[cfg(test)]
@@ -359,7 +357,7 @@ mod tests {
     use super::*;
 
     /// White noise in [-1, 1) from xorshift.
-    pub(crate) fn noise(seed: u64) -> impl FnMut() -> f32 {
+    fn noise(seed: u64) -> impl FnMut() -> f32 {
         let mut state = seed;
         move || {
             state ^= state << 13;
@@ -410,14 +408,28 @@ mod tests {
             .collect()
     }
 
-    fn run(mic: &[f32], refs: [&[f32]; REFS]) -> Vec<f32> {
-        let mut aec = Aec::new();
+    fn run(mic: &[f32], refs: [&[f32]; 2]) -> Vec<f32> {
+        let mut aec = Aec::new(Preset::named("cucumber").unwrap());
+        let mut signals = [mic, refs[0], refs[1]].map(<[f32]>::to_vec);
         let mut out = Vec::new();
-        for k in 0..mic.len() / BLOCK {
-            let at = k * BLOCK..(k + 1) * BLOCK;
-            out.extend(aec.process(&mic[at.clone()], [&refs[0][at.clone()], &refs[1][at]]));
+        for _ in 0..mic.len() / BLOCK {
+            out.extend(aec.process(&signals));
+            for signal in &mut signals {
+                signal.drain(..BLOCK);
+            }
         }
         out
+    }
+
+    #[test]
+    fn the_windows_add_up_to_one() {
+        for w in [kbd_window(), sine_window()] {
+            assert_eq!(w.len(), N);
+            for i in 0..BLOCK {
+                let sum = w[i] * w[i] + w[i + BLOCK] * w[i + BLOCK];
+                assert!((sum - 1.0).abs() < 1e-4, "{i}: {sum}");
+            }
+        }
     }
 
     #[test]
