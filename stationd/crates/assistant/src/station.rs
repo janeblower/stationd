@@ -529,8 +529,11 @@ impl Speaker for Station {
             Command::Play(stream) => format!("play {}", stream.id),
             command => format!("{command:?}"),
         };
+        // The night skill sets these again every minute.
+        let routine = matches!(command, Command::VolumeCap(_) | Command::SpeechMode { .. });
         let done = self.carry_out(command, by);
         match &done {
+            Ok(_) if routine && by == By::Skill => {}
             Ok(_) => log(format_args!("speaker: {what}, by {by:?}")),
             Err(err) => log(format_args!("speaker: {what}, by {by:?}: {err}")),
         }
