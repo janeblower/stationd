@@ -198,9 +198,13 @@ impl Live {
             .memory()
             .device_state(&self.identity.device_id, &tz, &state);
         let sounds = matches!(query, Query::Voice);
-        Ok(session.request(sounds, |request_id| {
+        let request = session.request(sounds, |request_id| {
             request::alice(&self.identity, token, &tz, device, query, request_id)
-        }))
+        });
+        if matches!(query, Query::Text(_)) {
+            request.go_on();
+        }
+        Ok(request)
     }
 
     /// Tells the cloud what became of its stream; no answer is waited for.

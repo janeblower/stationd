@@ -744,6 +744,28 @@ async fn a_question_given_up_is_taken_back() {
     assert_eq!(next(&mut frames).await, id);
 }
 
+#[tokio::test]
+async fn a_typed_question_is_followed_by_the_word_to_go_on() {
+    let mut asked = String::new();
+    // As Uniproxy, which waits for that word before it answers.
+    let f = alice(move |frame| {
+        Some(match frame {
+            In::Event(header, C::TextInput(_)) => {
+                asked = header.message_id;
+                vec![]
+            }
+            In::Event(_, C::Continue(request)) => {
+                assert_eq!(request.request_message_id, asked);
+                vec![silent(&asked, "Привет!", vec![])]
+            }
+            _ => vec![],
+        })
+    })
+    .await;
+    let reply = f.alice.ask("привет", true, SOON).await.unwrap();
+    assert_eq!(reply.text, "Привет!");
+}
+
 fn player(f: &Fixture, id: &str, what: What) {
     f.speaker.emit(PlayerEvent {
         id: id.into(),
