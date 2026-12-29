@@ -1,34 +1,25 @@
 import type { JSX } from "@solidjs/web";
-import { Show } from "solid-js";
-import { cfg } from "./state.ts";
-import type { BalanceEntry, LimitWindow, ProviderLimitsData } from "./types.ts";
-import "./overview.css";
+import { createSignal, For, onSettled, Show } from "solid-js";
+import { ask, say } from "../dialog.tsx";
+import { KeyDialog } from "../models.tsx";
+import { cfg, guard, loadModels, models, patch } from "../state.ts";
+import type { LimitWindow, Provider, ProviderLimits } from "../types.ts";
+import { money, zoned } from "../util.ts";
 
-// Below this share of free requests left, the router puts free decision models last.
-export const FREE_LOW = 0.1;
-
-const money = (v: number | undefined): string =>
-  typeof v === "number" ? `$${v.toLocaleString("ru-RU", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}` : "—";
+// Below this share of what is left a meter warns; the router then puts free models last.
+const FREE_LOW = 0.1;
 
 const date = (iso: string | undefined): string => (iso ? new Date(iso).toLocaleDateString("ru-RU") : "");
 
-const zoned = (d: Date, opts: Intl.DateTimeFormatOptions): string => {
-  try {
-    return d.toLocaleString("ru-RU", { ...opts, timeZone: cfg.timezone || undefined });
-  } catch {
-    return d.toLocaleString("ru-RU", opts);
-  }
-};
-
-const clock = (d: Date): string => zoned(d, { hour: "2-digit", minute: "2-digit" });
-
 // Within a day the time says it; further off, the date.
 const resetAt = (ms: number): string => {
-  const d = new Date(ms);
-  return d.getTime() - Date.now() < 86_400_000 ? `сброс в ${clock(d)}` : `сброс ${zoned(d, { day: "2-digit", month: "2-digit" })}`;
+  const zone = cfg().timezone;
+  return ms - Date.now() < 86_400_000
+    ? `сброс в ${zoned(ms, { hour: "2-digit", minute: "2-digit" }, zone)}`
+    : `сброс ${zoned(ms, { day: "2-digit", month: "2-digit" }, zone)}`;
 };
 
-export const freeLow = (l: ProviderLimitsData | undefined): boolean => {
+const freeLow = (l: ProviderLimits | undefined): boolean => {
   const f = l?.free_model_daily_requests;
   return Boolean(f?.limit) && (f?.remaining ?? 0) / (f?.limit ?? 1) < FREE_LOW;
 };
@@ -84,7 +75,7 @@ function Window(props: { label: string; window: LimitWindow }): JSX.Element {
 }
 
 /** Provider limits: a CommandCode subscription's windows, or OpenRouter's from `GET /key`. */
-export function Limits(props: { limits?: ProviderLimitsData; quiet?: boolean }): JSX.Element {
+function Limits(props: { limits: ProviderLimits | null }): JSX.Element {
   return (
     <Show when={props.limits}>
       {(l) => {
@@ -108,9 +99,6 @@ export function Limits(props: { limits?: ProviderLimitsData; quiet?: boolean }):
                 />
               )}
             </Show>
-            <Show when={!props.quiet && freeLow(l())}>
-              <p class="alert warn">Бесплатных запросов меньше 10%: маршрутизатор сначала спрашивает платные модели.</p>
-            </Show>
             <Show when={typeof limit() === "number"}>
               <Meter
                 label="Бюджет"
@@ -129,23 +117,69 @@ export function Limits(props: { limits?: ProviderLimitsData; quiet?: boolean }):
   );
 }
 
-/** One provider's column: name, balance, subscription end and its limits. */
-export function ProviderLimits(props: { balance: BalanceEntry; quiet?: boolean }): JSX.Element {
-  const b = (): BalanceEntry => props.balance;
+const used = (id: string): boolean =>
+  [...cfg().models, ...cfg().hearing, ...cfg().voices, ...(cfg().router.models ?? [])].some((r) => r.provider === id);
+
+const remove = async (p: Provider): Promise<void> => {
+  if (!(await ask({ title: `Удалить «${p.title}»?`, text: "Адрес и ключ сотрутся с колонки.", action: "Удалить" }))) {
+    return;
+  }
+  void guard(async () => {
+    await patch({ providers: { [p.id]: null } }, { secrets: p.key ? { [`providers/${p.id}`]: null } : {} });
+    say({ text: `«${p.title}» удалён.` });
+  });
+};
+
+export function LimitsPage(): JSX.Element {
+  const [replacing, setReplacing] = createSignal<string | null>(null);
+  onSettled(() => {
+    void guard(loadModels);
+  });
   return (
-    <div class="purse">
-      <div>
-        <div class="hint">{b().provider}</div>
-        {b().error ? (
-          <div class="bad" title={b().error}>
-            баланс не узнать
-          </div>
-        ) : (
-          <div class="sum">{money(b().balance)}</div>
-        )}
-        <Show when={b().limits?.period_end}>{(end) => <div class="hint small">до {date(end())}</div>}</Show>
+    <>
+      <div class="purses">
+        <For
+          each={models()?.providers ?? []}
+          keyed={(p) => p.id}
+          fallback={<p class="hint">{models() ? "Сервисов с ключами нет: отвечает Алиса." : "Загрузка…"}</p>}
+        >
+          {(p) => (
+            <section class="card">
+              <div class="bar">
+                <h2 class="grow">{p().title}</h2>
+                <Show when={p().balance !== null}>
+                  <b class="big">{money(p().balance)}</b>
+                </Show>
+              </div>
+              <Show when={p().url}>
+                <code>{p().url}</code>
+              </Show>
+              <Limits limits={p().limits} />
+              <Show when={p().limits?.period_end}>{(end) => <p class="hint">Подписка до {date(end())}</p>}</Show>
+              <Show when={p().checked_s !== null}>
+                <p class="hint">Проверено {Math.round((p().checked_s ?? 0) / 60)} мин назад</p>
+              </Show>
+              <div class="bar end">
+                <button type="button" class="small" onClick={() => setReplacing(p().id)}>
+                  {p().key ? "Заменить ключ" : "Задать ключ"}
+                </button>
+                <button
+                  type="button"
+                  class="small ghost danger"
+                  disabled={used(p().id)}
+                  title={used(p().id) ? "Сначала уберите его модели и голоса" : undefined}
+                  onClick={() => void remove(p())}
+                >
+                  Удалить
+                </button>
+              </div>
+            </section>
+          )}
+        </For>
       </div>
-      <Limits limits={b().limits} quiet={props.quiet} />
-    </div>
+      <Show when={replacing()} keyed>
+        {(id) => <KeyDialog provider={id} onClose={() => setReplacing(null)} />}
+      </Show>
+    </>
   );
 }

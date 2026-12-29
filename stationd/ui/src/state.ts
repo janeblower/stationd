@@ -1,182 +1,98 @@
-import { createSignal, createStore } from "solid-js";
-import type { ChainStage, ConnectionType, JsonValue, ProviderConfig, ProviderKind, StationConfig } from "./types.ts";
+import type { Accessor } from "solid-js";
+import { createSignal, onCleanup } from "solid-js";
+import { apiJson, errorMessage, errorStatus } from "./api.ts";
+import { say } from "./dialog.tsx";
+import type { Config, ConfigResponse, Home, Integration, JsonObject, ModelsResponse } from "./types.ts";
+import { hasList, inverse, merged } from "./util.ts";
 
-// The whole config as the server sent it: fields the UI does not know about
-// are kept and sent back untouched.
-export const [cfg, setCfg] = createStore<StationConfig>({});
-// Provider name -> whether its key file holds a key.
-export const [keys, setKeys] = createStore<Record<string, boolean>>({});
-// Provider name -> a key typed in but not saved yet. Never read back from the server.
-export const [newKeys, setNewKeys] = createStore<Record<string, string>>({});
-// The same two for the secrets of http connections, by connection id.
-export const [connKeys, setConnKeys] = createStore<Record<string, boolean>>({});
-export const [newConnKeys, setNewConnKeys] = createStore<Record<string, string>>({});
-// The config as last loaded; edits are measured against it.
-const [saved, setSaved] = createSignal<StationConfig>({});
-// Of the config file the edits started from; a save from an older one is refused.
-let loadedRevision = "";
-export const revision = (): string => loadedRevision;
+const same = (a: unknown, b: unknown): boolean => JSON.stringify(a) === JSON.stringify(b);
 
-export function loaded(
-  config: StationConfig,
-  keyState: Record<string, boolean>,
-  connKeyState: Record<string, boolean> | undefined,
-  rev: string,
-): void {
-  loadedRevision = rev;
-  setCfg(() => config);
-  setSaved(structuredClone(config));
-  setKeys(() => keyState);
-  setNewKeys(() => ({}));
-  setConnKeys(() => connKeyState ?? {});
-  setNewConnKeys(() => ({}));
+// An answer equal to the last one changes nothing, so a poll leaves open menus and fields alone.
+function remote<T extends object>(path: string): readonly [Accessor<T | undefined>, () => Promise<void>] {
+  const [value, setValue] = createSignal<T | undefined>(undefined, { equals: same });
+  const load = async (): Promise<void> => {
+    const next = await apiJson<T>(path);
+    setValue(() => next);
+  };
+  return [value, load];
 }
 
-export const edit = setCfg;
+export const [home, loadHome] = remote<Home>("/api/home");
+export const [models, loadModels] = remote<ModelsResponse>("/api/models");
+export const [skills, loadSkills] = remote<{ integrations: Array<Integration> }>("/api/integrations");
+export const [saved, loadConfig] = remote<ConfigResponse>("/api/config");
 
-/** A provider's kind; providers without one are OpenAI-compatible. */
-export const kindOf = (p: ProviderConfig | undefined): ProviderKind => p?.kind ?? "openai";
+/** The config with the defaults filled in; read only after `loadConfig`. */
+export const cfg = (): Config => {
+  const s = saved();
+  // oxlint-disable-next-line typescript/no-unsafe-type-assertion
+  return merged(s?.defaults ?? {}, s?.config ?? {}) as Config;
+};
 
-/** Whether provider `p` can serve chain `stage` (stt, llm or tts). */
-export function serves(p: ProviderConfig | undefined, stage: ChainStage): boolean {
-  const kind = kindOf(p);
-  if (kind === "openai" || kind === "alice") {
+/** Runs `fn`; an error goes to the toast. False if it failed. */
+export async function guard(fn: () => Promise<void>): Promise<boolean> {
+  try {
+    await fn();
     return true;
-  }
-  if (stage === "llm") {
+  } catch (error) {
+    if (errorStatus(error) !== 401) {
+      say({ bad: true, text: errorMessage(error) });
+    }
     return false;
   }
-  if (kind === "websocket") {
-    return stage === "stt";
-  }
-  if (kind === "http") {
-    return Boolean(p?.[stage]);
-  }
-  return true;
 }
 
-/** The name of the first Alice provider, if any. */
-export const aliceName = (): string | undefined => Object.entries(cfg.providers ?? {}).find(([, p]) => kindOf(p) === "alice")?.[0];
-export const aliceOn = (): boolean => Object.values(cfg.providers ?? {}).some((p) => kindOf(p) === "alice" && p.enabled);
-/** Alice works through the speaker's own account, not through aliced. */
-export const aliceNative = (): boolean => Boolean(cfg.yandex?.enabled);
-/** With no chain to go along, native Alice takes the phrases whole. */
-export const aliceTakesPhrases = (): boolean => aliceNative() && !(cfg.stt?.length && cfg.llm?.length && cfg.tts?.length);
-
-/** Provider names, or only those that can serve `stage`. */
-export const providerNames = (stage?: ChainStage): Array<string> =>
-  Object.entries(cfg.providers ?? {}).flatMap(([n, p]) => (!stage || serves(p, stage) ? [n] : []));
-
-/** Connection ids of `type` across all packages. */
-export const connectionIds = (type: ConnectionType): Array<string> =>
-  Object.values(cfg.plugins ?? {}).flatMap((p) => Object.entries(p.connections ?? {}).flatMap(([id, c]) => (c.type === type ? [id] : [])));
-
-export const voiceNames = (): Array<string> => (cfg.tts ?? []).map((r) => r.name);
-
-type DynamicRecord = { [key: string]: JsonValue | DynamicRecord | undefined };
-
-function asRecord(value: unknown): DynamicRecord | undefined {
-  if (typeof value === "object" && value !== null && !Array.isArray(value)) {
-    // oxlint-disable-next-line typescript/no-unsafe-type-assertion
-    return value as DynamicRecord;
-  }
-  return undefined;
+/** Reads again what a change could have touched. */
+export async function refresh(): Promise<void> {
+  await Promise.all([loadConfig(), loadHome(), models() && loadModels(), skills() && loadSkills()]);
 }
 
-export function getPath(obj: unknown, path: string): JsonValue | undefined {
-  let current: unknown = obj;
-  for (const key of path.split(".")) {
-    const rec = asRecord(current);
-    if (!rec) {
-      return undefined;
+type PatchOptions = { secrets?: Record<string, string | null>; replace?: boolean };
+
+export async function patch(change: JsonObject, opts: PatchOptions = {}): Promise<void> {
+  const revision = opts.replace || hasList(change) ? saved()?.revision : undefined;
+  try {
+    await apiJson("/api/config", { patch: change, ...opts, revision });
+  } catch (error) {
+    if (errorStatus(error) !== 409) {
+      throw error;
     }
-    current = rec[key];
+    await loadConfig();
+    throw new Error("Настройки успели измениться в другом месте. Свежие уже загружены, повторите действие.", { cause: error });
   }
-  // oxlint-disable-next-line typescript/no-unsafe-type-assertion
-  return current as JsonValue | undefined;
+  await refresh();
 }
 
-export const savedValue = (path: string): JsonValue | undefined => getPath(saved(), path);
-export const savedConfig = saved;
+/** Applies a change at once and offers to take it back. */
+export const applyNow = (change: JsonObject, text: string): Promise<boolean> =>
+  guard(async () => {
+    const back = inverse(saved()?.config ?? {}, change);
+    await patch(change);
+    say({ text, undo: () => void guard(() => patch(back)) });
+  });
 
-export function setPath(obj: unknown, path: string, value: JsonValue | undefined, keep = false): void {
-  const ks = path.split(".");
-  const last = ks.pop();
-  if (last === undefined) {
-    return;
-  }
-  let cur = asRecord(obj);
-  if (!cur) {
-    return;
-  }
-  for (const k of ks) {
-    let next = asRecord(cur[k]);
-    if (!next) {
-      next = {};
-      cur[k] = next;
-    }
-    cur = next;
-  }
-  if (keep) {
-    cur[last] = value;
-  } else {
-    put(cur, last, value);
-  }
+// Forms under «Дополнительно» holding edits that are not saved; leaving one asks first.
+const unsaved = new Set<object>();
+export const hasUnsaved = (): boolean => unsaved.size > 0;
+export const dropUnsaved = (): void => unsaved.clear();
+
+export type Draft<T> = { value: Accessor<T>; dirty: Accessor<boolean>; set: (next: T) => void; reset: () => void };
+
+/** A copy of `source()` being edited; until the first edit it follows the source. */
+export function createDraft<T extends object>(source: () => T): Draft<T> {
+  const key = {};
+  const [draft, setDraft] = createSignal<T | null>(null);
+  onCleanup(() => unsaved.delete(key));
+  return {
+    value: () => draft() ?? source(),
+    dirty: () => draft() !== null,
+    set: (next) => {
+      unsaved.add(key);
+      setDraft(() => next);
+    },
+    reset: () => {
+      unsaved.delete(key);
+      setDraft(null);
+    },
+  };
 }
-
-/** Removes `path` if it is an empty object, then each parent left empty. */
-export function prune(obj: unknown, path: string): void {
-  const ks = path.split(".");
-  for (let n = ks.length; n > 0; n--) {
-    const parent = asRecord(n > 1 ? getPath(obj, ks.slice(0, n - 1).join(".")) : obj);
-    const key = ks[n - 1];
-    if (!parent || key === undefined) {
-      continue;
-    }
-    const v = parent[key];
-    const empty = typeof v === "object" && v !== null && !Array.isArray(v) && Object.keys(v).length === 0;
-    if (v !== undefined && !empty) {
-      return;
-    }
-    delete parent[key];
-  }
-}
-
-export function put<T extends Record<string, unknown>, K extends keyof T & string>(obj: T, key: K, value: T[K] | "" | undefined): void {
-  if (value === undefined || value === "") {
-    delete obj[key];
-  } else {
-    obj[key] = value;
-  }
-}
-
-// Arrays count as one value: a reordered chain is one change, not one per field.
-// An empty object is a value too: a section switched on with server defaults.
-function flatten(value: unknown, path: string, out: Record<string, string | undefined>): Record<string, string | undefined> {
-  const rec = asRecord(value);
-  if (rec && Object.keys(rec).length > 0) {
-    for (const k of Object.keys(rec)) {
-      flatten(rec[k], path ? `${path}.${k}` : k, out);
-    }
-  } else {
-    out[path] = JSON.stringify(value);
-  }
-  return out;
-}
-
-/** Paths that differ from the loaded config, plus providers with a new key. */
-export function changes(): Array<string> {
-  const now = flatten(cfg, "", {});
-  const was = flatten(saved(), "", {});
-  const paths = [...new Set([...Object.keys(now), ...Object.keys(was)])].filter((p) => now[p] !== was[p]);
-  for (const n of Object.keys(newKeys)) {
-    paths.push(`providers.${n}.key`);
-  }
-  for (const id of Object.keys(newConnKeys)) {
-    paths.push(`connections.${id}.secret`);
-  }
-  return paths.sort((a, b) => a.localeCompare(b));
-}
-
-export const changedUnder = (prefixes: ReadonlyArray<string>): Array<string> =>
-  changes().filter((p) => prefixes.some((pre) => p === pre || p.startsWith(`${pre}.`)));

@@ -1,10 +1,10 @@
 import type { JSX } from "@solidjs/web";
 import { createSignal, For, Show, onCleanup, onSettled } from "solid-js";
 import { api, apiJson, errorMessage } from "./api.ts";
-import { Ico } from "./chains.tsx";
-import { ErrorText, Modal, ask, say, useAction } from "./dialog.tsx";
-import { Check, Num, Text } from "./fields.tsx";
-import type { GuardFn, WifiChangeRequest, WifiKnownNetwork, WifiMode, WifiScanResponse, WifiSeenNetwork, WifiView } from "./types.ts";
+import { CancelButton, ErrorText, Modal, ask, say, useAction } from "./dialog.tsx";
+import { Check, Ico, More, Num, Text } from "./fields.tsx";
+import { guard } from "./state.ts";
+import type { WifiChangeRequest, WifiKnownNetwork, WifiMode, WifiSeenNetwork, WifiView } from "./types.ts";
 
 const POLL_MS = 3000;
 const MODES: Record<WifiMode, string> = { client: "Клиент сети", trying: "Переключение…", setup: "Точка настройки" };
@@ -13,7 +13,6 @@ const D = {
   edit: "M4 20h4L19 9l-4-4L4 16zM13 7l4 4",
   remove: "M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3",
   add: "M12 5v14M5 12h14",
-  help: "M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18zM9.5 9.5a2.5 2.5 0 1 1 3.5 2.3c-.6.3-1 .9-1 1.6v.6M12 17h.01",
 } as const;
 const ARCS: ReadonlyArray<string> = ["M12 19.5h.01", "M9 16a5 5 0 0 1 6 0", "M5.5 12.5a10 10 0 0 1 13 0", "M2 9a15 15 0 0 1 20 0"];
 
@@ -62,27 +61,12 @@ const IconButton = (props: IconButtonProps): JSX.Element => (
   </button>
 );
 
-// A popover closes itself on a click elsewhere and on Esc; scrolling would leave it adrift.
-function placeHelp(e: ToggleEvent & { currentTarget: HTMLDivElement }): void {
-  if (e.newState !== "open") {
-    return;
-  }
-  const pop = e.currentTarget;
-  const trigger = document.querySelector(`[popovertarget="${pop.id}"]`);
-  if (!trigger) {
-    return;
-  }
-  const r = trigger.getBoundingClientRect();
-  pop.style.bottom = `${innerHeight - r.top + 6}px`;
-  pop.style.right = `${Math.max(8, innerWidth - r.right)}px`;
-  addEventListener("scroll", () => pop.hidePopover(), { once: true, capture: true });
-}
-
 type EditNetwork = {
   id?: number;
   ssid: string;
   priority?: number;
   connect?: boolean;
+  current?: boolean;
 };
 
 type WifiState = WifiView | { error: string };
@@ -92,7 +76,7 @@ function isWifiError(v: WifiState): v is { error: string } {
 }
 
 // A switch cuts the panel off for up to a minute: the page keeps polling and catches up.
-export function Wifi(props: { guard: GuardFn }): JSX.Element {
+export function Wifi(): JSX.Element {
   const [view, setView] = createSignal<WifiState | undefined>(undefined);
   const [seen, setSeen] = createSignal<Array<WifiSeenNetwork> | undefined>(undefined);
   const [editing, setEditing] = createSignal<EditNetwork | null>(null);
@@ -111,8 +95,8 @@ export function Wifi(props: { guard: GuardFn }): JSX.Element {
     return v && !isWifiError(v) ? v : undefined;
   };
   const busy = (): boolean => currentView()?.state.mode !== "client";
-  const change = (body: WifiChangeRequest): Promise<void> =>
-    props.guard(async () => {
+  const change = (body: WifiChangeRequest): Promise<boolean> =>
+    guard(async () => {
       await api("/api/wifi/change", body);
       say({
         text:
@@ -122,11 +106,11 @@ export function Wifi(props: { guard: GuardFn }): JSX.Element {
       });
       load();
     });
-  const scan = (): Promise<void> =>
-    props.guard(async () => {
+  const scan = (): Promise<boolean> =>
+    guard(async () => {
       setScanning(true);
       try {
-        setSeen((await apiJson<WifiScanResponse>("/api/wifi/scan", {})).seen);
+        setSeen((await apiJson<{ seen: Array<WifiSeenNetwork> }>("/api/wifi/scan", {})).seen);
       } finally {
         setScanning(false);
       }
@@ -155,17 +139,14 @@ export function Wifi(props: { guard: GuardFn }): JSX.Element {
     ) {
       return;
     }
-    void props.guard(async () => {
+    void guard(async () => {
       await api("/api/wifi/setup", {});
       load();
     });
   };
 
   return (
-    <section>
-      <div class="head">
-        <h1>Wi-Fi</h1>
-      </div>
+    <>
       <Show when={view()} fallback={<p class="hint">Загрузка…</p>}>
         {(v) => (
           <Show when={currentView()} fallback={<p class="alert bad">{isWifiError(v()) ? v().error : ""}</p>}>
@@ -197,15 +178,11 @@ export function Wifi(props: { guard: GuardFn }): JSX.Element {
                       <button type="button" onClick={() => void setup()} disabled={w().state.mode === "trying"}>
                         {w().state.mode === "setup" ? "Выключить точку" : "Поднять точку"}
                       </button>
-                      <span class="grow" />
-                      <button type="button" class="ghost icon-btn" popovertarget="setup-help" aria-label="Подробнее" title="Подробнее">
-                        <Ico d={D.help} />
-                      </button>
                     </div>
-                    <div id="setup-help" class="wifi-help" popover onToggle={placeHelp}>
+                    <More>
                       Поднимается сама, если известных сетей нет 3 минуты, или по кнопке «действие», зажатой 5 секунд. Пароль виден и на
                       табло. Страница настройки — http://{w().setup.address}/
-                    </div>
+                    </More>
                   </section>
                 </div>
                 <section class="card">
@@ -239,7 +216,7 @@ export function Wifi(props: { guard: GuardFn }): JSX.Element {
                           label="Изменить"
                           d={D.edit}
                           disabled={busy()}
-                          onClick={() => setEditing({ id: n.id, ssid: n.ssid, priority: n.priority })}
+                          onClick={() => setEditing({ id: n.id, ssid: n.ssid, priority: n.priority, current: n.current })}
                         />
                         <IconButton label="Удалить" class="danger" d={D.remove} disabled={busy()} onClick={() => void remove(n)} />
                       </div>
@@ -284,19 +261,19 @@ export function Wifi(props: { guard: GuardFn }): JSX.Element {
         )}
       </Show>
       <Show when={editing()} keyed>
-        {(e) => <Edit network={e} guard={props.guard} onClose={() => setEditing(null)} onDone={load} />}
+        {(e) => <Edit network={e} onClose={() => setEditing(null)} onDone={load} />}
       </Show>
-    </section>
+    </>
   );
 }
 
-function Edit(props: { network: EditNetwork; guard: GuardFn; onClose: () => void; onDone: () => void }): JSX.Element {
+function Edit(props: { network: EditNetwork; onClose: () => void; onDone: () => void }): JSX.Element {
   const known = props.network.id !== undefined;
   const [ssid, setSsid] = createSignal(props.network.ssid);
   const [password, setPassword] = createSignal("");
   const [priority, setPriority] = createSignal<number | undefined>(props.network.priority);
   const [connect, setConnect] = createSignal(Boolean(props.network.connect));
-  const { busy, error, run } = useAction(props.guard);
+  const { busy, error, run } = useAction();
   const save = (): Promise<void> =>
     run(async () => {
       const body: WifiChangeRequest = { action: "save", ssid: ssid().trim(), connect: connect() };
@@ -326,13 +303,15 @@ function Edit(props: { network: EditNetwork; guard: GuardFn; onClose: () => void
         onValue={setPassword}
       />
       <Num label="Приоритет" value={priority()} placeholder={known ? "" : "выше всех"} onValue={setPriority} />
-      <Check label="Подключиться сейчас (вернусь, если не выйдет за минуту)" value={connect()} onValue={setConnect} />
+      <Show
+        when={!props.network.current}
+        fallback={<p class="hint">Колонка в этой сети: новое имя или пароль она сразу проверит и вернётся, если не выйдет.</p>}
+      >
+        <Check label="Подключиться сейчас (вернусь, если не выйдет за минуту)" value={connect()} onValue={(on) => void setConnect(on)} />
+      </Show>
       <ErrorText error={error()} />
       <div class="bar end">
-        <span class="grow" />
-        <button type="button" onClick={props.onClose}>
-          Отменить
-        </button>
+        <CancelButton onClick={props.onClose} />
         <button type="button" class="primary" disabled={busy() || !ssid().trim()} onClick={() => void save()}>
           Сохранить
         </button>
