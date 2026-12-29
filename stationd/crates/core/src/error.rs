@@ -2,7 +2,6 @@ use std::time::Duration;
 
 use stationd_helpers::audio::AudioError;
 use stationd_helpers::http;
-use stationd_helpers::legacy::http::TimedOut;
 
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum ProviderError {
@@ -62,11 +61,5 @@ impl From<reqwest::Error> for ProviderError {
 impl From<AudioError> for ProviderError {
     fn from(err: AudioError) -> Self {
         Self::BadResponse(err.to_string())
-    }
-}
-
-impl From<TimedOut> for ProviderError {
-    fn from(_: TimedOut) -> Self {
-        Self::Timeout
     }
 }

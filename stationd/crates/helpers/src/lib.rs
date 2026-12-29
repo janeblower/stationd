@@ -11,7 +11,6 @@ pub mod http;
 pub mod http_server;
 pub mod journal;
 pub mod json;
-pub mod legacy;
 pub mod sysload;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;

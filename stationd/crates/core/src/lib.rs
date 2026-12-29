@@ -6,7 +6,6 @@ use tokio::sync::mpsc;
 
 mod category;
 mod error;
-pub mod legacy;
 mod mic;
 pub mod profile;
 pub mod schedule;

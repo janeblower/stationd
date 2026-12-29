@@ -7,28 +7,17 @@ publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-jiff.workspace = true
-rustls.workspace = true
 stationd-assistant.workspace = true
 stationd-cloud.workspace = true
 stationd-core.workspace = true
 stationd-helpers.workspace = true
-stationd-hw.workspace = true
 stationd-mic.workspace = true
 stationd-panel.workspace = true
-stationd-player.workspace = true
-stationd-providers.workspace = true
-stationd-skills.workspace = true
-stationd-wake.workspace = true
 stationd-wifi.workspace = true
 tokio.workspace = true
 
 [target.'cfg(target_env = "musl")'.dependencies]
 dlmalloc.workspace = true
-
-[dev-dependencies]
-stationd-helpers = { workspace = true, features = ["testing"] }
-uuid.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc.workspace = true

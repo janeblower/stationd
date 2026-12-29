@@ -1072,21 +1072,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "83c1d679004305ea6e44eb53526da5816934a05b4b5b3b9a470e708a41d70a18"
 
 [[package]]
-name = "nanomp3"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "acd9a8d0592a17ee5211aae2f976e6dc2f6846135d1f49665b3f19a7afd23435"
-dependencies = [
- "nanomp3-core",
-]
-
-[[package]]
-name = "nanomp3-core"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "63fa2238e662d3d3c1a71168b3278f23422cf9bf76f6943ee6b1c2581d74eb5c"
-
-[[package]]
 name = "no-std-compat"
 version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1773,23 +1758,15 @@ version = "0.4.0"
 dependencies = [
  "anyhow",
  "dlmalloc",
- "jiff",
  "libc",
- "rustls",
  "stationd-assistant",
  "stationd-cloud",
  "stationd-core",
  "stationd-helpers",
- "stationd-hw",
  "stationd-mic",
  "stationd-panel",
- "stationd-player",
- "stationd-providers",
- "stationd-skills",
- "stationd-wake",
  "stationd-wifi",
  "tokio",
- "uuid",
 ]
 
 [[package]]
@@ -1799,11 +1776,8 @@ dependencies = [
  "anyhow",
  "futures-util",
  "jiff",
- "ogg",
  "regex",
  "reqwest",
- "ring",
- "rustls",
  "serde",
  "serde_json",
  "serde_path_to_error",
@@ -1814,10 +1788,10 @@ dependencies = [
  "stationd-player",
  "stationd-providers",
  "stationd-skills",
+ "stationd-wake",
  "thiserror",
  "tokio",
  "uuid",
- "wiremock",
 ]
 
 [[package]]
@@ -1832,7 +1806,6 @@ dependencies = [
  "prost",
  "prost-types",
  "rcgen",
- "regex",
  "reqwest",
  "ring",
  "rustls",
@@ -1841,9 +1814,6 @@ dependencies = [
  "socket2",
  "stationd-core",
  "stationd-helpers",
- "stationd-hw",
- "stationd-player",
- "stationd-providers",
  "thiserror",
  "tokio",
  "tokio-rustls",
@@ -1893,18 +1863,15 @@ dependencies = [
 name = "stationd-hw"
 version = "0.4.0"
 dependencies = [
- "anyhow",
  "jiff",
  "libc",
  "reqwest",
- "rustls",
  "ruzstd",
  "serde",
  "serde_json",
  "stationd-core",
  "stationd-helpers",
  "tokio",
- "uuid",
  "wiremock",
 ]
 
@@ -1917,7 +1884,6 @@ dependencies = [
  "num-complex",
  "stationd-core",
  "stationd-helpers",
- "tokio",
 ]
 
 [[package]]
@@ -1927,7 +1893,6 @@ dependencies = [
  "anyhow",
  "base64 0.23.1",
  "flate2",
- "futures-util",
  "jiff",
  "rcgen",
  "reqwest",
@@ -1944,8 +1909,6 @@ dependencies = [
  "stationd-wifi",
  "tokio",
  "tokio-rustls",
- "uuid",
- "wiremock",
 ]
 
 [[package]]
@@ -1955,20 +1918,13 @@ dependencies = [
  "aes",
  "anyhow",
  "cbc",
- "libc",
  "mpeg2ts",
- "nanomp3",
- "ogg",
  "quick-m3u8",
  "reqwest",
- "rustls",
  "stationd-core",
  "stationd-helpers",
  "symphonia",
- "thiserror",
  "tokio",
- "unsafe-libopus",
- "uuid",
  "wiremock",
 ]
 
@@ -1976,11 +1932,8 @@ dependencies = [
 name = "stationd-providers"
 version = "0.4.0"
 dependencies = [
- "base64 0.23.1",
  "futures-util",
- "regex",
  "reqwest",
- "rustls",
  "serde",
  "serde_json",
  "stationd-core",
@@ -1988,7 +1941,6 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-tungstenite",
- "uuid",
  "wiremock",
 ]
 
@@ -2003,17 +1955,14 @@ dependencies = [
  "regex",
  "reqwest",
  "rhai",
- "rustls",
  "serde",
  "serde_json",
  "stationd-cloud",
  "stationd-core",
  "stationd-helpers",
  "stationd-providers",
- "thiserror",
  "tokio",
  "tokio-tungstenite",
- "uuid",
  "wiremock",
 ]
 
@@ -2023,13 +1972,11 @@ version = "0.4.0"
 dependencies = [
  "anyhow",
  "futures-util",
- "jiff",
  "serde",
  "serde_json",
  "stationd-core",
  "stationd-helpers",
  "tokio",
- "uuid",
 ]
 
 [[package]]
