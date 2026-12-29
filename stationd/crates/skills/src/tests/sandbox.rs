@@ -99,6 +99,15 @@ async fn only_what_the_tool_uses_is_reachable() {
         let err = run(script, json!({})).await.unwrap_err();
         assert_eq!(err, format!("{what} is not in the tool's uses"));
     }
+    let unset = folder("probe", "ha_state(\"light.kitchen\")", &["home_assistant"]);
+    let bench = Bench::new(Setup {
+        folders: vec![("probe", unset)],
+        ..Setup::default()
+    })
+    .await;
+    let ask = json!({"id": "probe", "tool": "probe", "args": {}, "files": {}});
+    let tried = bench.skills.try_tool(serde_json::from_value(ask).unwrap());
+    assert_eq!(tried.await["error"], "не указан адрес");
     let bench = Bench::new(Setup {
         folders: vec![("probe", folder("probe", "volume_set(3)", &[]))],
         ..Setup::default()

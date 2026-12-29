@@ -187,16 +187,21 @@ fn link<'a>(c: &'a Ctx, id: &str) -> Result<&'a Link, Fail> {
     Ok(c.job.set.link(id)?)
 }
 
-/// The first Home Assistant among what the tool uses.
+/// The first Home Assistant among what the tool uses, or why it has none.
 fn home(c: &Ctx) -> Result<&Home, Fail> {
+    const BUILT_IN: &str = "home_assistant";
     let links = c.job.may.iter().filter_map(|id| c.job.set.link(id).ok());
-    links
-        .filter_map(|link| match link {
-            Link::Home(home) => Some(home),
-            _ => None,
-        })
-        .next()
-        .ok_or_else(|| "home_assistant is not in the tool's uses".into())
+    let mut homes = links.filter_map(|link| match link {
+        Link::Home(home) => Some(home),
+        _ => None,
+    });
+    match homes.next() {
+        Some(home) => Ok(home),
+        None => Err(match link(c, BUILT_IN) {
+            Err(why) => why,
+            Ok(_) => format!("{BUILT_IN} is no Home Assistant").into(),
+        }),
+    }
 }
 
 /// Does it on the speaker, unless nobody waits for the script any more.

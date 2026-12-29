@@ -354,6 +354,7 @@ fn save(dir: &PathBuf, texts: Option<&Texts>) -> std::io::Result<()> {
 /// somebody else's folder of the same name, must not take it elsewhere.
 fn forget_moved_secrets(old: &ToolSet, new: &ToolSet, id: &str, deps: &Deps) {
     let Some(folder) = new.catalog.folder(id) else {
+        let _ = std::fs::remove_dir_all(secret_file(&deps.dir, id, ""));
         return;
     };
     let address = |set: &ToolSet, id: &str| set.connection(id).and_then(|c| c.address.clone());

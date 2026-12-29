@@ -428,6 +428,36 @@ async fn a_saved_secret_goes_only_where_it_was_meant_to() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn the_secret_of_a_deleted_folder_goes_with_it() {
+    let bench = Bench::new(Setup {
+        secrets: vec![("pump/token", "s3cret")],
+        ..one("pump", folder("pump", "1", &[]))
+    })
+    .await;
+    let file = secret_file(&bench.dir, "pump", "token");
+    assert!(file.exists());
+    bench.skills.write("pump", None).unwrap();
+    assert!(!file.exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_folder_of_the_documentation_loads() {
+    let example = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../docs/examples/currency"
+    );
+    let files = std::fs::read_dir(example).unwrap().map(|entry| {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+        (name, std::fs::read_to_string(&path).unwrap())
+    });
+    let bench = Bench::new(one("currency", files.collect())).await;
+    let view = bench.view("currency");
+    assert_eq!(view["errors"], json!([]), "{view}");
+    assert!(bench.skills.set().offers("exchange_rate"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_try_does_nothing_on_the_speaker() {
     let bench = Bench::new(one("probe", folder("probe", "1", &["device"]))).await;
     let ask = |folder: &str, tool: &str, args: Value, script: Option<&str>| -> TryAsk {
