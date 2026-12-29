@@ -9,9 +9,7 @@ publish.workspace = true
 testing = ["stationd-core/testing"]
 
 [dependencies]
-base64.workspace = true
 futures-util.workspace = true
-regex.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -20,10 +18,8 @@ stationd-helpers.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-tungstenite.workspace = true
-uuid.workspace = true
 
 [dev-dependencies]
-rustls.workspace = true
 stationd-core = { workspace = true, features = ["testing"] }
 stationd-helpers = { workspace = true, features = ["testing"] }
 tokio = { workspace = true, features = ["test-util"] }
