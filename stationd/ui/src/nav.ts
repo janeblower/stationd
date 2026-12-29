@@ -1,49 +1,26 @@
 import { createSignal } from "solid-js";
-import type { PageId } from "./types.ts";
 
-export const PAGES: Record<PageId, string> = {
-  overview: "Сводка",
-  talks: "Разговоры",
-  path: "Путь фразы",
-  skills: "Навыки",
-  connections: "Подключения",
-  providers: "Провайдеры",
-  wifi: "Wi-Fi",
-  settings: "Настройки",
-};
+export const TABS = { home: "Главная", models: "Модели", skills: "Навыки", more: "Дополнительно" } as const;
+export type TabId = keyof typeof TABS;
+export const TAB_IDS: ReadonlyArray<TabId> = ["home", "models", "skills", "more"];
 
-export const PAGE_IDS: ReadonlyArray<PageId> = ["overview", "talks", "path", "skills", "connections", "providers", "wifi", "settings"];
+export type NavRoute = { tab: TabId; rest: Array<string> };
 
-export const GROUPS: ReadonlyArray<readonly [string, ReadonlyArray<PageId>]> = [
-  ["Наблюдение", ["overview", "talks"]],
-  ["Настройка", ["path", "skills", "connections", "providers"]],
-  ["Система", ["wifi", "settings"]],
-];
+const isTab = (value: string): value is TabId => Object.hasOwn(TABS, value);
 
-// Links saved before the sections were merged keep working.
-const ALIASES: Record<string, string> = { chains: "path", router: "path/route", tools: "skills/tools", log: "talks" };
-
-export type Route = {
-  page: PageId;
-  rest: Array<string>;
-};
-
-function isPageId(value: string): value is PageId {
-  return Object.hasOwn(PAGES, value);
+export function parseHash(hash: string): NavRoute {
+  const [head = "", ...rest] = hash
+    .replace(/^#/, "")
+    .split("/")
+    .map((p) => decodeURIComponent(p));
+  return isTab(head) ? { tab: head, rest } : { tab: "home", rest: [] };
 }
 
-export function parseHash(hash: string): Route {
-  const raw = hash.replace(/^#/, "");
-  const parts = (ALIASES[raw] ?? raw).split("/").map((p) => decodeURIComponent(p));
-  const head = parts[0] ?? "";
-  const page: PageId = isPageId(head) ? head : "overview";
-  return { page, rest: page === head ? parts.slice(1) : [] };
-}
-
-export const [route, setRoute] = createSignal<Route>(parseHash(location.hash));
+export const [route, setRoute] = createSignal<NavRoute>(parseHash(location.hash));
 
 /** The hash for a page and its sub-path, each part escaped. */
-export const href = (...parts: ReadonlyArray<string | undefined | null>): string =>
-  `#${parts.flatMap((p) => (p !== null && p !== undefined && p !== "" ? [encodeURIComponent(p)] : [])).join("/")}`;
+export const href = (...parts: ReadonlyArray<string>): string => `#${parts.map((p) => encodeURIComponent(p)).join("/")}`;
 
-export const isAlias = (hash: string): boolean => Object.hasOwn(ALIASES, hash.replace(/^#/, ""));
+export const go = (...parts: ReadonlyArray<string>): void => {
+  location.hash = href(...parts);
+};

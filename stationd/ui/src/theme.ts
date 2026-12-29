@@ -30,5 +30,3 @@ export function setTheme(next: Theme): void {
     // Ignore storage errors in restricted contexts.
   }
 }
-
-export const cycleTheme = (): void => setTheme(THEMES[(THEMES.indexOf(theme()) + 1) % THEMES.length] ?? "system");
