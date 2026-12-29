@@ -291,8 +291,10 @@ release 2
 echo 2 >"$D/current"
 echo 1 >"$D/previous"
 seen=
-for _ in 1 2 3 4 5; do boot; seen="$seen$started"; done
-ok "after 3 bad boots the previous release once" '[ "$seen" = "service 2 start;service 2 start;service 2 start;service 1 start;service 2 start;" ]'
+for _ in 1 2 3 4; do boot; seen="$seen$started"; done
+ok "after 3 bad boots the previous release once" '[ "$seen" = "service 2 start;service 2 start;service 2 start;service 1 start;" ] && [ ! -e "$run/bare" ]'
+boot
+ok "the previous one is bad too: bare, not the same circle again" '[ "$started" = "service 2 start;" ] && [ -e "$run/bare" ] && [ "$(file boots)" = 0 ]'
 rm "$D/previous"
 echo 3 >"$D/boots"
 boot
