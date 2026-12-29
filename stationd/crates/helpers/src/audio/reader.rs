@@ -122,4 +122,41 @@ mod tests {
         assert_eq!(pcm.len(), 2 * FRAME_SAMPLES);
         assert!(OggReader::new().push(&[b'x'; 64]).is_err());
     }
+
+    /// The firmware's cues are in stereo.
+    #[test]
+    fn a_stereo_stream_becomes_the_mean_of_its_sides() {
+        use unsafe_libopus::{
+            OPUS_APPLICATION_AUDIO, opus_encode, opus_encoder_create, opus_encoder_destroy,
+        };
+        let sides: Vec<i16> = tone().iter().flat_map(|&s| [s, s / 2]).collect();
+        let mut ogg = Vec::new();
+        let mut writer = ogg::PacketWriter::new(&mut ogg);
+        let mut write = |packet: Vec<u8>| {
+            let end = ogg::PacketWriteEndInfo::EndPage;
+            writer.write_packet(packet, 1, end, 0).unwrap();
+        };
+        write(b"OpusHead\x01\x02\0\0\x80\xbb\0\0\0\0\0".to_vec());
+        let mut err = 0;
+        // SAFETY: valid rate, channels and application; `err` outlives the call.
+        let encoder = unsafe { opus_encoder_create(48_000, 2, OPUS_APPLICATION_AUDIO, &mut err) };
+        assert!(!encoder.is_null());
+        for frame in sides.as_chunks::<{ 2 * FRAME_SAMPLES }>().0 {
+            let mut packet = vec![0; 4_000];
+            // SAFETY: a live encoder, a whole stereo frame and room for 4000 bytes.
+            let len = unsafe {
+                let size = FRAME_SAMPLES as i32;
+                opus_encode(encoder, frame.as_ptr(), size, packet.as_mut_ptr(), 4_000)
+            };
+            packet.truncate(usize::try_from(len).unwrap());
+            write(packet);
+        }
+        // SAFETY: created above and not used after this.
+        unsafe { opus_encoder_destroy(encoder) };
+
+        let pcm = OggReader::new().push(&ogg).unwrap();
+        assert_eq!(pcm.len(), 24_000);
+        let peak = pcm[4_800..].iter().map(|s| s.unsigned_abs()).max().unwrap();
+        assert!((5_500..6_500).contains(&peak), "{peak}, not 6000");
+    }
 }
