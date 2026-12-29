@@ -1,17 +1,25 @@
 //! Requests to other people's servers, and the time their answers may take.
 
-use std::fmt;
-use std::sync::OnceLock;
+use std::error::Error as _;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
+use std::{fmt, io};
 
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::header::RETRY_AFTER;
-use reqwest::{Client, ClientBuilder, RequestBuilder, Response};
+use reqwest::{Client, ClientBuilder, Request, RequestBuilder, Response};
 use tokio::time::Instant;
 
+use crate::gate::closed;
 use crate::text::cut;
+use crate::web::HIDDEN;
 
 /// Cloudflare in front of some providers rejects clients without a user agent.
 pub const USER_AGENT: &str = concat!("stationd/", env!("CARGO_PKG_VERSION"));
+/// A host that drops packets must not take the time of the next one.
+pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const CLOSED: &str = "сети Яндекса закрыты";
 const ERROR_BODY_CHARS: usize = 300;
 /// As much of an error's body as is read for those characters.
 const ERROR_BODY_BYTES: usize = 4 * 1024;
@@ -34,9 +42,9 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Status { code, body, .. } => write!(f, "HTTP {code}: {body}"),
-            Self::Timeout => f.write_str("timed out"),
-            Self::TooLarge => f.write_str("the answer is too large"),
-            Self::Transport(why) => write!(f, "transport: {why}"),
+            Self::Timeout => f.write_str("не отвечает вовремя"),
+            Self::TooLarge => f.write_str("слишком большой ответ"),
+            Self::Transport(why) => write!(f, "нет связи: {why}"),
         }
     }
 }
@@ -48,9 +56,56 @@ impl From<reqwest::Error> for Error {
         if err.is_timeout() {
             Self::Timeout
         } else {
-            // The URL may hold a key.
-            Self::Transport(err.without_url().to_string())
+            Self::Transport(reason(&err))
         }
+    }
+}
+
+/// Why a request failed, for people, without its URL, which may hold a key.
+fn reason(err: &reqwest::Error) -> String {
+    let host = err.url().and_then(|url| url.host_str());
+    let ip = host.and_then(|host| host.trim_matches(['[', ']']).parse::<IpAddr>().ok());
+    if err.is_connect() && ip.is_some_and(closed) {
+        return CLOSED.into();
+    }
+    let (mut kind, mut last) = (None, None);
+    let mut next = err.source();
+    while let Some(cause) = next {
+        let io = cause.downcast_ref::<io::Error>().map(io::Error::kind);
+        kind = io.or(kind);
+        last = Some(cause);
+        next = cause.source();
+    }
+    use io::ErrorKind as Kind;
+    match kind {
+        Some(Kind::ConnectionRefused) => "сервер не принимает соединения".into(),
+        Some(Kind::HostUnreachable | Kind::NetworkUnreachable) => "до сервера не дойти".into(),
+        Some(Kind::ConnectionReset | Kind::ConnectionAborted | Kind::UnexpectedEof) => {
+            "соединение оборвалось".into()
+        }
+        _ => last.map_or_else(|| "запрос не удался".into(), ToString::to_string),
+    }
+}
+
+/// The addresses of `host` but those the firewall refuses.
+pub(crate) async fn resolve(host: &str) -> Result<Vec<SocketAddr>, String> {
+    let found = tokio::net::lookup_host((host, 0)).await;
+    let found = found.map_err(|_| format!("адрес {host} не находится"))?;
+    let (shut, open): (Vec<_>, Vec<_>) = found.partition(|addr| closed(addr.ip()));
+    match open.is_empty() && !shut.is_empty() {
+        true => Err(CLOSED.into()),
+        false => Ok(open),
+    }
+}
+
+struct Names;
+
+impl Resolve for Names {
+    fn resolve(&self, name: Name) -> Resolving {
+        Box::pin(async move {
+            let found: Addrs = Box::new(resolve(name.as_str()).await?.into_iter());
+            Ok(found)
+        })
     }
 }
 
@@ -77,7 +132,10 @@ pub fn client() -> Client {
 fn builder() -> ClientBuilder {
     // An error only says that a provider is installed already.
     let _ = rustls::crypto::ring::default_provider().install_default();
-    Client::builder().user_agent(USER_AGENT)
+    Client::builder()
+        .user_agent(USER_AGENT)
+        .connect_timeout(CONNECT_TIMEOUT)
+        .dns_resolver(Arc::new(Names))
 }
 
 /// For streams of radio and music. hostingradio.ru binds a station's session
@@ -88,9 +146,23 @@ pub fn streaming() -> ClientBuilder {
     builder().referer(false).http09_responses()
 }
 
-/// Sends the request; an answer other than 2xx is an error.
+/// The values of the headers that carry a key, without the scheme.
+fn keys_of(request: &Request) -> Vec<String> {
+    let headers = request.headers().iter();
+    headers
+        .filter(|(name, value)| value.is_sensitive() || *name == "x-api-key")
+        .filter_map(|(_, value)| Some(value.to_str().ok()?.rsplit(' ').next()?.to_owned()))
+        .filter(|key| !key.is_empty())
+        .collect()
+}
+
+/// Sends the request; an answer other than 2xx is an error. A key of the
+/// request is hidden in it: some servers echo it.
 pub async fn send(request: RequestBuilder) -> Result<Response, Error> {
-    let response = request.send().await?;
+    let (client, request) = request.build_split();
+    let request = request?;
+    let keys = keys_of(&request);
+    let response = client.execute(request).await?;
     let status = response.status();
     if status.is_success() {
         return Ok(response);
@@ -103,10 +175,14 @@ pub async fn send(request: RequestBuilder) -> Result<Response, Error> {
         .map(Duration::from_secs);
     let read = tokio::time::timeout(ERROR_BODY_WAIT, head(response, ERROR_BODY_BYTES)).await;
     let (body, _) = read.ok().and_then(Result::ok).unwrap_or_default();
+    let body = String::from_utf8_lossy(&body).into_owned();
+    let body = keys
+        .iter()
+        .fold(body, |body, key| body.replace(key, HIDDEN));
     Err(Error::Status {
         code: status.as_u16(),
         retry_after,
-        body: cut(&String::from_utf8_lossy(&body), ERROR_BODY_CHARS),
+        body: cut(&body, ERROR_BODY_CHARS),
     })
 }
 
@@ -197,10 +273,46 @@ mod tests {
         let read = |max| async move { body(send(get("/fine")).await.unwrap(), max).await };
         assert_eq!(read(5).await.unwrap(), b"12345");
         assert_eq!(read(4).await, Err(Error::TooLarge));
-        assert!(matches!(
-            send(client().get("http://127.0.0.1:1/")).await,
-            Err(Error::Transport(_))
-        ));
+    }
+
+    #[tokio::test]
+    async fn a_failure_is_told_in_plain_words() {
+        let why = |url: &'static str| async move {
+            match send(client().get(url)).await {
+                Err(Error::Transport(why)) => why,
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(
+            why("http://127.0.0.1:1/?key=k3y").await,
+            "сервер не принимает соединения"
+        );
+        assert_eq!(
+            why("http://nowhere.invalid/").await,
+            "адрес nowhere.invalid не находится"
+        );
+        assert_eq!(resolve("77.88.8.8").await, Err(CLOSED.into()));
+        assert_eq!(resolve("127.0.0.1").await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_key_a_server_echoes_is_hidden() {
+        let server = MockServer::start().await;
+        let echo = ResponseTemplate::new(400).set_body_string("no such key: k3y-one, k3y-two");
+        Mock::given(path("/"))
+            .respond_with(echo)
+            .mount(&server)
+            .await;
+        let request = client().get(server.uri());
+        let asked = send(
+            request
+                .bearer_auth("k3y-one")
+                .header("x-api-key", "k3y-two"),
+        );
+        let Err(Error::Status { body, .. }) = asked.await else {
+            panic!("no status");
+        };
+        assert_eq!(body, format!("no such key: {HIDDEN}, {HIDDEN}"));
     }
 
     #[tokio::test(start_paused = true)]

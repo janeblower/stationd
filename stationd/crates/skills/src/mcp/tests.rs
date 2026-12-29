@@ -377,7 +377,7 @@ async fn the_connection_rules_of_http_apply() {
         .mount(&huge)
         .await;
     let err = client(&huge).refresh().await.unwrap_err();
-    assert!(err.to_string().contains("too large"), "{err}");
+    assert!(err.to_string().contains("слишком большой ответ"), "{err}");
 }
 
 #[tokio::test]

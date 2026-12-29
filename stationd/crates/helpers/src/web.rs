@@ -1,7 +1,7 @@
 //! Requests with a secret, sent only to the hosts they were meant for.
 
 use std::fmt;
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -9,7 +9,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use reqwest::{Client, Method, Response, StatusCode, Url, header};
 use serde_json::Value;
 
-use crate::http::{USER_AGENT, head};
+use crate::http::{self, CONNECT_TIMEOUT, USER_AGENT, head};
 
 const MAX_REDIRECTS: usize = 5;
 /// Shown in place of a secret.
@@ -82,9 +82,7 @@ impl Guarded {
     ) -> Result<(u16, Value)> {
         let response = self.open(method, path, query, headers, body).await?;
         let status = response.status().as_u16();
-        let (bytes, cut) = head(response, max)
-            .await
-            .map_err(reqwest::Error::without_url)?;
+        let (bytes, cut) = head(response, max).await.map_err(http::Error::from)?;
         let text = self.hide(&String::from_utf8_lossy(&bytes));
         let value = match serde_json::from_str(&text) {
             Ok(value) if !cut => value,
@@ -212,7 +210,7 @@ impl Guarded {
         if let Some(body) = body {
             request = request.json(body);
         }
-        Ok(request.send().await.map_err(reqwest::Error::without_url)?)
+        Ok(request.send().await.map_err(http::Error::from)?)
     }
 }
 
@@ -260,8 +258,7 @@ impl reqwest::dns::Resolve for Resolver {
         let allow_private = self.allow_private;
         let host = name.as_str().to_owned();
         Box::pin(async move {
-            let addrs: Vec<SocketAddr> =
-                tokio::net::lookup_host((host.as_str(), 0)).await?.collect();
+            let addrs = http::resolve(&host).await?;
             if !allow_private && let Some(a) = addrs.iter().find(|a| private(a.ip())) {
                 return Err(format!("{host} is in a private network ({})", a.ip()).into());
             }
@@ -282,6 +279,7 @@ fn client(allow_private: bool) -> anyhow::Result<&'static Client> {
                 .redirect(reqwest::redirect::Policy::none())
                 .no_proxy()
                 .pool_max_idle_per_host(0)
+                .connect_timeout(CONNECT_TIMEOUT)
                 .dns_resolver(Arc::new(Resolver { allow_private }))
                 .build()
                 .map_err(|e| e.to_string())

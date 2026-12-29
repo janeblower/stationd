@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::process::Stdio;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
@@ -28,6 +28,28 @@ const CHAIN: &str = "stationd_alice";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// The panel asks for [`Gate::on`] all the time.
 const ON_KEPT: Duration = Duration::from_secs(60);
+
+/// The rules `service` loads at boot.
+const RULES: &str = include_str!("../../../deploy/block.v4");
+
+/// Whether the firewall keeps `ip` from everything but the gate.
+pub fn closed(ip: IpAddr) -> bool {
+    static NETS: LazyLock<Vec<(u32, u32)>> = LazyLock::new(|| {
+        let nets = RULES.lines().filter_map(|rule| {
+            let net = rule.strip_prefix("-A netblock -d ")?;
+            let (base, bits) = net.split_once(' ')?.0.split_once('/')?;
+            let base: Ipv4Addr = base.parse().ok()?;
+            let host_bits = 32 - bits.parse::<u32>().ok()?;
+            Some((u32::from(base) >> host_bits, host_bits))
+        });
+        nets.collect()
+    });
+    match ip {
+        IpAddr::V4(ip) => NETS.iter().any(|(net, bits)| u32::from(ip) >> bits == *net),
+        // 2a02:6b8::/29, which `service` closes.
+        IpAddr::V6(ip) => ip.segments()[0] == 0x2a02 && ip.segments()[1] & 0xfff8 == 0x06b8,
+    }
+}
 
 /// Runs `iptables` with these arguments; whether it succeeded.
 type Iptables = Arc<dyn Fn(&[&str]) -> bool + Send + Sync>;
@@ -104,13 +126,19 @@ impl Gate {
         &self.media
     }
 
-    /// Whether the firewall is loaded.
+    /// Whether the firewall is loaded. Runs a program: not for a thread of the
+    /// runtime.
     pub fn on(&self) -> bool {
         let mut seen = lock(&self.seen_on);
         match *seen {
             Some((at, on)) if at.elapsed() < ON_KEPT => on,
             _ => {
                 let on = (self.names.iptables)(&["-C", "OUTPUT", "-j", "netblock"]);
+                if !on && !matches!(*seen, Some((_, false))) {
+                    log(format_args!(
+                        "gate: the firewall is off, Yandex is open to all"
+                    ));
+                }
                 *seen = Some((Instant::now(), on));
                 on
             }
@@ -267,6 +295,22 @@ mod tests {
         }
         assert!(lock(&ran).len() >= 2);
         assert!(!gate.on());
+    }
+
+    #[test]
+    fn the_networks_of_yandex_are_those_of_the_rules() {
+        assert!(RULES.contains("-A netblock -d 77.88.0.0/18 -j REJECT"));
+        for ip in [
+            "77.88.0.1",
+            "77.88.63.255",
+            "185.32.187.9",
+            "2a02:6b8::feed:ff",
+        ] {
+            assert!(closed(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in ["77.88.64.1", "192.168.1.2", "1.1.1.1", "2a02:6c0::1", "::1"] {
+            assert!(!closed(ip.parse().unwrap()), "{ip}");
+        }
     }
 
     #[test]
