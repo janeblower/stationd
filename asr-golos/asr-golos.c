@@ -1,5 +1,5 @@
-// asr-golos: offline speech recognition on the speaker for stationd's
-// `websocket` STT provider (vosk-server protocol on 127.0.0.1).
+// asr-golos: offline speech recognition on the speaker for stationd
+// (vosk-server protocol on 127.0.0.1).
 //
 // Runs the Golos RNN-T as maind's NNSDK backend does, without its
 // libraries: Kaldi fbank, 52-frame chunks into the convolutional
@@ -9,7 +9,7 @@
 // audio arrives. One process serves every port given, a thread each; the
 // NPU runs one chunk at a time.
 //
-// Usage: asr-golos [-s min_score] MODEL_DIR PORT...
+// Usage: asr-golos MODEL_DIR PORT...
 //        asr-golos MODEL_DIR -f FILE.wav...
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -351,8 +351,7 @@ static int run_files(char **files, int n) {
   return 0;
 }
 
-// WebSocket server: the client side of stationd's speech/websocket.rs with
-// "protocol": "vosk". One connection at a time per port.
+// WebSocket server. One connection at a time per port.
 static int read_byte(Stream *s) {
   if (s->pos == s->len) {
     ssize_t r = recv(s->fd, s->buf, sizeof s->buf, 0);
@@ -452,8 +451,6 @@ static int handshake(Stream *s) {
   return send_all(s, resp, (size_t)len);
 }
 
-static float min_score = -INFINITY;
-
 static void serve(Stream *s, unsigned char *payload, int16_t *pcm) {
   char text[4096];
   int odd = -1;  // a PCM byte split across frames
@@ -512,15 +509,12 @@ static void serve(Stream *s, unsigned char *payload, int16_t *pcm) {
     double t0 = clock_ms(CLOCK_MONOTONIC);
     char words[2048], reply[2100];
     rec_finish(s, words, sizeof words);
-    // Below min_score the reply is empty, so stationd asks the next route;
-    // the score lets stationd judge the rest by its local_asr thresholds.
-    int confident = s->score >= min_score;
-    snprintf(reply, sizeof reply, "{\"text\": \"%s\", \"score\": %.3f}", confident ? words : "", s->score);
+    // stationd judges the text by the score.
+    snprintf(reply, sizeof reply, "{\"text\": \"%s\", \"score\": %.3f}", words, s->score);
     send_frame(s, 1, reply, strlen(reply));
     send_frame(s, 8, "\x03\xe8", 2);
-    fprintf(stderr, "asr-golos: %.2f s audio, %.0f ms after eof, %d chunks, %.0f ms NPU, score %.2f%s\n",
-            s->samples / (double)RATE, clock_ms(CLOCK_MONOTONIC) - t0, s->chunk, s->npu_ms, s->score,
-            confident ? "" : ", below min_score");
+    fprintf(stderr, "asr-golos: %.2f s audio, %.0f ms after eof, %d chunks, %.0f ms NPU, score %.2f\n",
+            s->samples / (double)RATE, clock_ms(CLOCK_MONOTONIC) - t0, s->chunk, s->npu_ms, s->score);
     shutdown(s->fd, SHUT_WR);
     while (read_byte(s) >= 0) {}
     return;
@@ -557,24 +551,19 @@ static void *accept_loop(void *arg) {
 
 int main(int argc, char **argv) {
   lib64_reexec(argv);
-  int opt;
-  while ((opt = getopt(argc, argv, "+s:")) != -1) {
-    if (opt == 's') min_score = strtof(optarg, NULL);
-    else return 2;
-  }
-  if (argc - optind < 2) {
-    fprintf(stderr, "usage: %s [-s min_score] MODEL_DIR PORT... | MODEL_DIR -f FILE.wav...\n", argv[0]);
+  if (argc < 3) {
+    fprintf(stderr, "usage: %s MODEL_DIR PORT... | MODEL_DIR -f FILE.wav...\n", argv[0]);
     return 2;
   }
   init_fbank();
-  load_model(argv[optind]);
-  if (!strcmp(argv[optind + 1], "-f")) return run_files(argv + optind + 2, argc - optind - 2);
+  load_model(argv[1]);
+  if (!strcmp(argv[2], "-f")) return run_files(argv + 3, argc - 3);
   signal(SIGPIPE, SIG_IGN);
-  int nports = argc - optind - 1;
+  int nports = argc - 2;
   if (nports > MAX_PORTS) die("too many ports");
   int fds[MAX_PORTS];
   for (int i = 0; i < nports; i++) {
-    int port = atoi(argv[optind + 1 + i]);
+    int port = atoi(argv[2 + i]);
     if (port <= 0 || port > 65535) die("bad port");
     fds[i] = listen_on(port);
     fprintf(stderr, "asr-golos: listening on 127.0.0.1:%d\n", port);
