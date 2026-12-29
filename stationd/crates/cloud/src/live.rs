@@ -9,6 +9,7 @@ use stationd_core::{
     By, Command, Done, Kind, Phase, PlayerEvent, ProviderError, Rewind, Speaker, State, Stream,
     What,
 };
+use stationd_helpers::http::plain;
 use stationd_helpers::journal::log;
 use stationd_helpers::lock;
 use tokio::runtime::Handle;
@@ -172,7 +173,8 @@ impl Live {
                     self.auth.refused(credentials.token).await;
                     return Status::Refused;
                 }
-                return Status::Offline(format!("Нет связи с Яндексом: {err:#}"));
+                let why = plain(err.as_ref()).map_or_else(|| format!("{err:#}"), str::to_owned);
+                return Status::Offline(format!("Нет связи с Яндексом: {why}"));
             }
         };
         log(format_args!("alice: connected"));

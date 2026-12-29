@@ -130,6 +130,14 @@ pub(crate) fn transport(why: impl std::fmt::Display) -> ProviderError {
     ProviderError::Transport(why.to_string())
 }
 
+/// A connection that could not be made.
+pub(crate) fn lost(err: impl std::error::Error + 'static) -> ProviderError {
+    match http::plain(&err) {
+        Some(why) => transport(why),
+        None => transport(err),
+    }
+}
+
 fn meaning(err: http::Error) -> ProviderError {
     if let http::Error::Status { code, body, .. } = &err {
         let said = body.to_lowercase();

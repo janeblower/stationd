@@ -68,22 +68,33 @@ fn reason(err: &reqwest::Error) -> String {
     if err.is_connect() && ip.is_some_and(closed) {
         return CLOSED.into();
     }
-    let (mut kind, mut last) = (None, None);
-    let mut next = err.source();
+    if let Some(why) = plain(err) {
+        return why.into();
+    }
+    let mut last = err.source();
+    while let Some(deeper) = last.and_then(std::error::Error::source) {
+        last = Some(deeper);
+    }
+    last.map_or_else(|| "запрос не удался".into(), ToString::to_string)
+}
+
+/// The usual failures of a connection, for people.
+pub fn plain(err: &(dyn std::error::Error + 'static)) -> Option<&'static str> {
+    use io::ErrorKind as Kind;
+    let (mut kind, mut next) = (None, Some(err));
     while let Some(cause) = next {
         let io = cause.downcast_ref::<io::Error>().map(io::Error::kind);
         kind = io.or(kind);
-        last = Some(cause);
         next = cause.source();
     }
-    use io::ErrorKind as Kind;
-    match kind {
-        Some(Kind::ConnectionRefused) => "сервер не принимает соединения".into(),
-        Some(Kind::HostUnreachable | Kind::NetworkUnreachable) => "до сервера не дойти".into(),
-        Some(Kind::ConnectionReset | Kind::ConnectionAborted | Kind::UnexpectedEof) => {
-            "соединение оборвалось".into()
+    match kind? {
+        Kind::ConnectionRefused => Some("сервер не принимает соединения"),
+        Kind::HostUnreachable | Kind::NetworkUnreachable => Some("до сервера не дойти"),
+        Kind::ConnectionReset | Kind::ConnectionAborted | Kind::UnexpectedEof => {
+            Some("соединение оборвалось")
         }
-        _ => last.map_or_else(|| "запрос не удался".into(), ToString::to_string),
+        Kind::TimedOut => Some("не отвечает вовремя"),
+        _ => None,
     }
 }
 

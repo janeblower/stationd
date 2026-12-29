@@ -10,7 +10,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async_with_config};
 
-use crate::api::transport;
+use crate::api::lost;
 
 /// 0.2 s.
 const FRAME_SAMPLES: usize = 3_200;
@@ -23,7 +23,7 @@ async fn connect(url: &str) -> Result<Socket, ProviderError> {
         .max_message_size(Some(MAX_TEXT))
         .max_frame_size(Some(MAX_TEXT));
     let connected = connect_async_with_config(url, Some(config), true).await;
-    connected.map(|(socket, _)| socket).map_err(transport)
+    connected.map(|(socket, _)| socket).map_err(lost)
 }
 
 /// Whether a server is there.
@@ -55,18 +55,18 @@ async fn exchange(
     let (mut tx, mut rx) = connect(url).await?.split();
     let send = async {
         let config = json!({"config": {"sample_rate": MIC_RATE}}).to_string();
-        tx.send(Message::text(config)).await.map_err(transport)?;
+        tx.send(Message::text(config)).await.map_err(lost)?;
         let mut frames = std::pin::pin!(frames);
         while let Some(frame) = frames.next().await {
-            tx.send(frame).await.map_err(transport)?;
+            tx.send(frame).await.map_err(lost)?;
         }
         let end = Message::text(r#"{"eof" : 1}"#);
-        tx.send(end).await.map_err(transport)
+        tx.send(end).await.map_err(lost)
     };
     let receive = async {
         let mut heard = Transcript::default();
         while let Some(message) = rx.next().await {
-            match message.map_err(transport)? {
+            match message.map_err(lost)? {
                 Message::Text(text) => add(&mut heard, text.as_str()),
                 Message::Close(_) => break,
                 _ => {}

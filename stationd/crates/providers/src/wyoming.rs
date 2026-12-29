@@ -10,7 +10,7 @@ use tokio::io::{
 };
 use tokio::net::TcpStream;
 
-use crate::api::{MAX_AUDIO, bad, transport};
+use crate::api::{MAX_AUDIO, bad, lost, transport};
 use crate::{HearingRoute, Model, Stage, VoiceRoute};
 
 const MAX_HEADER: usize = 64 << 10;
@@ -51,13 +51,13 @@ async fn write(
     let mut line = header.to_string().into_bytes();
     line.push(b'\n');
     line.extend_from_slice(payload);
-    w.write_all(&line).await.map_err(transport)
+    w.write_all(&line).await.map_err(lost)
 }
 
 async fn read(r: &mut (impl AsyncBufRead + Unpin)) -> Result<Event, ProviderError> {
     let mut line = Vec::new();
     let mut head = (&mut *r).take(MAX_HEADER as u64);
-    head.read_until(b'\n', &mut line).await.map_err(transport)?;
+    head.read_until(b'\n', &mut line).await.map_err(lost)?;
     if line.is_empty() {
         return Err(transport("the server closed the connection"));
     }
@@ -72,8 +72,8 @@ async fn read(r: &mut (impl AsyncBufRead + Unpin)) -> Result<Event, ProviderErro
     };
     let mut more = vec![0; length("data_length", MAX_HEADER)?];
     let mut payload = vec![0; length("payload_length", MAX_AUDIO)?];
-    r.read_exact(&mut more).await.map_err(transport)?;
-    r.read_exact(&mut payload).await.map_err(transport)?;
+    r.read_exact(&mut more).await.map_err(lost)?;
+    r.read_exact(&mut payload).await.map_err(lost)?;
     let mut data = header["data"].as_object().cloned().unwrap_or_default();
     if !more.is_empty() {
         data.extend(serde_json::from_slice::<Map<String, Value>>(&more).map_err(bad)?);
@@ -99,7 +99,7 @@ async fn wait_for(conn: &mut Conn, kinds: &[&str]) -> Result<Event, ProviderErro
 }
 
 async fn connect(address: &str) -> Result<Conn, ProviderError> {
-    let stream = TcpStream::connect(address).await.map_err(transport)?;
+    let stream = TcpStream::connect(address).await.map_err(lost)?;
     let _ = stream.set_nodelay(true);
     Ok(BufReader::new(stream))
 }

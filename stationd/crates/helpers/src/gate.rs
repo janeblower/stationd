@@ -163,9 +163,9 @@ impl Names {
             let why = format!("{host} is not a host of Alice");
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, why));
         }
-        let found = tokio::net::lookup_host((host, 0))
-            .await
-            .map_err(|err| io::Error::new(err.kind(), format!("DNS, {host}: {err}")))?;
+        let found = tokio::net::lookup_host((host, 0)).await.map_err(|err| {
+            io::Error::new(err.kind(), format!("адрес {host} не находится: {err}"))
+        })?;
         // Yandex over IPv6 stays closed.
         let ips: Vec<Ipv4Addr> = found
             .filter_map(|addr| match addr.ip() {
@@ -174,7 +174,7 @@ impl Names {
             })
             .collect();
         if ips.is_empty() {
-            let why = format!("DNS, {host}: no IPv4 address");
+            let why = format!("у {host} нет адреса IPv4");
             return Err(io::Error::new(io::ErrorKind::NotFound, why));
         }
         let (names, opening) = (self.clone(), ips.clone());
