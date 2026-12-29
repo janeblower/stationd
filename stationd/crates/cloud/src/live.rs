@@ -371,6 +371,7 @@ impl Live {
     async fn follow(self: Arc<Self>) {
         let mut events = self.speaker.events();
         let mut changed = self.speaker.changed();
+        self.forget_gone();
         loop {
             tokio::select! {
                 event = events.recv() => match event {
@@ -381,12 +382,17 @@ impl Live {
                     }
                     Err(broadcast::error::RecvError::Closed) => return,
                 },
-                Ok(()) = changed.changed() => {
-                    let entries = self.speaker.state().entries;
-                    self.memory().forget_gone(&entries);
-                }
+                Ok(()) = changed.changed() => self.forget_gone(),
             }
         }
+    }
+
+    /// The memory is locked first: an entry named after the look at them would
+    /// be taken for a gone one.
+    fn forget_gone(&self) {
+        let mut memory = self.memory();
+        let entries = self.speaker.state().entries;
+        memory.forget_gone(&entries);
     }
 
     fn heed(self: &Arc<Self>, event: PlayerEvent) {
