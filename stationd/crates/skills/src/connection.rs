@@ -49,6 +49,12 @@ impl Address {
             header: spec.auth.as_ref().map(|a| a.header.clone()),
         })
     }
+
+    /// All that tells it from another one.
+    pub fn parts(self) -> Vec<String> {
+        let base = self.base.trim_end_matches('/').to_owned();
+        [vec![base], self.hosts, self.header.into_iter().collect()].concat()
+    }
 }
 
 /// A host as it is; of a URL its host with and without `www.`, as feeds like

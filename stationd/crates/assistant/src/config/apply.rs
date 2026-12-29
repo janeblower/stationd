@@ -9,6 +9,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use stationd_helpers::{fs, json, lock};
 use stationd_providers::{Secret, preset};
+use stationd_skills::Folders;
 
 use super::check::{is_word, preset_of};
 use super::{BACKUP, Config, FILE, from_value, in_effect, invalid, read};
@@ -66,8 +67,12 @@ pub fn apply(dir: &Path, edit: &Edit) -> Result<(Config, String), EditError> {
     if new.panel != old.panel {
         return Err(invalid("panel", "меняется только в файле на колонке"));
     }
+    let folders = Folders::load(&dir.join(&new.skills_dir));
+    if let Some((path, error)) = folders.refuse(&old.values(), &new.values()) {
+        return Err(invalid(path, error));
+    }
     check_secrets(edit)?;
-    let orphans = moved_secrets(dir, edit, &old, &new)?;
+    let orphans = moved_secrets(dir, edit, &folders, &old, &new)?;
 
     save_secrets(dir, edit, &orphans)?;
     let kept = if broken.is_some() {
@@ -114,13 +119,14 @@ fn check_secrets(edit: &Edit) -> Result<(), EditError> {
 fn moved_secrets(
     dir: &Path,
     edit: &Edit,
+    folders: &Folders,
     old: &Config,
     new: &Config,
 ) -> Result<Vec<String>, EditError> {
     let mut orphans = Vec::new();
     for id in secrets(dir) {
-        let is = addresses(new, &id);
-        if edit.secrets.contains_key(&id) || is == addresses(old, &id) {
+        let is = addresses(folders, new, &id);
+        if edit.secrets.contains_key(&id) || is == addresses(folders, old, &id) {
             continue;
         }
         if !is.is_empty() {
@@ -132,37 +138,19 @@ fn moved_secrets(
     Ok(orphans)
 }
 
-/// Where the secret `id` may be sent. What a folder calls its address only its
-/// manifest knows, so every URL among its values counts.
-fn addresses(config: &Config, id: &str) -> Vec<String> {
-    let mut found = Vec::new();
+/// Where the secret `id` may be sent.
+fn addresses(folders: &Folders, config: &Config, id: &str) -> Vec<String> {
     match id.split('/').collect::<Vec<_>>()[..] {
         ["providers", id] => {
             let provider = config.providers.get(id);
             let url = provider.and_then(|p| p.url.clone());
             let own = provider.map_or_else(|| preset(id), |p| preset_of(id, p));
             let url = url.or_else(|| own?.url.map(str::to_owned));
-            found.extend(url.map(|u| u.trim_end_matches('/').to_owned()));
+            let url = url.map(|u| u.trim_end_matches('/').to_owned());
+            url.into_iter().collect()
         }
-        ["integrations", folder, _] => {
-            let values = config.integrations.get(folder).into_iter();
-            values
-                .flat_map(|v| v.values())
-                .for_each(|v| urls(v, &mut found));
-        }
-        _ => {}
-    }
-    found
-}
-
-fn urls(value: &Value, found: &mut Vec<String>) {
-    match value {
-        Value::String(text) if text.contains("://") => {
-            found.push(text.trim_end_matches('/').to_owned());
-        }
-        Value::Array(items) => items.iter().for_each(|v| urls(v, found)),
-        Value::Object(map) => map.values().for_each(|v| urls(v, found)),
-        _ => {}
+        ["integrations", folder, key] => folders.addresses(folder, key, &config.values()),
+        _ => Vec::new(),
     }
 }
 
@@ -344,7 +332,7 @@ mod tests {
         s.apply(json!({
             "patch": {"providers": {"home": {"preset": "openai-compatible", "url": "http://a/v1"},
                                     "openrouter": {}},
-                      "integrations": {"music": {"url": "https://a"}, "search": {"n": 1}}},
+                      "integrations": {"music": {"url": "https://a"}, "search": {"sources": ["alice"]}}},
             "secrets": {"providers/home": "k3y", "providers/openrouter": "k3y",
                         "integrations/music/token": "k3y", "integrations/search/key": "k3y"},
         }))
@@ -361,7 +349,7 @@ mod tests {
         with_key["secrets"] = json!({"providers/home": "n3w"});
         s.apply(with_key).unwrap();
         assert_eq!(s.text("keys/providers/home"), "n3w");
-        s.apply(json!({"patch": {"integrations": {"search": {"n": 2}}}}))
+        s.apply(json!({"patch": {"integrations": {"search": {"sources": ["tavily"]}}}}))
             .unwrap();
 
         let gone = json!({"patch": {"providers": {"home": null, "openrouter": null}}});
@@ -369,5 +357,68 @@ mod tests {
         let left = secrets(&s.0);
         assert!(!left.contains(&"providers/home".into()), "{left:?}");
         assert!(left.contains(&"providers/openrouter".into()), "{left:?}");
+    }
+
+    /// A folder of the user's whose address is not written as one.
+    fn put_folder(s: &Speaker) {
+        let manifest = json!({"title": "Полив",
+            "fields": [{"key": "host", "type": "text", "title": "Хост"},
+                       {"key": "zone", "type": "number", "title": "Зона", "max": 4},
+                       {"key": "token", "type": "secret", "title": "Ключ"}],
+            "connections": {"pump": {"base_url": "http://{host}/", "auth": {"secret": "token"}}},
+            "skills": {"pump": {"title": "Насос", "tools": []}}});
+        let file = s.0.join("skills/pump/manifest.json");
+        fs::write_atomic(&file, manifest.to_string().as_bytes(), false).unwrap();
+    }
+
+    #[test]
+    fn what_no_folder_takes_is_refused_but_what_was_there_stays() {
+        let s = Speaker::new("no-folder");
+        put_folder(&s);
+        let left =
+            r#"{"integrations": {"gone": {"a": 1}, "night": {"x": 1}}, "skills": {"gone": true}}"#;
+        std::fs::write(s.0.join(FILE), left).unwrap();
+        for (patch, path) in [
+            (
+                json!({"integrations": {"nihgt": {"start": "22:00"}}}),
+                "integrations.nihgt.start",
+            ),
+            (
+                json!({"integrations": {"night": {"strat": "22:00"}}}),
+                "integrations.night.strat",
+            ),
+            (
+                json!({"integrations": {"night": {"start": "ночью"}}}),
+                "integrations.night.start",
+            ),
+            (
+                json!({"integrations": {"pump": {"zone": 5}}}),
+                "integrations.pump.zone",
+            ),
+            (
+                json!({"integrations": {"pump": {"token": "k3y"}}}),
+                "integrations.pump.token",
+            ),
+            (json!({"skills": {"nihgt": true}}), "skills.nihgt"),
+        ] {
+            assert_eq!(s.refused(json!({ "patch": patch })), path);
+        }
+        let good = json!({"patch": {"skills": {"night": true, "pump": false},
+            "integrations": {"night": {"start": "22:00", "end": ""}, "pump": {"zone": 4}}}});
+        assert_eq!(s.apply(good).unwrap().integrations["gone"]["a"], 1);
+    }
+
+    #[test]
+    fn a_host_without_a_scheme_is_an_address_too() {
+        let s = Speaker::new("moved-host");
+        put_folder(&s);
+        let host = |host: &str| json!({"patch": {"integrations": {"pump": {"host": host}}}});
+        let mut first = host("a.lan");
+        first["secrets"] = json!({"integrations/pump/token": "k3y"});
+        s.apply(first).unwrap();
+        s.apply(json!({"patch": {"integrations": {"pump": {"zone": 1}}}}))
+            .unwrap();
+        assert_eq!(s.text("keys/integrations/pump/token"), "k3y");
+        assert_eq!(s.refused(host("b.lan")), "secrets.integrations/pump/token");
     }
 }
