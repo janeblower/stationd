@@ -5,6 +5,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 const MAX_HEAD: usize = 16 * 1024;
 const MAX_BODY: usize = 1024 * 1024;
+/// As much of a body that is too large is read to be answered.
+const MAX_SKIPPED: usize = 16 * 1024 * 1024;
 const MAX_HEADERS: usize = 32;
 
 #[derive(Debug, thiserror::Error)]
@@ -86,6 +88,10 @@ pub async fn read_request(r: &mut (impl AsyncRead + Unpin)) -> Result<Request, H
         .unwrap_or(Ok(0))
         .map_err(|_| HttpError::Malformed("content-length".into()))?;
     if length > MAX_BODY {
+        // Closed with the rest unread, the connection is reset and the browser
+        // sees no answer.
+        let rest = (length - body.len().min(length)).min(MAX_SKIPPED);
+        tokio::io::copy(&mut r.take(rest as u64), &mut tokio::io::sink()).await?;
         return Err(HttpError::TooLarge);
     }
     let have = body.len().min(length);
@@ -198,15 +204,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rejects_oversized_bodies() {
-        let raw = format!(
-            "POST / HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
-            MAX_BODY + 1
-        );
-        assert!(matches!(
-            parse(raw.as_bytes()).await,
-            Err(HttpError::TooLarge)
-        ));
+    async fn an_oversized_body_is_read_and_refused() {
+        let length = MAX_BODY + 1;
+        let mut raw = format!("POST / HTTP/1.1\r\nContent-Length: {length}\r\n\r\n");
+        raw.push_str(&"a".repeat(length));
+        let mut left = raw.as_bytes();
+        let read = read_request(&mut left).await;
+        assert!(matches!(read, Err(HttpError::TooLarge)));
+        assert!(left.is_empty());
     }
 
     #[tokio::test]
