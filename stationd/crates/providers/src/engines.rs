@@ -473,7 +473,7 @@ fn ask_error(target: &Target, err: &ProviderError) -> AskError {
         ProviderError::Timeout | ProviderError::Transport(_)
             if target.own() && !matches!(target, Target::HomeAssistant(_)) =>
         {
-            field("url", describe(err))
+            field("url", "По этому адресу никто не отвечает")
         }
         _ => AskError::Remote(describe(err)),
     }
