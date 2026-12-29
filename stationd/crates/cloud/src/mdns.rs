@@ -1,9 +1,5 @@
-//! Pure-Rust mDNS responder (RFC 6762 / RFC 6763) announcing Yandex Glagol:
-//!   - Service: `_yandexio._tcp.local.`
-//!   - Instance: `YandexIOReceiver-<device_id>._yandexio._tcp.local.`
-//!   - Host: `yandexmicro-<device_id>.local.`
-//!   - Port: `1961`
-//!   - TXT: `deviceId=<device_id>`, `platform=<device_type>`
+//! Tells the LAN of Glagol by mDNS (RFC 6762, RFC 6763), as the stock
+//! firmware does: `YandexIOReceiver-<device id>._yandexio._tcp.local`.
 
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::time::Duration;
@@ -14,9 +10,9 @@ use tokio::net::UdpSocket;
 
 use stationd_helpers::journal::log;
 
-pub const MDNS_ADDR: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 251);
-pub const MDNS_PORT: u16 = 5353;
-pub const SERVICE_TYPE: &str = "_yandexio._tcp.local";
+const MDNS_ADDR: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 251);
+const MDNS_PORT: u16 = 5353;
+const SERVICE_TYPE: &str = "_yandexio._tcp.local";
 const ANNOUNCE_EVERY: Duration = Duration::from_secs(60);
 const TTL_SECS: u32 = 120;
 
@@ -27,7 +23,6 @@ const TYPE_SRV: u16 = 33;
 const CLASS_IN: u16 = 1;
 const CLASS_IN_FLUSH: u16 = 0x8001;
 
-/// Service parameters published on the LAN.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServiceAnnouncement {
     pub device_id: String,
@@ -37,91 +32,53 @@ pub struct ServiceAnnouncement {
 }
 
 impl ServiceAnnouncement {
-    pub fn instance_name(&self) -> String {
+    fn instance_name(&self) -> String {
         format!("YandexIOReceiver-{}.{SERVICE_TYPE}", self.device_id)
     }
 
-    pub fn host_name(&self) -> String {
+    fn host_name(&self) -> String {
         format!("{}-{}.local", self.platform, self.device_id)
     }
 
-    /// Builds an unsolicited mDNS response packet containing PTR, SRV, TXT, and A records.
-    pub fn build_response(&self, ttl: u32) -> Vec<u8> {
-        let mut pkt = Vec::with_capacity(256);
-        // Header: ID=0, Flags=0x8400 (QR=1, AA=1), QD=0, AN=4, NS=0, AR=0
-        pkt.extend_from_slice(&0u16.to_be_bytes());
-        pkt.extend_from_slice(&0x8400u16.to_be_bytes());
-        pkt.extend_from_slice(&0u16.to_be_bytes());
-        pkt.extend_from_slice(&4u16.to_be_bytes());
-        pkt.extend_from_slice(&0u16.to_be_bytes());
-        pkt.extend_from_slice(&0u16.to_be_bytes());
-
-        let instance = self.instance_name();
-        let host = self.host_name();
-
-        // 1. PTR: _yandexio._tcp.local -> YandexIOReceiver-<id>._yandexio._tcp.local
-        let mut ptr_rdata = Vec::new();
-        encode_name(&mut ptr_rdata, &instance);
-        write_rr(&mut pkt, SERVICE_TYPE, TYPE_PTR, CLASS_IN, ttl, &ptr_rdata);
-
-        // 2. SRV: instance -> priority=0, weight=0, port, host
-        let mut srv_rdata = Vec::new();
-        srv_rdata.extend_from_slice(&0u16.to_be_bytes());
-        srv_rdata.extend_from_slice(&0u16.to_be_bytes());
-        srv_rdata.extend_from_slice(&self.port.to_be_bytes());
-        encode_name(&mut srv_rdata, &host);
-        write_rr(
-            &mut pkt,
-            &instance,
-            TYPE_SRV,
-            CLASS_IN_FLUSH,
-            ttl,
-            &srv_rdata,
-        );
-
-        // 3. TXT: deviceId=<id>, platform=<platform>
-        let mut txt_rdata = Vec::new();
-        for kv in [
+    /// The PTR, SRV, TXT and A records of the service in one answer.
+    fn build_response(&self, ttl: u32) -> Vec<u8> {
+        let (instance, host) = (self.instance_name(), self.host_name());
+        let mut service = Vec::new();
+        encode_name(&mut service, &instance);
+        // Priority and weight are 0.
+        let mut target = vec![0; 4];
+        target.extend_from_slice(&self.port.to_be_bytes());
+        encode_name(&mut target, &host);
+        let mut facts = Vec::new();
+        for fact in [
             format!("deviceId={}", self.device_id),
             format!("platform={}", self.platform),
         ] {
-            let b = kv.as_bytes();
-            if b.len() <= 255 {
-                txt_rdata.push(b.len() as u8);
-                txt_rdata.extend_from_slice(b);
+            if let Ok(len) = u8::try_from(fact.len()) {
+                facts.push(len);
+                facts.extend_from_slice(fact.as_bytes());
             }
         }
-        write_rr(
-            &mut pkt,
-            &instance,
-            TYPE_TXT,
-            CLASS_IN_FLUSH,
-            ttl,
-            &txt_rdata,
-        );
-
-        // 4. A: host -> ipv4
-        write_rr(
-            &mut pkt,
-            &host,
-            TYPE_A,
-            CLASS_IN_FLUSH,
-            ttl,
-            &self.ipv4.octets(),
-        );
-
+        let address = self.ipv4.octets();
+        let mut pkt = Vec::with_capacity(256);
+        // An authoritative answer with four records.
+        for word in [0, 0x8400u16, 0, 4, 0, 0] {
+            pkt.extend_from_slice(&word.to_be_bytes());
+        }
+        write_rr(&mut pkt, SERVICE_TYPE, TYPE_PTR, CLASS_IN, ttl, &service);
+        write_rr(&mut pkt, &instance, TYPE_SRV, CLASS_IN_FLUSH, ttl, &target);
+        write_rr(&mut pkt, &instance, TYPE_TXT, CLASS_IN_FLUSH, ttl, &facts);
+        write_rr(&mut pkt, &host, TYPE_A, CLASS_IN_FLUSH, ttl, &address);
         pkt
     }
 
-    /// Returns `true` if `query_packet` is a DNS query asking for `_yandexio._tcp.local`,
-    /// our instance name, or our host name.
-    pub fn matches_query(&self, pkt: &[u8]) -> bool {
+    /// Whether the packet asks for the service, its instance or the host.
+    fn matches_query(&self, pkt: &[u8]) -> bool {
         if pkt.len() < 12 {
             return false;
         }
         let flags = u16::from_be_bytes([pkt[2], pkt[3]]);
         if flags & 0x8000 != 0 {
-            // Response packet, ignore.
             return false;
         }
         let qdcount = u16::from_be_bytes([pkt[4], pkt[5]]);
@@ -267,7 +224,7 @@ mod tests {
 
     fn query_for(name: &str) -> Vec<u8> {
         let mut q = vec![0u8; 12];
-        q[5] = 1; // QDCOUNT = 1
+        q[5] = 1;
         encode_name(&mut q, name);
         q.extend_from_slice(&TYPE_PTR.to_be_bytes());
         q.extend_from_slice(&CLASS_IN.to_be_bytes());
@@ -283,7 +240,6 @@ mod tests {
             ipv4: Ipv4Addr::new(192, 168, 10, 8),
         };
         let resp = ann.build_response(120);
-        // Header: QR=1 AA=1, ANCOUNT=4
         assert_eq!(u16::from_be_bytes([resp[2], resp[3]]), 0x8400);
         assert_eq!(u16::from_be_bytes([resp[6], resp[7]]), 4);
         assert!(resp.windows(14).any(|w| w == b"L00TEST0000001"));

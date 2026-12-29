@@ -2,12 +2,13 @@
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use stationd_core::{Blocks, Pcm, PcmTx, ProviderError, Stream};
 use stationd_helpers::lock;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
-use crate::{Cloud, Reply, Status, TurnEvent};
+use crate::{Cloud, Inner, Reply, Status, TurnEvent};
 
 /// The answers to each kind of request, in turn. With none left a request fails
 /// with `Transport`; a voice is then a short sound.
@@ -73,15 +74,15 @@ pub type Sent = Arc<Mutex<Vec<Asked>>>;
 pub async fn server(script: Script) -> (Cloud, Sent) {
     let sent = Sent::default();
     let scripted = Scripted {
-        status: script.status.clone(),
+        status: watch::channel(script.status.clone()).0,
         script: Mutex::new(script),
         sent: sent.clone(),
     };
-    (Cloud::scripted(scripted), sent)
+    (Cloud(Inner::Scripted(Arc::new(scripted))), sent)
 }
 
 pub(crate) struct Scripted {
-    pub(crate) status: Status,
+    pub(crate) status: watch::Sender<Status>,
     script: Mutex<Script>,
     sent: Sent,
 }
@@ -99,6 +100,17 @@ async fn samples(mut audio: Blocks) -> usize {
 }
 
 impl Scripted {
+    pub(crate) fn enable(&self, on: bool) {
+        let status = if on {
+            lock(&self.script).status.clone()
+        } else {
+            Status::Off
+        };
+        self.status.send_replace(status);
+    }
+
+    pub(crate) fn set_tz(&self, _: &str) {}
+
     pub(crate) fn voice_turn(&self, audio: Blocks) -> mpsc::UnboundedReceiver<TurnEvent> {
         let turn = lock(&self.script).turns.pop_front();
         let turn = turn.unwrap_or_else(|| vec![Said::Failed(exhausted())]);
@@ -136,7 +148,13 @@ impl Scripted {
         rx
     }
 
-    pub(crate) fn speak(&self, text: &str, voice: &str, out: &PcmTx) -> Result<(), ProviderError> {
+    pub(crate) async fn speak(
+        &self,
+        text: &str,
+        voice: &str,
+        _speed: f64,
+        out: &PcmTx,
+    ) -> Result<(), ProviderError> {
         lock(&self.sent).push(Asked::Speak {
             text: text.into(),
             voice: voice.into(),
@@ -150,7 +168,12 @@ impl Scripted {
         Ok(())
     }
 
-    pub(crate) fn ask(&self, text: &str, act: bool) -> Result<Reply, ProviderError> {
+    pub(crate) async fn ask(
+        &self,
+        text: &str,
+        act: bool,
+        _within: Duration,
+    ) -> Result<Reply, ProviderError> {
         lock(&self.sent).push(Asked::Ask {
             text: text.into(),
             act,
@@ -159,7 +182,7 @@ impl Scripted {
         next.unwrap_or_else(|| Err(exhausted()))
     }
 
-    pub(crate) fn alarm_melody(&self) -> Option<Stream> {
+    pub(crate) async fn alarm_melody(&self) -> Option<Stream> {
         lock(&self.sent).push(Asked::Melody);
         lock(&self.script).melody.clone()
     }
