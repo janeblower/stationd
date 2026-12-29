@@ -158,7 +158,7 @@ case $1 in
 --probe) echo "нет облака"; exit "$(cat "$T/probe" 2>/dev/null || echo 0)" ;;
 esac
 echo "stationd $1" >>"$T/calls"
-/usr/bin/dash -c 'trap "echo helper TERM >>\"$T/calls\"; exit" TERM; while :; do /usr/bin/sleep 0.05; done' &
+/usr/bin/dash -c 'trap "echo helper TERM >>\"$T/calls\"; exit" TERM; while :; do /usr/bin/sleep 0.05; done' "$1/releases/helper" &
 [ ! -e "$T/crash" ] || { /usr/bin/sleep 0.1; exit 7; }
 [ ! -e "$T/deaf_to_term" ] || trap '' TERM
 while :; do /usr/bin/sleep 0.05; done
