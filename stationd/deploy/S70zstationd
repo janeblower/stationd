@@ -1,0 +1,139 @@
+#!/bin/sh
+# Boot hook, our only file in the rootfs (deploy/README.md). rcS runs the init
+# scripts one by one and SSH is the last: nothing here may wait.
+# A prefix for the paths below, for tests.
+root=${STATIOND_ROOT:-}
+d=$root/data/opt/stationd
+init=$root/etc/init.d
+run=$root/tmp/stationd
+
+up() { read -r u _ <"$root/proc/uptime"; echo "${u%.*}"; }
+say() { echo "$(up)s $*" >>"$d/boot.log"; }
+
+# A release named by a file of $d, if it can be started.
+name() {
+	n=$(cat "$d/$1" 2>/dev/null)
+	case $n in '' | *[!0-9A-Za-z.-]*) return 1 ;; esac
+	[ -x "$d/releases/$n/service" ] && echo "$n"
+}
+
+put() { echo "$2" >"$d/.$1" && sync && mv "$d/.$1" "$d/$1"; }
+
+healthy() {
+	bad=
+	ip -4 addr show dev wlan0 2>/dev/null | grep -q 'inet ' || bad="$bad address"
+	gw=$(ip route 2>/dev/null | sed -n 's/^default via \([0-9.]*\) .*dev wlan0.*/\1/p' | head -n 1)
+	if [ -z "$gw" ]; then
+		bad="$bad gateway"
+	elif ! ping -c 1 -W 2 "$gw" >/dev/null 2>&1; then
+		awk -v g="$gw" '$1 == g && $3 != "0x0" { f = 1 } END { exit !f }' "$root/proc/net/arp" || bad="$bad gateway"
+	fi
+	grep -q ":$port 0*:0000 0A" "$root/proc/net/tcp" "$root/proc/net/tcp6" 2>/dev/null || bad="$bad ssh"
+	# Any change of the pulse counts: the clock is stepped during the boot.
+	m=$(date -r "$run/alive" +%s 2>/dev/null)
+	if [ -n "$m" ] && [ "$m" != "$pulse" ]; then pulse=$m beat=$(up); fi
+	if [ -z "$beat" ] || [ $(($(up) - beat)) -ge 60 ]; then bad="$bad pulse"; fi
+	[ -z "$bad" ] && return
+	why=$bad
+	return 1
+}
+
+# A power cut between any two steps leaves a release that works.
+confirm() {
+	[ -n "$v" ] || return
+	if c=$(name current) && [ "$c" != "$v" ]; then put previous "$c" || return; fi
+	put current "$v" || return
+	echo 0 >"$d/boots"
+	rm -f "$d/trial"
+	rm -f "$d/trial.booted"
+	sync
+	say "confirmed $v"
+	"$d/releases/$v/service" finish
+}
+
+# Dead-man switch of a trial boot: unless the speaker can be reached and hears,
+# it resets, and the next boot is the old one.
+guard() {
+	echo -1000 >/proc/$$/oom_score_adj
+	port=$(cat "$d/ssh.port" 2>/dev/null)
+	case $port in '' | *[!0-9]*) port=2222 ;; esac
+	port=$(printf %04X "$port")
+	v=$(name trial)
+	since='' beat='' pulse='' why=' not healthy for 60s in a row'
+	while [ "$(up)" -lt 420 ]; do
+		if healthy; then
+			since=${since:-$(up)}
+			if [ $(($(up) - since)) -ge 60 ]; then
+				confirm
+				[ -e "$d/trial" ] || return 0
+				why=' confirmation'
+				break
+			fi
+		else
+			since=
+		fi
+		sleep 5
+	done
+	# In the background: the flash may be what is broken.
+	{ say "trial $v failed:$why"; sync; } &
+	sleep 5
+	echo b >"$root/proc/sysrq-trigger" || reboot -f
+}
+
+if [ "$1" = guard ]; then guard 2>/dev/null; exit; fi
+# $run/release: once a boot.
+[ "$1" = start ] && [ -d "$d" ] && [ ! -e "$d/stock" ] && [ ! -e "$run/release" ] || exit 0
+
+v='' trying='' bare=''
+if [ -e "$d/trial" ]; then
+	if [ -e "$d/trial.booted" ]; then
+		# Its boot ended unconfirmed: the guard, a panic or the plug.
+		cp -p "$d"/before/* "$d/" 2>/dev/null
+		sync
+		rm -f "$d/trial"
+		say reverted
+	elif v=$(name trial) && echo 1 >"$d/trial.booted"; then
+		sync
+		trying=1
+	else
+		rm -f "$d/trial"
+	fi
+fi
+if [ -z "$trying" ]; then
+	rm -f "$d/trial.booted"
+	if v=$(name current) || v=$(name previous); then
+		b=$(cat "$d/boots" 2>/dev/null)
+		case $b in [0-9] | [1-9][0-9]) ;; *) b=0 ;; esac
+		b=$((b + 1))
+		if [ $b -gt 3 ]; then
+			b=0
+			if p=$(name previous) && [ "$p" != "$v" ]; then
+				v=$p
+				say "3 bad boots: $p"
+			else
+				bare=1
+				say "3 bad boots: bare"
+			fi
+		fi
+		echo $b >"$d/boots"
+	fi
+fi
+# Stock, or the scripts of 0.4 if they are still there.
+[ -n "$v" ] || [ -e "$d/finished" ] || exit 0
+
+if [ -n "$trying" ]; then setsid sh "$0" guard </dev/null >/dev/null 2>&1 & fi
+mkdir -p "$run"
+echo "$v" >"$run/release"
+[ -z "$bare" ] || echo 1 >"$run/bare"
+printf '#!/bin/sh\n' >"$run/noop"
+chmod 755 "$run/noop"
+mask() { [ ! -e "$2" ] || mount -o bind "$1" "$2" || say "not masked: $2"; }
+for s in S71netblock S72alice-net S95nomaind S95nomaind-lite S96stationd S96stationd-lite S98watchdog; do
+	mask "$run/noop" "$init/$s"
+done
+service=$d/releases/$v/service
+if [ -z "$v" ]; then
+	service=$run/noop
+	say "no release: only Wi-Fi and SSH"
+fi
+for s in "$init"/S9?quasar; do mask "$service" "$s"; done
