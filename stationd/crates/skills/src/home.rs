@@ -308,10 +308,9 @@ impl Home {
             (200..=299, answer) => Ok(answer),
             (401, _) => bail!("Home Assistant не принял токен"),
             (status, answer) => {
-                bail!(
-                    "Home Assistant answered {status}: {}",
-                    cut(&answer.to_string(), 200)
-                )
+                let said = answer["message"].as_str().or(answer.as_str());
+                let said = said.map_or_else(|| answer.to_string(), str::to_owned);
+                bail!("Home Assistant ответил {status}: {}", cut(&said, 200))
             }
         }
     }

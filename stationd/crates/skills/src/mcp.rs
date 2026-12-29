@@ -129,7 +129,7 @@ impl Client {
             };
             params = json!({ "cursor": cursor });
         }
-        bail!("the tool list is longer than {MAX_PAGES} pages")
+        bail!("список инструментов длиннее {MAX_PAGES} страниц")
     }
 
     /// Calls a listed tool; the text it returns goes to the model, and a
@@ -170,16 +170,17 @@ impl Client {
                     let error = rpc_error(&m["error"]).to_string();
                     Err(anyhow!(self.api.hide(&error)))
                 }
-                Some(m) if answer.status.is_success() => {
-                    m.get("result").cloned().context("the answer has no result")
-                }
+                Some(m) if answer.status.is_success() => m
+                    .get("result")
+                    .cloned()
+                    .context("в ответе сервера нет result"),
                 _ => {
                     self.forget();
                     Err(anyhow!("HTTP {}", answer.status))
                 }
             };
         }
-        bail!("the server dropped the session twice")
+        bail!("сервер дважды оборвал сеанс")
     }
 
     fn forget(&self) {
@@ -208,13 +209,13 @@ impl Client {
         {
             let versions = result["supportedVersions"].as_array();
             if versions.is_some_and(|v| !v.iter().any(|v| v == MODERN)) {
-                bail!("the server does not support MCP {MODERN}");
+                bail!("сервер не знает MCP {MODERN}");
             }
             return Ok(Era::Modern);
         }
         match message["error"]["code"].as_i64() {
             Some(UNSUPPORTED_VERSION) => bail!(
-                "the server supports MCP {} only",
+                "сервер знает только MCP {}",
                 message["error"]["data"]["supported"]
             ),
             Some(HEADER_MISMATCH) => Err(rpc_error(&message["error"])),
@@ -237,7 +238,7 @@ impl Client {
         };
         let version = result["protocolVersion"].as_str().unwrap_or_default();
         if !LEGACY_KNOWN.contains(&version) {
-            bail!("the server speaks MCP {version:?}, which stationd does not");
+            bail!("версия MCP {version:?} не поддерживается");
         }
         let era = Era::Legacy {
             version: version.to_owned(),
@@ -384,7 +385,7 @@ async fn read_answer(mut resp: reqwest::Response, id: u64) -> anyhow::Result<Ans
     while let Some(chunk) = resp.chunk().await? {
         total += chunk.len();
         if total > MAX_BODY {
-            bail!("the answer is larger than {MAX_BODY} bytes");
+            bail!("ответ больше {MAX_BODY} байт");
         }
         for data in sse.push(&chunk)? {
             let Ok(message) = serde_json::from_str::<Value>(&data) else {
@@ -397,15 +398,18 @@ async fn read_answer(mut resp: reqwest::Response, id: u64) -> anyhow::Result<Ans
             }
         }
     }
-    bail!("the server's stream ended without an answer")
+    bail!("сервер закрыл соединение, не ответив")
 }
 
 fn rpc_error(error: &Value) -> anyhow::Error {
     let message = clean(
-        error["message"].as_str().unwrap_or("no message"),
+        error["message"].as_str().unwrap_or("без пояснений"),
         DESCRIPTION_CHARS,
     );
-    anyhow!("MCP error {}: {message}", error["code"])
+    match error["code"].as_i64() {
+        Some(code) => anyhow!("MCP-сервер ответил ошибкой {code}: {message}"),
+        None => anyhow!("MCP-сервер ответил ошибкой: {message}"),
+    }
 }
 
 /// What the model gets from a tool result: its text, with other content
@@ -614,7 +618,7 @@ impl Sse {
             if b != b'\n' {
                 self.line.push(b);
                 if self.line.len() > MAX_BODY {
-                    bail!("an event is larger than {MAX_BODY} bytes");
+                    bail!("событие больше {MAX_BODY} байт");
                 }
                 continue;
             }
@@ -638,7 +642,7 @@ impl Sse {
                 self.data.push_str(value);
                 self.has_data = true;
                 if self.data.len() > MAX_BODY {
-                    bail!("an event is larger than {MAX_BODY} bytes");
+                    bail!("событие больше {MAX_BODY} байт");
                 }
             }
         }

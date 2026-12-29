@@ -391,7 +391,7 @@ async fn a_state_is_bounded() {
         "state: \"on\"; attributes: {\"rgb\":[1.5,2]}"
     );
     let err = state("light.gone").await.unwrap_err();
-    assert!(err.starts_with("Home Assistant answered 404"), "{err}");
+    assert!(err.starts_with("Home Assistant ответил 404"), "{err}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
