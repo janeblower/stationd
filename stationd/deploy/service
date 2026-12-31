@@ -70,11 +70,23 @@ rotate() {
 	: >"$1"
 }
 
+# Stock chrony.conf only lists Yandex NTP, which the firewall blocks.
+# Retry until DNS is up and chronyd accepts the public pool.
+ntp() {
+	[ ! -e "$run/ntp" ] || return 0
+	out=$(chronyc add pool ru.pool.ntp.org iburst 2>&1)
+	case $? in
+	0) : >"$run/ntp" ;;
+	*) case $out in *511*) : >"$run/ntp" ;; esac ;;
+	esac
+}
+
 # Everything here writes to the flash and may never end: always in the background.
 minutely() {
 	echo "$1" | dd of="$d/.probe" conv=fsync
 	rm -f "$run/probing"
 	dns
+	ntp
 	rotate "$d/log/stderr.log"
 	rotate "$d/boot.log"
 	log=$root/data/opt/etc/dropbear/dropbear.log
@@ -173,7 +185,7 @@ run() {
 	setsid "$quasar/activate_adb.sh" check &
 	dns
 	[ -e "$root/data/chrony_is_enabled" ] || yandex-chrony enable
-	chronyc add pool ru.pool.ntp.org iburst
+	ntp
 	# Later: rcS must not meet a script of 0.4 between its umount and its rm.
 	{
 		sleep 60

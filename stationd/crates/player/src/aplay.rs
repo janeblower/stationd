@@ -2,6 +2,7 @@
 //! share the 32-bit dmix itself.
 
 use std::io::{self, Write};
+use std::process::Stdio;
 #[cfg(test)]
 use std::sync::{Arc, Mutex, Weak};
 
@@ -133,24 +134,36 @@ impl Write for Ear {
     }
 }
 
-struct Program(Child);
+struct Program(Option<Child>);
 
 impl Program {
     fn start(command: std::process::Command) -> Result<(Self, io::PipeWriter)> {
         let (samples, to) = io::pipe()?;
         let child = Command::from(command)
             .stdin(samples)
+            .stdout(Stdio::null())
+            // Captured so a deliberate SIGTERM does not spam stderr with EINTR,
+            // while an unexpected failure still reports what aplay said.
+            .stderr(Stdio::piped())
             // Off the speaker there is no SIGTERM to send.
             .kill_on_drop(!cfg!(target_os = "linux"))
             .spawn()
             .context("cannot start aplay")?;
-        Ok((Self(child), to))
+        Ok((Self(Some(child)), to))
     }
 
-    async fn finish(mut self) -> Result<()> {
-        let status = self.0.wait().await?;
-        if !status.success() {
-            bail!("aplay: {status}");
+    async fn finish(self) -> Result<()> {
+        // Take the child out so Drop does not signal it after we waited.
+        let mut this = self;
+        let child = this.0.take().context("aplay already finished")?;
+        let output = child.wait_with_output().await?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stderr = stderr.trim();
+            if stderr.is_empty() {
+                bail!("aplay: {}", output.status);
+            }
+            bail!("aplay: {}: {stderr}", output.status);
         }
         Ok(())
     }
@@ -159,7 +172,7 @@ impl Program {
 impl Drop for Program {
     fn drop(&mut self) {
         // None once it has ended.
-        if let Some(pid) = self.0.id() {
+        if let Some(pid) = self.0.as_ref().and_then(Child::id) {
             child::terminate(pid);
         }
     }
@@ -210,10 +223,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_program_that_ends_early_is_an_error() {
-        let (aplay, to) = sh("exit 3");
+        let (aplay, to) = sh("echo 'pcm_write: broken' >&2; exit 3");
         until_broken(to).await;
         let err = aplay.finish().await.unwrap_err();
         assert!(err.to_string().contains("exit status: 3"), "{err}");
+        assert!(err.to_string().contains("pcm_write: broken"), "{err}");
     }
 
     #[tokio::test]

@@ -47,7 +47,16 @@ async fn set_without_ntp() {
             return;
         }
         return match set_clock(then) {
-            Ok(()) => log(format_args!("time: no NTP, set from {now} to {then}")),
+            Ok(()) => {
+                log(format_args!("time: no NTP, set from {now} to {then}"));
+                let _ = tokio::task::spawn_blocking(move || {
+                    save(
+                        Path::new(MONOTONIC_TIME),
+                        UNIX_EPOCH + Duration::from_secs(then),
+                    )
+                })
+                .await;
+            }
             Err(err) => log(format_args!("time: {err}")),
         };
     }
