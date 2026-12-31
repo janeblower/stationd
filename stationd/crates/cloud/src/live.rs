@@ -55,6 +55,7 @@ pub struct Parts {
 }
 
 pub struct Live {
+    pub dir: PathBuf,
     pub identity: Arc<Identity>,
     broken: Option<String>,
     net: Net,
@@ -78,6 +79,7 @@ impl Live {
     pub fn start(parts: Parts) -> Arc<Self> {
         let identity = Arc::new(parts.identity);
         Arc::new(Self {
+            dir: parts.dir.clone(),
             broken: parts.broken,
             auth: Arc::new(Auth::new(
                 parts.net.clone(),

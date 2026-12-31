@@ -33,6 +33,9 @@ use crate::remote::{self, Remote};
 
 pub const PORT: u16 = 1961;
 const GOOD_FOR: Duration = Duration::from_secs(300);
+/// If the cloud check fails transiently, keep an already-verified LAN token
+/// alive for a grace window so Home Assistant / app control survives brief outages.
+const OFFLINE_GRACE: Duration = Duration::from_secs(3600);
 const BAD_FOR: Duration = Duration::from_secs(10);
 const MAX_TOKENS: usize = 64;
 const MAX_CLIENTS: usize = 16;
@@ -46,14 +49,31 @@ const ACCEPT_RETRY: Duration = Duration::from_secs(1);
 const MAX_MESSAGE: usize = 64 * 1024;
 
 type Client = WebSocketStream<TlsStream<TcpStream>>;
+/// Outcome of checking a client token against the cloud.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    Good,
+    Bad,
+    /// Network / transient failure: keep a previously-admitted token working.
+    Unavailable,
+}
+
 /// Asks the cloud whether a client's token is good.
-type Check = Box<dyn Fn(String) -> BoxFuture<'static, bool> + Send + Sync>;
+type Check = Box<dyn Fn(String) -> BoxFuture<'static, Verdict> + Send + Sync>;
+
+#[derive(Clone, Copy)]
+struct CachedToken {
+    good: bool,
+    until: Instant,
+    last_good: Option<Instant>,
+}
 
 /// The answers of the cloud about tokens, kept for a while.
 pub struct Tokens {
     check: Check,
-    /// Whether each was good, and until when that holds.
-    known: Mutex<HashMap<String, (bool, Instant)>>,
+    /// Whether each was good, until when that holds, and when it was last
+    /// confirmed good by the cloud.
+    known: Mutex<HashMap<String, CachedToken>>,
 }
 
 impl Tokens {
@@ -69,22 +89,45 @@ impl Tokens {
             return false;
         }
         let known = lock(&self.known).get(token).copied();
-        if let Some((good, _)) = known.filter(|(_, until)| Instant::now() < *until) {
-            return good;
+        if let Some(entry) = known
+            && Instant::now() < entry.until
+        {
+            return entry.good;
         }
-        let good = (self.check)(token.to_owned()).await;
+        let prev_good = known.and_then(|entry| entry.last_good);
+        let verdict = (self.check)(token.to_owned()).await;
         let now = Instant::now();
-        let until = now + if good { GOOD_FOR } else { BAD_FOR };
+        let entry = match verdict {
+            Verdict::Good => CachedToken {
+                good: true,
+                until: now + GOOD_FOR,
+                last_good: Some(now),
+            },
+            Verdict::Bad => CachedToken {
+                good: false,
+                until: now + BAD_FOR,
+                last_good: None,
+            },
+            Verdict::Unavailable => {
+                let good =
+                    prev_good.is_some_and(|at| now.saturating_duration_since(at) < OFFLINE_GRACE);
+                CachedToken {
+                    good,
+                    until: now + BAD_FOR,
+                    last_good: prev_good,
+                }
+            }
+        };
         let mut known = lock(&self.known);
-        known.retain(|_, (_, until)| now < *until);
+        known.retain(|_, entry| now < entry.until);
         if known.len() >= MAX_TOKENS {
-            let soonest = known.iter().min_by_key(|(_, (_, until))| *until);
+            let soonest = known.iter().min_by_key(|(_, entry)| entry.until);
             if let Some(token) = soonest.map(|(token, _)| token.clone()) {
                 known.remove(&token);
             }
         }
-        known.insert(token.to_owned(), (good, until));
-        good
+        known.insert(token.to_owned(), entry);
+        entry.good
     }
 }
 
@@ -116,6 +159,7 @@ pub struct Server {
     pub speaker: Arc<dyn Speaker>,
     pub tokens: Tokens,
     pub command: Box<dyn Fn(Remote) + Send + Sync>,
+    pub last_voice: Mutex<Option<Instant>>,
 }
 
 impl Server {
@@ -219,12 +263,24 @@ impl Server {
     }
 
     fn told(&self, status: &str) -> Value {
+        let state = self.speaker.state();
+        let mut last = lock(&self.last_voice);
+        if matches!(
+            state.phase,
+            stationd_core::Phase::Listening
+                | stationd_core::Phase::Thinking
+                | stationd_core::Phase::Speaking
+        ) {
+            *last = Some(Instant::now());
+        }
+        let since = last.map_or(0, |at| at.elapsed().as_secs());
+        drop(last);
         json!({
             "id": new_id(),
             "sentTime": now_ms(),
             "status": status,
             "softwareVersion": self.firmware,
-            "state": remote::state(&self.speaker.state()),
+            "state": remote::state(&state, since),
         })
     }
 }
@@ -303,8 +359,17 @@ mod tests {
             let server = Arc::new(Server {
                 firmware: "0.369".into(),
                 speaker: speaker.clone(),
-                tokens: Tokens::new(Box::new(|token| Box::pin(async move { token == "good" }))),
+                tokens: Tokens::new(Box::new(|token| {
+                    Box::pin(async move {
+                        if token == "good" {
+                            Verdict::Good
+                        } else {
+                            Verdict::Bad
+                        }
+                    })
+                })),
                 command: Box::new(move |command| told.send(command).unwrap()),
+                last_voice: Mutex::default(),
             });
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
@@ -417,7 +482,13 @@ mod tests {
         let counted = asked.clone();
         let tokens = Tokens::new(Box::new(move |token| {
             counted.fetch_add(1, Ordering::Relaxed);
-            Box::pin(async move { token == "good" })
+            Box::pin(async move {
+                if token == "good" {
+                    Verdict::Good
+                } else {
+                    Verdict::Bad
+                }
+            })
         }));
         assert!(tokens.good("good").await);
         for _ in 0..3 {
@@ -430,6 +501,29 @@ mod tests {
         let known = lock(&tokens.known);
         assert_eq!(known.len(), MAX_TOKENS);
         assert!(known.contains_key("good"), "bad ones go first");
+    }
+
+    #[tokio::test]
+    async fn previously_good_token_survives_transient_cloud_outage() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = calls.clone();
+        let tokens = Tokens::new(Box::new(move |_| {
+            let n = c.fetch_add(1, Ordering::Relaxed);
+            Box::pin(async move {
+                match n {
+                    0 => Verdict::Good,
+                    _ => Verdict::Unavailable,
+                }
+            })
+        }));
+        assert!(tokens.good("lan").await);
+        // Expire the 5-min cache entry to trigger a re-check while cloud is down.
+        lock(&tokens.known).get_mut("lan").unwrap().until = Instant::now() - Duration::from_secs(1);
+        assert!(tokens.good("lan").await, "stays admitted during outage");
+        assert!(
+            !tokens.good("stranger").await,
+            "unknown token is still rejected"
+        );
     }
 
     #[tokio::test]

@@ -31,6 +31,15 @@ pub struct ServiceAnnouncement {
     pub ipv4: Ipv4Addr,
 }
 
+const SERVICES_ENUM: &str = "_services._dns-sd._udp.local";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct QueryMatch {
+    service: bool,
+    enum_services: bool,
+    unicast: bool,
+}
+
 impl ServiceAnnouncement {
     fn instance_name(&self) -> String {
         format!("YandexIOReceiver-{}.{SERVICE_TYPE}", self.device_id)
@@ -72,14 +81,30 @@ impl ServiceAnnouncement {
         pkt
     }
 
-    /// Whether the packet asks for the service, its instance or the host.
-    fn matches_query(&self, pkt: &[u8]) -> bool {
+    /// Answer to `_services._dns-sd._udp.local` DNS-SD service enumeration.
+    fn build_services_response(&self, ttl: u32) -> Vec<u8> {
+        let mut rdata = Vec::new();
+        encode_name(&mut rdata, SERVICE_TYPE);
+        let mut pkt = Vec::with_capacity(96);
+        for word in [0, 0x8400u16, 0, 1, 0, 0] {
+            pkt.extend_from_slice(&word.to_be_bytes());
+        }
+        write_rr(&mut pkt, SERVICES_ENUM, TYPE_PTR, CLASS_IN, ttl, &rdata);
+        pkt
+    }
+
+    fn inspect_query(&self, pkt: &[u8]) -> QueryMatch {
+        let mut matched = QueryMatch {
+            service: false,
+            enum_services: false,
+            unicast: false,
+        };
         if pkt.len() < 12 {
-            return false;
+            return matched;
         }
         let flags = u16::from_be_bytes([pkt[2], pkt[3]]);
         if flags & 0x8000 != 0 {
-            return false;
+            return matched;
         }
         let qdcount = u16::from_be_bytes([pkt[4], pkt[5]]);
         let mut pos = 12;
@@ -87,22 +112,33 @@ impl ServiceAnnouncement {
             SERVICE_TYPE.to_ascii_lowercase(),
             self.instance_name().to_ascii_lowercase(),
             self.host_name().to_ascii_lowercase(),
-            "_services._dns-sd._udp.local".to_owned(),
         ];
         for _ in 0..qdcount {
             let Some(name) = decode_name(pkt, &mut pos) else {
-                return false;
+                return matched;
             };
             if pos + 4 > pkt.len() {
-                return false;
+                return matched;
             }
+            let qclass = u16::from_be_bytes([pkt[pos + 2], pkt[pos + 3]]);
             pos += 4;
             let lower = name.to_ascii_lowercase();
-            if targets.contains(&lower) {
-                return true;
+            if lower == SERVICES_ENUM {
+                matched.enum_services = true;
+                matched.unicast |= qclass & 0x8000 != 0;
+            } else if targets.contains(&lower) {
+                matched.service = true;
+                matched.unicast |= qclass & 0x8000 != 0;
             }
         }
-        false
+        matched
+    }
+
+    /// Whether the packet asks for the service, its instance or the host.
+    #[cfg(test)]
+    fn matches_query(&self, pkt: &[u8]) -> bool {
+        let m = self.inspect_query(pkt);
+        m.service || m.enum_services
     }
 }
 
@@ -115,6 +151,7 @@ pub async fn serve(
     let socket = bind_mdns_socket()?;
     let dest = SocketAddr::V4(SocketAddrV4::new(MDNS_ADDR, MDNS_PORT));
     let response = announcement.build_response(TTL_SECS);
+    let services = announcement.build_services_response(TTL_SECS);
     let _ = socket.send_to(&response, dest).await;
     log(format_args!(
         "mdns: advertising {} on port {} ({})",
@@ -129,13 +166,25 @@ pub async fn serve(
     loop {
         tokio::select! {
             res = socket.recv_from(&mut buf) => {
-                let (n, _peer) = res.context("receive")?;
-                if announcement.matches_query(&buf[..n]) {
-                    let _ = socket.send_to(&response, dest).await;
+                let (n, peer) = res.context("receive")?;
+                let matched = announcement.inspect_query(&buf[..n]);
+                let reply_to = if matched.unicast || peer.port() != MDNS_PORT {
+                    peer
+                } else {
+                    dest
+                };
+                if matched.service {
+                    let _ = socket.send_to(&response, reply_to).await;
+                }
+                if matched.enum_services {
+                    let _ = socket.send_to(&services, reply_to).await;
                 }
             }
             _ = announce.tick() => {
                 if local_ip().is_some_and(|ip| ip != announcement.ipv4) {
+                    // Send a TTL=0 goodbye so peers evict the stale address immediately.
+                    let goodbye = announcement.build_response(0);
+                    let _ = socket.send_to(&goodbye, dest).await;
                     return Ok(());
                 }
                 let _ = socket.send_to(&response, dest).await;
@@ -252,5 +301,12 @@ mod tests {
         )));
         assert!(!ann.matches_query(&query_for("_http._tcp.local")));
         assert!(!ann.matches_query(&resp), "ignores response packets");
+
+        let enum_q = query_for("_services._dns-sd._udp.local");
+        let inspected = ann.inspect_query(&enum_q);
+        assert!(inspected.enum_services && !inspected.service);
+        let enum_resp = ann.build_services_response(120);
+        assert_eq!(u16::from_be_bytes([enum_resp[6], enum_resp[7]]), 1);
+        assert!(enum_resp.windows(9).any(|w| w == b"_yandexio"));
     }
 }
