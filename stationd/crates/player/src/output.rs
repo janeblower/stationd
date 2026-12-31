@@ -192,7 +192,13 @@ impl Voice {
         let channels = self.feed.device.channels;
         let frames: Vec<i16> = pcm
             .iter()
-            .flat_map(|&s| std::iter::repeat_n((f32::from(s) * gain) as i16, channels))
+            .flat_map(|&s| {
+                let scaled = (f32::from(s) * gain)
+                    .round()
+                    .clamp(f32::from(i16::MIN), f32::from(i16::MAX))
+                    as i16;
+                std::iter::repeat_n(scaled, channels)
+            })
             .collect();
         self.feed.write(&frames)
     }

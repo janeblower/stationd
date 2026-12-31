@@ -13,8 +13,10 @@ use crate::proto::directive::{
 use crate::proto::struct_json;
 
 const SNOOZE_S: i64 = 5 * 60;
-/// Loudness of the stock player's output.
+/// Loudness of the stock player's output, matching `maind`.
 const TARGET_LUFS: f64 = -14.0;
+const MAX_TRUE_PEAK_DB: f64 = -1.0;
+const MAX_NORMALIZATION_DB: f64 = 20.0;
 
 /// A server action to send back to the cloud.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -304,14 +306,20 @@ fn play(json: &Value) -> Act {
     Act::Play(Box::new(stream), Box::new(callbacks))
 }
 
-/// The gain that evens out the loudness, short of clipping.
+/// The gain that evens out the loudness, short of clipping, matching `maind`
+/// (`integrated_loudness` in LUFS, `true_peak` in dBTP).
 fn gain_db(normalization: &Value) -> f64 {
     let Some(lufs) = normalization["integrated_loudness"].as_f64() else {
         return 0.0;
     };
-    let peak = normalization["true_peak"].as_f64().filter(|p| *p > 0.0);
-    let room = peak.map_or(f64::INFINITY, |p| -20.0 * p.log10());
-    (TARGET_LUFS - lufs).min(room).clamp(-18.0, 6.0)
+    let mut gain = TARGET_LUFS - lufs;
+    if gain >= 0.0
+        && let Some(true_peak) = normalization["true_peak"].as_f64()
+        && gain + true_peak > MAX_TRUE_PEAK_DB
+    {
+        gain = (MAX_TRUE_PEAK_DB - true_peak).max(0.0);
+    }
+    gain.clamp(-24.0, MAX_NORMALIZATION_DB)
 }
 
 fn add_timer(d: &Directive, json: &Value) -> Option<Act> {
@@ -698,8 +706,12 @@ pub mod tests {
         assert_eq!(*stream, expected);
         assert_eq!(on.started, Some(callback("started")));
         assert_eq!(on.finished, None);
-        let quiet = json!({"integrated_loudness": -20.0, "true_peak": 0.9});
-        assert!((0.0..1.0).contains(&gain_db(&quiet)), "short of clipping");
+        let quiet = json!({"integrated_loudness": -20.0, "true_peak": -1.5});
+        assert!((gain_db(&quiet) - 0.5).abs() < 1e-9, "short of clipping");
+        let hot = json!({"integrated_loudness": -20.0, "true_peak": -0.2});
+        assert_eq!(gain_db(&hot), 0.0);
+        let dynamic = json!({"integrated_loudness": -24.0, "true_peak": -12.0});
+        assert!((gain_db(&dynamic) - 10.0).abs() < 1e-9);
     }
 
     #[test]

@@ -9,11 +9,16 @@ use tokio::sync::watch;
 pub(crate) const RATE: u32 = 48_000;
 pub(crate) const CHANNELS: usize = 2;
 
-/// Centres of the bands of the Yandex app's equalizer, Hz.
+/// Centres and bandwidths of the 5-band equalizer (Yandex app / GStreamer
+/// `equalizer-nbands`), Hz. Band 0 is a low-shelf, bands 1..4 are peaking,
+/// and band 4 is a high-shelf.
 const BANDS_HZ: [f64; 5] = [60.0, 230.0, 910.0, 3_600.0, 14_000.0];
-const BAND_Q: f64 = 1.2;
+const BANDS_WIDTH_HZ: [f64; 5] = [90.0, 340.0, 1_340.0, 5_200.0, 13_000.0];
 const MAX_BAND_DB: f64 = 12.0;
-const GAIN_DB: std::ops::RangeInclusive<f64> = -24.0..=12.0;
+const GAIN_DB: std::ops::RangeInclusive<f64> = -24.0..=20.0;
+/// `yio_mono_attenuator` scales mono media by 0.707 (-3.01 dB) before
+/// upmixing to stereo so perceived loudness matches stereo streams.
+const MONO_ATTENUATION: f64 = 0.707;
 const SPEED: std::ops::RangeInclusive<f64> = 0.5..=2.0;
 const LOWEST_RATE: u32 = 4_000;
 
@@ -29,8 +34,9 @@ pub(crate) struct Shaper {
     settings: watch::Receiver<Settings>,
     gain: f64,
     speed: f64,
-    /// `None` when flat.
-    equalizer: Option<[[Biquad; 5]; CHANNELS]>,
+    /// `None` when flat; `(preamp, bands)` matches `maind`'s
+    /// `equalizer-preamp` + GStreamer `equalizer-nbands`.
+    equalizer: Option<(f64, [[Biquad; 5]; CHANNELS])>,
     resamplers: Option<(u32, [Resampler; CHANNELS])>,
 }
 
@@ -48,7 +54,8 @@ impl Shaper {
     }
 
     /// Takes `pcm` interleaved over `channels` to stereo at [`RATE`]; mono
-    /// goes to both sides, channels past two are dropped.
+    /// goes to both sides attenuated by [`MONO_ATTENUATION`], channels past
+    /// two are dropped.
     pub fn run(&mut self, pcm: &[i16], rate: u32, channels: usize) -> Vec<i16> {
         if self.settings.has_changed().unwrap_or(false) {
             let Settings { bands, speed } = *self.settings.borrow_and_update();
@@ -56,7 +63,8 @@ impl Shaper {
             self.equalizer = equalizer(bands);
         }
         let mut stereo = self.stereo(pcm, at_speed(rate, self.speed), channels);
-        self.filter(&mut stereo);
+        let mono_scale = if channels == 1 { MONO_ATTENUATION } else { 1.0 };
+        self.filter(&mut stereo, mono_scale);
         stereo
     }
 
@@ -80,17 +88,21 @@ impl Shaper {
             .collect()
     }
 
-    fn filter(&mut self, stereo: &mut [i16]) {
-        if self.equalizer.is_none() && self.gain == 1.0 {
+    fn filter(&mut self, stereo: &mut [i16], mono_scale: f64) {
+        let preamp = self.equalizer.as_ref().map_or(1.0, |(p, _)| *p);
+        let scale = self.gain * mono_scale * preamp;
+        if self.equalizer.is_none() && scale == 1.0 {
             return;
         }
         for frame in stereo.as_chunks_mut::<CHANNELS>().0 {
             for (side, sample) in frame.iter_mut().enumerate() {
-                let mut x = f64::from(*sample) * self.gain;
-                for band in self.equalizer.iter_mut().flat_map(|sides| &mut sides[side]) {
-                    x = band.run(x);
+                let mut x = f64::from(*sample) * scale;
+                if let Some((_, sides)) = &mut self.equalizer {
+                    for band in &mut sides[side] {
+                        x = band.run(x);
+                    }
                 }
-                *sample = x.round() as i16;
+                *sample = x.round().clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16;
             }
         }
     }
@@ -107,13 +119,32 @@ fn at_speed(rate: u32, speed: f64) -> u32 {
     (hundreds * 100).max(LOWEST_RATE)
 }
 
-fn equalizer(bands: [f64; 5]) -> Option<[[Biquad; 5]; CHANNELS]> {
+/// `maind`'s `preventClipping` preamp: `1.0 / mean(10^(gain_i / 20))` when
+/// the average linear band gain exceeds unity.
+fn equalizer_preamp(bands: [f64; 5]) -> f64 {
+    let sum: f64 = bands
+        .iter()
+        .map(|&db| 10f64.powf(db.clamp(-MAX_BAND_DB, MAX_BAND_DB) / 20.0))
+        .sum();
+    let avg = sum / bands.len() as f64;
+    if avg > 1.0 { 1.0 / avg } else { 1.0 }
+}
+
+fn equalizer(bands: [f64; 5]) -> Option<(f64, [[Biquad; 5]; CHANNELS])> {
     let audible = bands.iter().any(|db| db.abs() >= 1e-3);
     audible.then(|| {
-        [std::array::from_fn(|i| {
+        let rate = f64::from(RATE);
+        let preamp = equalizer_preamp(bands);
+        let filters = std::array::from_fn(|i| {
             let db = bands[i].clamp(-MAX_BAND_DB, MAX_BAND_DB);
-            Biquad::peaking(f64::from(RATE), BANDS_HZ[i], BAND_Q, db)
-        }); CHANNELS]
+            let (freq, width) = (BANDS_HZ[i], BANDS_WIDTH_HZ[i]);
+            match i {
+                0 => Biquad::gst_low_shelf(rate, freq, width, db),
+                4 => Biquad::gst_high_shelf(rate, freq, width, db),
+                _ => Biquad::gst_peaking(rate, freq, width, db),
+            }
+        });
+        (preamp, [filters; CHANNELS])
     })
 }
 
@@ -144,7 +175,11 @@ mod tests {
     #[test]
     fn every_channel_layout_becomes_stereo() {
         let (mut shaper, _tx) = shaper(0.0);
-        assert_eq!(shaper.run(&[1, 2, 3], RATE, 1), [1, 1, 2, 2, 3, 3]);
+        // Mono is attenuated by yio_mono_attenuator (0.707) before stereo duplication.
+        assert_eq!(
+            shaper.run(&[1_000, 2_000, 3_000], RATE, 1),
+            [707, 707, 1_414, 1_414, 2_121, 2_121]
+        );
         assert_eq!(shaper.run(&[1, 2, 3, 4], RATE, 2), [1, 2, 3, 4]);
         assert_eq!(shaper.run(&[1, 2, 9, 3, 4, 9], RATE, 3), [1, 2, 3, 4]);
     }
@@ -152,16 +187,31 @@ mod tests {
     #[test]
     fn loudness_and_the_equalizer_change_a_tone() {
         let tone: Vec<i16> = (0..RATE)
-            .map(|i| ((TAU * 230.0 * f64::from(i) / f64::from(RATE)).sin() * 4_000.0) as i16)
+            .flat_map(|i| {
+                let s = ((TAU * 230.0 * f64::from(i) / f64::from(RATE)).sin() * 4_000.0) as i16;
+                [s, s]
+            })
             .collect();
         let (mut quiet, _tx) = shaper(-6.0);
-        assert!((peak(&quiet.run(&tone, RATE, 1)) - 2_005).abs() < 10);
+        assert!((peak(&quiet.run(&tone, RATE, 2)) - 2_005).abs() < 10);
         let (mut live, tx) = shaper(0.0);
-        assert!((peak(&live.run(&tone, RATE, 1)) - 4_000).abs() < 10);
+        assert!((peak(&live.run(&tone, RATE, 2)) - 4_000).abs() < 10);
         tx.send_modify(|s| s.bands[1] = 6.0);
-        assert!(peak(&live.run(&tone, RATE, 1)) > 7_500);
+        // With maind's preventClipping preamp: avg = (4*1 + 10^(6/20))/5 ~= 1.199,
+        // preamp ~= 0.834, so net boost at 230 Hz is 10^(6/20) * 0.834 ~= 1.664x (~6656).
+        let boosted = peak(&live.run(&tone, RATE, 2));
+        assert!((6_400..6_900).contains(&boosted), "boosted={boosted}");
         tx.send_modify(|s| s.bands[1] = 0.0);
         assert_eq!(live.run(&[1_000, -1_000], RATE, 2), [1_000, -1_000]);
+    }
+
+    #[test]
+    fn equalizer_preamp_matches_maind_prevent_clipping() {
+        assert!((equalizer_preamp([0.0; 5]) - 1.0).abs() < 1e-12);
+        assert!((equalizer_preamp([-6.0, -3.0, 0.0, -3.0, -6.0]) - 1.0).abs() < 1e-12);
+        // All bands at +6 dB: avg = 10^(6/20), preamp = 10^(-6/20) -> unity net gain.
+        let p = equalizer_preamp([6.0; 5]);
+        assert!((p - 10f64.powf(-6.0 / 20.0)).abs() < 1e-12);
     }
 
     #[test]
@@ -183,7 +233,7 @@ mod tests {
         let square: Vec<i16> = (0..4_410)
             .map(|i| if i / 50 % 2 == 0 { i16::MAX } else { i16::MIN })
             .collect();
-        let (mut shaper, _tx) = shaper(3.0);
+        let (mut shaper, _tx) = shaper(6.0);
         let out = shaper.run(&square, 44_100, 1);
         assert!(out.contains(&i16::MAX) && out.contains(&i16::MIN));
         for (i, frame) in out.chunks(CHANNELS).enumerate().take(4_000).skip(100) {
