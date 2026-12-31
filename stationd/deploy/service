@@ -71,14 +71,24 @@ rotate() {
 }
 
 # Stock chrony.conf only lists Yandex NTP, which the firewall blocks.
-# Retry until DNS is up and chronyd accepts the public pool.
+# chrony 3.5 on Lite lacks `add pool`; try `add pool` first and fall back to
+# `add server` for multiple pool hosts, retrying until DNS is up.
 ntp() {
 	[ ! -e "$run/ntp" ] || return 0
 	out=$(chronyc add pool ru.pool.ntp.org iburst 2>&1)
 	case $? in
-	0) : >"$run/ntp" ;;
-	*) case $out in *511*) : >"$run/ntp" ;; esac ;;
+	0) : >"$run/ntp"; return 0 ;;
+	*) case $out in *511*) : >"$run/ntp"; return 0 ;; esac ;;
 	esac
+	added=0
+	for host in 0.ru.pool.ntp.org 1.ru.pool.ntp.org 2.ru.pool.ntp.org 3.ru.pool.ntp.org; do
+		out=$(chronyc add server "$host" iburst 2>&1)
+		case $? in
+		0) added=$((added + 1)) ;;
+		*) case $out in *511*) added=$((added + 1)) ;; esac ;;
+		esac
+	done
+	[ "$added" -gt 0 ] && : >"$run/ntp"
 }
 
 # Everything here writes to the flash and may never end: always in the background.
