@@ -157,7 +157,9 @@ impl Bin {
         } else {
             self.noise * 1.011
         };
-        let unwanted = residual + self.late + self.noise + 1e-14;
+        // Only suppress estimated residual and late echo; suppressing stationary
+        // room noise here pushes quiet gain=1.0 microphones below 1 LSB.
+        let unwanted = residual + self.late + 1e-14;
         let snr =
             DECISION * self.clean / unwanted + (1.0 - DECISION) * (power / unwanted - 1.0).max(0.0);
         let gain = (snr / (1.0 + snr)).max(FLOOR);
@@ -482,6 +484,21 @@ mod tests {
             .collect();
         let distortion = db(&diff) - db(&said[from..to]);
         assert!(distortion < -40.0, "distortion {distortion:.1} dB");
+    }
+
+    #[test]
+    fn preserves_quiet_room_floor_when_speakers_are_silent() {
+        let len = 4 * 16_000;
+        let mut rand = noise(42);
+        let ambient: Vec<f32> = (0..len).map(|_| 0.0017 * rand()).collect();
+        let silent = vec![0.0; len];
+        let out = run(&ambient, [&silent, &silent]);
+        let (from, to) = (2 * 16_000, len - BLOCK);
+        let change = db(&out[from + BLOCK..to + BLOCK]) - db(&ambient[from..to]);
+        assert!(
+            change.abs() < 1.5,
+            "ambient floor changed by {change:.2} dB"
+        );
     }
 
     #[test]

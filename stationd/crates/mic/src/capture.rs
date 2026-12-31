@@ -64,12 +64,15 @@ fn listen(
     }
     state.note(&Ok(()));
     let mut out = Vec::with_capacity(FRAME);
+    let mut raw = Vec::with_capacity(FRAME);
     loop {
         pcm.read(&mut chunk)?;
-        chain.push(&chunk, &mut out);
+        chain.push(&chunk, &mut out, Some(&mut raw));
         if out.len() == FRAME {
             mic.push(&out);
+            mic.push_raw(&raw);
             out.clear();
+            raw.clear();
         }
     }
 }
@@ -82,7 +85,11 @@ fn fitted(hw: &MicHw, preset: &Preset) -> MicHw {
         hw.buffer = hw.buffer.max(FAST_BUFFER);
     }
     let usual = matches!(&hw.streams[..], [only] if only.node == USUAL_NODE);
-    if usual && preset.names.contains(&"yandexmicro") {
+    let is_lite_kin = preset
+        .names
+        .iter()
+        .any(|n| matches!(*n, "yandexmicro" | "yandexmini_2" | "blackthorn"));
+    if usual && is_lite_kin {
         let stream = |(node, channels, take): (&str, usize, &[usize])| MicStream {
             node: node.into(),
             channels,

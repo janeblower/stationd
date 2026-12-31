@@ -9,6 +9,10 @@ use stationd_helpers::audio::wav;
 mod aec;
 #[path = "../src/chain.rs"]
 mod chain;
+#[path = "../src/chebyshev.rs"]
+mod chebyshev;
+#[path = "../src/health.rs"]
+mod health;
 #[path = "../src/high_pass.rs"]
 mod high_pass;
 #[path = "../src/presets.rs"]
@@ -43,7 +47,7 @@ fn main() -> Result<()> {
     let mut chain = Chain::new(preset);
     let mut out = Vec::new();
     for chunk in pcm.chunks(chain.frames() * channels) {
-        chain.push(chunk, &mut out);
+        chain.push(chunk, &mut out, None);
     }
     std::fs::write(output, wav::write(&out, MIC_RATE)).with_context(|| output.clone())
 }

@@ -4,6 +4,8 @@
 mod aec;
 mod capture;
 mod chain;
+mod chebyshev;
+mod health;
 mod high_pass;
 mod pcm;
 mod presets;
