@@ -60,12 +60,35 @@ async fn judge(
     let hit = before.len();
     let (clip, heard) = mpsc::unbounded_channel();
     let _ = clip.send(before[hit.saturating_sub(samples(BEFORE))..].into());
-    let text = tokio::spawn(check(heard));
+    let mut text = tokio::spawn(check(heard));
+    let mut text_done = None;
     let mut pcm = before;
     let mut denied = false;
     while pcm.len() - hit < samples(AFTER) {
-        let Ok(block) = next(&mut live).await else {
-            break;
+        // Without a verifier, if the local recognizer already failed (e.g. no
+        // local ASR installed), don't burn 300 ms collecting audio.
+        let block = if verifier.is_none() && text_done.is_none() {
+            tokio::select! {
+                biased;
+                res = &mut text => {
+                    let res = res.unwrap_or_else(|err| Err(err.to_string()));
+                    if let Err(err) = res {
+                        log(format_args!("wake: «{word}» not checked: {err}"));
+                        return !denied;
+                    }
+                    text_done = Some(res);
+                    continue;
+                }
+                block = next(&mut live) => match block {
+                    Ok(block) => block,
+                    Err(_) => break,
+                },
+            }
+        } else {
+            match next(&mut live).await {
+                Ok(block) => block,
+                Err(_) => break,
+            }
         };
         pcm.extend_from_slice(&block);
         // The recognizer may be gone already.
@@ -81,7 +104,11 @@ async fn judge(
         }
     }
     drop(clip);
-    match text.await.unwrap_or_else(|err| Err(err.to_string())) {
+    let outcome = match text_done {
+        Some(res) => res,
+        None => text.await.unwrap_or_else(|err| Err(err.to_string())),
+    };
+    match outcome {
         Ok(text) if confirms(&text, word) => {
             log(format_args!("wake: «{word}» confirmed: [{text}]"));
             true
@@ -213,6 +240,19 @@ mod tests {
     async fn a_check_that_never_answers_is_a_yes() {
         let stuck: Check = Arc::new(|_| Box::pin(std::future::pending()));
         assert!(verdict(None, stuck).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn without_verifier_or_local_asr_verdict_does_not_wait_after_window() {
+        let suspect = Suspect {
+            word: "алиса".into(),
+            verifier: None,
+            doubtful: false,
+        };
+        let (_tx, live) = broadcast::channel(64);
+        let started = tokio::time::Instant::now();
+        assert!(said(suspect, vec![0; 32_000], live, hears(Err("nobody runs"))).await);
+        assert!(started.elapsed() < Duration::from_millis(50));
     }
 
     #[cfg(unix)]

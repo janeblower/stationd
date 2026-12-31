@@ -18,6 +18,10 @@ const RISE_DB: f32 = 15.0;
 /// The room is the quiet tenth of the audio before the wake word, which
 /// holds the word itself.
 const NOISE_PERCENTILE: f32 = 0.1;
+/// The quietest room assumed: an all-zero pre-roll (e.g. right after mic
+/// unmute or low-gain quantization) must not put the threshold at -105 dB
+/// where +/-2 LSB ticks count as speech.
+const MIN_ROOM_DB: f32 = -75.0;
 /// The loudest room assumed while the player is turned down: the echo
 /// of a loud radio before the word would set the threshold above the
 /// voice after it. A quiet room is about -57 dB.
@@ -69,7 +73,7 @@ impl Detector {
             .iter()
             .map(|f| level(f))
             .collect();
-        let mut room = percentile(&levels, NOISE_PERCENTILE);
+        let mut room = percentile(&levels, NOISE_PERCENTILE).max(MIN_ROOM_DB);
         if setting != Setting::Quiet {
             room = room.min(DUCKED_ROOM_DB);
         }
@@ -293,5 +297,17 @@ mod tests {
         assert_eq!(eou.push(&[8_000; 4_800]), None);
         assert_eq!(eou.push(&quiet[..samples(HANGOVER)]), Some(End::Silence));
         assert_eq!(eou.speech(), Duration::from_millis(300));
+    }
+
+    #[test]
+    fn all_zero_preroll_rejects_quantization_ticks() {
+        let quiet = [0; 32_000];
+        let mut eou = Detector::new(&quiet, Setting::Quiet);
+        assert_eq!(eou.room(), MIN_ROOM_DB);
+        let ticks: Vec<i16> = (0..samples(Duration::from_secs(6)))
+            .map(|i| if i % 64 == 0 { 2 } else { 0 })
+            .collect();
+        let end = ticks.chunks(512).find_map(|b| eou.push(b));
+        assert_eq!(end, Some(End::NoSpeech));
     }
 }

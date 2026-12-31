@@ -1,3 +1,5 @@
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use tokio::sync::oneshot;
@@ -16,6 +18,9 @@ pub struct Spot {
     /// Whether the word was really said, told while the phrase is heard. A
     /// sender gone without a word is a yes.
     pub verdict: oneshot::Receiver<bool>,
+    /// When set, local silence hangover does not cut `audio` off: the cloud
+    /// recognizer closes `audio` on server EOU instead.
+    pub server_eou: Arc<AtomicBool>,
 }
 
 /// What was said after the wake word.
@@ -44,7 +49,9 @@ pub enum End {
 pub enum Word {
     Stop,
     Pause,
+    Resume,
     Quieter,
     Louder,
     Next,
+    Previous,
 }

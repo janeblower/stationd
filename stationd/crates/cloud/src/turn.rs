@@ -115,10 +115,13 @@ struct Speech {
 
 /// What has come of a turn.
 struct Turn<'a> {
+    live: &'a Arc<Live>,
     events: &'a mpsc::UnboundedSender<TurnEvent>,
     heard: String,
     answer: Option<Answer>,
     speech: Option<Speech>,
+    speech_closed: bool,
+    media_started: bool,
 }
 
 enum After {
@@ -154,17 +157,37 @@ impl Turn<'_> {
             Msg::Event(Event::AliceResponse(response)) => {
                 phrase.end(request)?;
                 let speaks = has_speech(&response);
-                let answer = Answer::of(*response);
+                let mut answer = Answer::of(*response);
                 if !answer.text.is_empty() {
                     self.tell(TurnEvent::Text(answer.text.clone()));
                 }
+                // Run directives placed before tts_play_placeholder right away
+                // (e.g. sound_set_level, sound_mute, audio_stop) so TTS uses the
+                // updated volume/state rather than waiting for TTS download.
+                let split = answer
+                    .acts
+                    .iter()
+                    .position(|(_, act)| matches!(act, Some(Act::Speech { .. })));
+                if let Some(at) = split {
+                    let rest = answer.acts.split_off(at);
+                    let before = std::mem::replace(&mut answer.acts, rest);
+                    for (name, act) in before {
+                        self.media_started |= matches!(act, Some(Act::Play(..)));
+                        self.live.obey(&name, act);
+                    }
+                }
                 self.answer = Some(answer);
-                if !speaks && self.speech.is_none() {
+                if (!speaks && self.speech.is_none()) || self.speech_closed {
                     return Ok(After::Whole);
                 }
             }
             Msg::Event(Event::Deferred(deferred)) => {
                 let text = deferred.answer.unwrap_or_default().text;
+                if let Some(answer) = &mut self.answer
+                    && !text.is_empty()
+                {
+                    answer.text.clone_from(&text);
+                }
                 self.tell(TurnEvent::Text(text));
             }
             Msg::Event(Event::TtsSpeak(_)) => {
@@ -177,7 +200,12 @@ impl Turn<'_> {
                     let _ = speech.pcm.send(pcm(samples));
                 }
             }
-            Msg::Closed => return Ok(After::Whole),
+            Msg::Closed => {
+                self.speech_closed = true;
+                if self.answer.is_some() {
+                    return Ok(After::Whole);
+                }
+            }
             Msg::Event(_) => {}
         }
         Ok(After::More)
@@ -212,10 +240,13 @@ impl Live {
         let mut request = self.open(&Query::Voice)?;
         let mut phrase = Phrase::new(audio, &request)?;
         let mut turn = Turn {
+            live: self,
             events,
             heard: String::new(),
             answer: None,
             speech: None,
+            speech_closed: false,
+            media_started: false,
         };
         loop {
             let msg = match phrase.next(&mut request).await {
@@ -235,7 +266,11 @@ impl Live {
             }
         }
         let answer = turn.answer.unwrap_or_default();
-        if turn.speech.is_none() && answer.text.is_empty() && answer.acts.is_empty() {
+        if turn.speech.is_none()
+            && answer.text.is_empty()
+            && answer.acts.is_empty()
+            && !turn.media_started
+        {
             return Err(match turn.heard.is_empty() {
                 true => ProviderError::NoSpeech,
                 false => no_answer(),
@@ -243,7 +278,7 @@ impl Live {
         }
         // The sender of the sound goes here, which tells its end.
         let played = turn.speech.map(|speech| speech.played);
-        Ok(self.finish(answer, played).await)
+        Ok(self.finish(answer, played, turn.media_started).await)
     }
 
     /// Carries the directives out around the speech.
@@ -251,8 +286,8 @@ impl Live {
         self: &Arc<Self>,
         answer: Answer,
         mut played: Option<oneshot::Receiver<()>>,
+        mut media: bool,
     ) -> bool {
-        let mut media = false;
         for (name, act) in answer.acts {
             media |= matches!(act, Some(Act::Play(..)));
             match act {
@@ -286,21 +321,34 @@ impl Live {
     async fn recognize(&self, audio: Blocks, texts: &HearTx) -> Result<(), ProviderError> {
         let mut request = self.session()?.request(true, |_| request::recognize());
         let mut phrase = Phrase::new(audio, &request)?;
+        let mut last_text = String::new();
         loop {
-            let Msg::Event(Event::AsrResult(result)) = phrase.next(&mut request).await? else {
-                continue;
-            };
-            let text = result.text();
-            if result.end_of_utt {
-                request.settle();
-                phrase.end(&request)?;
-                if text.is_empty() {
-                    return Err(ProviderError::NoSpeech);
+            match phrase.next(&mut request).await? {
+                Msg::Event(Event::AsrResult(result)) => {
+                    let text = result.text();
+                    last_text.clone_from(&text);
+                    if result.end_of_utt {
+                        request.settle();
+                        phrase.end(&request)?;
+                        if text.is_empty() {
+                            return Err(ProviderError::NoSpeech);
+                        }
+                    }
+                    let _ = texts.send(Ok((text, result.end_of_utt)));
+                    if result.end_of_utt {
+                        return Ok(());
+                    }
                 }
-            }
-            let _ = texts.send(Ok((text, result.end_of_utt)));
-            if result.end_of_utt {
-                return Ok(());
+                Msg::Closed => {
+                    request.settle();
+                    phrase.end(&request)?;
+                    if last_text.is_empty() {
+                        return Err(ProviderError::NoSpeech);
+                    }
+                    let _ = texts.send(Ok((last_text, true)));
+                    return Ok(());
+                }
+                _ => {}
             }
         }
     }

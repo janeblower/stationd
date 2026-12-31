@@ -1,5 +1,6 @@
 //! One turn: from the wake word to the end of the answer.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -37,6 +38,7 @@ pub(crate) async fn run(b: Arc<Brain>, st: Arc<Station>, spot: Spot) -> bool {
         audio,
         phrase,
         verdict,
+        server_eou,
     } = spot;
     // The phrase is taken meanwhile: a false word shows nothing at all.
     if verdict.await == Ok(false) {
@@ -69,7 +71,7 @@ pub(crate) async fn run(b: Arc<Brain>, st: Arc<Station>, spot: Spot) -> bool {
     let answer = async {
         match own {
             true => turn.own(word.as_deref(), audio, whole).await,
-            false => turn.whole(audio, whole).await,
+            false => turn.whole(audio, whole, server_eou).await,
         }
     };
     let ((), again) = tokio::join!(turn.cue(Cue::Listening), answer);
@@ -252,7 +254,7 @@ impl<'a> Turn<'a> {
                     Err(err) => self.apologize(&err).await,
                 }
             }
-            Admit::Go(text) => self.answer(text, &style).await,
+            Admit::Go(text) => self.answer(text, &style, Some(&phrase)).await,
         }
         false
     }
@@ -301,9 +303,9 @@ impl<'a> Turn<'a> {
     }
 
     /// Speaks the answer while the model is still writing it.
-    async fn answer(&self, text: &str, style: &Style) {
+    async fn answer(&self, text: &str, style: &Style, phrase: Option<&Whole>) {
         let (to, sentences) = mpsc::unbounded_channel();
-        let speaking = self.voice(sentences, style);
+        let speaking = self.voice(sentences, style, phrase);
         let thinking = think(self.c, text, style, to);
         let (thought, (playing, spoken)) = tokio::join!(thinking, speaking);
         let silent = playing.is_none();
@@ -329,9 +331,13 @@ impl<'a> Turn<'a> {
         &self,
         sentences: mpsc::UnboundedReceiver<String>,
         style: &Style,
+        phrase: Option<&Whole>,
     ) -> (Option<Playing>, Result<(), ChainError>) {
         let mut playing = None;
         let spoken = speak(self.c, sentences, style, |level| {
+            if let Some(Ok(phrase)) = phrase.and_then(|p| p.clone().now_or_never()) {
+                self.st.adapt(&phrase.pcm);
+            }
             self.enter(Phase::Speaking);
             let (pcm, sound) = mpsc::unbounded_channel();
             playing = Some(self.st.output.play(sound, level));
@@ -345,7 +351,7 @@ impl<'a> Turn<'a> {
         let (to, sentences) = mpsc::unbounded_channel();
         let _ = to.send(text.to_owned());
         drop(to);
-        let (playing, spoken) = self.voice(sentences, &Style::default()).await;
+        let (playing, spoken) = self.voice(sentences, &Style::default(), None).await;
         if let Some(playing) = playing {
             playing.wait().await;
         }
@@ -365,7 +371,8 @@ impl<'a> Turn<'a> {
     }
 
     /// Alice takes the phrase with its sound and does herself what it asks for.
-    async fn whole(&self, audio: Blocks, phrase: Whole) -> bool {
+    async fn whole(&self, audio: Blocks, phrase: Whole, server_eou: Arc<AtomicBool>) -> bool {
+        server_eou.store(true, Ordering::Relaxed);
         let mut events = self.c.b.cloud.voice_turn(audio);
         let mut heard = String::new();
         let mut silence = std::pin::pin!(self.silence(&phrase).fuse());
@@ -419,7 +426,7 @@ impl<'a> Turn<'a> {
                 level,
                 played,
             } => {
-                if let Some(Ok(phrase)) = phrase.clone().now_or_never() {
+                if let Ok(Ok(phrase)) = timeout(Duration::from_millis(50), phrase.clone()).await {
                     self.st.adapt(&phrase.pcm);
                 }
                 self.enter(Phase::Speaking);
@@ -469,6 +476,7 @@ mod tests {
             audio: crate::brain::replay(&pcm),
             phrase: phrase_rx,
             verdict: verdict_rx,
+            server_eou: Arc::new(AtomicBool::new(false)),
         }
     }
 

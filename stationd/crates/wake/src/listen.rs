@@ -3,6 +3,7 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -102,23 +103,18 @@ impl Listener {
         let (audio_tx, audio) = mpsc::unbounded_channel();
         let (phrase_tx, phrase) = oneshot::channel();
         let (verdict_tx, verdict) = oneshot::channel();
+        let server_eou = Arc::new(AtomicBool::new(false));
         let mic_off = self.mic_off.clone();
+        let stream_eou = server_eou.clone();
         let task = tokio::spawn(async move {
-            let said = utterance(before, eou, live, audio_tx, mic_off).await;
-            if let Ok(said) = &said {
-                let (listened, speech) = (said.listened.as_millis(), said.speech.as_millis());
-                log(format_args!(
-                    "phrase of {listened} ms, speech {speech} ms: {:?}",
-                    said.end
-                ));
-            }
-            let _ = phrase_tx.send(said);
+            utterance(before, eou, live, audio_tx, mic_off, stream_eou, phrase_tx).await;
         });
         let spot = Spot {
             word,
             audio,
             phrase,
             verdict,
+            server_eou,
         };
         (spot, verdict_tx, task.abort_handle())
     }
@@ -137,30 +133,94 @@ fn setting(sounding: Sounding) -> Setting {
 /// `pcm`, the audio just before the phrase, and `live` up to the end of
 /// speech, each block passed on to `audio` too. Whoever closes `audio` has
 /// heard enough, and the phrase ends: command words wait for its end.
+///
+/// When `server_eou` is set (streaming to Alice Uniproxy), local 700 ms silence
+/// hangover does not cut the user off mid-sentence: audio keeps flowing until
+/// the server closes `audio` or the safety cap (`End::TooLong`) is reached.
 async fn utterance(
     mut pcm: Vec<i16>,
     mut eou: eou::Detector,
     mut live: broadcast::Receiver<Block>,
     audio: mpsc::UnboundedSender<Block>,
     mic_off: watch::Receiver<bool>,
-) -> Result<Phrase, String> {
+    server_eou: Arc<AtomicBool>,
+    phrase_tx: oneshot::Sender<Result<Phrase, String>>,
+) {
+    let mut phrase_tx = Some(phrase_tx);
     let _ = audio.send(pcm.as_slice().into());
+    let finish = |tx: &mut Option<oneshot::Sender<Result<Phrase, String>>>,
+                  said: Result<Phrase, String>| {
+        if let Ok(ref said) = said {
+            let (listened, speech) = (said.listened.as_millis(), said.speech.as_millis());
+            log(format_args!(
+                "phrase of {listened} ms, speech {speech} ms: {:?}",
+                said.end
+            ));
+        }
+        if let Some(tx) = tx.take() {
+            let _ = tx.send(said);
+        }
+    };
     loop {
-        let block = next(&mut live).await?;
+        let block = match next(&mut live).await {
+            Ok(block) => block,
+            Err(err) => {
+                finish(&mut phrase_tx, Err(err));
+                return;
+            }
+        };
         if *mic_off.borrow() {
-            return Err("microphones off".into());
+            finish(&mut phrase_tx, Err("microphones off".into()));
+            return;
         }
         pcm.extend_from_slice(&block);
         let end = eou.push(&block);
         let closed = audio.send(block).is_err();
-        if let Some(end) = end.or(closed.then_some(End::Silence)) {
-            return Ok(Phrase {
+        let streaming = server_eou.load(Ordering::Relaxed);
+        if closed {
+            finish(
+                &mut phrase_tx,
+                Ok(Phrase {
+                    pcm,
+                    end: end.unwrap_or(End::Silence),
+                    listened: eou.listened(),
+                    speech: eou.speech(),
+                }),
+            );
+            return;
+        }
+        let Some(end) = end else { continue };
+        if streaming {
+            match end {
+                // Keep streaming until server EOU closes `audio` or TooLong.
+                End::Silence => continue,
+                // Notify turn::whole so it can cancel if server heard nothing,
+                // while keeping `audio` open in case quiet speech was already heard.
+                End::NoSpeech => {
+                    finish(
+                        &mut phrase_tx,
+                        Ok(Phrase {
+                            pcm: pcm.clone(),
+                            end,
+                            listened: eou.listened(),
+                            speech: eou.speech(),
+                        }),
+                    );
+                    continue;
+                }
+                End::TooLong => {}
+            }
+        }
+        finish(
+            &mut phrase_tx,
+            Ok(Phrase {
                 pcm,
                 end,
                 listened: eou.listened(),
                 speech: eou.speech(),
-            });
-        }
+            }),
+        );
+        return;
     }
 }
 
@@ -351,9 +411,11 @@ fn command(word: &str) -> Option<Word> {
     Some(match word {
         "стоп" | "хватит" => Word::Stop,
         "пауза" => Word::Pause,
+        "продолжи" | "играй" => Word::Resume,
         "тише" => Word::Quieter,
         "громче" => Word::Louder,
         "дальше" | "следующий" => Word::Next,
+        "назад" | "предыдущий" => Word::Previous,
         _ => return None,
     })
 }
@@ -568,9 +630,19 @@ mod tests {
         let before = &before[before.len() - samples(PRE_ROLL)..];
         let (tx, live) = broadcast::channel(64);
         let (audio, mut heard) = mpsc::unbounded_channel();
+        let (phrase_tx, phrase) = oneshot::channel();
         let eou = quiet(&pcm[..samples(KEEP)]);
         let on = watch::channel(false).1;
-        let phrase = tokio::spawn(utterance(before.to_vec(), eou, live, audio, on));
+        let server_eou = Arc::new(AtomicBool::new(false));
+        tokio::spawn(utterance(
+            before.to_vec(),
+            eou,
+            live,
+            audio,
+            on,
+            server_eou,
+            phrase_tx,
+        ));
         for block in after.chunks(512) {
             let _ = tx.send(Arc::from(block));
             tokio::task::yield_now().await;
@@ -591,9 +663,62 @@ mod tests {
     async fn a_stalled_stream_ends_the_phrase() {
         let (_tx, live) = broadcast::channel(64);
         let audio = mpsc::unbounded_channel().0;
+        let (phrase_tx, phrase) = oneshot::channel();
         let on = watch::channel(false).1;
-        let phrase = utterance(Vec::new(), quiet(&[]), live, audio, on).await;
-        assert_eq!(phrase.unwrap_err(), "stream stalled");
+        utterance(
+            Vec::new(),
+            quiet(&[]),
+            live,
+            audio,
+            on,
+            Arc::new(AtomicBool::new(false)),
+            phrase_tx,
+        )
+        .await;
+        assert_eq!(phrase.await.unwrap().unwrap_err(), "stream stalled");
+    }
+
+    #[tokio::test]
+    async fn server_eou_keeps_streaming_past_local_hangover_until_audio_closes() {
+        let (tx, live) = broadcast::channel(128);
+        let (audio, mut heard) = mpsc::unbounded_channel();
+        let (phrase_tx, mut phrase) = oneshot::channel();
+        let on = watch::channel(false).1;
+        let server_eou = Arc::new(AtomicBool::new(true));
+        let task = tokio::spawn(utterance(
+            Vec::new(),
+            quiet(&[0; 32_000]),
+            live,
+            audio,
+            on,
+            server_eou,
+            phrase_tx,
+        ));
+        // 300 ms of speech, then 1 s of pause (> 700 ms local hangover), then more speech.
+        for _ in 0..10 {
+            tx.send(Arc::from([8_000i16; 512])).unwrap();
+            tokio::task::yield_now().await;
+        }
+        for _ in 0..32 {
+            tx.send(Arc::from([0i16; 512])).unwrap();
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            phrase.try_recv().is_err(),
+            "local hangover must not end streaming turn"
+        );
+        tx.send(Arc::from([8_000i16; 512])).unwrap();
+        tokio::task::yield_now().await;
+        // Drain what arrived and close `heard` (simulating server EOU).
+        let mut received = 0;
+        while let Ok(block) = heard.try_recv() {
+            received += block.len();
+        }
+        assert!(received >= 43 * 512);
+        drop(heard);
+        tx.send(Arc::from([0i16; 512])).unwrap();
+        task.await.unwrap();
+        assert_eq!(phrase.await.unwrap().unwrap().end, End::Silence);
     }
 
     #[test]

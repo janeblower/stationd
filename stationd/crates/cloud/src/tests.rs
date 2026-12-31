@@ -1037,3 +1037,48 @@ async fn a_link_that_brings_nothing_is_dropped() {
     let mut told = f.alice.status();
     drop(told.wait_for(|s| *s == Status::Connecting).await.unwrap());
 }
+
+#[tokio::test]
+async fn finished_callback_and_queue_do_not_clobber_each_other_and_replacement_stops_old() {
+    let (told, mut actions) = mpsc::unbounded_channel();
+    let f = asked(move |what, id| {
+        told.send(what.to_owned()).unwrap();
+        match what {
+            "музыка" => {
+                let play = directive(
+                    "audio_play",
+                    json!({
+                        "stream": {"id": "one", "url": "https://music/one"},
+                        "callbacks": {
+                            "on_finished": {"name": "one finished", "payload": {}},
+                            "on_stopped": {"name": "one stopped", "payload": {}},
+                        },
+                    }),
+                );
+                let mut next = directive("@@mm_stack_engine_get_next", json!({}));
+                next.kind = "server_action".into();
+                // Queue directive arrives before audio_play: must not be clobbered.
+                vec![silent(id, "", vec![next, play])]
+            }
+            "@@mm_stack_engine_get_next" => vec![silent(id, "", vec![track("two")])],
+            "другая" => vec![silent(id, "", vec![track("three")])],
+            _ => vec![],
+        }
+    })
+    .await;
+    f.alice.ask("музыка", true, SOON).await.unwrap();
+    assert_eq!(next(&mut actions).await, "музыка");
+    assert_eq!(sent(&f.speaker, 1).await, [Command::Play(stream("one"))]);
+    player(&f, "one", What::Ended);
+    let mut got = [next(&mut actions).await, next(&mut actions).await];
+    got.sort();
+    assert_eq!(got, ["@@mm_stack_engine_get_next", "one finished"]);
+    assert_eq!(sent(&f.speaker, 1).await, [Command::Play(stream("two"))]);
+
+    // Replacing "two" directly with "three" reports two's on_stopped callback.
+    f.alice.ask("другая", true, SOON).await.unwrap();
+    let mut replaced = [next(&mut actions).await, next(&mut actions).await];
+    replaced.sort();
+    assert_eq!(replaced, ["two stopped", "другая"]);
+    assert_eq!(sent(&f.speaker, 1).await, [Command::Play(stream("three"))]);
+}
