@@ -68,6 +68,12 @@ pub enum Act {
     Ask(Callback),
     /// Adds a timer or an alarm, which the cloud knows by this id.
     Add(String, Command),
+    /// Adds a reminder from a Unix epoch timestamp.
+    AddReminder {
+        id: String,
+        epoch: i64,
+        text: String,
+    },
     Entry(Kind, String, Change),
     Snooze(i64),
     AlarmSound {
@@ -102,7 +108,21 @@ fn sound(d: &Directive, json: &Value) -> Option<Act> {
                 level: level.map(|l| l as u8),
             });
         }
-        "sound_set_level" => Command::Volume(whole(&json["new_level"])?.min(10) as u8),
+        "sound_set_level" | "set_absolute_level_directive" => {
+            let level = whole(&json["new_level"]).or_else(|| whole(&json["level"]))?;
+            Command::Volume(level.min(10) as u8)
+        }
+        "set_relative_level_directive" => {
+            let delta = json["delta"]
+                .as_f64()
+                .map(|n| n.round() as i8)
+                .or_else(|| match json["direction"].as_str()? {
+                    "up" | "louder" => Some(1),
+                    "down" | "quiter" | "quieter" => Some(-1),
+                    _ => None,
+                })?;
+            Command::VolumeStep(delta.clamp(-10, 10))
+        }
         "sound_louder" => Command::VolumeStep(1),
         // So the cloud spells it.
         "sound_quiter" => Command::VolumeStep(-1),
@@ -181,16 +201,26 @@ fn id(d: &Directive, json: &Value) -> Option<String> {
 
 fn alarms(d: &Directive, json: &Value) -> Option<Act> {
     match d.name.as_str() {
-        "alarm_add_directive" => add_alarm(&typed::<AlarmAdd>(d)?.alarm?),
+        "alarm_add_directive" | "alarm_update_directive" => {
+            add_alarm(&typed::<AlarmAdd>(d)?.alarm?)
+        }
         "alarm_cancel_directive" => {
             let id = id(d, &json["alarm_id"])?;
             Some(Act::Entry(Kind::Alarm, id, Change::Cancel))
         }
-        "alarm_stop" | "alarm_stop_directive" | "timer_stop_directive" => {
-            Some(Act::Do(Command::Stop))
-        }
+        "alarm_stop"
+        | "alarm_stop_directive"
+        | "stop_current_sound_alarm_directive"
+        | "timer_stop_directive" => Some(Act::Do(Command::Stop)),
         "alarm_snooze_directive" => {
-            let seconds = typed::<EntryRef>(d).map(|r| i64::from(r.duration));
+            let seconds = typed::<EntryRef>(d)
+                .map(|r| i64::from(r.duration))
+                .filter(|s| *s > 0)
+                .or_else(|| {
+                    whole(&json["duration_seconds"])
+                        .or_else(|| whole(&json["duration"]))
+                        .and_then(|s| i64::try_from(s).ok())
+                });
             Some(Act::Snooze(seconds.filter(|s| *s > 0).unwrap_or(SNOOZE_S)))
         }
         "alarm_set_max_level" => alarm_level(whole(&json["new_level"])),
@@ -226,12 +256,33 @@ fn alarms(d: &Directive, json: &Value) -> Option<Act> {
 
 fn speaker(d: &Directive, json: &Value) -> Option<Act> {
     Some(match d.name.as_str() {
-        "start_bluetooth" => Act::Do(Command::Bluetooth(true)),
-        "stop_bluetooth" => Act::Do(Command::Bluetooth(false)),
+        "start_bluetooth" | "connect_bluetooth_directive" => Act::Do(Command::Bluetooth(true)),
+        "stop_bluetooth" | "disconnect_bluetooth_directive" => Act::Do(Command::Bluetooth(false)),
         "bluetooth_player_continue" | "bluetooth_player_resume" => bluetooth(BtMedia::Play),
         "bluetooth_player_pause" => bluetooth(BtMedia::Pause),
         "bluetooth_player_next" => bluetooth(BtMedia::Next),
         "bluetooth_player_prev" => bluetooth(BtMedia::Previous),
+        "reminders_set_directive" => {
+            let text = json["text"].as_str()?.trim().to_owned();
+            if text.is_empty() {
+                return None;
+            }
+            let epoch = json["epoch"]
+                .as_str()
+                .and_then(|s| s.parse::<i64>().ok())
+                .or_else(|| json["epoch"].as_i64())
+                .or_else(|| json["shoot_at"].as_i64())?;
+            let id = json["id"].as_str().unwrap_or_default().to_owned();
+            Act::AddReminder { id, epoch, text }
+        }
+        "reminders_cancel_directive" => {
+            let id = json["id"]
+                .as_str()
+                .or_else(|| json["reminder_id"].as_str())
+                .unwrap_or_default()
+                .to_owned();
+            Act::Entry(Kind::Reminder, id, Change::Cancel)
+        }
         "set_blocked_directive" => {
             let blocked = typed::<SetBlocked>(d).map(|b| b.blocked);
             // `false` has no bytes in protobuf.
@@ -262,7 +313,7 @@ fn speaker(d: &Directive, json: &Value) -> Option<Act> {
         }
         "alice_block_directive" => Act::Block(true),
         "alice_unblock_directive" => Act::Block(false),
-        "invalidate_auto_listen_directive" => Act::NoFollowUp,
+        "invalidate_auto_listen_directive" | "stop_conversation_directive" => Act::NoFollowUp,
         "draw_animation_directive" => Act::Nothing,
         "reminders_on_shoot_semantic_frame" | "@@mm_semantic_frame" | "@@mm_typed_callback" => {
             Act::Ask(callback(d, json))
@@ -617,6 +668,28 @@ pub mod tests {
         };
         assert_eq!(snooze(600), Some(Act::Snooze(600)));
         assert_eq!(snooze(0), Some(Act::Snooze(SNOOZE_S)));
+        assert_eq!(
+            parse(&directive(
+                "alarm_snooze_directive",
+                json!({"duration_seconds": 420})
+            )),
+            Some(Act::Snooze(420))
+        );
+        assert_eq!(
+            parse(&directive(
+                "reminders_set_directive",
+                json!({"id": "rem-1", "text": "Выпить воды", "epoch": "1900000000"})
+            )),
+            Some(Act::AddReminder {
+                id: "rem-1".into(),
+                epoch: 1_900_000_000,
+                text: "Выпить воды".into(),
+            })
+        );
+        assert_eq!(
+            parse(&directive("stop_conversation_directive", json!({}))),
+            Some(Act::NoFollowUp)
+        );
     }
 
     #[test]

@@ -43,6 +43,9 @@ struct Levels {
     level: u8,
     muted: bool,
     cap: Option<u8>,
+    /// The cap last requested by the caller (e.g. night skill's 60s timer),
+    /// so repeating the same cap does not undo a manual volume raise.
+    requested_cap: Option<u8>,
     ducks: usize,
 }
 
@@ -82,6 +85,7 @@ impl Volume {
                 level,
                 muted,
                 cap: None,
+                requested_cap: None,
                 ducks: 0,
             }),
             master,
@@ -103,9 +107,14 @@ impl Volume {
         self.change(|l| l.muted = on);
     }
 
-    /// Lowers a higher level, never raises one.
+    /// Lowers a higher level, never raises one. Repeating the same cap keeps
+    /// any manual override until the cap itself changes or is lifted.
     pub fn cap(&self, c: Option<u8>) {
         self.change(|l| {
+            if l.requested_cap == c {
+                return;
+            }
+            l.requested_cap = c;
             l.cap = c;
             l.level = l.level.min(c.unwrap_or(MAX_LEVEL));
         });
@@ -346,8 +355,15 @@ mod tests {
         volume.cap(Some(3));
         assert_eq!(volume.now(), (3, false));
         assert_eq!(volume.step(1), 4);
+        // Repeating the same cap (e.g. night skill ticking every minute) keeps
+        // the user's manual override.
+        volume.cap(Some(3));
+        assert_eq!(volume.now(), (4, false));
         volume.cap(None);
         assert_eq!(volume.now(), (4, false));
+        // A new night applies the cap again.
+        volume.cap(Some(3));
+        assert_eq!(volume.now(), (3, false));
     }
 
     #[test]
@@ -377,6 +393,7 @@ mod tests {
             level: 5,
             muted: false,
             cap: None,
+            requested_cap: None,
             ducks: 1,
         };
         assert_eq!(master(profile("plum"), &ducked), 128);

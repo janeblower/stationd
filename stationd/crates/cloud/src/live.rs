@@ -298,11 +298,36 @@ impl Live {
                     self.memory().name_entry(id, entry.id);
                 }
             }
+            Act::AddReminder { id, epoch, text } => {
+                let ts = jiff::Timestamp::from_second(epoch)
+                    .map_err(|err| format!("bad reminder epoch: {err}"))?;
+                let at = ts
+                    .to_zoned_datetime(zone(&self.tz()))
+                    .strftime("%Y-%m-%dT%H:%M")
+                    .to_string();
+                if let Done::Entry(entry) = self.run(Command::AddReminder { at, text })? {
+                    self.memory().name_entry(id, entry.id);
+                }
+            }
             Act::Entry(kind, id, change) => return self.change_entry(kind, &id, change),
             Act::Snooze(seconds) => {
                 self.run(Command::Stop)?;
+                let now = jiff::Timestamp::now().as_second();
+                // Schedule::add_alarm has minute granularity; round up so the
+                // snoozed alarm always stays in the future and rings as an alarm.
+                let rounded = ((seconds.max(60) + 59) / 60) * 60;
+                let when = jiff::Timestamp::from_second(now + rounded)
+                    .map_err(|err| format!("bad snooze time: {err}"))?
+                    .to_zoned_datetime(zone(&self.tz()));
+                let time = when.strftime("%H:%M").to_string();
+                let date = Some(when.strftime("%Y-%m-%d").to_string());
                 let title = "Будильник".into();
-                self.run(Command::AddTimer { seconds, title })?;
+                self.run(Command::AddAlarm {
+                    time,
+                    date,
+                    days: Vec::new(),
+                    title,
+                })?;
             }
             Act::AlarmSound { level, melody } => return self.set_alarm_sound(level, melody),
             Act::Quiet(on) => {
@@ -326,7 +351,7 @@ impl Live {
             Melody::Chosen(callback) => self.memory().set_melody(Some(callback)),
         }
         let Some(level) = level else { return Ok(()) };
-        self.memory().alarm_level = Some(level);
+        self.memory().set_alarm_level(level);
         self.run(Command::AlarmLevel(level)).map(drop)
     }
 
@@ -366,6 +391,7 @@ impl Live {
             (Some(entry), Change::Pause(pause)) => self.run(Command::PauseEntry(entry, pause)),
             (None, _) if rang => Ok(Done::Nothing),
             (None, _) if kind == Kind::Alarm => Err("Такого будильника нет".into()),
+            (None, _) if kind == Kind::Reminder => Err("Такого напоминания нет".into()),
             (None, _) => Err("Такого таймера нет".into()),
         }
         .map(drop)

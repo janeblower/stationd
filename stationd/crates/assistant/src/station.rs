@@ -120,6 +120,10 @@ impl Station {
         let leds = Leds::start(profile, color);
         let (buttons, pressed) = Buttons::start(profile, sounding.subscribe());
         let (bluetooth_asked, bluetooth) = mpsc::unbounded_channel();
+        let alarm_level = std::fs::read_to_string(dir.join("alarm-level.json"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u8>().ok())
+            .map_or(ALARM_LEVEL, |l| l.clamp(1, 10));
         let station = Self {
             dir: dir.to_owned(),
             profile,
@@ -138,7 +142,7 @@ impl Station {
             events: broadcast::channel(64).0,
             changed: watch::channel(0).0,
             zone_told: Notify::new(),
-            alarm_level: AtomicU8::new(ALARM_LEVEL),
+            alarm_level: AtomicU8::new(alarm_level),
             smart: Mutex::default(),
             bluetooth_on: AtomicBool::new(false),
             lit: Mutex::default(),
@@ -508,8 +512,13 @@ impl Station {
             Command::Say(text) => self.order(Order::Notice(Notice::Say(text))),
             Command::Stop => self.order(Order::Stop(by)),
             Command::AlarmLevel(level) => {
-                self.alarm_level
-                    .store(level.clamp(1, 10), Ordering::Relaxed);
+                let level = level.clamp(1, 10);
+                self.alarm_level.store(level, Ordering::Relaxed);
+                let _ = write_atomic(
+                    &self.dir.join("alarm-level.json"),
+                    level.to_string().as_bytes(),
+                    false,
+                );
             }
             Command::Whisper(on) => self.manner.whisper(on),
             Command::WhisperOnce => self.manner.whisper_once(),
@@ -586,6 +595,8 @@ mod tests {
             text: text.into(),
             days: Vec::new(),
             paused_left: None,
+            duration: None,
+            started_at: None,
             stream: "gone".into(),
         }
     }

@@ -223,8 +223,13 @@ async fn tell(b: Arc<Brain>, st: Arc<Station>, notice: Notice) -> bool {
             turn::say(&b, &st, &text).await;
         }
         Notice::Remind(text) => {
-            let level = Level::User { percent: 100 };
-            st.output.cue(Cue::Notification, level).wait().await;
+            // Match stock alarmd minimumReminderUserVolume (7) so reminders
+            // remain audible even if the speaker is muted or turned down.
+            let min_level = st.volume.now().0.max(7);
+            st.output
+                .cue(Cue::Notification, Level::Fixed(min_level))
+                .wait()
+                .await;
             if !turn::say(&b, &st, &text).await {
                 ring(&b, &st, false).await;
             }
@@ -308,8 +313,11 @@ async fn melody(b: &Brain, st: &Station) -> bool {
         log(format_args!("alarm melody: it did not begin"));
         return false;
     }
-    until(&mut events, &playing.id, false).await;
-    true
+    // Wait until the melody track ends; if it finishes naturally without the
+    // user stopping the alarm, return false so `ring()` falls back to the
+    // looping stock ringtone instead of going silent after one short track.
+    let ended_naturally = until(&mut events, &playing.id, false).await;
+    !ended_naturally
 }
 
 /// Waits for the stream `id` to start, or to be over; false when it was the

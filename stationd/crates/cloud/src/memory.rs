@@ -54,7 +54,7 @@ impl Memory {
             dir: dir.to_owned(),
             ids: read(&dir.join("yandex-schedule.json")).unwrap_or_default(),
             melody: read(&dir.join("alarm-melody.json")).unwrap_or_default(),
-            alarm_level: None,
+            alarm_level: read(&dir.join("alarm-level.json")),
             current: None,
             next: None,
             failures: 0,
@@ -72,6 +72,11 @@ impl Memory {
     pub fn set_melody(&mut self, melody: Option<Callback>) {
         self.melody = melody;
         self.save("alarm-melody.json", &self.melody);
+    }
+
+    pub fn set_alarm_level(&mut self, level: u8) {
+        self.alarm_level = Some(level);
+        self.save("alarm-level.json", &level);
     }
 
     pub fn name_entry(&mut self, cloud_id: String, entry: u32) {
@@ -119,7 +124,7 @@ impl Memory {
 
     /// What Alice answers by.
     pub fn device_state(&self, device_id: &str, tz: &str, state: &State) -> DeviceState {
-        let alarms = calendar(&state.entries);
+        let alarms = self.calendar(&state.entries);
         let ringing = |alarm| state.phase == Phase::Ringing { alarm };
         let alarm_state =
             (!alarms.is_empty() || ringing(true) || self.alarm_level.is_some()).then(|| {
@@ -145,8 +150,15 @@ impl Memory {
                 }),
             }),
             bluetooth: state.bluetooth.then_some(Bluetooth {}),
-            reminders: reminders(&state.entries, device_id, tz),
+            reminders: self.reminders(&state.entries, device_id, tz),
         }
+    }
+
+    fn cloud_id(&self, entry_id: u32) -> String {
+        self.ids
+            .iter()
+            .find(|(_, id)| **id == entry_id)
+            .map_or_else(|| format!("{OURS}{entry_id}"), |(id, _)| id.clone())
     }
 
     fn timers(&self, entries: &[Entry], ringing: bool) -> Option<Timers> {
@@ -156,18 +168,21 @@ impl Memory {
             .filter(|e| e.kind == Kind::Timer)
             .map(|e| {
                 let left = e.paused_left.unwrap_or(e.at - now).max(0);
-                let named = self.ids.iter().find(|(_, id)| **id == e.id);
+                let duration = e.duration.unwrap_or(left).max(0);
+                let start = e.started_at.unwrap_or(e.at - duration).max(0);
                 Timer {
-                    timer_id: named.map_or_else(|| format!("{OURS}{}", e.id), |(id, _)| id.clone()),
-                    start_timestamp: u64::try_from(e.at - left).unwrap_or_default(),
-                    duration: left as u32,
+                    timer_id: self.cloud_id(e.id),
+                    start_timestamp: u64::try_from(start).unwrap_or_default(),
+                    duration: duration as u32,
                     remaining: left as u32,
                     currently_playing: false,
                     paused: e.paused_left.is_some(),
                 }
             })
             .collect();
-        if ringing && active.is_empty() {
+        // A due timer is removed from `entries` when it starts ringing, so keep
+        // reporting it as `currently_playing` even when other timers exist.
+        if ringing {
             active.push(Timer {
                 timer_id: "ringing".into(),
                 start_timestamp: u64::try_from(now).unwrap_or_default(),
@@ -177,57 +192,64 @@ impl Memory {
         }
         (!active.is_empty()).then_some(Timers { active })
     }
-}
 
-fn reminders(entries: &[Entry], device_id: &str, tz: &str) -> Option<Reminders> {
-    let list: Vec<Reminder> = entries
-        .iter()
-        .filter(|e| e.kind == Kind::Reminder)
-        .map(|e| Reminder {
-            id: format!("{OURS}{}", e.id),
-            text: e.text.clone(),
-            epoch: e.at.to_string(),
-            time_zone: tz.to_owned(),
-            origin: device_id.to_owned(),
+    fn reminders(&self, entries: &[Entry], device_id: &str, tz: &str) -> Option<Reminders> {
+        let list: Vec<Reminder> = entries
+            .iter()
+            .filter(|e| e.kind == Kind::Reminder)
+            .map(|e| Reminder {
+                id: self.cloud_id(e.id),
+                text: e.text.clone(),
+                epoch: e.at.to_string(),
+                time_zone: tz.to_owned(),
+                origin: device_id.to_owned(),
+            })
+            .collect();
+        (!list.is_empty()).then_some(Reminders {
+            list,
+            sync_state: 1,
         })
-        .collect();
-    (!list.is_empty()).then_some(Reminders {
-        list,
-        sync_state: 1,
-    })
-}
-
-/// The alarms in iCalendar; empty without any.
-fn calendar(entries: &[Entry]) -> String {
-    const DAYS: [&str; 7] = ["MO", "TU", "WE", "TH", "FR", "SA", "SU"];
-    let events: String = entries
-        .iter()
-        .filter(|e| e.kind == Kind::Alarm)
-        .filter_map(|e| {
-            let at = Timestamp::from_second(e.at).ok()?;
-            let at = at.strftime("%Y%m%dT%H%M%SZ");
-            let days: Vec<&str> = e
-                .days
-                .iter()
-                .filter_map(|d| DAYS.get(usize::from(*d).checked_sub(1)?).copied())
-                .collect();
-            let repeat = match days.is_empty() {
-                true => String::new(),
-                false => format!("RRULE:FREQ=WEEKLY;BYDAY={}\r\n", days.join(",")),
-            };
-            Some(format!(
-                "BEGIN:VEVENT\r\nDTSTART:{at}\r\nDTEND:{at}\r\n{repeat}\
-                 BEGIN:VALARM\r\nTRIGGER:PT0S\r\nACTION:AUDIO\r\nEND:VALARM\r\nEND:VEVENT\r\n"
-            ))
-        })
-        .collect();
-    if events.is_empty() {
-        return events;
     }
-    format!(
-        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Yandex LTD//NONSGML Quasar//EN\r\n\
-         {events}END:VCALENDAR\r\n"
-    )
+
+    /// The alarms in iCalendar; empty without any.
+    fn calendar(&self, entries: &[Entry]) -> String {
+        const DAYS: [&str; 7] = ["MO", "TU", "WE", "TH", "FR", "SA", "SU"];
+        let events: String = entries
+            .iter()
+            .filter(|e| e.kind == Kind::Alarm)
+            .filter_map(|e| {
+                let at = Timestamp::from_second(e.at).ok()?;
+                let at = at.strftime("%Y%m%dT%H%M%SZ");
+                let uid = self.cloud_id(e.id);
+                let summary = if e.text.is_empty() {
+                    String::new()
+                } else {
+                    let clean = e.text.replace(['\r', '\n'], " ");
+                    format!("SUMMARY:{clean}\r\n")
+                };
+                let days: Vec<&str> = e
+                    .days
+                    .iter()
+                    .filter_map(|d| DAYS.get(usize::from(*d).checked_sub(1)?).copied())
+                    .collect();
+                let repeat = match days.is_empty() {
+                    true => String::new(),
+                    false => format!("RRULE:FREQ=WEEKLY;BYDAY={}\r\n", days.join(",")),
+                };
+                Some(format!(
+                    "BEGIN:VEVENT\r\nUID:{uid}\r\n{summary}DTSTART:{at}\r\nDTEND:{at}\r\n{repeat}\
+                     BEGIN:VALARM\r\nTRIGGER:PT0S\r\nACTION:AUDIO\r\nEND:VALARM\r\nEND:VEVENT\r\n"
+                ))
+            })
+            .collect();
+        if events.is_empty() {
+            return events;
+        }
+        format!(
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Yandex LTD//NONSGML Quasar//EN\r\n\
+             {events}END:VCALENDAR\r\n"
+        )
+    }
 }
 
 /// `None` for a file that is not there; one that cannot be read is logged.
@@ -259,6 +281,8 @@ mod tests {
             text: "Хлеб".into(),
             days: Vec::new(),
             paused_left: None,
+            duration: None,
+            started_at: None,
             stream: String::new(),
         }
     }
@@ -278,9 +302,11 @@ mod tests {
             name: "melody".into(),
             payload: serde_json::json!({"a": 1}),
         }));
+        memory.set_alarm_level(9);
 
         let mut memory = Memory::load(&dir);
         assert_eq!(memory.melody().unwrap().name, "melody");
+        assert_eq!(memory.alarm_level, Some(9));
         let found = |memory: &Memory, id: &str| memory.entry(&entries, Kind::Alarm, id);
         assert_eq!(found(&memory, "ya-3"), Some(3));
         assert_eq!(found(&memory, "stationd-1"), Some(1));
@@ -337,6 +363,12 @@ mod tests {
 
         let ringing = State {
             phase: Phase::Ringing { alarm: false },
+            entries: vec![Entry {
+                paused_left: Some(30),
+                duration: Some(120),
+                started_at: Some(1_899_999_880),
+                ..entry(2, Kind::Timer)
+            }],
             now: state.now.map(|now| Now {
                 by: By::Skill,
                 ..now
@@ -344,7 +376,10 @@ mod tests {
             ..State::default()
         };
         let seen = memory.device_state("L00TEST", "UTC", &ringing);
-        assert!(seen.timers.unwrap().active[0].currently_playing);
+        let active = &seen.timers.unwrap().active;
+        assert_eq!(active.len(), 2);
+        assert_eq!((active[0].duration, active[0].remaining), (120, 30));
+        assert!(active[1].currently_playing);
         assert!(seen.alarm_state.is_none() && seen.audio_player.is_none());
         std::fs::remove_dir_all(dir).unwrap();
     }
