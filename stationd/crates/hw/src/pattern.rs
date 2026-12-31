@@ -20,26 +20,36 @@ impl Pattern {
         let mut frames = Vec::new();
         let mut looped = None;
         let mut gamma = false;
+        let mut smooth: usize = 0;
         for line in text.lines() {
             let words: Vec<&str> = line.split_whitespace().collect();
             match words.as_slice() {
-                [] | ["no_size_optimization"] | ["smooth", _] => {}
+                [] | ["no_size_optimization"] => {}
                 [comment, ..] if comment.starts_with('#') => {}
                 ["gammacorrection"] => gamma = true,
+                ["smooth", n] => smooth = n.parse().ok()?,
                 ["loop"] => looped = Some(frames.len()),
                 ["rotate", colors @ .., ms] => {
                     let mut frame = still(colors, leds, gamma)?;
+                    let dur = millis(ms)?;
                     for _ in 0..leds {
-                        frames.push((frame.clone(), millis(ms)?));
+                        push_smoothed(&mut frames, frame.clone(), dur, smooth);
                         frame.rotate_right(1);
                     }
                 }
                 ["gradient", led1, color1, led2, color2, ms] => {
                     let from = (led1.parse().ok()?, color(color1, gamma)?);
                     let to = (led2.parse().ok()?, color(color2, gamma)?);
-                    frames.push((gradient(leds, from, to), millis(ms)?));
+                    push_smoothed(&mut frames, gradient(leds, from, to), millis(ms)?, smooth);
                 }
-                [colors @ .., ms] => frames.push((still(colors, leds, gamma)?, millis(ms)?)),
+                [colors @ .., ms] => {
+                    push_smoothed(
+                        &mut frames,
+                        still(colors, leds, gamma)?,
+                        millis(ms)?,
+                        smooth,
+                    );
+                }
             }
         }
         let looped = looped.filter(|at| *at < frames.len());
@@ -80,6 +90,35 @@ fn still(colors: &[&str], leds: usize, gamma: bool) -> Option<Frame> {
 
 fn millis(text: &str) -> Option<Duration> {
     text.parse().ok().map(Duration::from_millis)
+}
+
+/// Appends `target`, linearly interpolated in `smooth` steps from the previous
+/// frame when `smooth >= 2`.
+fn push_smoothed(frames: &mut Vec<(Frame, Duration)>, target: Frame, dur: Duration, smooth: usize) {
+    let Some((prev, _)) = frames.last() else {
+        frames.push((target, dur));
+        return;
+    };
+    if smooth < 2 {
+        frames.push((target, dur));
+        return;
+    }
+    let prev = prev.clone();
+    let step_dur = Duration::from_millis(((dur.as_millis() as usize / smooth).max(1)) as u64);
+    for s in 1..=smooth {
+        let t = s as f64 / smooth as f64;
+        let blended = prev
+            .iter()
+            .zip(&target)
+            .map(|(a, b)| {
+                std::array::from_fn(|i| {
+                    let mixed = f64::from(a[i]) * (1.0 - t) + f64::from(b[i]) * t;
+                    mixed.round() as u8
+                })
+            })
+            .collect();
+        frames.push((blended, step_dur));
+    }
 }
 
 /// Flat outside of the two LEDs, linear between them.
@@ -141,5 +180,11 @@ mod tests {
         let red = |n: usize| r.frame(n).unwrap().0.iter().position(|c| *c == [255, 0, 0]);
         assert_eq!([red(0), red(1), red(2)], [Some(0), Some(1), Some(2)]);
         assert_eq!(r.frames().len(), 3);
+
+        let smooth = "000000 100\nsmooth 4\n640000 80\nsmooth 0\nc80000 40\n";
+        let s = Pattern::parse(smooth, 1).unwrap();
+        let reds: Vec<u8> = s.frames().iter().map(|(f, _)| f[0][0]).collect();
+        assert_eq!(reds, [0, 25, 50, 75, 100, 200]);
+        assert_eq!(s.frames()[1].1, Duration::from_millis(20));
     }
 }

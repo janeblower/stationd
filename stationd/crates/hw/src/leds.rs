@@ -73,6 +73,19 @@ impl Show {
             _ => None,
         }
     }
+
+    /// Higher-priority lights stay visible over background holds (e.g. a
+    /// passive notification or Bluetooth status does not hide Ringing or
+    /// Listening). Equal priorities still break by newest hold.
+    fn priority(self) -> u8 {
+        match self {
+            Self::Listening | Self::Thinking | Self::Speaking | Self::Ringing => 5,
+            Self::Setup | Self::Connecting => 4,
+            Self::BluetoothPairing | Self::BluetoothConnected => 3,
+            Self::BluetoothPlaying | Self::NotificationAvailable => 2,
+            Self::NotificationPassive => 1,
+        }
+    }
 }
 
 /// Shown once over whatever is shown.
@@ -121,7 +134,7 @@ pub(crate) struct State {
 
 impl State {
     pub fn ringing(&self) -> bool {
-        self.holds.last().is_some_and(|(_, s)| *s == Show::Ringing)
+        self.holds.iter().any(|(_, s)| *s == Show::Ringing)
     }
 }
 
@@ -313,15 +326,25 @@ impl Screen {
         {
             return Picture::Flash(n, flash);
         }
-        let mut files = state.holds.iter().rev().flat_map(|(_, show)| {
+        let mut holds: Vec<(u64, Show)> = state.holds.clone();
+        holds.sort_by_key(|&(id, show)| (show.priority(), id));
+        let mut best = None;
+        for (_, show) in holds.into_iter().rev() {
             let pro = show.pro_file().filter(|_| state.pro);
-            [pro, Some(show.file())].into_iter().flatten()
-        });
-        if let Some(file) = files.find(|file| self.pattern(file).is_some()) {
-            return Picture::Show(file);
+            if let Some(file) = [pro, Some(show.file())]
+                .into_iter()
+                .flatten()
+                .find(|file| self.pattern(file).is_some())
+            {
+                best = Some((show.priority(), file));
+                break;
+            }
         }
-        if state.mic_off && self.muted.is_some() {
+        if state.mic_off && self.muted.is_some() && best.is_none_or(|(prio, _)| prio <= 2) {
             return Picture::Muted;
+        }
+        if let Some((_, file)) = best {
+            return Picture::Show(file);
         }
         Picture::Dark
     }
@@ -388,11 +411,17 @@ impl Screen {
                 return None;
             }
             let path = self.patterns.join(format!("{file}.led"));
-            let pattern = std::fs::read_to_string(&path)
-                .ok()
-                .and_then(|text| Pattern::parse(&text, self.leds));
+            let text = match std::fs::read_to_string(&path) {
+                Ok(text) => text,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
+                Err(err) => {
+                    log(format_args!("leds: {}: {err}", path.display()));
+                    return None;
+                }
+            };
+            let pattern = Pattern::parse(&text, self.leds);
             if pattern.is_none() {
-                log(format_args!("leds: no pattern in {}", path.display()));
+                log(format_args!("leds: bad pattern in {}", path.display()));
             }
             pattern
         };
@@ -573,5 +602,34 @@ mod tests {
         let lite = Screen::of(&profile("yandexmicro").leds[0]);
         assert_eq!(lite.muted, Some(vec![[255, 0, 0]; 3]));
         assert!(lite.colors.unwrap().ends_with("ledconfigs"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn higher_priority_holds_and_muted_stay_visible_over_background_holds() {
+        let patterns = [
+            ("timer", "090000 900"),
+            ("notification_passive", "020000 900"),
+            ("alice_listening", "050000 900"),
+        ];
+        let (leds, led) = start(&patterns, |s| s.muted = Some(vec![[255, 0, 0]]));
+        led.after(10).await;
+        let ring = leds.show(Show::Ringing);
+        assert_eq!(led.after(10).await, [9, 9]);
+        let passive = leds.show(Show::NotificationPassive);
+        assert!(leds.state().borrow().ringing());
+        assert_eq!(
+            led.after(10).await,
+            [0u8; 0],
+            "passive notification does not override ringing"
+        );
+        drop(ring);
+        assert_eq!(led.after(10).await, [2, 2]);
+        leds.mic_off(true);
+        assert_eq!(led.after(10).await, [255, 255], "muted overrides passive");
+        let listening = leds.show(Show::Listening);
+        assert_eq!(led.after(10).await, [5, 5], "listening overrides muted");
+        drop(listening);
+        assert_eq!(led.after(10).await, [255, 255]);
+        drop(passive);
     }
 }

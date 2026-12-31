@@ -267,15 +267,26 @@ impl Station {
         let _ = self.orders.send(order);
     }
 
-    fn press(&self, act: Act, before: &mut Option<u8>, setup: &mpsc::UnboundedSender<()>) {
+    fn press(
+        &self,
+        act: Act,
+        before: &mut Option<(u8, bool, Option<Instant>)>,
+        setup: &mpsc::UnboundedSender<()>,
+    ) {
         match act {
             Act::Volume(by) => {
-                *before = Some(self.volume.now().0);
+                let (level, muted) = self.volume.now();
+                let by_hand = lock(&self.smart).by_hand;
+                *before = Some((level, muted, by_hand));
                 let _ = self.run(Command::VolumeStep(by), By::Button);
             }
             Act::VolumeBack => {
-                if let Some(level) = before.take() {
+                if let Some((level, muted, by_hand)) = before.take() {
                     self.volume.set(level);
+                    if muted {
+                        self.volume.mute(true);
+                    }
+                    lock(&self.smart).by_hand = by_hand;
                     self.bump();
                 }
             }
@@ -290,10 +301,6 @@ impl Station {
                 let _ = setup.send(());
             }
             Act::MicOff(off) => {
-                log(format_args!(
-                    "microphones {}",
-                    if off { "off" } else { "on" }
-                ));
                 self.leds.mic_off(off);
                 self.leds
                     .flash(if off { Flash::Mute } else { Flash::Unmute });
