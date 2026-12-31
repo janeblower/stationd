@@ -2,7 +2,7 @@
 
 use prost_types::Struct;
 
-use super::{Close, EventHeader, StreamControl, encode, new_id};
+use super::{Close, EventHeader, SpotterEnd, StreamControl, encode, new_id};
 
 /// `TEvent.Type`.
 pub const VOICE_INPUT: i32 = 1;
@@ -192,6 +192,10 @@ pub struct AliceRequest {
     pub application: Option<Application>,
     #[prost(message, optional, tag = "3")]
     pub request: Option<RequestBody>,
+    #[prost(bool, tag = "15")]
+    pub enable_spotter_validation: bool,
+    #[prost(string, tag = "16")]
+    pub spotter_phrase: String,
     #[prost(string, tag = "18")]
     pub lang: String,
     #[prost(string, tag = "19")]
@@ -367,6 +371,20 @@ pub fn close(stream: u32) -> Vec<u8> {
             stream_id: stream.into(),
             message_id: new_id(),
             close: Some(Close { reason: 0 }),
+            spotter_end: None,
+        })),
+    })
+}
+
+/// Marks the end of the wake-word pre-roll so Uniproxy can validate the
+/// spotter phrase and recognize the command that follows.
+pub fn spotter_end(stream: u32) -> Vec<u8> {
+    encode(&ClientMessage {
+        message: Some(client_message::Message::StreamControl(StreamControl {
+            stream_id: stream.into(),
+            message_id: new_id(),
+            close: None,
+            spotter_end: Some(SpotterEnd {}),
         })),
     })
 }

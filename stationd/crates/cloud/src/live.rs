@@ -201,7 +201,7 @@ impl Live {
         let device = self
             .memory()
             .device_state(&self.identity.device_id, &tz, &state);
-        let sounds = matches!(query, Query::Voice);
+        let sounds = matches!(query, Query::Voice { .. });
         let request = session.request(sounds, |request_id| {
             request::alice(&self.identity, token, &tz, device, query, request_id)
         });

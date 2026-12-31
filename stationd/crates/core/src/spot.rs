@@ -9,7 +9,10 @@ use crate::Blocks;
 pub struct Spot {
     /// The wake word; `None` after the button or a follow-up question.
     pub word: Option<String>,
-    /// The phrase as it comes, the 300 ms before it first; it closes with the
+    /// 16 kHz mono wake-word pre-roll sent before `SpotterEnd` for online
+    /// `SpotterValidation`; empty when triggered without a wake word.
+    pub spotter_audio: Vec<i16>,
+    /// The phrase as it comes, the pre-roll before it first; it closes with the
     /// phrase.
     pub audio: Blocks,
     pub phrase: oneshot::Receiver<Result<Phrase, String>>,

@@ -429,6 +429,7 @@ mod tests {
             let (_audio, audio) = mpsc::unbounded_channel();
             let spot = Spot {
                 word: Some("alisa".into()),
+                spotter_audio: Vec::new(),
                 audio,
                 phrase,
                 verdict: oneshot::channel().1,

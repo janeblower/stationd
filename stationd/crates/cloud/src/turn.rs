@@ -78,8 +78,13 @@ impl Answer {
 struct Phrase(Option<(Blocks, OggWriter)>);
 
 impl Phrase {
-    fn new(audio: Blocks, request: &Request) -> Result<Self, ProviderError> {
-        Ok(Self(Some((audio, OggWriter::new(request.stream())?))))
+    fn new(audio: Blocks, request: &Request, pre_roll: &[i16]) -> Result<Self, ProviderError> {
+        let mut ogg = OggWriter::new(request.stream())?;
+        if !pre_roll.is_empty() {
+            request.sound(&ogg.push(pre_roll, MIC_RATE)?);
+            request.spotter_end();
+        }
+        Ok(Self(Some((audio, ogg))))
     }
 
     /// Sends the phrase as it is spoken until a message comes.
@@ -140,8 +145,11 @@ impl Turn<'_> {
         request: &Request,
     ) -> Result<After, ProviderError> {
         match msg {
-            Msg::Event(Event::SpotterValidation(v)) if v.result == 0 && self.answer.is_none() => {
-                return Ok(After::Rejected);
+            Msg::Event(Event::SpotterValidation(v)) if self.answer.is_none() => {
+                if v.result == 0 {
+                    return Ok(After::Rejected);
+                }
+                self.tell(TurnEvent::Validated);
             }
             Msg::Event(Event::AsrResult(result)) => {
                 self.heard = result.text();
@@ -185,13 +193,17 @@ impl Turn<'_> {
 }
 
 impl Live {
-    pub fn voice_turn(self: &Arc<Self>, audio: Blocks) -> mpsc::UnboundedReceiver<TurnEvent> {
+    pub fn voice_turn(
+        self: &Arc<Self>,
+        audio: Blocks,
+        spotter: Option<(String, Vec<i16>)>,
+    ) -> mpsc::UnboundedReceiver<TurnEvent> {
         let (events, rx) = mpsc::unbounded_channel();
         let live = self.clone();
         self.runtime.spawn(async move {
             let last = tokio::select! {
                 () = events.closed() => return,
-                ended = live.whole_turn(audio, &events) => match ended {
+                ended = live.whole_turn(audio, spotter, &events) => match ended {
                     Ok(listen_again) => TurnEvent::Done { listen_again },
                     Err(err) => TurnEvent::Failed(err),
                 },
@@ -205,12 +217,21 @@ impl Live {
     async fn whole_turn(
         self: &Arc<Self>,
         audio: Blocks,
+        spotter: Option<(String, Vec<i16>)>,
         events: &mpsc::UnboundedSender<TurnEvent>,
     ) -> Result<bool, ProviderError> {
         self.allowed()?;
         self.memory().no_follow_up = false;
-        let mut request = self.open(&Query::Voice)?;
-        let mut phrase = Phrase::new(audio, &request)?;
+        let (phrase_text, pre_roll) = match &spotter {
+            Some((word, pcm)) if !word.is_empty() && !pcm.is_empty() => {
+                (Some(word.as_str()), pcm.as_slice())
+            }
+            _ => (None, &[][..]),
+        };
+        let mut request = self.open(&Query::Voice {
+            spotter: phrase_text,
+        })?;
+        let mut phrase = Phrase::new(audio, &request, pre_roll)?;
         let mut turn = Turn {
             events,
             heard: String::new(),
@@ -285,7 +306,7 @@ impl Live {
 
     async fn recognize(&self, audio: Blocks, texts: &HearTx) -> Result<(), ProviderError> {
         let mut request = self.session()?.request(true, |_| request::recognize());
-        let mut phrase = Phrase::new(audio, &request)?;
+        let mut phrase = Phrase::new(audio, &request, &[])?;
         loop {
             let Msg::Event(Event::AsrResult(result)) = phrase.next(&mut request).await? else {
                 continue;

@@ -32,9 +32,12 @@ pub struct StreamControl {
     pub stream_id: i64,
     #[prost(string, tag = "2")]
     pub message_id: String,
-    /// Any other action goes unread.
     #[prost(message, optional, tag = "3")]
     pub close: Option<Close>,
+    /// Marks the boundary between wake-word pre-roll and live command audio
+    /// for server-side `SpotterValidation` (`TActionSpotterEnd`).
+    #[prost(message, optional, tag = "4")]
+    pub spotter_end: Option<SpotterEnd>,
 }
 
 /// Reason 0 is the usual end.
@@ -43,6 +46,10 @@ pub struct Close {
     #[prost(int32, tag = "1")]
     pub reason: i32,
 }
+
+/// Empty action marking the end of the wake-word audio segment.
+#[derive(Clone, Copy, PartialEq, Eq, prost::Message)]
+pub struct SpotterEnd {}
 
 /// A frame of either side.
 #[derive(Debug, PartialEq)]

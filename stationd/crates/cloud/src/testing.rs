@@ -40,6 +40,7 @@ impl Default for Script {
 /// the rest waits for its `played`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Said {
+    Validated,
     Heard(String),
     Rejected,
     Text(String),
@@ -111,7 +112,11 @@ impl Scripted {
 
     pub(crate) fn set_tz(&self, _: &str) {}
 
-    pub(crate) fn voice_turn(&self, audio: Blocks) -> mpsc::UnboundedReceiver<TurnEvent> {
+    pub(crate) fn voice_turn(
+        &self,
+        audio: Blocks,
+        _spotter: Option<(String, Vec<i16>)>,
+    ) -> mpsc::UnboundedReceiver<TurnEvent> {
         let turn = lock(&self.script).turns.pop_front();
         let turn = turn.unwrap_or_else(|| vec![Said::Failed(exhausted())]);
         let sent = self.sent.clone();
@@ -190,6 +195,7 @@ impl Scripted {
 
 fn event(said: Said) -> (TurnEvent, Option<oneshot::Receiver<()>>) {
     match said {
+        Said::Validated => (TurnEvent::Validated, None),
         Said::Heard(text) => (TurnEvent::Heard { text, last: true }, None),
         Said::Rejected => (TurnEvent::Rejected, None),
         Said::Text(text) => (TurnEvent::Text(text), None),
@@ -233,7 +239,7 @@ mod tests {
         })
         .await;
         let (tx, audio) = mpsc::unbounded_channel();
-        let mut events = alice.voice_turn(audio);
+        let mut events = alice.voice_turn(audio, None);
         tx.send(vec![0; 512].into()).unwrap();
         assert!(events.try_recv().is_err());
         drop(tx);
