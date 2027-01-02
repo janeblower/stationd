@@ -62,9 +62,10 @@ impl Listener {
         if available.is_zero() {
             return None;
         }
-        let before = tail[tail.len().saturating_sub(samples(PRE_ROLL))..].to_vec();
+        let (before, pre_roll) = tail.split_at(tail.len().saturating_sub(samples(PRE_ROLL)));
         let word = suspect.as_ref().map(|s| s.word.clone());
-        let (spot, verdict, phrase) = self.phrase(word, before, eou, live);
+        let (mut spot, verdict, phrase) = self.phrase(word, pre_roll.to_vec(), eou, live);
+        spot.before = before.to_vec();
         let spot = Heard::Spot(spot);
         // Nobody left to hear it means stationd is going down.
         let Some(suspect) = suspect else {
@@ -76,16 +77,16 @@ impl Listener {
         if first {
             let (out, phrase) = (self.out.clone(), phrase.clone());
             tokio::spawn(async move {
-                if said.await {
-                    let _ = verdict.send(true);
-                    let _ = out.send(spot);
-                } else {
-                    phrase.abort();
+                let said = said.await;
+                if said == Some(false) {
+                    return phrase.abort();
                 }
+                let _ = said.map(|said| verdict.send(said));
+                let _ = out.send(spot);
             });
         } else {
             let _ = self.out.send(spot);
-            tokio::spawn(async move { verdict.send(said.await) });
+            tokio::spawn(async move { said.await.map(|said| verdict.send(said)) });
         }
         Some(phrase)
     }
@@ -116,6 +117,7 @@ impl Listener {
         });
         let spot = Spot {
             word,
+            before: Vec::new(),
             audio,
             phrase,
             verdict,

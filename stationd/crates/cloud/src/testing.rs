@@ -115,7 +115,7 @@ impl Scripted {
     pub(crate) fn voice_turn(
         &self,
         audio: Blocks,
-        _spotter: Option<(String, Vec<i16>)>,
+        _spotter: Option<(&'static str, Vec<i16>)>,
     ) -> mpsc::UnboundedReceiver<TurnEvent> {
         let turn = lock(&self.script).turns.pop_front();
         let turn = turn.unwrap_or_else(|| vec![Said::Failed(exhausted())]);

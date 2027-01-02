@@ -30,21 +30,21 @@ pub struct Suspect {
 }
 
 /// Whether the word is there: the audio up to the hit is `before`, and `live`
-/// goes on from it. Yes when nobody could tell: better a false wake than a
-/// deaf speaker.
+/// goes on from it. `None` when nobody could tell, which is to be taken for a
+/// yes: better a false wake than a deaf speaker.
 pub async fn said(
     suspect: Suspect,
     before: Vec<i16>,
     live: broadcast::Receiver<Block>,
     check: Check,
-) -> bool {
+) -> Option<bool> {
     let Suspect { word, verifier, .. } = suspect;
     let verdict = judge(&word, verifier, before, live, check);
     tokio::time::timeout(WITHIN, verdict)
         .await
         .unwrap_or_else(|_| {
             log(format_args!("wake: «{word}» not checked in {WITHIN:?}"));
-            true
+            None
         })
 }
 
@@ -56,7 +56,7 @@ async fn judge(
     before: Vec<i16>,
     mut live: broadcast::Receiver<Block>,
     check: Check,
-) -> bool {
+) -> Option<bool> {
     let hit = before.len();
     let (clip, heard) = mpsc::unbounded_channel();
     let _ = clip.send(before[hit.saturating_sub(samples(BEFORE))..].into());
@@ -74,7 +74,7 @@ async fn judge(
             match verified(word, v, &pcm, hit).await {
                 Some(true) => {
                     text.abort();
-                    return true;
+                    return Some(true);
                 }
                 no => denied = no.is_some(),
             }
@@ -84,15 +84,15 @@ async fn judge(
     match text.await.unwrap_or_else(|err| Err(err.to_string())) {
         Ok(text) if confirms(&text, word) => {
             log(format_args!("wake: «{word}» confirmed: [{text}]"));
-            true
+            Some(true)
         }
         Ok(text) => {
             log(format_args!("wake: «{word}» not confirmed: [{text}]"));
-            false
+            Some(false)
         }
         Err(err) => {
             log(format_args!("wake: «{word}» not checked: {err}"));
-            !denied
+            denied.then_some(false)
         }
     }
 }
@@ -167,7 +167,7 @@ mod tests {
     }
 
     /// The verdict on «алиса» with a second of audio around it.
-    async fn verdict(verifier: Option<Verifier>, check: Check) -> bool {
+    async fn verdict(verifier: Option<Verifier>, check: Check) -> Option<bool> {
         let suspect = Suspect {
             word: "алиса".into(),
             verifier: verifier.map(Arc::new),
@@ -182,12 +182,12 @@ mod tests {
 
     #[tokio::test]
     async fn the_check_decides_and_its_silence_is_a_yes() {
-        assert!(verdict(None, hears(Ok("алиса"))).await);
-        assert!(!verdict(None, hears(Ok("радио"))).await);
-        assert!(verdict(None, hears(Err("nobody runs"))).await);
+        assert_eq!(verdict(None, hears(Ok("алиса"))).await, Some(true));
+        assert_eq!(verdict(None, hears(Ok("радио"))).await, Some(false));
+        assert_eq!(verdict(None, hears(Err("nobody runs"))).await, None);
         // A verifier that does not start has not told either.
         let broken = Some(Verifier::stock("/nonexistent/wake-verify"));
-        assert!(verdict(broken, hears(Err("nobody runs"))).await);
+        assert_eq!(verdict(broken, hears(Err("nobody runs"))).await, None);
     }
 
     #[tokio::test]
@@ -204,7 +204,7 @@ mod tests {
                 Ok("алиса".into())
             })
         });
-        assert!(verdict(None, check).await);
+        assert_eq!(verdict(None, check).await, Some(true));
         let want = samples(BEFORE + AFTER);
         assert!((want..want + 512).contains(&lengths.recv().await.unwrap()));
     }
@@ -212,7 +212,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_check_that_never_answers_is_a_yes() {
         let stuck: Check = Arc::new(|_| Box::pin(std::future::pending()));
-        assert!(verdict(None, stuck).await);
+        assert_eq!(verdict(None, stuck).await, None);
     }
 
     #[cfg(unix)]
@@ -228,10 +228,13 @@ mod tests {
             Some(Verifier::stock(helper))
         };
         let (yes, no) = ("\\000\\000\\000\\100", "\\000\\000\\000\\000");
-        assert!(verdict(answers("a", yes), hears(Ok("радио"))).await);
-        assert!(verdict(answers("b", no), hears(Ok("алиса"))).await);
-        assert!(!verdict(answers("c", no), hears(Ok("радио"))).await);
-        assert!(!verdict(answers("d", no), hears(Err("nobody runs"))).await);
+        let radio = || hears(Ok("радио"));
+        let nobody = hears(Err("nobody runs"));
+        assert_eq!(verdict(answers("a", yes), radio()).await, Some(true));
+        let found = verdict(answers("b", no), hears(Ok("алиса"))).await;
+        assert_eq!(found, Some(true));
+        assert_eq!(verdict(answers("c", no), radio()).await, Some(false));
+        assert_eq!(verdict(answers("d", no), nobody).await, Some(false));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

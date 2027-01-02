@@ -73,21 +73,33 @@ impl Answer {
     }
 }
 
+/// The stock recognizer starts 80 ms before the hit
+/// (`spotterSubscribePointShiftMs`).
+const AFTER_WORD: usize = MIC_RATE as usize * 80 / 1000;
+
 /// A phrase on its way to the cloud; `None` once it is over. Whoever records
 /// it listens on for as long as its blocks are held.
 struct Phrase(Option<(Blocks, OggWriter)>);
 
 impl Phrase {
-    fn new(audio: Blocks, request: &Request, pre_roll: &[i16]) -> Result<Self, ProviderError> {
-        if !pre_roll.is_empty() {
-            // Uniproxy's Ogg/Opus splitter finishes spotter validation only
-            // when the pre-roll ends with an Ogg EOS page before `SpotterEnd`,
-            // followed by a fresh Ogg logical stream for the live utterance.
-            request.sound(&encode_ogg_opus(pre_roll, MIC_RATE, request.stream())?);
-            request.spotter_end();
-        }
-        let ogg = OggWriter::new(request.stream())?;
-        Ok(Self(Some((audio, ogg))))
+    fn new(audio: Blocks, request: &Request) -> Result<Self, ProviderError> {
+        Ok(Self(Some((audio, OggWriter::new(request.stream())?))))
+    }
+
+    /// Sends the wake word by itself, `before` and what the phrase has of it,
+    /// for the cloud to judge: a whole Ogg stream and the mark of its end. What
+    /// follows is a stream of its own.
+    async fn word(&mut self, mut before: Vec<i16>, request: &Request) -> Result<(), ProviderError> {
+        let Some((audio, ogg)) = &mut self.0 else {
+            return Ok(());
+        };
+        let pre_roll = audio.recv().await.unwrap_or_default();
+        let (word, rest) = pre_roll.split_at(pre_roll.len().saturating_sub(AFTER_WORD));
+        before.extend_from_slice(word);
+        request.sound(&encode_ogg_opus(&before, MIC_RATE, request.stream())?);
+        request.spotter_end();
+        request.sound(&ogg.push(rest, MIC_RATE)?);
+        Ok(())
     }
 
     /// Sends the phrase as it is spoken until a message comes.
@@ -201,7 +213,7 @@ impl Live {
     pub fn voice_turn(
         self: &Arc<Self>,
         audio: Blocks,
-        spotter: Option<(String, Vec<i16>)>,
+        spotter: Option<(&'static str, Vec<i16>)>,
     ) -> mpsc::UnboundedReceiver<TurnEvent> {
         let (events, rx) = mpsc::unbounded_channel();
         let live = self.clone();
@@ -222,21 +234,17 @@ impl Live {
     async fn whole_turn(
         self: &Arc<Self>,
         audio: Blocks,
-        spotter: Option<(String, Vec<i16>)>,
+        spotter: Option<(&str, Vec<i16>)>,
         events: &mpsc::UnboundedSender<TurnEvent>,
     ) -> Result<bool, ProviderError> {
         self.allowed()?;
         self.memory().no_follow_up = false;
-        let (phrase_text, pre_roll) = match &spotter {
-            Some((word, pcm)) if !word.is_empty() && !pcm.is_empty() => {
-                (Some(word.as_str()), pcm.as_slice())
-            }
-            _ => (None, &[][..]),
-        };
-        let mut request = self.open(&Query::Voice {
-            spotter: phrase_text,
-        })?;
-        let mut phrase = Phrase::new(audio, &request, pre_roll)?;
+        let word = spotter.as_ref().map(|(word, _)| *word);
+        let mut request = self.open(&Query::Voice { spotter: word })?;
+        let mut phrase = Phrase::new(audio, &request)?;
+        if let Some((_, before)) = spotter {
+            phrase.word(before, &request).await?;
+        }
         let mut turn = Turn {
             events,
             heard: String::new(),
@@ -311,7 +319,7 @@ impl Live {
 
     async fn recognize(&self, audio: Blocks, texts: &HearTx) -> Result<(), ProviderError> {
         let mut request = self.session()?.request(true, |_| request::recognize());
-        let mut phrase = Phrase::new(audio, &request, &[])?;
+        let mut phrase = Phrase::new(audio, &request)?;
         loop {
             let Msg::Event(Event::AsrResult(result)) = phrase.next(&mut request).await? else {
                 continue;

@@ -376,8 +376,6 @@ pub fn close(stream: u32) -> Vec<u8> {
     })
 }
 
-/// Marks the end of the wake-word pre-roll so Uniproxy can validate the
-/// spotter phrase and recognize the command that follows.
 pub fn spotter_end(stream: u32) -> Vec<u8> {
     encode(&ClientMessage {
         message: Some(client_message::Message::StreamControl(StreamControl {

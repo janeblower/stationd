@@ -29,22 +29,22 @@ use crate::turns::{Answerer, Outcome};
 
 /// A stuck `aplay` must not keep the phrase from being answered.
 const CUE_MAX: Duration = Duration::from_secs(2);
-/// Fallback timeout for online `SpotterValidation` (`SpotterValidationTimer`):
-/// if Uniproxy has not confirmed or rejected the wake word by then, activate
-/// normally so the speaker never stays silent.
-const SPOTTER_VALIDATION_TIMEOUT: Duration = Duration::from_millis(2_500);
+/// A word nobody here could check waits this long for the cloud to confirm it:
+/// over a slow network the speaker must not seem deaf.
+const VALIDATION_WAIT: Duration = Duration::from_secs(1);
 
 /// Answers the phrase of `spot`; gives whether to listen again.
 pub(crate) async fn run(b: Arc<Brain>, st: Arc<Station>, spot: Spot) -> bool {
     let Spot {
         word,
-        spotter_audio,
+        before,
         audio,
         phrase,
         verdict,
     } = spot;
     // The phrase is taken meanwhile: a false word shows nothing at all.
-    if verdict.await == Ok(false) {
+    let verdict = verdict.await;
+    if verdict == Ok(false) {
         log(format_args!("dropped, the wake word was not heard"));
         return false;
     }
@@ -70,17 +70,9 @@ pub(crate) async fn run(b: Arc<Brain>, st: Arc<Station>, spot: Spot) -> bool {
         turn.unavailable(status.text()).await;
         return false;
     }
-    let spotter = (!own)
-        .then(|| {
-            let phrase = spotter_phrase(word.as_deref()?)?;
-            (!spotter_audio.is_empty()).then_some((phrase, spotter_audio))
-        })
-        .flatten();
-    // When Uniproxy validates the wake word, defer ducking, LED, and cue
-    // until SpotterValidation confirms it (matching stock `wait_spotter_validation`)
-    // so false positives produce zero audible or visual flicker.
-    if spotter.is_some() {
-        return turn.whole(audio, whole, spotter).await;
+    let word_known = word.as_deref().and_then(known_to_cloud);
+    if let (false, Err(_), Some(word)) = (own, verdict, word_known) {
+        return turn.whole(audio, whole, Some((word, before))).await;
     }
     let _duck = st.volume.duck();
     turn.enter(Phase::Listening);
@@ -94,14 +86,13 @@ pub(crate) async fn run(b: Arc<Brain>, st: Arc<Station>, spot: Spot) -> bool {
     again
 }
 
-fn spotter_phrase(word: &str) -> Option<String> {
-    let phrase = match word {
-        "alisa" => "алиса",
-        "yandex" => "яндекс",
-        other if !other.is_empty() => other,
-        _ => return None,
-    };
-    Some(phrase.to_owned())
+/// The wake words the cloud can check: it would reject one of the user's own.
+fn known_to_cloud(word: &str) -> Option<&'static str> {
+    match word {
+        "алиса" | "alisa" => Some("алиса"),
+        "яндекс" | "yandex" => Some("яндекс"),
+        _ => None,
+    }
 }
 
 fn whole_phrase(phrase: oneshot::Receiver<Result<Phrase, String>>) -> Whole {
@@ -393,11 +384,12 @@ impl<'a> Turn<'a> {
     }
 
     /// Alice takes the phrase with its sound and does herself what it asks for.
+    /// With `spotter` the speaker shows nothing until she confirms the word.
     async fn whole(
         &self,
         audio: Blocks,
         phrase: Whole,
-        spotter: Option<(String, Vec<i16>)>,
+        spotter: Option<(&'static str, Vec<i16>)>,
     ) -> bool {
         let mut state = WholeState {
             activated: spotter.is_none(),
@@ -408,8 +400,7 @@ impl<'a> Turn<'a> {
         let mut events = self.c.b.cloud.voice_turn(audio, spotter);
         let mut heard = String::new();
         let mut silence = std::pin::pin!(self.silence(&phrase).fuse());
-        let mut validation_deadline =
-            std::pin::pin!(tokio::time::sleep(SPOTTER_VALIDATION_TIMEOUT));
+        let mut validation_deadline = std::pin::pin!(tokio::time::sleep(VALIDATION_WAIT));
         let again = loop {
             let event = tokio::select! {
                 () = &mut validation_deadline, if !state.activated => {
@@ -419,12 +410,7 @@ impl<'a> Turn<'a> {
                 why = &mut silence => {
                     // The cloud may hear a voice too low for the speaker.
                     if heard.is_empty() {
-                        if state.activated {
-                            state.listening_cue = None;
-                            self.cancel(&why).await;
-                        } else {
-                            self.c.trace.over(Outcome::Dropped, &why);
-                        }
+                        self.give_up(&why, &mut state).await;
                         return false;
                     }
                     continue;
@@ -449,6 +435,15 @@ impl<'a> Turn<'a> {
             self.keep(&phrase, Some(&heard)).await;
         }
         again
+    }
+
+    /// Nothing is shown of a word that was not believed yet.
+    async fn give_up(&self, why: &str, state: &mut WholeState) {
+        state.listening_cue = None;
+        match state.activated {
+            true => self.cancel(why).await,
+            false => self.c.trace.over(Outcome::Dropped, why),
+        }
     }
 
     fn activate_listening(&self, state: &mut WholeState) {
@@ -476,13 +471,9 @@ impl<'a> Turn<'a> {
     ) -> Option<bool> {
         let trace = self.c.trace;
         match event {
-            TurnEvent::Validated => {
-                self.activate_listening(state);
-            }
+            TurnEvent::Validated => self.activate_listening(state),
             TurnEvent::Heard { text, last } => {
-                // Uniproxy streams interim ASR before `SpotterValidation`
-                // arrives; never duck or light LEDs on `Heard` alone or false
-                // positives would flicker before being rejected.
+                // It comes before the word is confirmed, too.
                 if !text.is_empty() {
                     trace.heard(&text);
                     *heard = text;
@@ -495,28 +486,18 @@ impl<'a> Turn<'a> {
                 }
             }
             TurnEvent::Rejected => {
-                // Silent drop: a false spotter trigger must not play a cancel
-                // cue or flash the LEDs.
-                state.listening_cue = None;
-                trace.over(Outcome::Dropped, "the cloud did not hear the wake word");
+                let why = "the cloud did not hear the wake word";
+                self.give_up(why, state).await;
                 return Some(false);
             }
-            TurnEvent::Text(text) => {
-                if !state.activated {
-                    state.activated = true;
-                    state.duck = Some(self.st.volume.duck());
-                }
-                trace.answered(Answerer::Alice, &text);
-            }
+            TurnEvent::Text(text) => trace.answered(Answerer::Alice, &text),
             TurnEvent::Speech {
                 audio,
                 level,
                 played,
             } => {
-                if !state.activated {
-                    state.activated = true;
-                    state.duck = Some(self.st.volume.duck());
-                }
+                state.ended_speech = true;
+                self.activate_listening(state);
                 state.listening_cue = None;
                 if let Some(Ok(phrase)) = phrase.clone().now_or_never() {
                     self.st.adapt(&phrase.pcm);
@@ -539,11 +520,7 @@ impl<'a> Turn<'a> {
             }
             TurnEvent::Failed(err) => {
                 state.listening_cue = None;
-                if state.activated {
-                    self.unavailable(&err.to_string()).await;
-                } else {
-                    trace.over(Outcome::Failed, &err.to_string());
-                }
+                self.unavailable(&err.to_string()).await;
                 return Some(false);
             }
         }
@@ -551,7 +528,9 @@ impl<'a> Turn<'a> {
     }
 }
 
+/// What a turn of Alice's has shown so far.
 struct WholeState {
+    /// The wake word is believed.
     activated: bool,
     ended_speech: bool,
     duck: Option<Duck>,
@@ -578,7 +557,7 @@ mod tests {
         told.send(verdict).unwrap();
         Spot {
             word: Some("alisa".into()),
-            spotter_audio: Vec::new(),
+            before: Vec::new(),
             audio: crate::brain::replay(&pcm),
             phrase: phrase_rx,
             verdict: verdict_rx,
@@ -754,40 +733,64 @@ mod tests {
         assert_eq!(st.state().phase, Phase::Thinking);
     }
 
-    #[tokio::test]
-    async fn spotter_validation_rejects_silently_without_cue_or_cancel() {
-        let mut fakes = Fakes::new("turn-spotter-reject", json!({}));
-        // Uniproxy streams interim ASR results before SpotterValidation rejects;
-        // the speaker must stay completely silent without cue or LED activation.
-        fakes.cloud.turns = [vec![Said::Heard("шум".into()), Said::Rejected]].into();
-        let mut s = spot(End::Silence, true);
-        s.spotter_audio = vec![100; 1600];
-        let (played, turned, again) = turn(&mut fakes, s).await;
-        assert!(!again);
-        assert!(
-            played.is_empty(),
-            "false positive must be silent: {played:?}"
-        );
-        assert_eq!(turned.unwrap().outcome, Outcome::Dropped);
+    /// A word nobody here could check.
+    fn unchecked(word: &str) -> Spot {
+        Spot {
+            word: Some(word.into()),
+            verdict: oneshot::channel().1,
+            ..spot(End::Silence, true)
+        }
     }
 
     #[tokio::test]
-    async fn spotter_validation_activates_listening_cue_once_confirmed() {
-        let mut fakes = Fakes::new("turn-spotter-ok", json!({}));
-        fakes.cloud.turns = [vec![
-            Said::Validated,
-            Said::Heard("который час".into()),
-            Said::Text("Полдень".into()),
-            Said::Done {
-                listen_again: false,
-            },
-        ]]
-        .into();
-        let mut s = spot(End::Silence, true);
-        s.spotter_audio = vec![100; 1600];
-        let (played, turned, _) = turn(&mut fakes, s).await;
-        assert_eq!(cues(&played), [Cue::Listening]);
-        assert_eq!(turned.unwrap().outcome, Outcome::Ok);
+    async fn a_word_nobody_checked_shows_nothing_until_the_cloud_confirms_it() {
+        let told = [Said::Heard("шум".into()), Said::Rejected];
+        let mut fakes = Fakes::new("turn-rejected", json!({}));
+        fakes.cloud.turns = [told.to_vec()].into();
+        let (played, turned, again) = turn(&mut fakes, unchecked("алиса")).await;
+        assert!(played.is_empty() && !again, "{played:?}");
+        assert_eq!(turned.unwrap().outcome, Outcome::Dropped);
+
+        let done = Said::Done {
+            listen_again: false,
+        };
+        for (spot, told) in [
+            (unchecked("алиса"), vec![Said::Validated, done.clone()]),
+            // Nothing to wait for.
+            (unchecked("джарвис"), vec![done.clone()]),
+            (spot(End::Silence, true), vec![done]),
+        ] {
+            let mut fakes = Fakes::new("turn-validated", json!({}));
+            fakes.cloud.turns = [told].into();
+            let (played, turned, _) = turn(&mut fakes, spot).await;
+            assert_eq!(cues(&played), [Cue::Listening]);
+            assert_eq!(turned.unwrap().outcome, Outcome::Ok);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cloud_slow_to_confirm_the_word_is_not_waited_for() {
+        let mut fakes = Fakes::new("turn-slow", json!({}));
+        fakes.cloud.turns = [vec![Said::Rejected]].into();
+        let b = fakes.brain().await;
+        let (st, played, _orders) = station(&fakes.dir);
+        let st = Arc::new(st);
+        // The fake tells everything once the phrase is over.
+        let (goes_on, audio) = mpsc::unbounded_channel();
+        let (_phrase, phrase) = oneshot::channel();
+        let spot = Spot {
+            audio,
+            phrase,
+            ..unchecked("алиса")
+        };
+        let turn = tokio::spawn(run(b, st.clone(), spot));
+        tokio::time::sleep(VALIDATION_WAIT / 2).await;
+        assert_eq!(st.state().phase, Phase::Idle);
+        tokio::time::sleep(VALIDATION_WAIT).await;
+        assert_eq!(st.state().phase, Phase::Listening);
+        drop(goes_on);
+        assert!(!turn.await.unwrap());
+        assert_eq!(cues(&lock(&played)), [Cue::Listening, Cue::Cancel]);
     }
 
     #[tokio::test]

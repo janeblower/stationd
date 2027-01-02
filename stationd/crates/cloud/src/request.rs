@@ -23,7 +23,10 @@ const EVENTS: [u32; 23] = [
 
 /// What Alice is asked.
 pub enum Query<'a> {
-    Voice { spotter: Option<&'a str> },
+    Voice {
+        /// The wake word the cloud is to hear too.
+        spotter: Option<&'a str>,
+    },
     Text(&'a str),
     Action(&'a Callback),
 }
@@ -91,11 +94,9 @@ pub fn alice(
     request_id: &str,
 ) -> Event {
     let voice_session = !matches!(query, Query::Action(_));
-    let (enable_spotter_validation, spotter_phrase) = match query {
-        Query::Voice {
-            spotter: Some(phrase),
-        } if !phrase.is_empty() => (true, (*phrase).to_owned()),
-        _ => (false, String::new()),
+    let spotter = match query {
+        Query::Voice { spotter } => *spotter,
+        _ => None,
     };
     let request = AliceRequest {
         header: Some(RequestHeader {
@@ -113,8 +114,8 @@ pub fn alice(
             }),
             voice_session,
         }),
-        enable_spotter_validation,
-        spotter_phrase,
+        enable_spotter_validation: spotter.is_some(),
+        spotter_phrase: spotter.unwrap_or_default().to_owned(),
         lang: LANG.into(),
         topic: TOPIC.into(),
         format: if voice_session {
