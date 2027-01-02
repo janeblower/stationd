@@ -22,8 +22,9 @@ use crate::{Check, Heard, model};
 /// Audio before a button/follow-up phrase.
 const PRE_ROLL: Duration = Duration::from_millis(300);
 /// Wake-word pre-roll sent to Uniproxy before `SpotterEnd` for server-side
-/// `SpotterValidation`, shifted back by `SPOTTER_SHIFT` (`spotterSubscribePointShiftMs = -80`).
-const SPOTTER_PRE_ROLL: Duration = Duration::from_millis(1_500);
+/// `SpotterValidation`, matching stock `onlineSpotterValidationSoundBeforeMs = 2000`
+/// shifted back by `SPOTTER_SHIFT` (`spotterSubscribePointShiftMs = -80`).
+const SPOTTER_PRE_ROLL: Duration = Duration::from_millis(2_000);
 const SPOTTER_SHIFT: Duration = Duration::from_millis(80);
 /// No block this long while a phrase is taken: the stream is gone.
 const STALL: Duration = Duration::from_secs(1);

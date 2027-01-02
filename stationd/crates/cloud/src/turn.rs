@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use stationd_core::{Blocks, Command, MIC_RATE, Pcm, PcmTx, Phase, ProviderError, Speaker, Stream};
-use stationd_helpers::audio::{OPUS_RATE, OggReader, OggWriter};
+use stationd_helpers::audio::{OPUS_RATE, OggReader, OggWriter, encode_ogg_opus};
 use stationd_helpers::journal::log;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
@@ -79,11 +79,14 @@ struct Phrase(Option<(Blocks, OggWriter)>);
 
 impl Phrase {
     fn new(audio: Blocks, request: &Request, pre_roll: &[i16]) -> Result<Self, ProviderError> {
-        let mut ogg = OggWriter::new(request.stream())?;
         if !pre_roll.is_empty() {
-            request.sound(&ogg.push(pre_roll, MIC_RATE)?);
+            // Uniproxy's Ogg/Opus splitter finishes spotter validation only
+            // when the pre-roll ends with an Ogg EOS page before `SpotterEnd`,
+            // followed by a fresh Ogg logical stream for the live utterance.
+            request.sound(&encode_ogg_opus(pre_roll, MIC_RATE, request.stream())?);
             request.spotter_end();
         }
+        let ogg = OggWriter::new(request.stream())?;
         Ok(Self(Some((audio, ogg))))
     }
 
@@ -146,7 +149,7 @@ impl Turn<'_> {
     ) -> Result<After, ProviderError> {
         match msg {
             Msg::Event(Event::SpotterValidation(v)) if self.answer.is_none() => {
-                if v.result == 0 {
+                if v.result == 0 || v.canceled_cause_of_multiactivation {
                     return Ok(After::Rejected);
                 }
                 self.tell(TurnEvent::Validated);
@@ -154,7 +157,9 @@ impl Turn<'_> {
             Msg::Event(Event::AsrResult(result)) => {
                 self.heard = result.text();
                 let (text, last) = (self.heard.clone(), result.end_of_utt);
-                self.tell(TurnEvent::Heard { text, last });
+                if !text.is_empty() || last {
+                    self.tell(TurnEvent::Heard { text, last });
+                }
                 if last {
                     phrase.end(request)?;
                 }

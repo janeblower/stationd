@@ -99,6 +99,9 @@ pub struct SpotterValidation {
     /// 0 is a rejection.
     #[prost(int32, tag = "1")]
     pub result: i32,
+    /// Multi-device arbitration picked another speaker.
+    #[prost(bool, tag = "3")]
+    pub canceled_cause_of_multiactivation: bool,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]

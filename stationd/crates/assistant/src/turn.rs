@@ -29,6 +29,10 @@ use crate::turns::{Answerer, Outcome};
 
 /// A stuck `aplay` must not keep the phrase from being answered.
 const CUE_MAX: Duration = Duration::from_secs(2);
+/// Fallback timeout for online `SpotterValidation` (`SpotterValidationTimer`):
+/// if Uniproxy has not confirmed or rejected the wake word by then, activate
+/// normally so the speaker never stays silent.
+const SPOTTER_VALIDATION_TIMEOUT: Duration = Duration::from_millis(2_500);
 
 /// Answers the phrase of `spot`; gives whether to listen again.
 pub(crate) async fn run(b: Arc<Brain>, st: Arc<Station>, spot: Spot) -> bool {
@@ -395,17 +399,28 @@ impl<'a> Turn<'a> {
         phrase: Whole,
         spotter: Option<(String, Vec<i16>)>,
     ) -> bool {
-        let mut activated = spotter.is_none();
-        let mut duck: Option<Duck> = None;
+        let mut state = WholeState {
+            activated: spotter.is_none(),
+            ended_speech: false,
+            duck: None,
+            listening_cue: None,
+        };
         let mut events = self.c.b.cloud.voice_turn(audio, spotter);
         let mut heard = String::new();
         let mut silence = std::pin::pin!(self.silence(&phrase).fuse());
+        let mut validation_deadline =
+            std::pin::pin!(tokio::time::sleep(SPOTTER_VALIDATION_TIMEOUT));
         let again = loop {
             let event = tokio::select! {
+                () = &mut validation_deadline, if !state.activated => {
+                    self.activate_listening(&mut state);
+                    continue;
+                }
                 why = &mut silence => {
                     // The cloud may hear a voice too low for the speaker.
                     if heard.is_empty() {
-                        if activated {
+                        if state.activated {
+                            state.listening_cue = None;
                             self.cancel(&why).await;
                         } else {
                             self.c.trace.over(Outcome::Dropped, &why);
@@ -418,13 +433,13 @@ impl<'a> Turn<'a> {
             };
             let lost = || ProviderError::Transport("the link was lost".into());
             let event = event.unwrap_or_else(|| TurnEvent::Failed(lost()));
-            if let Some(again) = self
-                .happened(event, &phrase, &mut heard, &mut activated, &mut duck)
-                .await
-            {
+            if let Some(again) = self.happened(event, &phrase, &mut heard, &mut state).await {
                 break again;
             }
         };
+        if let Some(cue) = state.listening_cue.take() {
+            let _ = timeout(CUE_MAX, cue.wait()).await;
+        }
         if !heard.is_empty() {
             let heard = Heard {
                 text: heard,
@@ -436,47 +451,60 @@ impl<'a> Turn<'a> {
         again
     }
 
+    fn activate_listening(&self, state: &mut WholeState) {
+        if state.activated {
+            return;
+        }
+        state.activated = true;
+        state.duck = Some(self.st.volume.duck());
+        if state.ended_speech {
+            self.enter(Phase::Thinking);
+        } else {
+            self.enter(Phase::Listening);
+            let level = self.c.b.manner.level(false);
+            state.listening_cue = Some(self.st.output.cue(Cue::Listening, level));
+        }
+    }
+
     /// Gives whether to listen again once the turn is over.
     async fn happened(
         &self,
         event: TurnEvent,
         phrase: &Whole,
         heard: &mut String,
-        activated: &mut bool,
-        duck: &mut Option<Duck>,
+        state: &mut WholeState,
     ) -> Option<bool> {
         let trace = self.c.trace;
         match event {
             TurnEvent::Validated => {
-                if !*activated {
-                    *activated = true;
-                    *duck = Some(self.st.volume.duck());
-                    self.enter(Phase::Listening);
-                    self.cue(Cue::Listening).await;
-                }
+                self.activate_listening(state);
             }
             TurnEvent::Heard { text, last } => {
-                if !*activated {
-                    *activated = true;
-                    *duck = Some(self.st.volume.duck());
-                    self.enter(Phase::Listening);
+                // Uniproxy streams interim ASR before `SpotterValidation`
+                // arrives; never duck or light LEDs on `Heard` alone or false
+                // positives would flicker before being rejected.
+                if !text.is_empty() {
+                    trace.heard(&text);
+                    *heard = text;
                 }
-                trace.heard(&text);
-                *heard = text;
                 if last {
-                    self.said();
+                    state.ended_speech = true;
+                    if state.activated {
+                        self.said();
+                    }
                 }
             }
             TurnEvent::Rejected => {
                 // Silent drop: a false spotter trigger must not play a cancel
                 // cue or flash the LEDs.
+                state.listening_cue = None;
                 trace.over(Outcome::Dropped, "the cloud did not hear the wake word");
                 return Some(false);
             }
             TurnEvent::Text(text) => {
-                if !*activated {
-                    *activated = true;
-                    *duck = Some(self.st.volume.duck());
+                if !state.activated {
+                    state.activated = true;
+                    state.duck = Some(self.st.volume.duck());
                 }
                 trace.answered(Answerer::Alice, &text);
             }
@@ -485,10 +513,11 @@ impl<'a> Turn<'a> {
                 level,
                 played,
             } => {
-                if !*activated {
-                    *activated = true;
-                    *duck = Some(self.st.volume.duck());
+                if !state.activated {
+                    state.activated = true;
+                    state.duck = Some(self.st.volume.duck());
                 }
+                state.listening_cue = None;
                 if let Some(Ok(phrase)) = phrase.clone().now_or_never() {
                     self.st.adapt(&phrase.pcm);
                 }
@@ -504,11 +533,13 @@ impl<'a> Turn<'a> {
             }
             // Noise, or she is told to be silent: as if nothing was said.
             TurnEvent::Failed(err @ (ProviderError::NoSpeech | ProviderError::Declined(_))) => {
+                state.listening_cue = None;
                 trace.over(Outcome::Dropped, &err.to_string());
                 return Some(false);
             }
             TurnEvent::Failed(err) => {
-                if *activated {
+                state.listening_cue = None;
+                if state.activated {
                     self.unavailable(&err.to_string()).await;
                 } else {
                     trace.over(Outcome::Failed, &err.to_string());
@@ -518,6 +549,13 @@ impl<'a> Turn<'a> {
         }
         None
     }
+}
+
+struct WholeState {
+    activated: bool,
+    ended_speech: bool,
+    duck: Option<Duck>,
+    listening_cue: Option<Playing>,
 }
 
 #[cfg(test)]
@@ -719,7 +757,9 @@ mod tests {
     #[tokio::test]
     async fn spotter_validation_rejects_silently_without_cue_or_cancel() {
         let mut fakes = Fakes::new("turn-spotter-reject", json!({}));
-        fakes.cloud.turns = [vec![Said::Rejected]].into();
+        // Uniproxy streams interim ASR results before SpotterValidation rejects;
+        // the speaker must stay completely silent without cue or LED activation.
+        fakes.cloud.turns = [vec![Said::Heard("шум".into()), Said::Rejected]].into();
         let mut s = spot(End::Silence, true);
         s.spotter_audio = vec![100; 1600];
         let (played, turned, again) = turn(&mut fakes, s).await;

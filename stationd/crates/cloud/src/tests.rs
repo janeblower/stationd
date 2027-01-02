@@ -38,7 +38,7 @@ const SOON: Duration = Duration::from_secs(5);
 /// What the client sent.
 enum In {
     Event(EventHeader, C),
-    Sound,
+    Sound(Vec<u8>),
     SpotterEnd(i64),
     EndOfSound(i64),
 }
@@ -90,7 +90,7 @@ fn read(frame: &[u8]) -> In {
     match decode::<ClientMessage>(frame).unwrap() {
         Frame::Audio(_, ogg) => {
             assert!(ogg.starts_with(b"OggS"));
-            In::Sound
+            In::Sound(ogg)
         }
         Frame::Message(message) => match message.message.unwrap() {
             client_message::Message::Event(ClientEvent { header, event }) => {
@@ -426,36 +426,47 @@ async fn an_answer_may_come_before_the_phrase_is_over() {
 
 #[tokio::test]
 async fn a_wake_word_the_cloud_did_not_hear_ends_the_turn() {
-    let (told, mut cancelled) = mpsc::unbounded_channel();
-    let f = alice(move |frame| {
-        Some(match frame {
-            In::Event(header, C::VoiceInput(_)) => {
-                let no = S::SpotterValidation(SpotterValidation { result: 0 });
-                vec![event(&header.message_id, None, no)]
-            }
-            In::Event(_, C::Cancel(request)) => {
-                told.send(request.request_message_id).unwrap();
-                vec![]
-            }
-            _ => vec![],
+    for validation in [
+        SpotterValidation {
+            result: 0,
+            canceled_cause_of_multiactivation: false,
+        },
+        SpotterValidation {
+            result: 1,
+            canceled_cause_of_multiactivation: true,
+        },
+    ] {
+        let (told, mut cancelled) = mpsc::unbounded_channel();
+        let f = alice(move |frame| {
+            Some(match frame {
+                In::Event(header, C::VoiceInput(_)) => {
+                    let no = S::SpotterValidation(validation);
+                    vec![event(&header.message_id, None, no)]
+                }
+                In::Event(_, C::Cancel(request)) => {
+                    told.send(request.request_message_id).unwrap();
+                    vec![]
+                }
+                _ => vec![],
+            })
         })
-    })
-    .await;
-    let (_goes_on, audio) = phrase();
-    let mut events = f.alice.voice_turn(audio, None);
-    assert!(matches!(next(&mut events).await, TurnEvent::Rejected));
-    let last = next(&mut events).await;
-    assert!(matches!(
-        last,
-        TurnEvent::Done {
-            listen_again: false
-        }
-    ));
-    next(&mut cancelled).await;
+        .await;
+        let (_goes_on, audio) = phrase();
+        let mut events = f.alice.voice_turn(audio, None);
+        assert!(matches!(next(&mut events).await, TurnEvent::Rejected));
+        let last = next(&mut events).await;
+        assert!(matches!(
+            last,
+            TurnEvent::Done {
+                listen_again: false
+            }
+        ));
+        next(&mut cancelled).await;
+    }
 }
 
 #[tokio::test]
-async fn spotter_validation_sends_phrase_preroll_and_spotter_end() {
+async fn spotter_validation_sends_eos_preroll_spotter_end_then_fresh_ogg_stream() {
     let (seen_tx, mut seen) = mpsc::unbounded_channel();
     let mut voice_stream = None;
     let f = alice(move |frame| {
@@ -464,41 +475,82 @@ async fn spotter_validation_sends_phrase_preroll_and_spotter_end() {
                 assert!(req.enable_spotter_validation);
                 assert_eq!(req.spotter_phrase, "алиса");
                 voice_stream = header.stream_id;
-                let _ = seen_tx.send("voice");
-                let ok = S::SpotterValidation(SpotterValidation { result: 1 });
+                let _ = seen_tx.send(("voice", Vec::new()));
+                let ok = S::SpotterValidation(SpotterValidation {
+                    result: 1,
+                    canceled_cause_of_multiactivation: false,
+                });
                 vec![event(&header.message_id, None, ok)]
             }
-            In::Sound => {
-                let _ = seen_tx.send("sound");
+            In::Sound(ogg) => {
+                let _ = seen_tx.send(("sound", ogg));
                 vec![]
             }
             In::SpotterEnd(stream_id) => {
                 assert_eq!(Some(stream_id), voice_stream);
-                let _ = seen_tx.send("spotter_end");
+                let _ = seen_tx.send(("spotter_end", Vec::new()));
                 vec![]
             }
             _ => vec![],
         })
     })
     .await;
-    let (_goes_on, audio) = phrase();
+    let (tx, audio) = phrase();
     let pre_roll = vec![100i16; 1600];
     let mut events = f.alice.voice_turn(audio, Some(("алиса".into(), pre_roll)));
     assert!(matches!(next(&mut events).await, TurnEvent::Validated));
-    let mut order = Vec::new();
-    while let Ok(tag) = seen.try_recv() {
-        order.push(tag);
+    drop(tx);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let mut items = Vec::new();
+    while let Ok(item) = seen.try_recv() {
+        items.push(item);
     }
-    assert_eq!(order[0], "voice");
-    assert!(
-        order.contains(&"sound"),
-        "missing pre-roll audio: {order:?}"
-    );
-    let spotter_idx = order
+    assert_eq!(items[0].0, "voice");
+    let spotter_idx = items
         .iter()
-        .position(|&t| t == "spotter_end")
+        .position(|(t, _)| *t == "spotter_end")
         .expect("missing StreamControl::SpotterEnd");
-    assert!(spotter_idx >= 2, "spotter_end before pre-roll: {order:?}");
+    assert!(spotter_idx >= 2, "spotter_end before pre-roll: {items:?}");
+    // Pre-roll Ogg stream before SpotterEnd must begin with BOS and end with EOS.
+    let pre_ogg: Vec<u8> = items[1..spotter_idx]
+        .iter()
+        .filter(|(t, _)| *t == "sound")
+        .flat_map(|(_, b)| b.iter().copied())
+        .collect();
+    let page_flags = |bytes: &[u8]| -> Vec<u8> {
+        let mut flags = Vec::new();
+        let mut i = 0;
+        while i + 27 <= bytes.len() && &bytes[i..i + 4] == b"OggS" {
+            flags.push(bytes[i + 5]);
+            let segs = bytes[i + 26] as usize;
+            let body: usize = bytes[i + 27..i + 27 + segs]
+                .iter()
+                .map(|&b| usize::from(b))
+                .sum();
+            i += 27 + segs + body;
+        }
+        flags
+    };
+    let pre_flags = page_flags(&pre_ogg);
+    assert!(
+        pre_flags.first().is_some_and(|f| f & 0x02 != 0),
+        "pre-roll must start with Ogg BOS: {pre_flags:?}"
+    );
+    assert!(
+        pre_flags.last().is_some_and(|f| f & 0x04 != 0),
+        "pre-roll before SpotterEnd must end with Ogg EOS: {pre_flags:?}"
+    );
+    // Live audio after SpotterEnd must start a fresh Ogg BOS stream.
+    let post_ogg: Vec<u8> = items[spotter_idx + 1..]
+        .iter()
+        .filter(|(t, _)| *t == "sound")
+        .flat_map(|(_, b)| b.iter().copied())
+        .collect();
+    let post_flags = page_flags(&post_ogg);
+    assert!(
+        post_flags.first().is_some_and(|f| f & 0x02 != 0),
+        "live audio after SpotterEnd must start a fresh Ogg BOS stream: {post_flags:?}"
+    );
 }
 
 #[tokio::test]
@@ -569,7 +621,7 @@ async fn words_are_heard_while_they_are_spoken() {
                 id = header.message_id;
                 vec![]
             }
-            In::Sound => vec![recognized(&id, "сколько", false)],
+            In::Sound(_) => vec![recognized(&id, "сколько", false)],
             In::EndOfSound(_) => vec![recognized(&id, "сколько времени", true)],
             In::Event(..) | In::SpotterEnd(_) => vec![],
         })
