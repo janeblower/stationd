@@ -16,7 +16,7 @@ use stationd_helpers::gate::Gate;
 use stationd_helpers::journal::log;
 use stationd_helpers::lock;
 use stationd_hw::{Act, Buttons, Clock, Flash, Hold, Leds, Show};
-use stationd_player::{Bluetooth, Cue, Level, Output, Player, Volume};
+use stationd_player::{Bluetooth, BtStatus, Cue, Level, Output, Player, Volume};
 use tokio::runtime::Handle;
 use tokio::sync::{Notify, broadcast, mpsc, watch};
 use tokio::time::Instant;
@@ -30,7 +30,7 @@ const ALARM_LEVEL: u8 = 7;
 const RESTART_AFTER_MS: u64 = 5_000;
 /// How long a volume set by hand is left alone.
 const BY_HAND: Duration = Duration::from_secs(300);
-/// How often BlueZ is polled for adapter/connection/transport changes.
+/// Each look at BlueZ is a program started.
 const BT_POLL: Duration = Duration::from_secs(3);
 
 /// What the conductor is asked for.
@@ -87,6 +87,7 @@ pub(crate) struct Station {
     bluetooth_on: AtomicBool,
     bt_connected: AtomicBool,
     bt_playing: AtomicBool,
+    /// As lit: the same light again would begin anew.
     bt_show: Mutex<Option<Show>>,
     /// Lights that stay until they are taken back.
     lit: Mutex<[Option<Hold>; 4]>,
@@ -183,17 +184,18 @@ impl Station {
             }
         };
         let bluetooth = async {
-            self.sync_bluetooth().await;
+            // At boot `bluetoothd` may come after us.
+            let mut known = false;
             let mut poll = tokio::time::interval(BT_POLL);
             poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            poll.tick().await;
             loop {
+                let wanted = !known || self.bluetooth_on.load(Ordering::Relaxed);
                 tokio::select! {
                     asked = asked.bluetooth.recv() => match asked {
                         Some(on) => self.power_bluetooth(on).await,
                         None => return,
                     },
-                    _ = poll.tick() => self.sync_bluetooth().await,
+                    _ = poll.tick(), if wanted => known |= self.sync_bluetooth().await,
                 }
             }
         };
@@ -219,8 +221,9 @@ impl Station {
 
     /// Tells what the conductor is busy with.
     pub fn phase(&self, phase: Phase) {
-        if matches!(phase, Phase::Ringing { .. }) && self.bt_playing.load(Ordering::Relaxed) {
-            let _ = self.bluetooth_media(BtMedia::Pause);
+        // Its melody may play; a timer only ducks what does.
+        if phase == (Phase::Ringing { alarm: true }) {
+            self.hush_phone();
         }
         let mut told = false;
         self.sounding.send_if_modified(|s| {
@@ -446,42 +449,36 @@ impl Station {
         }
     }
 
-    async fn sync_bluetooth(&self) {
+    /// False when BlueZ does not answer.
+    async fn sync_bluetooth(&self) -> bool {
         let bluetooth = self.bluetooth.clone();
         let Ok(Ok(status)) = tokio::task::spawn_blocking(move || bluetooth.status()).await else {
-            return;
+            return false;
         };
         let was_on = self.bluetooth_on.swap(status.powered, Ordering::Relaxed);
         self.bt_connected.store(status.connected, Ordering::Relaxed);
         let was_playing = self.bt_playing.swap(status.playing, Ordering::Relaxed);
         if status.playing && !was_playing {
-            // Audio focus: pause local player when Bluetooth audio starts.
             self.player.pause();
         }
-        let show = if !status.powered {
-            None
-        } else if status.playing {
-            Some(Show::BluetoothPlaying)
-        } else if status.connected {
-            Some(Show::BluetoothConnected)
-        } else if status.discoverable {
-            Some(Show::BluetoothPairing)
-        } else {
-            None
-        };
-        self.set_bt_light(show);
+        self.set_bt_light(match status {
+            BtStatus { powered: false, .. } => None,
+            BtStatus { playing: true, .. } => Some(Show::BluetoothPlaying),
+            BtStatus {
+                connected: true, ..
+            } => Some(Show::BluetoothConnected),
+            _ => status.discoverable.then_some(Show::BluetoothPairing),
+        });
         if was_playing != status.playing {
             self.update_playing();
         }
         if was_on != status.powered || was_playing != status.playing {
             self.bump();
         }
+        true
     }
 
     async fn power_bluetooth(&self, on: bool) {
-        if on {
-            self.player.pause();
-        }
         let bluetooth = self.bluetooth.clone();
         let done = tokio::task::spawn_blocking(move || {
             bluetooth.enable(on)?;
@@ -514,13 +511,7 @@ impl Station {
         if !self.bluetooth_on.load(Ordering::Relaxed) {
             return Err("Блютус выключен".into());
         }
-        let bluetooth = self.bluetooth.clone();
-        self.rt
-            .spawn_blocking(move || match bluetooth.media(media) {
-                Ok(true) => {}
-                Ok(false) => log(format_args!("bluetooth: no phone to tell {media:?}")),
-                Err(err) => log(format_args!("bluetooth: {err:#}")),
-            });
+        self.tell_phone(media);
         self.leds.flash(match media {
             BtMedia::Play => Flash::PlayerContinue,
             BtMedia::Pause => Flash::PlayerPause,
@@ -528,6 +519,23 @@ impl Station {
             BtMedia::Previous => Flash::PlayerPrev,
         });
         Ok(())
+    }
+
+    fn tell_phone(&self, media: BtMedia) {
+        let bluetooth = self.bluetooth.clone();
+        self.rt
+            .spawn_blocking(move || match bluetooth.media(media) {
+                Ok(true) => {}
+                Ok(false) => log(format_args!("bluetooth: no phone to tell {media:?}")),
+                Err(err) => log(format_args!("bluetooth: {err:#}")),
+            });
+    }
+
+    /// Makes way for a sound of the speaker's own.
+    fn hush_phone(&self) {
+        if self.bt_playing.load(Ordering::Relaxed) {
+            self.tell_phone(BtMedia::Pause);
+        }
     }
 
     fn notify(&self, count: usize, loud: bool) {
@@ -546,52 +554,35 @@ impl Station {
 
     /// The commands of the player.
     fn play(&self, command: Command, by: By) -> Result<(), String> {
-        let bt_active = self.bt_playing.load(Ordering::Relaxed)
-            || (self.bt_connected.load(Ordering::Relaxed) && self.player.now().is_none());
+        let now = self.player.now();
+        let connected = self.bt_connected.load(Ordering::Relaxed) && now.is_none();
+        let phone =
+            connected || self.bt_playing.load(Ordering::Relaxed) && !now.is_some_and(|n| n.playing);
         match command {
+            Command::Pause if phone => self.bluetooth_media(BtMedia::Pause)?,
+            Command::Resume if connected => self.bluetooth_media(BtMedia::Play)?,
+            Command::Next if phone => self.bluetooth_media(BtMedia::Next)?,
+            Command::Previous if phone => self.bluetooth_media(BtMedia::Previous)?,
             Command::Play(stream) => {
-                if self.bt_playing.load(Ordering::Relaxed) {
-                    let _ = self.bluetooth_media(BtMedia::Pause);
-                }
+                self.hush_phone();
                 self.player.play(stream, by)?;
             }
             Command::Pause => {
-                if bt_active && !self.player.now().is_some_and(|n| n.playing) {
-                    self.bluetooth_media(BtMedia::Pause)?;
-                } else {
-                    self.player.pause();
-                    self.leds.flash(Flash::PlayerPause);
-                }
+                self.player.pause();
+                self.leds.flash(Flash::PlayerPause);
             }
             Command::Resume => {
-                if self.player.now().is_none() && self.bt_connected.load(Ordering::Relaxed) {
-                    self.bluetooth_media(BtMedia::Play)?;
-                } else {
-                    self.player.resume()?;
-                    self.leds.flash(Flash::PlayerContinue);
-                }
+                self.hush_phone();
+                self.player.resume()?;
+                self.leds.flash(Flash::PlayerContinue);
             }
             Command::StopPlayer => {
                 self.player.stop();
-                if self.bt_playing.load(Ordering::Relaxed) {
-                    let _ = self.bluetooth_media(BtMedia::Pause);
-                }
+                self.hush_phone();
                 self.leds.flash(Flash::PlayerPause);
             }
-            Command::Next => {
-                if bt_active && !self.player.now().is_some_and(|n| n.playing) {
-                    self.bluetooth_media(BtMedia::Next)?;
-                } else {
-                    self.ask_cloud(What::NextAsked, Flash::PlayerNext, NO_NEXT)?;
-                }
-            }
-            Command::Previous => {
-                if bt_active && !self.player.now().is_some_and(|n| n.playing) {
-                    self.bluetooth_media(BtMedia::Previous)?;
-                } else {
-                    self.previous()?;
-                }
-            }
+            Command::Next => self.ask_cloud(What::NextAsked, Flash::PlayerNext, NO_NEXT)?,
+            Command::Previous => self.previous()?,
             Command::Rewind(to) => self.player.rewind(to)?,
             Command::Speed(speed) => self.player.speed(speed),
             Command::Equalizer(bands) => self.player.equalizer(bands),
@@ -774,6 +765,9 @@ mod tests {
         run(Command::AlarmLevel(0)).unwrap();
         assert_eq!(station.alarm_level(), 1);
         assert_eq!(run(Command::Next), Err(NO_NEXT.into()));
+        station.bluetooth_on.store(true, Ordering::Relaxed);
+        station.bt_playing.store(true, Ordering::Relaxed);
+        assert_eq!(run(Command::Next), Ok(Done::Nothing), "the phone's");
 
         let tea = Command::AddTimer {
             seconds: 60,
