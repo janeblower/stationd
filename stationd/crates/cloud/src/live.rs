@@ -258,13 +258,7 @@ impl Live {
             Act::Do(Command::Rewind(_)) => now.is_some_and(|n| n.seekable),
             Act::Do(Command::BluetoothMedia(_)) => state.bluetooth,
             Act::Previous => now.is_some_and(|n| n.seekable && n.position_ms >= RESTART_AFTER_MS),
-            Act::Next => {
-                memory.next.is_some()
-                    || memory
-                        .current
-                        .as_ref()
-                        .is_some_and(|c| c.on.finished.is_some())
-            }
+            Act::Next => memory.has_next(),
             Act::Repeat(_) => memory.current.is_some(),
             Act::Entry(kind, id, change) => {
                 memory.entry(&state.entries, *kind, id).is_some()
@@ -283,13 +277,7 @@ impl Live {
             }
             Act::Play(stream, on) => return self.play(*stream, *on),
             Act::Next => {
-                let next = {
-                    let mut memory = self.memory();
-                    memory
-                        .next
-                        .take()
-                        .or_else(|| memory.current.as_mut().and_then(|c| c.on.finished.take()))
-                };
+                let next = self.memory().take_next();
                 let next = next.ok_or("Следующего трека нет")?;
                 self.ask_later(Asked::Action(next));
             }
@@ -344,16 +332,9 @@ impl Live {
 
     fn play(&self, stream: Stream, on: Callbacks) -> Result<(), String> {
         let failed = on.failed.clone();
-        // Report on_stopped for a previous stream replaced by a new audio_play
-        // before expect() overwrites memory.current.
-        let replaced = {
-            let mut memory = self.memory();
-            memory
-                .current
-                .take_if(|c| c.stream.id != stream.id)
-                .and_then(|c| c.on.stopped)
-        };
-        self.tell(replaced);
+        // The player tells of its end too late: it is not the current one then.
+        let replaced = self.memory().current.take_if(|c| c.stream.id != stream.id);
+        self.tell(replaced.and_then(|c| c.on.stopped));
         // First: the player's events come at once.
         self.expect(stream.clone(), on);
         self.run(Command::Play(stream)).map(drop).inspect_err(|_| {
@@ -365,6 +346,7 @@ impl Live {
     /// Takes note of a stream that is going to play.
     pub fn expect(&self, stream: Stream, on: Callbacks) {
         let mut memory = self.memory();
+        memory.next = None;
         memory.current = Some(Current {
             stream,
             on,
@@ -421,13 +403,7 @@ impl Live {
     fn heed(self: &Arc<Self>, event: PlayerEvent) {
         match event.what {
             What::NextAsked => {
-                let next = {
-                    let mut memory = self.memory();
-                    memory
-                        .next
-                        .take()
-                        .or_else(|| memory.current.as_mut().and_then(|c| c.on.finished.take()))
-                };
+                let next = self.memory().take_next();
                 // Without a queue the cloud is asked in words.
                 let in_words = || Asked::Text("следующий трек".into());
                 self.ask_later(next.map_or_else(in_words, Asked::Action));

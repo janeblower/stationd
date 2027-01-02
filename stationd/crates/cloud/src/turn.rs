@@ -57,11 +57,14 @@ impl Answer {
         let directives = response.response.iter().flat_map(|r| &r.directives);
         let voice = response.voice_response.as_ref();
         let words = voice.and_then(|v| v.output_speech.as_ref());
+        let mut acts: Vec<_> = directives.map(|d| (d.name.clone(), parse(d))).collect();
+        // A new stream drops the queue of the one before it, not its own.
+        acts.sort_by_key(|(_, act)| matches!(act, Some(Act::Queue(_))));
         Self {
             text: response.text(),
             aloud: has_speech(&response) || words.is_some_and(|w| !w.text.is_empty()),
             listen: voice.is_some_and(|v| v.should_listen),
-            acts: directives.map(|d| (d.name.clone(), parse(d))).collect(),
+            acts,
         }
     }
 
@@ -120,8 +123,10 @@ struct Turn<'a> {
     heard: String,
     answer: Option<Answer>,
     speech: Option<Speech>,
+    /// The speech may be over before the answer is here.
     speech_closed: bool,
-    media_started: bool,
+    /// A stream was started before the speech.
+    media: bool,
 }
 
 enum After {
@@ -161,18 +166,11 @@ impl Turn<'_> {
                 if !answer.text.is_empty() {
                     self.tell(TurnEvent::Text(answer.text.clone()));
                 }
-                // Run directives placed before tts_play_placeholder right away
-                // (e.g. sound_set_level, sound_mute, audio_stop) so TTS uses the
-                // updated volume/state rather than waiting for TTS download.
-                let split = answer
-                    .acts
-                    .iter()
-                    .position(|(_, act)| matches!(act, Some(Act::Speech { .. })));
-                if let Some(at) = split {
-                    let rest = answer.acts.split_off(at);
-                    let before = std::mem::replace(&mut answer.acts, rest);
-                    for (name, act) in before {
-                        self.media_started |= matches!(act, Some(Act::Play(..)));
+                // What comes before the speech, a volume say, is for it too.
+                let speech = |(_, act): &(_, _)| matches!(act, Some(Act::Speech { .. }));
+                if let Some(at) = answer.acts.iter().position(speech) {
+                    for (name, act) in answer.acts.drain(..at) {
+                        self.media |= matches!(act, Some(Act::Play(..)));
                         self.live.obey(&name, act);
                     }
                 }
@@ -246,7 +244,7 @@ impl Live {
             answer: None,
             speech: None,
             speech_closed: false,
-            media_started: false,
+            media: false,
         };
         loop {
             let msg = match phrase.next(&mut request).await {
@@ -266,11 +264,7 @@ impl Live {
             }
         }
         let answer = turn.answer.unwrap_or_default();
-        if turn.speech.is_none()
-            && answer.text.is_empty()
-            && answer.acts.is_empty()
-            && !turn.media_started
-        {
+        if turn.speech.is_none() && answer.text.is_empty() && answer.acts.is_empty() {
             return Err(match turn.heard.is_empty() {
                 true => ProviderError::NoSpeech,
                 false => no_answer(),
@@ -278,7 +272,7 @@ impl Live {
         }
         // The sender of the sound goes here, which tells its end.
         let played = turn.speech.map(|speech| speech.played);
-        Ok(self.finish(answer, played, turn.media_started).await)
+        Ok(self.finish(answer, played, turn.media).await)
     }
 
     /// Carries the directives out around the speech.
@@ -321,34 +315,21 @@ impl Live {
     async fn recognize(&self, audio: Blocks, texts: &HearTx) -> Result<(), ProviderError> {
         let mut request = self.session()?.request(true, |_| request::recognize());
         let mut phrase = Phrase::new(audio, &request)?;
-        let mut last_text = String::new();
         loop {
-            match phrase.next(&mut request).await? {
-                Msg::Event(Event::AsrResult(result)) => {
-                    let text = result.text();
-                    last_text.clone_from(&text);
-                    if result.end_of_utt {
-                        request.settle();
-                        phrase.end(&request)?;
-                        if text.is_empty() {
-                            return Err(ProviderError::NoSpeech);
-                        }
-                    }
-                    let _ = texts.send(Ok((text, result.end_of_utt)));
-                    if result.end_of_utt {
-                        return Ok(());
-                    }
+            let Msg::Event(Event::AsrResult(result)) = phrase.next(&mut request).await? else {
+                continue;
+            };
+            let text = result.text();
+            if result.end_of_utt {
+                request.settle();
+                phrase.end(&request)?;
+                if text.is_empty() {
+                    return Err(ProviderError::NoSpeech);
                 }
-                Msg::Closed => {
-                    request.settle();
-                    phrase.end(&request)?;
-                    if last_text.is_empty() {
-                        return Err(ProviderError::NoSpeech);
-                    }
-                    let _ = texts.send(Ok((last_text, true)));
-                    return Ok(());
-                }
-                _ => {}
+            }
+            let _ = texts.send(Ok((text, result.end_of_utt)));
+            if result.end_of_utt {
+                return Ok(());
             }
         }
     }

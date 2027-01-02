@@ -36,7 +36,7 @@ pub struct Memory {
     melody: Option<Callback>,
     pub alarm_level: Option<u8>,
     pub current: Option<Current>,
-    /// What to ask for when the track is over.
+    /// What to ask for when the track is over, else its `on_finished`.
     pub next: Option<Callback>,
     /// Streams that did not play since the last one that did.
     pub failures: u32,
@@ -63,6 +63,16 @@ impl Memory {
             quiet: Quiet::load(dir.join("quiet.json")),
             settings: Vec::new(),
         }
+    }
+
+    pub fn has_next(&self) -> bool {
+        let current = self.current.as_ref();
+        self.next.is_some() || current.is_some_and(|c| c.on.finished.is_some())
+    }
+
+    pub fn take_next(&mut self) -> Option<Callback> {
+        let finished = || self.current.as_mut()?.on.finished.take();
+        self.next.take().or_else(finished)
     }
 
     pub fn melody(&self) -> Option<&Callback> {
