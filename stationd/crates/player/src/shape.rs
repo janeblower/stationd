@@ -84,32 +84,16 @@ impl Shaper {
         if self.equalizer.is_none() && self.gain == 1.0 {
             return;
         }
-        let has_eq = self.equalizer.is_some();
         for frame in stereo.as_chunks_mut::<CHANNELS>().0 {
             for (side, sample) in frame.iter_mut().enumerate() {
                 let mut x = f64::from(*sample) * self.gain;
                 for band in self.equalizer.iter_mut().flat_map(|sides| &mut sides[side]) {
                     x = band.run(x);
                 }
-                if has_eq {
-                    x = soft_limit(x);
-                }
-                *sample = x.round().clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16;
+                *sample = x.round() as i16;
             }
         }
     }
-}
-
-/// Soft-clips boosted EQ peaks above 90% full scale to prevent harsh digital
-/// clipping while leaving normal signal levels untouched.
-fn soft_limit(x: f64) -> f64 {
-    const KNEE: f64 = 29_491.0;
-    const HEADROOM: f64 = 32_767.0 - KNEE;
-    let abs = x.abs();
-    if abs <= KNEE {
-        return x;
-    }
-    x.signum() * (KNEE + HEADROOM * ((abs - KNEE) / HEADROOM).tanh())
 }
 
 /// The rate at which `rate` plays `speed` times as fast; the pitch moves too.
