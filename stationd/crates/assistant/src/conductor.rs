@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
 
-use stationd_core::{By, Command, Heeding, Phase, Speaker, Stream, What, Word};
+use stationd_core::{By, Command, Heeding, Mic, Phase, PlayerEvent, Speaker, Stream, What, Word};
 use stationd_helpers::journal::log;
 use stationd_player::{Cue, Level, Player};
 use stationd_wake::Heard;
@@ -20,12 +20,16 @@ use crate::turn;
 
 /// A ring nobody stops ends by itself after this long.
 const RING_FOR: Duration = Duration::from_secs(10 * 60);
+/// The stock `minimumReminderUserVolume`: a reminder is heard on a speaker
+/// turned down, too.
+const REMINDER_LEVEL: u8 = 7;
 /// The melody of the cloud has this long to begin.
 const MELODY_WITHIN: Duration = Duration::from_secs(8);
 
 pub(crate) struct Conductor {
     brain: Arc<Brain>,
     station: Arc<Station>,
+    mic: Mic,
     heard: mpsc::UnboundedReceiver<Heard>,
     orders: mpsc::UnboundedReceiver<Order>,
     /// Starts a phrase without a wake word.
@@ -77,12 +81,13 @@ fn act(order: &Order, job: Option<Kind>, playing: bool) -> Act {
 /// «продолжи» can go on.
 fn command(word: Word, over: Heeding) -> Option<Command> {
     Some(match (over, word) {
-        (Heeding::Ring, Word::Stop) => Command::Stop,
-        (Heeding::Ring, _) => return None,
+        (Heeding::Ring | Heeding::Speech, Word::Stop) => Command::Stop,
+        (Heeding::Ring | Heeding::Speech, _) => return None,
         (Heeding::Player, Word::Stop | Word::Pause) => Command::Pause,
         (Heeding::Player, Word::Quieter) => Command::VolumeStep(-1),
         (Heeding::Player, Word::Louder) => Command::VolumeStep(1),
         (Heeding::Player, Word::Next) => Command::Next,
+        (Heeding::Player, Word::Previous) => Command::Previous,
     })
 }
 
@@ -90,6 +95,7 @@ impl Conductor {
     pub fn new(
         brain: Arc<Brain>,
         station: Arc<Station>,
+        mic: Mic,
         heard: mpsc::UnboundedReceiver<Heard>,
         orders: mpsc::UnboundedReceiver<Order>,
         listen: mpsc::UnboundedSender<()>,
@@ -97,6 +103,7 @@ impl Conductor {
         Self {
             brain,
             station,
+            mic,
             heard,
             orders,
             listen,
@@ -112,7 +119,12 @@ impl Conductor {
                 heard = self.heard.recv() => match heard {
                     Some(Heard::Spot(spot)) => {
                         self.cut("the wake word").await;
-                        let turn = turn::run(self.brain.clone(), self.station.clone(), spot);
+                        let turn = turn::run(
+                            self.brain.clone(),
+                            self.station.clone(),
+                            self.mic.clone(),
+                            spot,
+                        );
                         self.start(Kind::Turn, turn);
                     }
                     Some(Heard::Word(word)) => self.obey(word),
@@ -138,6 +150,7 @@ impl Conductor {
             Act::Start | Act::Queue => {
                 if let Order::Notice(notice) = order {
                     self.waiting.push_back(notice);
+                    self.tell_due();
                 }
                 if self.job.is_none() {
                     self.next();
@@ -192,11 +205,19 @@ impl Conductor {
         }
     }
 
+    /// A live conversation is too long for an alarm to wait for.
+    fn tell_due(&self) {
+        let due = |notice: &Notice| matches!(notice, Notice::Ring { .. } | Notice::Remind(_));
+        let due = self.waiting.iter().any(due);
+        self.station.due.send_replace(due);
+    }
+
     /// Starts what waits longest.
     fn next(&mut self) -> bool {
         let Some(notice) = self.waiting.pop_front() else {
             return false;
         };
+        self.tell_due();
         let job = tell(self.brain.clone(), self.station.clone(), notice);
         self.start(Kind::Notice, job);
         true
@@ -223,7 +244,7 @@ async fn tell(b: Arc<Brain>, st: Arc<Station>, notice: Notice) -> bool {
             turn::say(&b, &st, &text).await;
         }
         Notice::Remind(text) => {
-            let level = Level::User { percent: 100 };
+            let level = Level::Fixed(st.volume.now().0.max(REMINDER_LEVEL));
             st.output.cue(Cue::Notification, level).wait().await;
             if !turn::say(&b, &st, &text).await {
                 ring(&b, &st, false).await;
@@ -303,31 +324,43 @@ async fn melody(b: &Brain, st: &Station) -> bool {
         player: &st.player,
         id,
     };
-    let started = timeout_at(by, until(&mut events, &playing.id, true)).await;
-    if !started.unwrap_or(false) {
+    let started = timeout_at(by, told(&mut events, &playing.id)).await;
+    if !matches!(started, Ok(Some(What::Started))) {
         log(format_args!("alarm melody: it did not begin"));
         return false;
     }
-    until(&mut events, &playing.id, false).await;
-    true
+    !ran_out(&mut events, &playing.id).await
 }
 
-/// Waits for the stream `id` to start, or to be over; false when it was the
-/// other of the two.
-async fn until(
-    events: &mut broadcast::Receiver<stationd_core::PlayerEvent>,
-    id: &str,
-    start: bool,
-) -> bool {
+/// Waits for the melody `id` to be over; true when it was not stopped and no
+/// next track follows it.
+async fn ran_out(events: &mut broadcast::Receiver<PlayerEvent>, id: &str) -> bool {
+    loop {
+        match told(events, id).await {
+            Some(What::Started) => {}
+            Some(What::Ended | What::Failed(_)) => break,
+            _ => return false,
+        }
+    }
+    let next = async {
+        loop {
+            match events.recv().await {
+                Ok(event) if event.what == What::Started => return,
+                Err(broadcast::error::RecvError::Closed) => return,
+                _ => {}
+            }
+        }
+    };
+    timeout(MELODY_WITHIN, next).await.is_err()
+}
+
+/// What the player tells next of the stream `id`.
+async fn told(events: &mut broadcast::Receiver<PlayerEvent>, id: &str) -> Option<What> {
     loop {
         match events.recv().await {
-            Ok(event) if event.id == id => match event.what {
-                What::Started if start => return true,
-                What::Started => {}
-                _ => return !start,
-            },
+            Ok(event) if event.id == id => return Some(event.what),
             Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
-            Err(broadcast::error::RecvError::Closed) => return false,
+            Err(broadcast::error::RecvError::Closed) => return None,
         }
     }
 }
@@ -339,7 +372,7 @@ mod tests {
     use crate::turns::Outcome;
     use futures_util::FutureExt;
     use serde_json::json;
-    use stationd_core::{Block, End, Phrase, PlayerEvent, Spot};
+    use stationd_core::{Block, End, Phrase, Spot};
     use stationd_helpers::lock;
     use stationd_player::{Played, Sound};
     use std::sync::Mutex;
@@ -376,12 +409,18 @@ mod tests {
     fn command_words_stop_the_ring_and_steer_the_player() {
         assert_eq!(command(Word::Stop, Heeding::Ring), Some(Command::Stop));
         assert_eq!(command(Word::Quieter, Heeding::Ring), None);
+        assert_eq!(command(Word::Stop, Heeding::Speech), Some(Command::Stop));
+        assert_eq!(command(Word::Next, Heeding::Speech), None);
         for word in [Word::Stop, Word::Pause] {
             assert_eq!(command(word, Heeding::Player), Some(Command::Pause));
         }
         let step = command(Word::Quieter, Heeding::Player);
         assert_eq!(step, Some(Command::VolumeStep(-1)));
         assert_eq!(command(Word::Next, Heeding::Player), Some(Command::Next));
+        assert_eq!(
+            command(Word::Previous, Heeding::Player),
+            Some(Command::Previous)
+        );
     }
 
     struct Rig {
@@ -412,7 +451,14 @@ mod tests {
             let station = Arc::new(station);
             let (heard, spots) = mpsc::unbounded_channel();
             let (listen, listens) = mpsc::unbounded_channel();
-            let conductor = Conductor::new(brain.clone(), station.clone(), spots, orders, listen);
+            let conductor = Conductor::new(
+                brain.clone(),
+                station.clone(),
+                Mic::new(),
+                spots,
+                orders,
+                listen,
+            );
             tokio::spawn(conductor.run());
             Self {
                 brain,
@@ -429,9 +475,11 @@ mod tests {
             let (_audio, audio) = mpsc::unbounded_channel();
             let spot = Spot {
                 word: Some("alisa".into()),
+                before: Vec::new(),
                 audio,
                 phrase,
                 verdict: oneshot::channel().1,
+                server_eou: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             };
             self.heard.send(Heard::Spot(spot)).unwrap();
             Saying { over, _audio }
@@ -467,9 +515,10 @@ mod tests {
         let second = rig.wake();
         tokio::task::yield_now().await;
         rig.until(Phase::Listening).await;
-        assert!(rig.rings().is_empty());
+        assert!(rig.rings().is_empty() && *rig.station.due.borrow());
         second.end(End::NoSpeech);
         rig.until(ALARM).await;
+        assert!(!*rig.station.due.borrow());
         tokio::task::yield_now().await;
         assert_eq!(rig.rings()[0].level, Level::Rising { max: 7 });
 
@@ -545,22 +594,25 @@ mod tests {
         assert!(rig.station.player.now().is_none());
     }
 
-    #[tokio::test]
-    async fn a_melody_counts_once_it_starts_and_until_it_is_over() {
-        let (tx, mut rx) = broadcast::channel(8);
-        let tell = |id: &str, what| {
-            let _ = tx.send(PlayerEvent {
-                id: id.into(),
-                by: By::Cloud,
-                what,
-            });
+    #[tokio::test(start_paused = true)]
+    async fn a_melody_that_ran_out_is_told_from_one_that_was_stopped() {
+        let (tx, _) = broadcast::channel(8);
+        let over = async |events: &[(&str, What)]| {
+            let mut rx = tx.subscribe();
+            for (id, what) in events {
+                let _ = tx.send(PlayerEvent {
+                    id: (*id).into(),
+                    by: By::Cloud,
+                    what: what.clone(),
+                });
+            }
+            ran_out(&mut rx, "melody").await
         };
-        tell("other", What::Stopped);
-        tell("melody", What::Started);
-        assert!(until(&mut rx, "melody", true).await);
-        tell("melody", What::Ended);
-        assert!(until(&mut rx, "melody", false).await);
-        tell("melody", What::Failed("404".into()));
-        assert!(!until(&mut rx, "melody", true).await);
+        let (started, ended) = (("melody", What::Started), ("melody", What::Ended));
+        assert!(over(&[("other", What::Stopped), started.clone(), ended.clone()]).await);
+        assert!(over(&[("melody", What::Failed("404".into()))]).await);
+        assert!(!over(&[started, ended, ("next", What::Started)]).await);
+        assert!(!over(&[("melody", What::Stopped)]).await);
+        assert!(!over(&[("melody", What::Paused)]).await);
     }
 }

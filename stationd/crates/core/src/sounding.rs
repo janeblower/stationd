@@ -23,6 +23,7 @@ pub struct Sounding {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Heeding {
     Ring,
+    Speech,
     Player,
 }
 
@@ -33,11 +34,12 @@ impl Sounding {
         self.playing || self.phase != Phase::Idle
     }
 
-    /// What command words work on without the wake word: a ring, or the player
-    /// with nothing said over it.
+    /// What command words work on without the wake word: a ring, a spoken
+    /// answer, or the player with nothing said over it.
     pub fn heeding(&self) -> Option<Heeding> {
         match self.phase {
             Phase::Ringing { .. } => Some(Heeding::Ring),
+            Phase::Speaking => Some(Heeding::Speech),
             Phase::Idle if self.playing => Some(Heeding::Player),
             _ => None,
         }
@@ -49,12 +51,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn command_words_work_on_a_ring_and_on_music_nobody_talks_over() {
+    fn command_words_work_on_a_ring_speech_and_music() {
         let at = |phase, playing| Sounding { phase, playing };
         let ring = Phase::Ringing { alarm: false };
         assert_eq!(at(ring, true).heeding(), Some(Heeding::Ring));
         assert_eq!(at(Phase::Idle, true).heeding(), Some(Heeding::Player));
-        assert_eq!(at(Phase::Speaking, true).heeding(), None);
+        assert_eq!(at(Phase::Speaking, true).heeding(), Some(Heeding::Speech));
+        assert_eq!(at(Phase::Listening, true).heeding(), None);
         assert_eq!(at(Phase::Idle, false).heeding(), None);
         assert!(!at(Phase::Idle, false).busy());
         assert!(at(Phase::Idle, true).busy() && at(Phase::Listening, false).busy());

@@ -1,5 +1,6 @@
 use stationd_assistant::{Answerer, Outcome, Turn};
 use stationd_core::testing::Recorder;
+use stationd_helpers::http::tls_provider;
 use stationd_helpers::lock;
 use stationd_helpers::testing::temp_dir;
 use stationd_providers::testing::{Asked, Script, Sent};
@@ -467,7 +468,7 @@ async fn the_panel_is_served_over_https_only() {
     let (assistant, wifi) = (f.api.assistant.clone(), f.api.wifi.clone());
     let at = crate::start(&f.dir, assistant, wifi).await.unwrap();
     let pem = std::fs::read(f.dir.join("ui-tls.crt")).unwrap();
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = tls_provider().install_default();
     let trusting = |certs: Vec<reqwest::Certificate>| {
         reqwest::Client::builder()
             .tls_certs_only(certs)

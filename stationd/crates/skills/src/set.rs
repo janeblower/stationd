@@ -250,15 +250,16 @@ impl ToolSet {
     /// Asks the connections whether they work and the tools for their
     /// definitions, of every folder or of one.
     pub(crate) async fn refresh(self: &Arc<Self>, id: Option<&str>) {
+        let immediate = id.is_some();
         let folders = self.catalog.folders.iter();
         let folders = folders.filter(|f| id.is_none_or(|id| f.id == id));
-        futures_util::future::join_all(folders.map(|f| self.refresh_folder(f))).await;
+        futures_util::future::join_all(folders.map(|f| self.refresh_folder(f, immediate))).await;
     }
 
-    async fn refresh_folder(self: &Arc<Self>, folder: &Folder) {
+    async fn refresh_folder(self: &Arc<Self>, folder: &Folder, immediate: bool) {
         let connections = folder.manifest.connections.iter();
         let connections = connections.filter_map(|(id, _)| self.connections.get(id));
-        futures_util::future::join_all(connections.map(|c| c.check())).await;
+        futures_util::future::join_all(connections.map(|c| c.check(immediate))).await;
         // One after another: a slow Home Assistant must not take every place a
         // script can run in.
         for (name, _) in &folder.manifest.tools {

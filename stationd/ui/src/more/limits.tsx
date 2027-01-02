@@ -8,6 +8,7 @@ import type { Provider } from "../types.ts";
 import { money } from "../util.ts";
 
 const used = (id: string): boolean =>
+  (Boolean(cfg().live.wake) && cfg().live.provider === id) ||
   [...cfg().models, ...cfg().hearing, ...cfg().voices, ...(cfg().router.models ?? [])].some((r) => r.provider === id);
 
 const remove = async (p: Provider): Promise<void> => {

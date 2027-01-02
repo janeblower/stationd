@@ -46,6 +46,7 @@ pub struct Config {
     pub user_voice: UserVoice,
     /// Keeps the phrases to train a recognizer on.
     pub record_phrases: bool,
+    pub live: LiveConfig,
     pub speaker: Speaker,
     pub panel: Panel,
 }
@@ -67,8 +68,53 @@ impl Default for Config {
             fillers: Fillers::default(),
             user_voice: UserVoice::default(),
             record_phrases: false,
+            live: LiveConfig::default(),
             speaker: Speaker::default(),
             panel: Panel::default(),
+        }
+    }
+}
+
+/// Conversations with Gemini Live.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LiveConfig {
+    /// The wake word that starts one; without it there are none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wake: Option<String>,
+    pub provider: String,
+    /// In place of the provider's own.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    pub model: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub voice: Option<String>,
+    /// In place of the common one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+    /// Google's own search.
+    pub search: bool,
+    /// The tools of the skills.
+    pub tools: bool,
+    /// Listens while it speaks, so that it can be interrupted.
+    pub barge_in: bool,
+    /// The silence that ends the conversation.
+    pub idle_timeout_s: u64,
+}
+
+impl Default for LiveConfig {
+    fn default() -> Self {
+        Self {
+            wake: None,
+            provider: "gemini".into(),
+            url: None,
+            model: stationd_providers::gemini_live::DEFAULT_MODEL.into(),
+            voice: None,
+            prompt: None,
+            search: true,
+            tools: true,
+            barge_in: true,
+            idle_timeout_s: 30,
         }
     }
 }
@@ -212,6 +258,27 @@ impl Config {
             integrations: self.integrations.clone(),
             skills: self.skills.clone(),
         }
+    }
+
+    /// Every word to wake by.
+    pub fn wake_words(&self) -> Vec<String> {
+        let live = self.live.wake.iter();
+        let live = live.filter(|word| !self.speaker.wake.contains(word));
+        self.speaker.wake.iter().chain(live).cloned().collect()
+    }
+
+    /// Whether the wake word `heard` starts a live conversation. The stock
+    /// models of both words name them in Russian.
+    pub fn talks_live(&self, heard: Option<&str>) -> bool {
+        let Some(wake) = self.live.wake.as_deref() else {
+            return false;
+        };
+        let name = match wake {
+            "alisa" => "алиса",
+            "yandex" => "яндекс",
+            other => other,
+        };
+        heard.is_some_and(|heard| heard == wake || heard.to_lowercase() == name)
     }
 }
 
@@ -378,5 +445,18 @@ mod tests {
         assert!(matches!(without.models[..], [Who::Route(_)]));
         assert!(without.hearing.is_empty());
         assert!(matches!(without.voices[..], [Who::Route(_)]));
+    }
+
+    #[test]
+    fn the_word_of_live_conversations_is_one_more_wake_word() {
+        let config = |value| serde_json::from_value::<Config>(value).unwrap();
+        let live = config(json!({"live": {"wake": "yandex"}}));
+        assert_eq!(live.wake_words(), ["alisa", "yandex"]);
+        assert!(live.talks_live(Some("яндекс")) && live.talks_live(Some("yandex")));
+        assert!(!live.talks_live(Some("алиса")) && !live.talks_live(None));
+
+        let both = json!({"speaker": {"wake": ["yandex"]}, "live": {"wake": "yandex"}});
+        assert_eq!(config(both).wake_words(), ["yandex"]);
+        assert!(!Config::default().talks_live(Some("яндекс")));
     }
 }

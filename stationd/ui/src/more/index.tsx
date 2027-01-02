@@ -8,6 +8,7 @@ import { Wifi } from "../wifi.tsx";
 import { Chains } from "./chains.tsx";
 import { Character } from "./character.tsx";
 import { LimitsPage } from "./limits.tsx";
+import { LivePage } from "./live.tsx";
 import { Raw } from "./raw.tsx";
 import { Routes } from "./routes.tsx";
 import { System } from "./system.tsx";
@@ -17,6 +18,7 @@ type Page = { title: string; about: string; view: () => JSX.Element };
 
 const PAGES: Record<string, Page> = {
   talks: { title: "Разговоры и журнал", about: "Что колонка услышала и что сделала, по шагам", view: Talks },
+  live: { title: "Живой разговор", about: "Gemini Live: своё слово активации, голос и ключ", view: LivePage },
   chains: { title: "Цепочки", about: "Кто распознаёт речь, отвечает и говорит, и кто кого заменяет", view: Chains },
   routes: { title: "Маршруты", about: "Правила для фраз и выбор навыков до ответа модели", view: Routes },
   editor: { title: "Редактор навыков", about: "Файлы навыков: описание и скрипты", view: Editor },

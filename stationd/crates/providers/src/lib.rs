@@ -6,6 +6,7 @@ mod chat;
 mod decide;
 mod engines;
 pub mod fallback;
+pub mod gemini_live;
 mod home_assistant;
 mod local;
 mod models;

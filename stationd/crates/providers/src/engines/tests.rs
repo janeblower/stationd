@@ -395,3 +395,15 @@ async fn only_providers_in_use_are_kept_warm_and_get_no_key() {
     assert!(!heads[0].headers.contains_key("authorization"));
     assert_eq!(asked(&idle).await, 0);
 }
+
+#[test]
+fn a_key_of_another_service_does_not_go_to_google() {
+    let providers = json!({"providers": {"gemini": {}, "openai": {}}});
+    let engines = engines(providers, &[("gemini", "k3y"), ("openai", "k3y")]);
+    assert!(!engines.live_endpoint("gemini", None).unwrap().bearer);
+    assert!(engines.live_endpoint("openai", None).is_err());
+    assert!(engines.live_endpoint("openai", Some(" ")).is_err());
+    let own = engines.live_endpoint("openai", Some("wss://gate.example/live"));
+    assert!(own.unwrap().bearer);
+    assert!(engines.live_endpoint("none", None).is_err());
+}

@@ -9,6 +9,7 @@ mod corpus;
 mod dialog;
 mod hear;
 mod home;
+mod live_turn;
 mod router;
 mod sentences;
 mod smart_volume;
