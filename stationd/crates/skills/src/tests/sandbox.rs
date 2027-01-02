@@ -71,7 +71,8 @@ async fn greedy_scripts_are_stopped() {
         ("let s = \"xxxxxxxx\"; loop { s += s; }", "string"),
         ("let a = []; loop { a.push(1); }", "array"),
         (
-            "let m = #{}; for i in 0..70000 { m[`k${i}`] = 1; } m.len()",
+            "let m = #{}; for i in 0..300 { m[`k${i}`] = 1; } \
+             let n = #{}; loop { n[`k${n.len()}`] = m; }",
             "map",
         ),
         ("fn f(n) { f(n + 1) } f(0)", "overflow"),
