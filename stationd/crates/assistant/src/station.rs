@@ -26,6 +26,8 @@ use crate::speak::Manner;
 
 pub(crate) const NO_NEXT: &str = "Следующего трека нет";
 const ALARM_LEVEL: u8 = 7;
+/// Read by the cloud's memory, too.
+const ALARM_LEVEL_FILE: &str = "alarm-level.json";
 /// Past this, «назад» goes to the start of the track first.
 const RESTART_AFTER_MS: u64 = 5_000;
 /// How long a volume set by hand is left alone.
@@ -120,6 +122,10 @@ impl Station {
         let leds = Leds::start(profile, color);
         let (buttons, pressed) = Buttons::start(profile, sounding.subscribe());
         let (bluetooth_asked, bluetooth) = mpsc::unbounded_channel();
+        let alarm_level = std::fs::read_to_string(dir.join(ALARM_LEVEL_FILE))
+            .ok()
+            .and_then(|kept| kept.trim().parse().ok())
+            .map_or(ALARM_LEVEL, |level: u8| level.clamp(1, 10));
         let station = Self {
             dir: dir.to_owned(),
             profile,
@@ -138,7 +144,7 @@ impl Station {
             events: broadcast::channel(64).0,
             changed: watch::channel(0).0,
             zone_told: Notify::new(),
-            alarm_level: AtomicU8::new(ALARM_LEVEL),
+            alarm_level: AtomicU8::new(alarm_level),
             smart: Mutex::default(),
             bluetooth_on: AtomicBool::new(false),
             lit: Mutex::default(),
@@ -249,7 +255,7 @@ impl Station {
         };
         if let Some(to) = smart_volume::advise(spec, level, pcm).filter(|_| free) {
             log(format_args!("smart volume: {level} -> {to}"));
-            self.volume.set(to);
+            self.volume.adapt(to);
             self.bump();
         }
     }
@@ -515,8 +521,11 @@ impl Station {
             Command::Say(text) => self.order(Order::Notice(Notice::Say(text))),
             Command::Stop => self.order(Order::Stop(by)),
             Command::AlarmLevel(level) => {
-                self.alarm_level
-                    .store(level.clamp(1, 10), Ordering::Relaxed);
+                let level = level.clamp(1, 10);
+                self.alarm_level.store(level, Ordering::Relaxed);
+                let path = self.dir.join(ALARM_LEVEL_FILE);
+                write_atomic(&path, level.to_string().as_bytes(), false)
+                    .map_err(|e| e.to_string())?;
             }
             Command::Whisper(on) => self.manner.whisper(on),
             Command::WhisperOnce => self.manner.whisper_once(),
@@ -593,6 +602,8 @@ mod tests {
             text: text.into(),
             days: Vec::new(),
             paused_left: None,
+            duration: None,
+            started_at: None,
             stream: "gone".into(),
         }
     }
@@ -675,6 +686,8 @@ mod tests {
         assert!(station.state().whisper);
         run(Command::AlarmLevel(0)).unwrap();
         assert_eq!(station.alarm_level(), 1);
+        run(Command::AlarmLevel(9)).unwrap();
+        assert_eq!(crate::testing::station(&dir).0.alarm_level(), 9);
         assert_eq!(run(Command::Next), Err(NO_NEXT.into()));
 
         let tea = Command::AddTimer {

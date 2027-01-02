@@ -53,6 +53,7 @@ $SSH '/data/opt/stationd/releases/$(cat /data/opt/stationd/current)/bin/stationd
   skills/                    ваши навыки
   schedule.json              таймеры, будильники, напоминания
   yandex-schedule.json alarm-melody.json quiet.json    то же со стороны Алисы
+  alarm-level.json           громкость будильника, заданная голосом или в приложении
   timezone                   пояс, который сообщил Яндекс
   voice_baseline.json        как вы обычно говорите: для шёпота и темпа
   clips/                     озвученные заранее фразы

@@ -7,8 +7,8 @@ use serde_json::Value;
 use stationd_core::{BtMedia, Command, Kind, Rewind, Source, Stream};
 
 use crate::proto::directive::{
-    AdjustableBands, Alarm, AlarmAdd, AlarmLevelUpdate, AlarmSoundUpdate, Day, Directive, EntryRef,
-    FixedBands, Notify, SetBlocked, SetQuiet, SetSpeed, SetTimezone, TimerSet,
+    AdjustableBands, Alarm, AlarmAdd, AlarmLevelUpdate, AlarmSoundUpdate, AlarmUpdate, Day,
+    Directive, EntryRef, FixedBands, Notify, SetBlocked, SetQuiet, SetSpeed, SetTimezone, TimerSet,
 };
 use crate::proto::struct_json;
 
@@ -59,6 +59,8 @@ pub enum Act {
     /// It only accompanies the speech.
     Nothing,
     Do(Command),
+    /// Several of one directive.
+    All(Vec<Act>),
     Play(Box<Stream>, Box<Callbacks>),
     Next,
     Previous,
@@ -67,8 +69,15 @@ pub enum Act {
     /// What to ask for when the track is over.
     Queue(Option<Callback>),
     Ask(Callback),
-    /// Adds a timer or an alarm, which the cloud knows by this id.
+    /// Adds a timer or an alarm, which the cloud knows by this id, in place of
+    /// the one it knew by it.
     Add(String, Command),
+    AddReminder {
+        id: String,
+        /// Unix seconds.
+        at: i64,
+        text: String,
+    },
     Entry(Kind, String, Change),
     Snooze(i64),
     AlarmSound {
@@ -183,6 +192,10 @@ fn id(d: &Directive, json: &Value) -> Option<String> {
 fn alarms(d: &Directive, json: &Value) -> Option<Act> {
     match d.name.as_str() {
         "alarm_add_directive" => add_alarm(&typed::<AlarmAdd>(d)?.alarm?),
+        "alarm_update_directive" => {
+            let alarms = typed::<AlarmUpdate>(d)?.alarms;
+            Some(Act::All(alarms.iter().filter_map(add_alarm).collect()))
+        }
         "alarm_cancel_directive" => {
             let id = id(d, &json["alarm_id"])?;
             Some(Act::Entry(Kind::Alarm, id, Change::Cancel))
@@ -192,6 +205,7 @@ fn alarms(d: &Directive, json: &Value) -> Option<Act> {
         }
         "alarm_snooze_directive" => {
             let seconds = typed::<EntryRef>(d).map(|r| i64::from(r.duration));
+            let seconds = seconds.or_else(|| whole(&json["duration_sec"])?.try_into().ok());
             Some(Act::Snooze(seconds.filter(|s| *s > 0).unwrap_or(SNOOZE_S)))
         }
         "alarm_set_max_level" => alarm_level(whole(&json["new_level"])),
@@ -227,12 +241,31 @@ fn alarms(d: &Directive, json: &Value) -> Option<Act> {
 
 fn speaker(d: &Directive, json: &Value) -> Option<Act> {
     Some(match d.name.as_str() {
-        "start_bluetooth" => Act::Do(Command::Bluetooth(true)),
-        "stop_bluetooth" => Act::Do(Command::Bluetooth(false)),
+        "start_bluetooth" | "connect_bluetooth_directive" => Act::Do(Command::Bluetooth(true)),
+        "stop_bluetooth" | "disconnect_bluetooth_directive" => Act::Do(Command::Bluetooth(false)),
         "bluetooth_player_continue" | "bluetooth_player_resume" => bluetooth(BtMedia::Play),
         "bluetooth_player_pause" => bluetooth(BtMedia::Pause),
         "bluetooth_player_next" => bluetooth(BtMedia::Next),
         "bluetooth_player_prev" => bluetooth(BtMedia::Previous),
+        "reminders_set_directive" => {
+            let epoch = &json["epoch"];
+            let at = epoch.as_str().and_then(|at| at.parse().ok());
+            Act::AddReminder {
+                id: json["id"].as_str().unwrap_or_default().to_owned(),
+                at: at.or_else(|| whole(epoch)?.try_into().ok())?,
+                text: json["text"].as_str()?.to_owned(),
+            }
+        }
+        "reminders_cancel_directive" => {
+            let ids = match &json["id"] {
+                Value::Array(ids) => ids.as_slice(),
+                id => std::slice::from_ref(id),
+            };
+            let ids = ids.iter().filter_map(Value::as_str);
+            let cancel = |id: &str| Act::Entry(Kind::Reminder, id.to_owned(), Change::Cancel);
+            // No id would be the next reminder, whichever it is.
+            Act::All(ids.filter(|id| !id.is_empty()).map(cancel).collect())
+        }
         "set_blocked_directive" => {
             let blocked = typed::<SetBlocked>(d).map(|b| b.blocked);
             // `false` has no bytes in protobuf.
@@ -263,7 +296,7 @@ fn speaker(d: &Directive, json: &Value) -> Option<Act> {
         }
         "alice_block_directive" => Act::Block(true),
         "alice_unblock_directive" => Act::Block(false),
-        "invalidate_auto_listen_directive" => Act::NoFollowUp,
+        "invalidate_auto_listen_directive" | "stop_conversation_directive" => Act::NoFollowUp,
         "draw_animation_directive" => Act::Nothing,
         "reminders_on_shoot_semantic_frame" | "@@mm_semantic_frame" | "@@mm_typed_callback" => {
             Act::Ask(callback(d, json))
@@ -619,6 +652,35 @@ pub mod tests {
         };
         assert_eq!(snooze(600), Some(Act::Snooze(600)));
         assert_eq!(snooze(0), Some(Act::Snooze(SNOOZE_S)));
+        assert_eq!(
+            parse(&directive(
+                "alarm_snooze_directive",
+                json!({"duration_sec": 420})
+            )),
+            Some(Act::Snooze(420))
+        );
+        assert_eq!(
+            parse(&directive(
+                "reminders_set_directive",
+                json!({"id": "rem-1", "text": "Выпить воды", "epoch": "1900000000"})
+            )),
+            Some(Act::AddReminder {
+                id: "rem-1".into(),
+                at: 1_900_000_000,
+                text: "Выпить воды".into(),
+            })
+        );
+        let cancel = |id: Value| parse(&directive("reminders_cancel_directive", json!({"id": id})));
+        let cancelled = |id: &str| Act::Entry(Kind::Reminder, id.into(), Change::Cancel);
+        assert_eq!(
+            cancel(json!(["a", "b"])),
+            Some(Act::All(vec![cancelled("a"), cancelled("b")]))
+        );
+        assert_eq!(cancel(Value::Null), Some(Act::All(Vec::new())));
+        assert_eq!(
+            parse(&directive("stop_conversation_directive", json!({}))),
+            Some(Act::NoFollowUp)
+        );
     }
 
     #[test]

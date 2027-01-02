@@ -207,7 +207,12 @@ impl Voice {
             gain = gain.max(volume.gain(Level::Fixed(1), self.since.elapsed()));
         }
         if self.speaker.softvol {
-            gain = (gain / volume.softvol()).min(1.0);
+            let softvol = volume.softvol();
+            gain = if softvol > 0.0 {
+                (gain / softvol).min(1.0)
+            } else {
+                0.0
+            };
         }
         gain
     }
