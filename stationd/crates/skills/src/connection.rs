@@ -132,13 +132,24 @@ pub enum Link {
     Mcp(mcp::Client),
 }
 
+/// Consecutive background check failures before an already-working connection
+/// is marked down.
+const MISSES_TO_DOWN: u8 = 2;
+
+#[derive(Default)]
+struct Health {
+    checked: bool,
+    misses: u8,
+    down: Option<String>,
+}
+
 pub struct Connection {
     id: String,
     pub address: Option<Address>,
     setup: Option<Setup>,
     link: Result<Link, String>,
     /// Why it does not work, as last checked; unchecked counts as working.
-    down: Mutex<Option<String>>,
+    health: Mutex<Health>,
 }
 
 impl Connection {
@@ -170,7 +181,7 @@ impl Connection {
             address: address.ok(),
             link,
             setup: setup.ok(),
-            down: Mutex::default(),
+            health: Mutex::default(),
         })
     }
 
@@ -181,25 +192,44 @@ impl Connection {
 
     /// Why it did not work when last checked.
     pub fn down(&self) -> Option<String> {
-        lock(&self.down).clone()
+        lock(&self.health).down.clone()
     }
 
-    /// Asks whether it works, once more after a failure.
-    pub async fn check(&self) {
+    /// Asks whether it works, once more after a failure. When `immediate` is
+    /// false and the connection was already known to be up, a single failed
+    /// round is tolerated before marking it down.
+    pub async fn check(&self, immediate: bool) {
         let Ok(link) = &self.link else { return };
         let mut done = self.try_check(link).await;
         if done.is_err() {
             tokio::time::sleep(CHECK_AGAIN).await;
             done = self.try_check(link).await;
         }
-        let now = done.err();
-        let before = std::mem::replace(&mut *lock(&self.down), now.clone());
-        match now {
-            Some(why) if before.as_ref() != Some(&why) => {
-                log(format_args!("connection {}: down: {why}", self.id));
+        let mut health = lock(&self.health);
+        match done {
+            Ok(()) => {
+                let was_down = health.down.take().is_some();
+                health.checked = true;
+                health.misses = 0;
+                if was_down {
+                    log(format_args!("connection {}: up", self.id));
+                }
             }
-            None if before.is_some() => log(format_args!("connection {}: up", self.id)),
-            _ => {}
+            Err(why) => {
+                health.misses = health.misses.saturating_add(1);
+                let hold = !immediate
+                    && health.checked
+                    && health.down.is_none()
+                    && health.misses < MISSES_TO_DOWN;
+                health.checked = true;
+                if hold {
+                    return;
+                }
+                let before = health.down.replace(why.clone());
+                if before.as_ref() != Some(&why) {
+                    log(format_args!("connection {}: down: {why}", self.id));
+                }
+            }
         }
     }
 
@@ -308,5 +338,44 @@ mod tests {
         for empty in [json!({"feeds": []}), json!({"feeds": ["не адрес"]})] {
             assert!(Address::new(&spec, empty.as_object().unwrap()).is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn a_single_background_hiccup_does_not_flap_an_up_connection() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+        struct Sequence(AtomicUsize);
+        impl Respond for Sequence {
+            fn respond(&self, _: &Request) -> ResponseTemplate {
+                // 0: initial check OK; 1-2: first background failure + retry;
+                // 3-4: second background failure + retry; 5: recovery.
+                match self.0.fetch_add(1, Ordering::Relaxed) {
+                    0 | 5 => ResponseTemplate::new(200),
+                    _ => ResponseTemplate::new(503),
+                }
+            }
+        }
+
+        let server = MockServer::start().await;
+        Mock::given(method("HEAD"))
+            .respond_with(Sequence(AtomicUsize::new(0)))
+            .mount(&server)
+            .await;
+        let spec: ConnectionSpec = serde_json::from_value(json!({
+            "base_url": server.uri(),
+            "allow_private": true
+        }))
+        .unwrap();
+        let conn = Connection::open("open_meteo", &spec, &Map::new(), None, &[], None);
+        conn.check(false).await;
+        assert_eq!(conn.down(), None);
+        conn.check(false).await;
+        assert_eq!(conn.down(), None, "one transient failure is tolerated");
+        conn.check(false).await;
+        assert_eq!(conn.down().as_deref(), Some("HTTP 503"));
+        conn.check(false).await;
+        assert_eq!(conn.down(), None);
     }
 }

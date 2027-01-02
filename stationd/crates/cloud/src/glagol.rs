@@ -15,7 +15,8 @@ use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use stationd_core::Speaker;
+use stationd_core::{Phase, Speaker};
+use stationd_helpers::http::tls_provider;
 use stationd_helpers::journal::log;
 use stationd_helpers::lock;
 use tokio::net::{TcpListener, TcpStream};
@@ -33,6 +34,8 @@ use crate::remote::{self, Remote};
 
 pub const PORT: u16 = 1961;
 const GOOD_FOR: Duration = Duration::from_secs(300);
+/// A token the cloud called good holds for this long while it cannot be asked.
+const OFFLINE_GRACE: Duration = Duration::from_secs(3600);
 const BAD_FOR: Duration = Duration::from_secs(10);
 const MAX_TOKENS: usize = 64;
 const MAX_CLIENTS: usize = 16;
@@ -46,14 +49,31 @@ const ACCEPT_RETRY: Duration = Duration::from_secs(1);
 const MAX_MESSAGE: usize = 64 * 1024;
 
 type Client = WebSocketStream<TlsStream<TcpStream>>;
-/// Asks the cloud whether a client's token is good.
-type Check = Box<dyn Fn(String) -> BoxFuture<'static, bool> + Send + Sync>;
+
+/// What the cloud says of a client's token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    Good,
+    Bad,
+    /// It could not be asked.
+    Unknown,
+}
+
+type Check = Box<dyn Fn(String) -> BoxFuture<'static, Verdict> + Send + Sync>;
+
+#[derive(Clone, Copy)]
+struct Known {
+    good: bool,
+    /// When to ask again.
+    until: Instant,
+    /// When the cloud last called it good.
+    confirmed: Option<Instant>,
+}
 
 /// The answers of the cloud about tokens, kept for a while.
 pub struct Tokens {
     check: Check,
-    /// Whether each was good, and until when that holds.
-    known: Mutex<HashMap<String, (bool, Instant)>>,
+    known: Mutex<HashMap<String, Known>>,
 }
 
 impl Tokens {
@@ -69,22 +89,37 @@ impl Tokens {
             return false;
         }
         let known = lock(&self.known).get(token).copied();
-        if let Some((good, _)) = known.filter(|(_, until)| Instant::now() < *until) {
-            return good;
+        if let Some(entry) = known
+            && Instant::now() < entry.until
+        {
+            return entry.good;
         }
-        let good = (self.check)(token.to_owned()).await;
+        let verdict = (self.check)(token.to_owned()).await;
         let now = Instant::now();
-        let until = now + if good { GOOD_FOR } else { BAD_FOR };
+        let recent = |at: &Instant| now.saturating_duration_since(*at) < OFFLINE_GRACE;
+        let confirmed = match verdict {
+            Verdict::Good => Some(now),
+            Verdict::Bad => None,
+            Verdict::Unknown => known.and_then(|entry| entry.confirmed).filter(recent),
+        };
+        let sure = verdict == Verdict::Good;
+        let entry = Known {
+            good: confirmed.is_some(),
+            until: now + if sure { GOOD_FOR } else { BAD_FOR },
+            confirmed,
+        };
         let mut known = lock(&self.known);
-        known.retain(|_, (_, until)| now < *until);
+        known.retain(|_, entry| now < entry.until || entry.confirmed.as_ref().is_some_and(recent));
         if known.len() >= MAX_TOKENS {
-            let soonest = known.iter().min_by_key(|(_, (_, until))| *until);
-            if let Some(token) = soonest.map(|(token, _)| token.clone()) {
+            let least = known
+                .iter()
+                .min_by_key(|(_, entry)| (entry.confirmed, entry.until));
+            if let Some(token) = least.map(|(token, _)| token.clone()) {
                 known.remove(&token);
             }
         }
-        known.insert(token.to_owned(), (good, until));
-        good
+        known.insert(token.to_owned(), entry);
+        entry.good
     }
 }
 
@@ -104,7 +139,8 @@ pub fn acceptor(certificate: &Certificate) -> Result<TlsAcceptor> {
             .collect::<Result<_, _>>()
             .context("parse the certificate")?;
     let key = PrivateKeyDer::from_pem_slice(certificate.key.as_bytes()).context("parse its key")?;
-    let config = rustls::ServerConfig::builder()
+    let config = rustls::ServerConfig::builder_with_provider(Arc::new(tls_provider()))
+        .with_safe_default_protocol_versions()?
         .with_no_client_auth()
         .with_single_cert(certs, key)
         .context("set up TLS")?;
@@ -116,6 +152,8 @@ pub struct Server {
     pub speaker: Arc<dyn Speaker>,
     pub tokens: Tokens,
     pub command: Box<dyn Fn(Remote) + Send + Sync>,
+    /// When somebody last talked with the speaker, as far as was told here.
+    pub last_voice: Mutex<Option<Instant>>,
 }
 
 impl Server {
@@ -219,12 +257,22 @@ impl Server {
     }
 
     fn told(&self, status: &str) -> Value {
+        let state = self.speaker.state();
+        let mut last = lock(&self.last_voice);
+        if matches!(
+            state.phase,
+            Phase::Listening | Phase::Thinking | Phase::Speaking
+        ) {
+            *last = Some(Instant::now());
+        }
+        let since = last.map_or(0, |at| at.elapsed().as_secs());
+        drop(last);
         json!({
             "id": new_id(),
             "sentTime": now_ms(),
             "status": status,
             "softwareVersion": self.firmware,
-            "state": remote::state(&self.speaker.state()),
+            "state": remote::state(&state, since),
         })
     }
 }
@@ -279,7 +327,6 @@ mod tests {
 
     impl Fixture {
         async fn new() -> Self {
-            let _ = rustls::crypto::ring::default_provider().install_default();
             let made = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
             let certificate = Certificate {
                 cert: made.cert.pem(),
@@ -303,14 +350,25 @@ mod tests {
             let server = Arc::new(Server {
                 firmware: "0.369".into(),
                 speaker: speaker.clone(),
-                tokens: Tokens::new(Box::new(|token| Box::pin(async move { token == "good" }))),
+                tokens: Tokens::new(Box::new(|token| {
+                    Box::pin(async move {
+                        if token == "good" {
+                            Verdict::Good
+                        } else {
+                            Verdict::Bad
+                        }
+                    })
+                })),
                 command: Box::new(move |command| told.send(command).unwrap()),
+                last_voice: Mutex::default(),
             });
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             let mut roots = rustls::RootCertStore::empty();
             roots.add(made.cert.der().clone()).unwrap();
-            let tls = rustls::ClientConfig::builder()
+            let tls = rustls::ClientConfig::builder_with_provider(Arc::new(tls_provider()))
+                .with_safe_default_protocol_versions()
+                .unwrap()
                 .with_root_certificates(roots)
                 .with_no_client_auth();
             Self {
@@ -417,7 +475,13 @@ mod tests {
         let counted = asked.clone();
         let tokens = Tokens::new(Box::new(move |token| {
             counted.fetch_add(1, Ordering::Relaxed);
-            Box::pin(async move { token == "good" })
+            Box::pin(async move {
+                if token == "good" {
+                    Verdict::Good
+                } else {
+                    Verdict::Bad
+                }
+            })
         }));
         assert!(tokens.good("good").await);
         for _ in 0..3 {
@@ -430,6 +494,35 @@ mod tests {
         let known = lock(&tokens.known);
         assert_eq!(known.len(), MAX_TOKENS);
         assert!(known.contains_key("good"), "bad ones go first");
+    }
+
+    #[tokio::test]
+    async fn previously_good_token_survives_transient_cloud_outage() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = calls.clone();
+        let tokens = Tokens::new(Box::new(move |_| {
+            let n = c.fetch_add(1, Ordering::Relaxed);
+            Box::pin(async move {
+                match n {
+                    0 => Verdict::Good,
+                    _ => Verdict::Unknown,
+                }
+            })
+        }));
+        assert!(tokens.good("lan").await);
+        let past = Instant::now();
+        lock(&tokens.known).get_mut("lan").unwrap().until = past;
+        for n in 0..2 * MAX_TOKENS {
+            assert!(!tokens.good(&format!("stranger{n}")).await);
+        }
+        assert!(tokens.good("lan").await, "stays admitted during an outage");
+        let worn = Known {
+            good: true,
+            until: past,
+            confirmed: past.checked_sub(OFFLINE_GRACE),
+        };
+        lock(&tokens.known).insert("lan".into(), worn);
+        assert!(!tokens.good("lan").await, "but not for ever");
     }
 
     #[tokio::test]

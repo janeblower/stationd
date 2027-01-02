@@ -90,9 +90,14 @@ impl Skills {
     /// Checks connections, definitions and changed files, for ever.
     pub async fn maintain(self: Arc<Self>) {
         loop {
-            self.set().refresh(None).await;
-            let _ = tokio::time::timeout(CHECK_EVERY, self.changed.notified()).await;
             self.reload_changed();
+            let set = self.set();
+            tokio::select! {
+                () = set.refresh(None) => {
+                    let _ = tokio::time::timeout(CHECK_EVERY, self.changed.notified()).await;
+                }
+                () = self.changed.notified() => {}
+            }
         }
     }
 

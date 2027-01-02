@@ -31,6 +31,19 @@ pub struct ServiceAnnouncement {
     pub ipv4: Ipv4Addr,
 }
 
+/// Asks which services there are.
+const SERVICES: &str = "_services._dns-sd._udp.local";
+
+/// What of ours a packet asks for.
+#[derive(Debug, Default, PartialEq)]
+struct Wanted {
+    /// The service, its instance or the host.
+    service: bool,
+    services: bool,
+    /// The answer is for the asker alone.
+    unicast: bool,
+}
+
 impl ServiceAnnouncement {
     fn instance_name(&self) -> String {
         format!("YandexIOReceiver-{}.{SERVICE_TYPE}", self.device_id)
@@ -72,14 +85,26 @@ impl ServiceAnnouncement {
         pkt
     }
 
-    /// Whether the packet asks for the service, its instance or the host.
-    fn matches_query(&self, pkt: &[u8]) -> bool {
+    /// The answer to [`SERVICES`].
+    fn build_services_response(&self, ttl: u32) -> Vec<u8> {
+        let mut rdata = Vec::new();
+        encode_name(&mut rdata, SERVICE_TYPE);
+        let mut pkt = Vec::with_capacity(96);
+        for word in [0, 0x8400u16, 0, 1, 0, 0] {
+            pkt.extend_from_slice(&word.to_be_bytes());
+        }
+        write_rr(&mut pkt, SERVICES, TYPE_PTR, CLASS_IN, ttl, &rdata);
+        pkt
+    }
+
+    fn wanted(&self, pkt: &[u8]) -> Wanted {
+        let mut wanted = Wanted::default();
         if pkt.len() < 12 {
-            return false;
+            return wanted;
         }
         let flags = u16::from_be_bytes([pkt[2], pkt[3]]);
         if flags & 0x8000 != 0 {
-            return false;
+            return wanted;
         }
         let qdcount = u16::from_be_bytes([pkt[4], pkt[5]]);
         let mut pos = 12;
@@ -87,22 +112,24 @@ impl ServiceAnnouncement {
             SERVICE_TYPE.to_ascii_lowercase(),
             self.instance_name().to_ascii_lowercase(),
             self.host_name().to_ascii_lowercase(),
-            "_services._dns-sd._udp.local".to_owned(),
         ];
         for _ in 0..qdcount {
             let Some(name) = decode_name(pkt, &mut pos) else {
-                return false;
+                return wanted;
             };
             if pos + 4 > pkt.len() {
-                return false;
+                return wanted;
             }
+            let qclass = u16::from_be_bytes([pkt[pos + 2], pkt[pos + 3]]);
             pos += 4;
             let lower = name.to_ascii_lowercase();
-            if targets.contains(&lower) {
-                return true;
-            }
+            let service = targets.contains(&lower);
+            let services = lower == SERVICES;
+            wanted.service |= service;
+            wanted.services |= services;
+            wanted.unicast |= (service || services) && qclass & 0x8000 != 0;
         }
-        false
+        wanted
     }
 }
 
@@ -115,6 +142,7 @@ pub async fn serve(
     let socket = bind_mdns_socket()?;
     let dest = SocketAddr::V4(SocketAddrV4::new(MDNS_ADDR, MDNS_PORT));
     let response = announcement.build_response(TTL_SECS);
+    let services = announcement.build_services_response(TTL_SECS);
     let _ = socket.send_to(&response, dest).await;
     log(format_args!(
         "mdns: advertising {} on port {} ({})",
@@ -129,13 +157,23 @@ pub async fn serve(
     loop {
         tokio::select! {
             res = socket.recv_from(&mut buf) => {
-                let (n, _peer) = res.context("receive")?;
-                if announcement.matches_query(&buf[..n]) {
-                    let _ = socket.send_to(&response, dest).await;
+                let (n, peer) = res.context("receive")?;
+                let wanted = announcement.wanted(&buf[..n]);
+                // A plain resolver asks from another port and hears no group.
+                let alone = wanted.unicast || peer.port() != MDNS_PORT;
+                let to = if alone { peer } else { dest };
+                if wanted.service {
+                    let _ = socket.send_to(&response, to).await;
+                }
+                if wanted.services {
+                    let _ = socket.send_to(&services, to).await;
                 }
             }
             _ = announce.tick() => {
                 if local_ip().is_some_and(|ip| ip != announcement.ipv4) {
+                    // Without it the old address is kept for the whole TTL.
+                    let goodbye = announcement.build_response(0);
+                    let _ = socket.send_to(&goodbye, dest).await;
                     return Ok(());
                 }
                 let _ = socket.send_to(&response, dest).await;
@@ -246,11 +284,31 @@ mod tests {
         assert!(resp.windows(20).any(|w| w == b"platform=yandexmicro"));
         assert!(resp.windows(4).any(|w| w == [192, 168, 10, 8]));
 
-        assert!(ann.matches_query(&query_for("_yandexio._tcp.local")));
-        assert!(ann.matches_query(&query_for(
-            "YandexIOReceiver-L00TEST0000001._yandexio._tcp.local"
-        )));
-        assert!(!ann.matches_query(&query_for("_http._tcp.local")));
-        assert!(!ann.matches_query(&resp), "ignores response packets");
+        let service = Wanted {
+            service: true,
+            ..Wanted::default()
+        };
+        assert_eq!(ann.wanted(&query_for("_yandexio._tcp.local")), service);
+        let instance = "YandexIOReceiver-L00TEST0000001._yandexio._tcp.local";
+        assert_eq!(ann.wanted(&query_for(instance)), service);
+        let other = query_for("_http._tcp.local");
+        assert_eq!(ann.wanted(&other), Wanted::default());
+        assert_eq!(ann.wanted(&resp), Wanted::default(), "an answer");
+
+        let mut query = query_for(SERVICES);
+        let class = query.len() - 2;
+        query[class] |= 0x80;
+        let services = Wanted {
+            services: true,
+            unicast: true,
+            ..Wanted::default()
+        };
+        assert_eq!(ann.wanted(&query), services);
+        for cut in 0..query.len() {
+            assert_eq!(ann.wanted(&query[..cut]), Wanted::default(), "{cut}");
+        }
+        let resp = ann.build_services_response(120);
+        assert_eq!(u16::from_be_bytes([resp[6], resp[7]]), 1);
+        assert!(resp.windows(9).any(|w| w == b"_yandexio"));
     }
 }

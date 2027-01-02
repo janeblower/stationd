@@ -8,6 +8,7 @@ use stationd_helpers::dsp::bessel_i0;
 use stationd_helpers::journal::log;
 
 use crate::aec::{Aec, BLOCK};
+use crate::health::HealthiestMic;
 use crate::high_pass::HighPass;
 use crate::presets::Preset;
 
@@ -33,6 +34,7 @@ pub struct Chain {
     /// `level` in order, kept to not allocate it for every chunk.
     sorted: Vec<f32>,
     in_use: Vec<bool>,
+    healthiest: Option<HealthiestMic>,
     aec: Aec,
 }
 
@@ -49,6 +51,9 @@ impl Chain {
             level: vec![0.0; preset.mics],
             sorted: vec![0.0; preset.mics],
             in_use: vec![true; preset.mics],
+            healthiest: preset
+                .omni_mic
+                .map(|mic| HealthiestMic::new(preset.mics, mic)),
             aec: Aec::new(preset),
         }
     }
@@ -68,9 +73,16 @@ impl Chain {
         }
     }
 
-    /// Leaves out microphones whose power is far from the median: a dead or
+    /// Takes the healthiest one where the preset wants a single microphone, else
+    /// leaves out microphones whose power is far from the median: a dead or
     /// noisy one would spoil the sum. The median itself is always near one.
     fn pick_microphones(&mut self, pcm: &[i16]) {
+        if let Some(healthiest) = &mut self.healthiest {
+            let picked = healthiest.pick(pcm, self.preset.channels());
+            let used = self.in_use.iter_mut().enumerate();
+            used.for_each(|(mic, used)| *used = mic == picked);
+            return;
+        }
         let frames = || pcm.chunks_exact(self.preset.channels());
         let n = frames().len() as f64;
         if n == 0.0 {
@@ -87,8 +99,14 @@ impl Chain {
         }
         self.sorted.copy_from_slice(&self.level);
         self.sorted.sort_unstable_by(f32::total_cmp);
-        let count = self.sorted.len();
-        let median = (self.sorted[(count - 1) / 2] + self.sorted[count / 2]) / 2.0;
+        // The dead ones, under the lowest bit, may be the most of them.
+        let dead = self.sorted.partition_point(|&level| level < 1.0);
+        let sorted = match &self.sorted[dead..] {
+            [] => &self.sorted[..],
+            live => live,
+        };
+        let count = sorted.len();
+        let median = (sorted[(count - 1) / 2] + sorted[count / 2]) / 2.0;
         let mut changed = false;
         for (used, &level) in self.in_use.iter_mut().zip(&self.level) {
             let limit = if *used { ODD_LEVEL } else { BACK_LEVEL };
@@ -143,7 +161,7 @@ impl Chain {
         }
         let clean = self.aec.process(&self.pending);
         let gain = self.preset.gain;
-        out.extend(clean.map(|s| (s * gain * 32768.0).clamp(-32768.0, 32767.0) as i16));
+        out.extend(clean.map(|s| (s * gain * 32768.0).round().clamp(-32768.0, 32767.0) as i16));
         for signal in &mut self.pending {
             signal.drain(..BLOCK);
         }
@@ -239,6 +257,12 @@ mod tests {
         let plum = Preset::named("plum").unwrap();
         let change = level_of(plum, &[0.0, 100.0]) - level_of(plum, &[100.0; 2]);
         assert!(change.abs() < 0.5, "one of two dead: {change:.1} dB");
+
+        let one_alive = level_of(midi(), &[0.0, 0.0, 100.0, 0.0]);
+        assert!(
+            (one_alive - healthy).abs() < 0.5,
+            "one of four alive: {one_alive:.1} dB"
+        );
     }
 
     #[test]
@@ -256,6 +280,15 @@ mod tests {
         assert!(!used_at(250.0));
         assert!(used_at(160.0));
         assert!(used_at(250.0));
+    }
+
+    #[test]
+    fn the_lite_hears_one_microphone() {
+        let lite = Preset::named("yandexmicro").unwrap();
+        // Of the mean only half would be left.
+        let out = level_of(lite, &[-2000.0, 2000.0, 2000.0, 2000.0]);
+        let alone = level_of(lite, &[2000.0; 4]);
+        assert!((out - alone).abs() < 0.1, "{out:.1} dB, not {alone:.1}");
     }
 
     #[test]

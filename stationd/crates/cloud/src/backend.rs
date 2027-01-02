@@ -7,8 +7,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use reqwest::Method;
-use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use stationd_helpers::http;
 
@@ -32,7 +32,7 @@ struct Devices {
 }
 
 /// What the app and Home Assistant know this speaker by. PEM.
-#[derive(Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Certificate {
     #[serde(rename = "server_certificate")]
     pub cert: String,
