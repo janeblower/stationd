@@ -10,6 +10,7 @@ use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::header::RETRY_AFTER;
 use reqwest::{Client, ClientBuilder, Request, RequestBuilder, Response};
 use rustls::crypto::{CryptoProvider, ring};
+use tokio::net::TcpStream;
 use tokio::time::Instant;
 
 use crate::gate::{closed, lookup_ipv4};
@@ -125,6 +126,25 @@ impl Resolve for Names {
             Ok(found)
         })
     }
+}
+
+/// A connection for a WebSocket, which is not to go past [`resolve`].
+pub async fn dial(host: &str, port: u16) -> Result<TcpStream, Error> {
+    // TLS over it expects its provider to be set up.
+    let _ = client();
+    let connected = async {
+        let found = resolve(host.trim_matches(['[', ']'])).await;
+        let found = found.map_err(Error::Transport)?.into_iter();
+        let addrs: Vec<SocketAddr> = found.map(|addr| (addr.ip(), port).into()).collect();
+        let told = |err: io::Error| {
+            Error::Transport(plain(&err).map_or_else(|| err.to_string(), str::to_owned))
+        };
+        let tcp = TcpStream::connect(&addrs[..]).await.map_err(told)?;
+        tcp.set_nodelay(true).map_err(told)?;
+        Ok(tcp)
+    };
+    let connected = tokio::time::timeout(CONNECT_TIMEOUT, connected).await;
+    connected.unwrap_or(Err(Error::Timeout))
 }
 
 /// The one client of the process, for everything but Yandex.

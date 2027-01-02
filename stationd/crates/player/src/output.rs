@@ -94,6 +94,12 @@ pub struct Playing(JoinHandle<()>);
 impl Playing {
     /// Until the last sample is heard.
     pub async fn wait(mut self) {
+        self.finished().await;
+    }
+
+    /// [`Playing::wait`] that leaves the sound to be stopped; not to be asked
+    /// again once it is over.
+    pub async fn finished(&mut self) {
         let _ = (&mut self.0).await;
     }
 }

@@ -84,6 +84,8 @@ pub(crate) struct Station {
     changed: watch::Sender<u64>,
     /// The cloud told another time zone.
     pub zone_told: Notify,
+    /// A ring or a reminder waits for the turn to end.
+    pub due: watch::Sender<bool>,
     alarm_level: AtomicU8,
     smart: Mutex<Smart>,
     bluetooth_on: AtomicBool,
@@ -150,6 +152,7 @@ impl Station {
             events: broadcast::channel(64).0,
             changed: watch::channel(0).0,
             zone_told: Notify::new(),
+            due: watch::channel(false).0,
             alarm_level: AtomicU8::new(alarm_level),
             smart: Mutex::default(),
             bluetooth_on: AtomicBool::new(false),

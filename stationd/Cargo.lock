@@ -1774,6 +1774,7 @@ name = "stationd-assistant"
 version = "0.5.1"
 dependencies = [
  "anyhow",
+ "base64 0.23.1",
  "futures-util",
  "jiff",
  "regex",
@@ -1791,6 +1792,7 @@ dependencies = [
  "stationd-wake",
  "thiserror",
  "tokio",
+ "tokio-tungstenite",
  "uuid",
 ]
 
@@ -1929,6 +1931,7 @@ dependencies = [
 name = "stationd-providers"
 version = "0.5.1"
 dependencies = [
+ "base64 0.23.1",
  "futures-util",
  "reqwest",
  "serde",

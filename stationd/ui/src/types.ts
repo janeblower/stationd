@@ -64,6 +64,19 @@ export type VoiceRoute = Route & {
 export type Rule = { match: string; route?: string; tool?: string; args?: JsonObject; say?: string };
 export type FillerKind = "search" | "music" | "action" | "generic";
 
+export type LiveConfig = {
+  wake?: string | null;
+  provider: string;
+  url?: string | null;
+  model: string;
+  voice?: string | null;
+  prompt?: string | null;
+  search: boolean;
+  tools: boolean;
+  barge_in: boolean;
+  idle_timeout_s: number;
+};
+
 /** The config with the defaults filled in. */
 export type Config = {
   providers: Record<string, { preset?: string; url?: string }>;
@@ -79,6 +92,7 @@ export type Config = {
   fillers: { enabled: boolean; phrases?: Partial<Record<FillerKind, Array<string>>> };
   user_voice: { whisper: boolean; noise: boolean; tempo: boolean };
   record_phrases: boolean;
+  live: LiveConfig;
   speaker: { wake: Array<string>; led_color: string | null; wifi_country: string };
 };
 export type ConfigResponse = { revision: string; config: JsonObject; defaults: JsonObject; secrets: Array<string> };

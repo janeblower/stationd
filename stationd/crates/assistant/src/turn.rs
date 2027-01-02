@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use futures_util::FutureExt;
 use stationd_cloud::{Status, TurnEvent};
-use stationd_core::{Blocks, End, Phase, Phrase, ProviderError, Speaker, Spot};
+use stationd_core::{Blocks, End, Mic, Phase, Phrase, ProviderError, Speaker, Spot};
 use stationd_helpers::journal::log;
 use stationd_helpers::lock;
 use stationd_hw::{Flash, Hold, Show};
@@ -20,6 +20,7 @@ use crate::clips::{BROKE, SORRY};
 use crate::config::ALICE;
 use crate::corpus::Utterance;
 use crate::hear::{Heard, Whole, hear, nothing_said};
+use crate::live_turn;
 use crate::router::only_stops;
 use crate::speak::speak;
 use crate::station::Station;
@@ -35,7 +36,7 @@ const CUE_MAX: Duration = Duration::from_secs(2);
 const VALIDATION_WAIT: Duration = Duration::from_secs(1);
 
 /// Answers the phrase of `spot`; gives whether to listen again.
-pub(crate) async fn run(b: Arc<Brain>, st: Arc<Station>, spot: Spot) -> bool {
+pub(crate) async fn run(b: Arc<Brain>, st: Arc<Station>, mic: Mic, spot: Spot) -> bool {
     let Spot {
         word,
         before,
@@ -52,8 +53,9 @@ pub(crate) async fn run(b: Arc<Brain>, st: Arc<Station>, spot: Spot) -> bool {
     }
     let live = b.live();
     let own = !live.config.models.is_empty();
-    server_eou.store(!own, Ordering::Relaxed);
-    let by = if own {
+    let talks = live.config.talks_live(word.as_deref());
+    server_eou.store(!own && !talks, Ordering::Relaxed);
+    let by = if own || talks {
         Answerer::Model
     } else {
         Answerer::Alice
@@ -65,8 +67,13 @@ pub(crate) async fn run(b: Arc<Brain>, st: Arc<Station>, spot: Spot) -> bool {
         trace: &trace,
     };
     let turn = Turn::new(c, &st);
-    let whole = whole_phrase(phrase);
     b.manner.begin();
+    if talks {
+        let _duck = st.volume.duck();
+        live_turn::talk(&turn, &mic, audio).await;
+        return false;
+    }
+    let whole = whole_phrase(phrase);
     let status = b.cloud.status().borrow().clone();
     if !own && status != Status::Online {
         let _duck = st.volume.duck();
@@ -163,9 +170,9 @@ fn without_word<'a>(text: &'a str, word: Option<&str>) -> &'a str {
     }
 }
 
-struct Turn<'a> {
-    c: Ctx<'a>,
-    st: &'a Station,
+pub(crate) struct Turn<'a> {
+    pub c: Ctx<'a>,
+    pub st: &'a Station,
     light: Mutex<Option<Hold>>,
 }
 
@@ -178,7 +185,7 @@ impl<'a> Turn<'a> {
         }
     }
 
-    fn enter(&self, phase: Phase) {
+    pub fn enter(&self, phase: Phase) {
         self.st.phase(phase);
         let show = match phase {
             Phase::Listening => Show::Listening,
@@ -189,14 +196,14 @@ impl<'a> Turn<'a> {
         *lock(&self.light) = Some(light);
     }
 
-    async fn cue(&self, cue: Cue) {
+    pub async fn cue(&self, cue: Cue) {
         let level = self.c.b.manner.level(false);
         let playing = self.st.output.cue(cue, level);
         let _ = timeout(CUE_MAX, playing.wait()).await;
     }
 
     /// Nobody answers, and no clip can say so.
-    async fn unavailable(&self, why: &str) {
+    pub async fn unavailable(&self, why: &str) {
         self.c.trace.over(Outcome::Failed, why);
         self.st.leds.flash(Flash::Error);
         let cue = match self.st.output.has(Cue::Unavailable) {
@@ -209,7 +216,7 @@ impl<'a> Turn<'a> {
         let _ = timeout(CUE_MAX * 3, playing.wait()).await;
     }
 
-    async fn cancel(&self, why: &str) {
+    pub async fn cancel(&self, why: &str) {
         self.c.trace.over(Outcome::Dropped, why);
         self.st.leds.flash(Flash::Cancel);
         self.cue(Cue::Cancel).await;
@@ -578,7 +585,7 @@ mod tests {
     async fn turn(fakes: &mut Fakes, spot: Spot) -> (Vec<Played>, Option<crate::Turn>, bool) {
         let b = fakes.brain().await;
         let (st, played, _orders) = station(&fakes.dir);
-        let again = run(b.clone(), Arc::new(st), spot).await;
+        let again = run(b.clone(), Arc::new(st), Mic::new(), spot).await;
         let turn = b.turns.page(1, None).0.pop();
         let played = lock(&played).clone();
         (played, turn, again)
@@ -739,7 +746,7 @@ mod tests {
             phrase,
             ..spot(End::Silence, true)
         };
-        run(b, st.clone(), spot).await;
+        run(b, st.clone(), Mic::new(), spot).await;
         assert_eq!(st.state().phase, Phase::Thinking);
     }
 
@@ -793,7 +800,7 @@ mod tests {
             phrase,
             ..unchecked("алиса")
         };
-        let turn = tokio::spawn(run(b, st.clone(), spot));
+        let turn = tokio::spawn(run(b, st.clone(), Mic::new(), spot));
         tokio::time::sleep(VALIDATION_WAIT / 2).await;
         assert_eq!(st.state().phase, Phase::Idle);
         tokio::time::sleep(VALIDATION_WAIT).await;

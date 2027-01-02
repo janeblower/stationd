@@ -141,7 +141,7 @@ fn of_body(config: &Config, state: &BodyState) -> Vec<Problem> {
     if !state.deaf.is_empty() {
         let words = state.deaf.join("», «");
         let text = format!("На слово активации «{words}» колонка не откликается: нет модели");
-        let problem = match state.deaf.len() < config.speaker.wake.len() {
+        let problem = match state.deaf.len() < config.wake_words().len() {
             true => Problem::warn("wake", text),
             false => Problem::bad("wake", text + ". Слушает только по кнопке"),
         };
@@ -201,10 +201,12 @@ fn of_providers(config: &Config, statuses: &[ProviderStatus]) -> Vec<Problem> {
     let hearing = config.hearing.iter().map(|r| &r.provider);
     let voices = config.voices.iter().map(|r| &r.provider);
     let deciding = config.router.models.iter().flatten().map(|r| &r.provider);
+    let live = config.live.wake.is_some().then_some(&config.live.provider);
     let used: BTreeSet<&String> = models
         .chain(hearing)
         .chain(voices)
         .chain(deciding)
+        .chain(live)
         .collect();
     let used = statuses.iter().filter(|p| used.contains(&p.id));
     used.filter_map(of_provider).collect()

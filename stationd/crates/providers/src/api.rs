@@ -19,7 +19,7 @@ pub(crate) const MAX_AUDIO: usize = 16 << 20;
 /// Bounds a whole answer; a route's timeout bounds its first piece and every
 /// pause after it.
 pub(crate) const ANSWER_LIMIT: Duration = Duration::from_secs(60);
-const ERROR_CHARS: usize = 300;
+pub(crate) const ERROR_CHARS: usize = 300;
 /// How CommandCode, OpenAI, Moonshot, Z.ai and Anthropic say that the money is
 /// gone: none of them by the code 402.
 const NO_MONEY: [&str; 5] = [

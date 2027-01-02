@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
 
-use stationd_core::{By, Command, Heeding, Phase, PlayerEvent, Speaker, Stream, What, Word};
+use stationd_core::{By, Command, Heeding, Mic, Phase, PlayerEvent, Speaker, Stream, What, Word};
 use stationd_helpers::journal::log;
 use stationd_player::{Cue, Level, Player};
 use stationd_wake::Heard;
@@ -29,6 +29,7 @@ const MELODY_WITHIN: Duration = Duration::from_secs(8);
 pub(crate) struct Conductor {
     brain: Arc<Brain>,
     station: Arc<Station>,
+    mic: Mic,
     heard: mpsc::UnboundedReceiver<Heard>,
     orders: mpsc::UnboundedReceiver<Order>,
     /// Starts a phrase without a wake word.
@@ -94,6 +95,7 @@ impl Conductor {
     pub fn new(
         brain: Arc<Brain>,
         station: Arc<Station>,
+        mic: Mic,
         heard: mpsc::UnboundedReceiver<Heard>,
         orders: mpsc::UnboundedReceiver<Order>,
         listen: mpsc::UnboundedSender<()>,
@@ -101,6 +103,7 @@ impl Conductor {
         Self {
             brain,
             station,
+            mic,
             heard,
             orders,
             listen,
@@ -116,7 +119,12 @@ impl Conductor {
                 heard = self.heard.recv() => match heard {
                     Some(Heard::Spot(spot)) => {
                         self.cut("the wake word").await;
-                        let turn = turn::run(self.brain.clone(), self.station.clone(), spot);
+                        let turn = turn::run(
+                            self.brain.clone(),
+                            self.station.clone(),
+                            self.mic.clone(),
+                            spot,
+                        );
                         self.start(Kind::Turn, turn);
                     }
                     Some(Heard::Word(word)) => self.obey(word),
@@ -142,6 +150,7 @@ impl Conductor {
             Act::Start | Act::Queue => {
                 if let Order::Notice(notice) = order {
                     self.waiting.push_back(notice);
+                    self.tell_due();
                 }
                 if self.job.is_none() {
                     self.next();
@@ -196,11 +205,19 @@ impl Conductor {
         }
     }
 
+    /// A live conversation is too long for an alarm to wait for.
+    fn tell_due(&self) {
+        let due = |notice: &Notice| matches!(notice, Notice::Ring { .. } | Notice::Remind(_));
+        let due = self.waiting.iter().any(due);
+        self.station.due.send_replace(due);
+    }
+
     /// Starts what waits longest.
     fn next(&mut self) -> bool {
         let Some(notice) = self.waiting.pop_front() else {
             return false;
         };
+        self.tell_due();
         let job = tell(self.brain.clone(), self.station.clone(), notice);
         self.start(Kind::Notice, job);
         true
@@ -434,7 +451,14 @@ mod tests {
             let station = Arc::new(station);
             let (heard, spots) = mpsc::unbounded_channel();
             let (listen, listens) = mpsc::unbounded_channel();
-            let conductor = Conductor::new(brain.clone(), station.clone(), spots, orders, listen);
+            let conductor = Conductor::new(
+                brain.clone(),
+                station.clone(),
+                Mic::new(),
+                spots,
+                orders,
+                listen,
+            );
             tokio::spawn(conductor.run());
             Self {
                 brain,
@@ -491,9 +515,10 @@ mod tests {
         let second = rig.wake();
         tokio::task::yield_now().await;
         rig.until(Phase::Listening).await;
-        assert!(rig.rings().is_empty());
+        assert!(rig.rings().is_empty() && *rig.station.due.borrow());
         second.end(End::NoSpeech);
         rig.until(ALARM).await;
+        assert!(!*rig.station.due.borrow());
         tokio::task::yield_now().await;
         assert_eq!(rig.rings()[0].level, Level::Rising { max: 7 });
 
