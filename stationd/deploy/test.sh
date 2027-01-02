@@ -147,7 +147,14 @@ EOF2
 stub df <<'EOF2'
 printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/data 9 9 %s 1%% /\n' "$(cat "$T/free" 2>/dev/null || echo 900000)"
 EOF2
-for s in chattr chronyc yandex-chrony; do echo "call $s \$*" | stub $s; done
+for s in chattr yandex-chrony; do echo "call $s \$*" | stub $s; done
+stub chronyc <<'EOF2'
+call "chronyc $*"
+case $2 in
+pool) [ ! -e "$T/chrony35" ] || { echo "Unrecognized command"; exit 1; } ;;
+server) [ ! -e "$T/no_dns" ] || { echo "Invalid host/IP address"; exit 1; } ;;
+esac
+EOF2
 chmod 755 "$B/stub"/*
 # Always run in the background, and $! must be its process.
 echo 'setsid() { exec "$B/stub/setsid" "$@"; }' >>"$B/functions"
@@ -433,6 +440,7 @@ echo 4000000000 >"$R/data/quasar/data/monotonic_time"
 service start
 until_true 'called "stationd /"'
 until_true 'service status >/dev/null'
+until_true 'called "chronyc add pool"'
 service status >"$T/status"
 ok "started" '[ $st = 0 ] && called "stationd $D" && grep -q "panel: https://192.168.1.5:8080" "$T/status"'
 ok "the firewall is up before stationd" '[ "$(grep -nE "ip6tables -I OUTPUT 1 -j netblock" "$T/calls" | cut -d: -f1)" -lt "$(grep -n "^stationd" "$T/calls" | cut -d: -f1)" ] && called "iptables-restore --noflush" && called "^iptables -I OUTPUT 1 -j netblock"'
@@ -461,6 +469,18 @@ ok "status shows the fingerprint of the certificate" 'service status | grep -q "
 echo $! >"$R/tmp/stationd-hostapd.pid"
 service stop
 ok "stop takes down an access point left behind" '! kill -0 $! 2>/dev/null'
+
+serve chrony35
+touch "$T/chrony35" "$T/no_dns"
+echo 130 >"$T/until"
+session
+until_true '[ "$(calls_of "chronyc add server 3")" -ge 2 ]'
+ok "time servers by name wait for DNS" '[ ! -e "$run/ntp" ] && called "^stationd "'
+rm "$T/no_dns"
+echo 200 >"$T/until"
+session
+until_true '[ -e "$run/ntp" ]'
+ok "and are added once it is there" '[ -e "$run/ntp" ]'
 
 serve notours
 rm "$run/release"
@@ -513,7 +533,7 @@ ok "a full flash is no reason to reset" '[ ! -s "$R/proc/sysrq-trigger" ]'
 serve bare
 echo 1 >"$run/bare"
 session
-ok "bare: the firewall but no stationd" '! called "^stationd " && called "iptables-restore --noflush"'
+ok "bare: the firewall and the time but no stationd" '! called "^stationd " && called "iptables-restore --noflush" && called "chronyc add pool"'
 
 serve nowifi
 rm "$T/pid.wpa_supplicant"

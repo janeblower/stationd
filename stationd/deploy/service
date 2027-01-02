@@ -70,9 +70,8 @@ rotate() {
 	: >"$1"
 }
 
-# Stock chrony.conf only lists Yandex NTP, which the firewall blocks.
-# chrony 3.5 on Lite lacks `add pool`; try `add pool` first and fall back to
-# `add server` for multiple pool hosts, retrying until DNS is up.
+# Stock chrony.conf only lists Yandex NTP, which the firewall blocks. chrony 3.5
+# of Lite has no `add pool`, and its `add server` waits for DNS: may be long.
 ntp() {
 	[ ! -e "$run/ntp" ] || return 0
 	out=$(chronyc add pool ru.pool.ntp.org iburst 2>&1)
@@ -96,11 +95,11 @@ minutely() {
 	echo "$1" | dd of="$d/.probe" conv=fsync
 	rm -f "$run/probing"
 	dns
-	ntp
 	rotate "$d/log/stderr.log"
 	rotate "$d/boot.log"
 	log=$root/data/opt/etc/dropbear/dropbear.log
 	if [ -e "$log" ] && [ "$(wc -c <"$log")" -gt 1048576 ]; then : >"$log"; fi
+	ntp
 }
 
 launch() {
@@ -195,13 +194,12 @@ run() {
 	setsid "$quasar/activate_adb.sh" check &
 	dns
 	[ -e "$root/data/chrony_is_enabled" ] || yandex-chrony enable
-	ntp
 	# Later: rcS must not meet a script of 0.4 between its umount and its rm.
 	{
 		sleep 60
 		[ -e "$d/finished" ] || [ -e "$d/trial" ] || sh "$rel/service" finish
 	} &
-	[ -e "$run/bare" ] || loop
+	if [ -e "$run/bare" ]; then ntp; else loop; fi
 }
 
 start() {
