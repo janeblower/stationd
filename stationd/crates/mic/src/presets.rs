@@ -21,15 +21,9 @@ pub struct Preset {
     pub library_dsp: bool,
     /// `useNewKalman`: the expected error counts as noise of the observation.
     pub new_kalman: bool,
-    /// When `Some(idx)`, uses `HealthiestMicChooser` starting at microphone
-    /// `idx` instead of averaging all microphones (avoids off-axis comb filter).
-    pub default_omni_mic: Option<usize>,
-    /// Static acoustic/loopback alignment shift in 16 kHz samples (`hwStaticShift`):
-    /// delays speaker references relative to the microphone before AEC.
-    pub hw_static_shift: usize,
-    /// Uses 16th-order Chebyshev Type I (`0.1 dB` ripple) anti-aliasing IIR
-    /// decimation matching `libyandex_evil.so`.
-    pub chebyshev_decimate: bool,
+    /// `defaultOmniMicIndex`: one microphone is heard, this one while it is
+    /// well; `None` for the mean of all.
+    pub omni_mic: Option<usize>,
 }
 
 impl Preset {
@@ -83,9 +77,7 @@ const fn row(
         speakers,
         library_dsp: true,
         new_kalman: true,
-        default_omni_mic: None,
-        hw_static_shift: 0,
-        chebyshev_decimate: false,
+        omni_mic: None,
     }
 }
 
@@ -106,13 +98,10 @@ const PRESETS: &[Preset] = &[
     row(&["yandexstation_2_16kHz"], 7, 16_000, 192.0, 30.0, 1e-4, &[0, 0, 1, 2, 3, 4]),
     row(&["nebula"], 5, 48_000, 202.0, 30.0, 1.75989e-4, &[0, 0, 1, 1, 2, 2, 0, 1, 3, 4]),
     Preset { new_kalman: false, ..row(&["yandexmini"], 4, 48_000, 200.0, 50.0, 1e-4, &[0, 0]) },
-    row(&["yandexmini_2", "blackthorn"],
-        4, 48_000, 196.0, 1.0, 1e-4, &[0, 0]),
     Preset {
-        default_omni_mic: Some(3),
-        hw_static_shift: 94,
-        chebyshev_decimate: true,
-        ..row(&["yandexmicro"], 4, 48_000, 196.0, 1.0, 1e-4, &[0, 0])
+        omni_mic: Some(3),
+        ..row(&["yandexmini_2", "yandexmicro", "blackthorn"],
+            4, 48_000, 196.0, 1.0, 1e-4, &[0, 0])
     },
     row(&["yandexmidi"], 4, 48_000, 204.0, 50.0, 1.96373e-4, &[0, 1]),
     row(&["chiron"], 8, 48_000, 193.0, 31.622_8, 1.98455e-4, &[0, 0, 1]),

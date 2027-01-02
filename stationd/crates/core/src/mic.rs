@@ -25,13 +25,11 @@ const PULSE_WRITE: Duration = Duration::from_secs(5);
 /// A block this old still says that the capture works.
 const PULSE_FRESH: Duration = Duration::from_secs(2);
 
-/// The speaker's microphone, 16 kHz mono without echo, plus a parallel pre-AEC
-/// `raw` tap (selected microphone after decimation) for spotter `freq-filter`.
+/// The speaker's microphone, 16 kHz mono without echo.
 #[derive(Clone)]
 pub struct Mic {
     ring: Arc<Mutex<Ring>>,
     live: broadcast::Sender<Block>,
-    raw: broadcast::Sender<Block>,
 }
 
 /// The microphone at one moment: the live blocks go on where `tail` ends.
@@ -47,7 +45,6 @@ impl Default for Mic {
         Self {
             ring: Arc::default(),
             live: broadcast::channel(LIVE_BLOCKS).0,
-            raw: broadcast::channel(LIVE_BLOCKS).0,
         }
     }
 }
@@ -72,16 +69,6 @@ impl Mic {
 
     pub fn live(&self) -> broadcast::Receiver<Block> {
         self.live.subscribe()
-    }
-
-    /// Pre-HPF/pre-AEC 16 kHz selected microphone block (`raw-mic`).
-    pub fn push_raw(&self, block: &[i16]) {
-        let _ = self.raw.send(block.into());
-    }
-
-    /// Subscribes to the 16 kHz pre-AEC `raw-mic` stream.
-    pub fn raw(&self) -> broadcast::Receiver<Block> {
-        self.raw.subscribe()
     }
 
     /// Whether blocks come.

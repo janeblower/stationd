@@ -1,19 +1,18 @@
-//! Stock `HealthiestMicChooser` (`RMS_CORRELATION` mode) from
-//! `libyandex_evil.so`: selects one healthy omni microphone (defaulting to the
-//! preset's `defaultOmniMicIndex`) instead of averaging all microphones,
-//! avoiding off-axis spatial comb filtering.
+//! Which one microphone to hear, as the stock library picks it
+//! (`HEALTHIEST` by `RMS_CORRELATION`): a dead or odd one sounds unlike the
+//! others. The mean of all would dampen what comes from the side.
 
 use std::collections::VecDeque;
 
 use stationd_helpers::journal::log;
 
+/// The numbers of the library's presets.
 const ALPHA: f32 = 0.99;
 const HISTORY_SIZE: usize = 35;
 const MIN_SURE_MEDIAN: f32 = 0.002_136_23;
 const MIN_SURE_MAX_CORR: f32 = 0.30;
 const MIC_SWITCH_THRESHOLD: f32 = 0.20;
-/// Relative RMS bounds around the median to treat a microphone as alive and
-/// unsaturated (20 dB below to 20 dB above median RMS).
+/// How far from the median a microphone that works may be.
 const MIN_RMS_RATIO: f32 = 0.1;
 const MAX_RMS_RATIO: f32 = 10.0;
 
@@ -22,11 +21,11 @@ pub struct HealthiestMic {
     selected: usize,
     seeded: bool,
     ema_rms: Vec<f32>,
-    /// Row-major `mics * mics` smoothed pairwise Pearson correlation.
+    /// Of each pair, `mics` rows of `mics`.
     ema_corr: Vec<f32>,
     history: VecDeque<usize>,
     sorted: Vec<f32>,
-    // Scratch buffers reused across chunks.
+    // Scratch, to not allocate for every chunk.
     means: Vec<f64>,
     vars: Vec<f64>,
     covs: Vec<f64>,
@@ -49,17 +48,17 @@ impl HealthiestMic {
         }
     }
 
-    pub fn selected(&self) -> usize {
+    /// The microphone to hear, after interleaved frames of `channels` samples,
+    /// the microphones first.
+    pub fn pick(&mut self, pcm: &[i16], channels: usize) -> usize {
+        self.update(pcm, channels);
         self.selected
     }
 
-    /// Updates RMS and pairwise correlations from interleaved `pcm` frames of
-    /// `channels` samples (`mics` microphones first). Returns `true` when the
-    /// chosen microphone changed so the caller can reset AEC.
-    pub fn update(&mut self, pcm: &[i16], channels: usize) -> bool {
+    fn update(&mut self, pcm: &[i16], channels: usize) {
         let frames = pcm.len() / channels;
         if frames == 0 || self.mics <= 1 {
-            return false;
+            return;
         }
         let n = frames as f64;
         self.means.fill(0.0);
@@ -93,7 +92,7 @@ impl HealthiestMic {
             any_signal |= r >= MIN_SURE_MEDIAN * 0.25;
         }
         if !any_signal {
-            return false;
+            return;
         }
 
         let alpha = if self.seeded { ALPHA } else { 0.0 };
@@ -123,7 +122,7 @@ impl HealthiestMic {
         let median = (self.sorted[(self.mics - 1) / 2] + self.sorted[self.mics / 2]) / 2.0;
         let max_rms = self.sorted[self.mics - 1];
         if median < MIN_SURE_MEDIAN && max_rms < MIN_SURE_MEDIAN {
-            return false;
+            return;
         }
 
         let mut valid = [false; 8];
@@ -138,7 +137,7 @@ impl HealthiestMic {
             valid_count += usize::from(ok);
         }
         if valid_count == 0 {
-            return false;
+            return;
         }
 
         let mut scores = [-1.0f32; 8];
@@ -188,12 +187,8 @@ impl HealthiestMic {
         {
             self.selected = candidate;
             self.history.clear();
-            log(format_args!(
-                "capture: healthiest microphone -> {candidate}"
-            ));
-            return true;
+            log(format_args!("capture: microphone in use: {candidate}"));
         }
-        false
     }
 }
 
@@ -215,35 +210,24 @@ mod tests {
     #[test]
     fn keeps_default_mic_when_healthy_and_switches_when_dead() {
         let mut chooser = HealthiestMic::new(4, 3);
-        assert_eq!(chooser.selected(), 3);
         for k in 0..80 {
-            let pcm = chunk(4, &[2000.0; 4], k * 768);
-            assert!(!chooser.update(&pcm, 4));
+            assert_eq!(chooser.pick(&chunk(4, &[2000.0; 4], k * 768), 4), 3);
         }
-        assert_eq!(chooser.selected(), 3);
-
-        // Kill mic 3: chooser must switch away after hysteresis window.
-        let mut switched = false;
-        for k in 80..600 {
-            let pcm = chunk(4, &[2000.0, 2000.0, 2000.0, 0.0], k * 768);
-            if chooser.update(&pcm, 4) {
-                switched = true;
-                break;
-            }
-        }
-        assert!(switched);
-        assert_ne!(chooser.selected(), 3);
+        let dead = |k: usize| chunk(4, &[2000.0, 2000.0, 2000.0, 0.0], k * 768);
+        let after = (80..600).position(|k| chooser.pick(&dead(k), 4) != 3);
+        // A chunk is 16 ms.
+        assert!(after.is_some_and(|n| n < 320), "{after:?}");
     }
 
     #[test]
     fn ignores_brief_glitch_shorter_than_history() {
         let mut chooser = HealthiestMic::new(4, 3);
         for k in 0..40 {
-            chooser.update(&chunk(4, &[2000.0; 4], k * 768), 4);
+            chooser.pick(&chunk(4, &[2000.0; 4], k * 768), 4);
         }
         for k in 40..50 {
-            assert!(!chooser.update(&chunk(4, &[2000.0, 2000.0, 2000.0, 0.0], k * 768), 4));
+            let pcm = chunk(4, &[2000.0, 2000.0, 2000.0, 0.0], k * 768);
+            assert_eq!(chooser.pick(&pcm, 4), 3);
         }
-        assert_eq!(chooser.selected(), 3);
     }
 }

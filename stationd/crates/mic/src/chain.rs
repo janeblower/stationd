@@ -1,7 +1,6 @@
 //! What the speaker's library did with a preset: frames of microphones and
 //! references in, 16 kHz mono without the echo out.
 
-use std::collections::VecDeque;
 use std::f64::consts::PI;
 
 use stationd_core::MIC_RATE;
@@ -9,7 +8,6 @@ use stationd_helpers::dsp::bessel_i0;
 use stationd_helpers::journal::log;
 
 use crate::aec::{Aec, BLOCK};
-use crate::chebyshev::Chebyshev16;
 use crate::health::HealthiestMic;
 use crate::high_pass::HighPass;
 use crate::presets::Preset;
@@ -23,33 +21,20 @@ const BACK_LEVEL: f32 = 5.0;
 /// Per block of 16 ms: the levels follow about a second.
 const LEVEL_RATE: f32 = 0.02;
 
-enum Decimator {
-    Fir(Vec<f32>),
-    Chebyshev(Vec<Chebyshev16>),
-}
-
-enum MicSelector {
-    Average {
-        level: Vec<f32>,
-        /// `level` in order, kept to not allocate it for every chunk.
-        sorted: Vec<f32>,
-        in_use: Vec<bool>,
-    },
-    Healthiest(HealthiestMic),
-}
-
 pub struct Chain {
     preset: &'static Preset,
-    decimator: Decimator,
-    /// The selected (or mean) microphone, then the references.
+    fir: Vec<f32>,
+    /// The mean of the microphones, then the references.
     input: Vec<Vec<f32>>,
     /// The same at 16 kHz, short of a block.
     pending: Vec<Vec<f32>>,
-    /// Static hardware alignment delay (`hwStaticShift`) on each reference at 16 kHz.
-    ref_delay: Vec<VecDeque<f32>>,
     /// One per filtered signal, the microphones first.
     high_pass: Vec<HighPass>,
-    selector: MicSelector,
+    level: Vec<f32>,
+    /// `level` in order, kept to not allocate it for every chunk.
+    sorted: Vec<f32>,
+    in_use: Vec<bool>,
+    healthiest: Option<HealthiestMic>,
     aec: Aec,
 }
 
@@ -57,36 +42,18 @@ impl Chain {
     pub fn new(preset: &'static Preset) -> Self {
         let signals = 1 + preset.refs();
         let filtered = if preset.library_dsp { signals } else { 1 };
-        let decimator = if preset.chebyshev_decimate && preset.factor() > 1 {
-            Decimator::Chebyshev(
-                (0..signals)
-                    .map(|_| Chebyshev16::decimation(preset.factor()))
-                    .collect(),
-            )
-        } else {
-            Decimator::Fir(low_pass(preset.factor()))
-        };
-        let selector = match preset.default_omni_mic {
-            Some(default_mic) => {
-                MicSelector::Healthiest(HealthiestMic::new(preset.mics, default_mic))
-            }
-            None => MicSelector::Average {
-                level: vec![0.0; preset.mics],
-                sorted: vec![0.0; preset.mics],
-                in_use: vec![true; preset.mics],
-            },
-        };
-        let ref_delay = (0..preset.refs())
-            .map(|_| VecDeque::from(vec![0.0; preset.hw_static_shift]))
-            .collect();
         Self {
             preset,
-            decimator,
+            fir: low_pass(preset.factor()),
             input: vec![Vec::new(); signals],
             pending: vec![Vec::new(); signals],
-            ref_delay,
             high_pass: (0..filtered).map(|_| HighPass::new(preset)).collect(),
-            selector,
+            level: vec![0.0; preset.mics],
+            sorted: vec![0.0; preset.mics],
+            in_use: vec![true; preset.mics],
+            healthiest: preset
+                .omni_mic
+                .map(|mic| HealthiestMic::new(preset.mics, mic)),
             aec: Aec::new(preset),
         }
     }
@@ -96,192 +63,104 @@ impl Chain {
         BLOCK * self.preset.factor()
     }
 
-    /// Takes interleaved frames and appends the blocks they complete. When
-    /// `raw` is `Some`, also appends the corresponding 16 kHz pre-HPF/pre-AEC
-    /// selected microphone blocks (`raw-mic`).
-    pub fn push(&mut self, pcm: &[i16], out: &mut Vec<i16>, mut raw: Option<&mut Vec<i16>>) {
+    /// Takes interleaved frames and appends the blocks they complete.
+    pub fn push(&mut self, pcm: &[i16], out: &mut Vec<i16>) {
         self.pick_microphones(pcm);
         self.mix(pcm);
         self.decimate();
         while self.pending[0].len() >= BLOCK {
-            self.block(out, raw.as_deref_mut());
+            self.block(out);
         }
     }
 
-    /// Updates microphone selection (healthiest single mic for presets with
-    /// `default_omni_mic`, otherwise variance-based outlier exclusion).
+    /// Takes the healthiest one where the preset wants a single microphone, else
+    /// leaves out microphones whose power is far from the median: a dead or
+    /// noisy one would spoil the sum. The median itself is always near one.
     fn pick_microphones(&mut self, pcm: &[i16]) {
-        let channels = self.preset.channels();
-        match &mut self.selector {
-            MicSelector::Healthiest(chooser) => {
-                if chooser.update(pcm, channels) {
-                    self.aec = Aec::new(self.preset);
-                }
-            }
-            MicSelector::Average {
-                level,
-                sorted,
-                in_use,
-            } => {
-                let frames = || pcm.chunks_exact(channels);
-                let n = frames().len() as f64;
-                if n == 0.0 {
-                    return;
-                }
-                for (c, lvl) in level.iter_mut().enumerate() {
-                    let (sum, squares) = frames().fold((0.0, 0.0), |(sum, squares), f| {
-                        let v = f64::from(f[c]);
-                        (sum + v, squares + v * v)
-                    });
-                    // The variance: the DC offsets of the microphones differ.
-                    let power = (squares / n - (sum / n).powi(2)).max(0.0) as f32;
-                    *lvl += LEVEL_RATE * (power - *lvl);
-                }
-                sorted.copy_from_slice(level);
-                sorted.sort_unstable_by(f32::total_cmp);
-                let count = sorted.len();
-                let mut median = (sorted[(count - 1) / 2] + sorted[count / 2]) / 2.0;
-                if median == 0.0 {
-                    let live: Vec<f32> = sorted.iter().copied().filter(|&l| l > 0.0).collect();
-                    if !live.is_empty() {
-                        let m = live.len();
-                        median = (live[(m - 1) / 2] + live[m / 2]) / 2.0;
-                    }
-                }
-                let mut changed = false;
-                for (used, &lvl) in in_use.iter_mut().zip(level.iter()) {
-                    let limit = if *used { ODD_LEVEL } else { BACK_LEVEL };
-                    let near = lvl <= limit * median && limit * lvl >= median;
-                    changed |= near != *used;
-                    *used = near;
-                }
-                if changed {
-                    self.aec = Aec::new(self.preset);
-                    log(format_args!("capture: microphones in use: {in_use:?}"));
-                }
-            }
+        if let Some(healthiest) = &mut self.healthiest {
+            let picked = healthiest.pick(pcm, self.preset.channels());
+            let used = self.in_use.iter_mut().enumerate();
+            used.for_each(|(mic, used)| *used = mic == picked);
+            return;
+        }
+        let frames = || pcm.chunks_exact(self.preset.channels());
+        let n = frames().len() as f64;
+        if n == 0.0 {
+            return;
+        }
+        for (c, level) in self.level.iter_mut().enumerate() {
+            let (sum, squares) = frames().fold((0.0, 0.0), |(sum, squares), f| {
+                let v = f64::from(f[c]);
+                (sum + v, squares + v * v)
+            });
+            // The variance: the DC offsets of the microphones differ.
+            let power = (squares / n - (sum / n).powi(2)).max(0.0) as f32;
+            *level += LEVEL_RATE * (power - *level);
+        }
+        self.sorted.copy_from_slice(&self.level);
+        self.sorted.sort_unstable_by(f32::total_cmp);
+        // The dead ones, under the lowest bit, may be the most of them.
+        let dead = self.sorted.partition_point(|&level| level < 1.0);
+        let sorted = match &self.sorted[dead..] {
+            [] => &self.sorted[..],
+            live => live,
+        };
+        let count = sorted.len();
+        let median = (sorted[(count - 1) / 2] + sorted[count / 2]) / 2.0;
+        let mut changed = false;
+        for (used, &level) in self.in_use.iter_mut().zip(&self.level) {
+            let limit = if *used { ODD_LEVEL } else { BACK_LEVEL };
+            let near = level <= limit * median && limit * level >= median;
+            changed |= near != *used;
+            *used = near;
+        }
+        if changed {
+            let used = &self.in_use;
+            log(format_args!("capture: microphones in use: {used:?}"));
         }
     }
 
     fn mix(&mut self, pcm: &[i16]) {
+        let used = self.in_use.iter().filter(|u| **u).count();
+        let share = 1.0 / used as f32;
         let start = self.input[0].len();
         let end = start + pcm.len() / self.preset.channels();
         for signal in &mut self.input {
             signal.resize(end, 0.0);
         }
         let sample = |s: &i16| f32::from(*s) / 32768.0;
-        match &self.selector {
-            MicSelector::Healthiest(chooser) => {
-                let picked = chooser.selected();
-                for (n, frame) in (start..).zip(pcm.chunks_exact(self.preset.channels())) {
-                    let (mics, speakers) = frame.split_at(self.preset.mics);
-                    self.input[0][n] = sample(&mics[picked]);
-                    for (s, group) in speakers.iter().zip(self.preset.speakers) {
-                        if let Ok(group) = usize::try_from(*group) {
-                            self.input[1 + group][n] += sample(s);
-                        }
-                    }
-                }
-            }
-            MicSelector::Average { in_use, .. } => {
-                let used = in_use.iter().filter(|u| **u).count().max(1);
-                let share = 1.0 / used as f32;
-                for (n, frame) in (start..).zip(pcm.chunks_exact(self.preset.channels())) {
-                    let (mics, speakers) = frame.split_at(self.preset.mics);
-                    let active = mics.iter().zip(in_use).filter(|(_, used)| **used);
-                    self.input[0][n] = active.map(|(s, _)| sample(s)).sum::<f32>() * share;
-                    for (s, group) in speakers.iter().zip(self.preset.speakers) {
-                        if let Ok(group) = usize::try_from(*group) {
-                            self.input[1 + group][n] += sample(s);
-                        }
-                    }
+        for (n, frame) in (start..).zip(pcm.chunks_exact(self.preset.channels())) {
+            let (mics, speakers) = frame.split_at(self.preset.mics);
+            let used = mics.iter().zip(&self.in_use).filter(|(_, used)| **used);
+            self.input[0][n] = used.map(|(s, _)| sample(s)).sum::<f32>() * share;
+            for (s, group) in speakers.iter().zip(self.preset.speakers) {
+                if let Ok(group) = usize::try_from(*group) {
+                    self.input[1 + group][n] += sample(s);
                 }
             }
         }
     }
 
     fn decimate(&mut self) {
-        let factor = self.preset.factor();
-        let shift = self.preset.hw_static_shift;
-        match &mut self.decimator {
-            Decimator::Fir(fir) => {
-                let taps = fir.len();
-                let ready = (self.input[0].len() + factor).saturating_sub(taps) / factor;
-                for (idx, (signal, pending)) in
-                    self.input.iter_mut().zip(&mut self.pending).enumerate()
-                {
-                    let delay = (idx > 0 && shift > 0).then(|| &mut self.ref_delay[idx - 1]);
-                    match delay {
-                        Some(ring) => {
-                            for n in 0..ready {
-                                let span = &signal[n * factor..][..taps];
-                                let y = fir.iter().zip(span).map(|(a, b)| a * b).sum::<f32>();
-                                ring.push_back(y);
-                                pending.push(ring.pop_front().unwrap_or(0.0));
-                            }
-                        }
-                        None => {
-                            pending.extend((0..ready).map(|n| {
-                                let span = &signal[n * factor..][..taps];
-                                fir.iter().zip(span).map(|(a, b)| a * b).sum::<f32>()
-                            }));
-                        }
-                    }
-                    signal.drain(..ready * factor);
-                }
-            }
-            Decimator::Chebyshev(filters) => {
-                let ready = self.input[0].len() / factor;
-                for (idx, ((signal, pending), filter)) in self
-                    .input
-                    .iter_mut()
-                    .zip(&mut self.pending)
-                    .zip(filters.iter_mut())
-                    .enumerate()
-                {
-                    let delay = (idx > 0 && shift > 0).then(|| &mut self.ref_delay[idx - 1]);
-                    match delay {
-                        Some(ring) => {
-                            for chunk in signal[..ready * factor].chunks_exact(factor) {
-                                let mut y = 0.0;
-                                for &x in chunk {
-                                    y = filter.run(x);
-                                }
-                                ring.push_back(y);
-                                pending.push(ring.pop_front().unwrap_or(0.0));
-                            }
-                        }
-                        None => {
-                            for chunk in signal[..ready * factor].chunks_exact(factor) {
-                                let mut y = 0.0;
-                                for &x in chunk {
-                                    y = filter.run(x);
-                                }
-                                pending.push(y);
-                            }
-                        }
-                    }
-                    signal.drain(..ready * factor);
-                }
-            }
+        let (factor, taps) = (self.preset.factor(), self.fir.len());
+        let ready = (self.input[0].len() + factor).saturating_sub(taps) / factor;
+        for (signal, pending) in self.input.iter_mut().zip(&mut self.pending) {
+            pending.extend((0..ready).map(|n| {
+                let span = &signal[n * factor..][..taps];
+                self.fir.iter().zip(span).map(|(a, b)| a * b).sum::<f32>()
+            }));
+            signal.drain(..ready * factor);
         }
     }
 
-    fn block(&mut self, out: &mut Vec<i16>, raw: Option<&mut Vec<i16>>) {
-        let gain = self.preset.gain;
-        if let Some(raw_out) = raw {
-            raw_out.extend(
-                self.pending[0][..BLOCK]
-                    .iter()
-                    .map(|&s| (s * gain * 32768.0).round().clamp(-32768.0, 32767.0) as i16),
-            );
-        }
+    fn block(&mut self, out: &mut Vec<i16>) {
         for (signal, filter) in self.pending.iter_mut().zip(&mut self.high_pass) {
             for s in &mut signal[..BLOCK] {
                 *s = filter.run(*s);
             }
         }
         let clean = self.aec.process(&self.pending);
+        let gain = self.preset.gain;
         out.extend(clean.map(|s| (s * gain * 32768.0).round().clamp(-32768.0, 32767.0) as i16));
         for signal in &mut self.pending {
             signal.drain(..BLOCK);
@@ -341,7 +220,7 @@ mod tests {
     fn feed(chain: &mut Chain, pcm: &[i16]) -> Vec<i16> {
         let mut out = Vec::new();
         for chunk in pcm.chunks(chain.frames() * chain.preset.channels()) {
-            chain.push(chunk, &mut out, None);
+            chain.push(chunk, &mut out);
         }
         out
     }
@@ -360,7 +239,7 @@ mod tests {
             .chunks_exact(chain.frames() * midi().channels())
             .enumerate()
         {
-            chain.push(chunk, &mut out, None);
+            chain.push(chunk, &mut out);
             assert_eq!(out.len(), n * BLOCK);
         }
     }
@@ -387,6 +266,15 @@ mod tests {
     }
 
     #[test]
+    fn the_lite_hears_one_microphone() {
+        let lite = Preset::named("yandexmicro").unwrap();
+        // Of the mean only half would be left.
+        let out = level_of(lite, &[-2000.0, 2000.0, 2000.0, 2000.0]);
+        let alone = level_of(lite, &[2000.0; 4]);
+        assert!((out - alone).abs() < 0.1, "{out:.1} dB, not {alone:.1}");
+    }
+
+    #[test]
     fn a_microphone_comes_back_only_well_inside_the_edge() {
         let mut chain = Chain::new(midi());
         let mut used_at = |amplitude: f32| {
@@ -394,10 +282,7 @@ mod tests {
                 &mut chain,
                 &tone(midi(), 3, &[100.0, amplitude, 100.0, 100.0]),
             );
-            match &chain.selector {
-                MicSelector::Average { in_use, .. } => in_use[1],
-                MicSelector::Healthiest(_) => unreachable!(),
-            }
+            chain.in_use[1]
         };
         // 12 dB up: out; 8 dB: still out; 4 dB: back; 8 dB: still in.
         assert!(!used_at(400.0));
@@ -407,76 +292,11 @@ mod tests {
     }
 
     #[test]
-    fn yandexmicro_picks_single_healthiest_mic_without_comb_filtering_and_emits_raw() {
-        let lite = Preset::named("yandexmicro").unwrap();
-        let mut chain = Chain::new(lite);
-        // Feed a 4 kHz tone inverted on mics 0..2 vs mic 3: averaging would
-        // cancel 50%+ of the signal, while picking default mic 3 preserves it.
-        let pcm: Vec<i16> = (0..2 * lite.rate)
-            .flat_map(|n| {
-                let s = (2.0 * PI * 4000.0 * f64::from(n) / f64::from(lite.rate)).sin() as f32;
-                let a = (2000.0 * s) as i16;
-                [-a, -a, -a, a, 0, 0]
-            })
-            .collect();
-        let (mut out, mut raw) = (Vec::new(), Vec::new());
-        for chunk in pcm.chunks(chain.frames() * lite.channels()) {
-            chain.push(chunk, &mut out, Some(&mut raw));
-        }
-        assert_eq!(out.len(), raw.len());
-        let expected = 20.0 * (2000.0 / 32768.0 / 2f32.sqrt()).log10();
-        let got = db(&out[RATE..]);
-        assert!(
-            (got - expected).abs() < 1.0,
-            "got {got:.1} dB, want {expected:.1}"
-        );
-        let raw_got = db(&raw[RATE..]);
-        assert!((raw_got - expected).abs() < 1.0, "raw {raw_got:.1} dB");
-    }
-
-    #[test]
-    fn yandexmicro_static_shift_aligns_delayed_loopback_echo() {
-        let lite = Preset::named("yandexmicro").unwrap();
-        assert_eq!(lite.hw_static_shift, 94);
-        let mut chain = Chain::new(lite);
-        // Generate 6 s of broadband noise on speaker 0, arriving at mic 3
-        // delayed by 94 * 3 = 282 samples at 48 kHz (94 samples at 16 kHz).
-        let len = 6 * lite.rate as usize;
-        let mut state = 12345u64;
-        let spk: Vec<i16> = (0..len)
-            .map(|_| {
-                state ^= state << 13;
-                state ^= state >> 7;
-                state ^= state << 17;
-                (((state >> 40) as f32 / (1u64 << 23) as f32 - 1.0) * 6000.0) as i16
-            })
-            .collect();
-        let delay_48k = lite.hw_static_shift * lite.factor() + 15;
-        let mut pcm = Vec::with_capacity(len * lite.channels());
-        for n in 0..len {
-            let echo = if n >= delay_48k {
-                spk[n - delay_48k] / 2
-            } else {
-                0
-            };
-            pcm.extend_from_slice(&[echo, echo, echo, echo, spk[n], 0]);
-        }
-        let mut out = Vec::new();
-        let mut raw = Vec::new();
-        for chunk in pcm.chunks(chain.frames() * lite.channels()) {
-            chain.push(chunk, &mut out, Some(&mut raw));
-        }
-        let tail = 4 * RATE;
-        let erle = db(&raw[tail..]) - db(&out[tail..]);
-        assert!(erle > 25.0, "yandexmicro aligned ERLE {erle:.1} dB");
-    }
-
-    #[test]
     fn every_channel_layout_passes_a_tone_at_its_gain() {
         for preset in Preset::all() {
             let mut out = Vec::new();
             let pcm = tone(preset, 2, &[300.0; 8][..preset.mics]);
-            Chain::new(preset).push(&pcm, &mut out, None);
+            Chain::new(preset).push(&pcm, &mut out);
             let expected = 20.0 * (300.0 * preset.gain / 32768.0 / 2f32.sqrt()).log10();
             let level = db(&out[RATE..]);
             assert!(
