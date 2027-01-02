@@ -31,12 +31,16 @@ pub struct ServiceAnnouncement {
     pub ipv4: Ipv4Addr,
 }
 
-const SERVICES_ENUM: &str = "_services._dns-sd._udp.local";
+/// Asks which services there are.
+const SERVICES: &str = "_services._dns-sd._udp.local";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct QueryMatch {
+/// What of ours a packet asks for.
+#[derive(Debug, Default, PartialEq)]
+struct Wanted {
+    /// The service, its instance or the host.
     service: bool,
-    enum_services: bool,
+    services: bool,
+    /// The answer is for the asker alone.
     unicast: bool,
 }
 
@@ -81,7 +85,7 @@ impl ServiceAnnouncement {
         pkt
     }
 
-    /// Answer to `_services._dns-sd._udp.local` DNS-SD service enumeration.
+    /// The answer to [`SERVICES`].
     fn build_services_response(&self, ttl: u32) -> Vec<u8> {
         let mut rdata = Vec::new();
         encode_name(&mut rdata, SERVICE_TYPE);
@@ -89,22 +93,18 @@ impl ServiceAnnouncement {
         for word in [0, 0x8400u16, 0, 1, 0, 0] {
             pkt.extend_from_slice(&word.to_be_bytes());
         }
-        write_rr(&mut pkt, SERVICES_ENUM, TYPE_PTR, CLASS_IN, ttl, &rdata);
+        write_rr(&mut pkt, SERVICES, TYPE_PTR, CLASS_IN, ttl, &rdata);
         pkt
     }
 
-    fn inspect_query(&self, pkt: &[u8]) -> QueryMatch {
-        let mut matched = QueryMatch {
-            service: false,
-            enum_services: false,
-            unicast: false,
-        };
+    fn wanted(&self, pkt: &[u8]) -> Wanted {
+        let mut wanted = Wanted::default();
         if pkt.len() < 12 {
-            return matched;
+            return wanted;
         }
         let flags = u16::from_be_bytes([pkt[2], pkt[3]]);
         if flags & 0x8000 != 0 {
-            return matched;
+            return wanted;
         }
         let qdcount = u16::from_be_bytes([pkt[4], pkt[5]]);
         let mut pos = 12;
@@ -115,30 +115,21 @@ impl ServiceAnnouncement {
         ];
         for _ in 0..qdcount {
             let Some(name) = decode_name(pkt, &mut pos) else {
-                return matched;
+                return wanted;
             };
             if pos + 4 > pkt.len() {
-                return matched;
+                return wanted;
             }
             let qclass = u16::from_be_bytes([pkt[pos + 2], pkt[pos + 3]]);
             pos += 4;
             let lower = name.to_ascii_lowercase();
-            if lower == SERVICES_ENUM {
-                matched.enum_services = true;
-                matched.unicast |= qclass & 0x8000 != 0;
-            } else if targets.contains(&lower) {
-                matched.service = true;
-                matched.unicast |= qclass & 0x8000 != 0;
-            }
+            let service = targets.contains(&lower);
+            let services = lower == SERVICES;
+            wanted.service |= service;
+            wanted.services |= services;
+            wanted.unicast |= (service || services) && qclass & 0x8000 != 0;
         }
-        matched
-    }
-
-    /// Whether the packet asks for the service, its instance or the host.
-    #[cfg(test)]
-    fn matches_query(&self, pkt: &[u8]) -> bool {
-        let m = self.inspect_query(pkt);
-        m.service || m.enum_services
+        wanted
     }
 }
 
@@ -167,22 +158,20 @@ pub async fn serve(
         tokio::select! {
             res = socket.recv_from(&mut buf) => {
                 let (n, peer) = res.context("receive")?;
-                let matched = announcement.inspect_query(&buf[..n]);
-                let reply_to = if matched.unicast || peer.port() != MDNS_PORT {
-                    peer
-                } else {
-                    dest
-                };
-                if matched.service {
-                    let _ = socket.send_to(&response, reply_to).await;
+                let wanted = announcement.wanted(&buf[..n]);
+                // A plain resolver asks from another port and hears no group.
+                let alone = wanted.unicast || peer.port() != MDNS_PORT;
+                let to = if alone { peer } else { dest };
+                if wanted.service {
+                    let _ = socket.send_to(&response, to).await;
                 }
-                if matched.enum_services {
-                    let _ = socket.send_to(&services, reply_to).await;
+                if wanted.services {
+                    let _ = socket.send_to(&services, to).await;
                 }
             }
             _ = announce.tick() => {
                 if local_ip().is_some_and(|ip| ip != announcement.ipv4) {
-                    // Send a TTL=0 goodbye so peers evict the stale address immediately.
+                    // Without it the old address is kept for the whole TTL.
                     let goodbye = announcement.build_response(0);
                     let _ = socket.send_to(&goodbye, dest).await;
                     return Ok(());
@@ -295,18 +284,31 @@ mod tests {
         assert!(resp.windows(20).any(|w| w == b"platform=yandexmicro"));
         assert!(resp.windows(4).any(|w| w == [192, 168, 10, 8]));
 
-        assert!(ann.matches_query(&query_for("_yandexio._tcp.local")));
-        assert!(ann.matches_query(&query_for(
-            "YandexIOReceiver-L00TEST0000001._yandexio._tcp.local"
-        )));
-        assert!(!ann.matches_query(&query_for("_http._tcp.local")));
-        assert!(!ann.matches_query(&resp), "ignores response packets");
+        let service = Wanted {
+            service: true,
+            ..Wanted::default()
+        };
+        assert_eq!(ann.wanted(&query_for("_yandexio._tcp.local")), service);
+        let instance = "YandexIOReceiver-L00TEST0000001._yandexio._tcp.local";
+        assert_eq!(ann.wanted(&query_for(instance)), service);
+        let other = query_for("_http._tcp.local");
+        assert_eq!(ann.wanted(&other), Wanted::default());
+        assert_eq!(ann.wanted(&resp), Wanted::default(), "an answer");
 
-        let enum_q = query_for("_services._dns-sd._udp.local");
-        let inspected = ann.inspect_query(&enum_q);
-        assert!(inspected.enum_services && !inspected.service);
-        let enum_resp = ann.build_services_response(120);
-        assert_eq!(u16::from_be_bytes([enum_resp[6], enum_resp[7]]), 1);
-        assert!(enum_resp.windows(9).any(|w| w == b"_yandexio"));
+        let mut query = query_for(SERVICES);
+        let class = query.len() - 2;
+        query[class] |= 0x80;
+        let services = Wanted {
+            services: true,
+            unicast: true,
+            ..Wanted::default()
+        };
+        assert_eq!(ann.wanted(&query), services);
+        for cut in 0..query.len() {
+            assert_eq!(ann.wanted(&query[..cut]), Wanted::default(), "{cut}");
+        }
+        let resp = ann.build_services_response(120);
+        assert_eq!(u16::from_be_bytes([resp[6], resp[7]]), 1);
+        assert!(resp.windows(9).any(|w| w == b"_yandexio"));
     }
 }
