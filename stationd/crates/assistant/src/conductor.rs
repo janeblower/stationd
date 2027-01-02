@@ -146,6 +146,7 @@ impl Conductor {
             Act::Start | Act::Queue => {
                 if let Order::Notice(notice) = order {
                     self.waiting.push_back(notice);
+                    self.tell_due();
                 }
                 if self.job.is_none() {
                     self.next();
@@ -200,11 +201,19 @@ impl Conductor {
         }
     }
 
+    /// A live conversation is too long for an alarm to wait for.
+    fn tell_due(&self) {
+        let due = |notice: &Notice| matches!(notice, Notice::Ring { .. } | Notice::Remind(_));
+        let due = self.waiting.iter().any(due);
+        self.station.due.send_replace(due);
+    }
+
     /// Starts what waits longest.
     fn next(&mut self) -> bool {
         let Some(notice) = self.waiting.pop_front() else {
             return false;
         };
+        self.tell_due();
         let job = tell(self.brain.clone(), self.station.clone(), notice);
         self.start(Kind::Notice, job);
         true
@@ -482,9 +491,10 @@ mod tests {
         let second = rig.wake();
         tokio::task::yield_now().await;
         rig.until(Phase::Listening).await;
-        assert!(rig.rings().is_empty());
+        assert!(rig.rings().is_empty() && *rig.station.due.borrow());
         second.end(End::NoSpeech);
         rig.until(ALARM).await;
+        assert!(!*rig.station.due.borrow());
         tokio::task::yield_now().await;
         assert_eq!(rig.rings()[0].level, Level::Rising { max: 7 });
 

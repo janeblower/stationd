@@ -9,6 +9,7 @@ use std::{fmt, io};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::header::RETRY_AFTER;
 use reqwest::{Client, ClientBuilder, Request, RequestBuilder, Response};
+use tokio::net::TcpStream;
 use tokio::time::Instant;
 
 use crate::gate::closed;
@@ -120,27 +121,23 @@ impl Resolve for Names {
     }
 }
 
-/// Installs the process-wide rustls ring provider and connects a TCP socket to
-/// `host:port` using the firewall-checked DNS resolver.
-pub async fn dial_tcp(host: &str, port: u16) -> Result<tokio::net::TcpStream, Error> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    let mut addrs = resolve(host).await.map_err(Error::Transport)?;
-    for addr in &mut addrs {
-        addr.set_port(port);
-    }
-    if addrs.is_empty() {
-        return Err(Error::Transport(format!("адрес {host} не находится")));
-    }
-    match tokio::time::timeout(CONNECT_TIMEOUT, tokio::net::TcpStream::connect(&addrs[..])).await {
-        Ok(Ok(tcp)) => {
-            let _ = tcp.set_nodelay(true);
-            Ok(tcp)
-        }
-        Ok(Err(err)) => Err(Error::Transport(
-            plain(&err).map_or_else(|| err.to_string(), str::to_owned),
-        )),
-        Err(_) => Err(Error::Timeout),
-    }
+/// A connection for a WebSocket, which is not to go past [`resolve`].
+pub async fn dial(host: &str, port: u16) -> Result<TcpStream, Error> {
+    // TLS over it expects its provider to be set up.
+    let _ = client();
+    let connected = async {
+        let found = resolve(host.trim_matches(['[', ']'])).await;
+        let found = found.map_err(Error::Transport)?.into_iter();
+        let addrs: Vec<SocketAddr> = found.map(|addr| (addr.ip(), port).into()).collect();
+        let told = |err: io::Error| {
+            Error::Transport(plain(&err).map_or_else(|| err.to_string(), str::to_owned))
+        };
+        let tcp = TcpStream::connect(&addrs[..]).await.map_err(told)?;
+        tcp.set_nodelay(true).map_err(told)?;
+        Ok(tcp)
+    };
+    let connected = tokio::time::timeout(CONNECT_TIMEOUT, connected).await;
+    connected.unwrap_or(Err(Error::Timeout))
 }
 
 /// The one client of the process, for everything but Yandex.

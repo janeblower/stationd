@@ -1,8 +1,10 @@
 //! What serde cannot tell of a config.
 
 use std::net::SocketAddr;
+use std::ops::RangeInclusive;
 
 use jiff::tz::TimeZone;
+use stationd_providers::gemini_live::normalize_ws_url;
 use stationd_providers::{Need, Preset, Provider, Stage, preset};
 use stationd_skills::Rule;
 
@@ -11,6 +13,8 @@ use super::{ALICE, Config, EditError, invalid};
 /// The enclosures the lights are calibrated for.
 const LED_COLORS: [&str; 6] = ["beige", "green", "pink", "purple", "red", "yellow"];
 const MAX_ID: usize = 32;
+/// Of a live conversation.
+const IDLE_S: RangeInclusive<u64> = 5..=300;
 
 pub(super) fn check(config: &Config) -> Result<(), EditError> {
     for (id, provider) in &config.providers {
@@ -122,33 +126,31 @@ fn check_speaker(speaker: &super::Speaker) -> Result<(), EditError> {
 
 fn check_live(config: &Config) -> Result<(), EditError> {
     let live = &config.live;
-    if let Some(wake) = &live.wake
-        && !is_word(wake)
-    {
-        return Err(invalid("live.wake", "нет такого слова"));
+    if !IDLE_S.contains(&live.idle_timeout_s) {
+        let error = format!("от {} до {} секунд", IDLE_S.start(), IDLE_S.end());
+        return Err(invalid("live.idle_timeout_s", error));
     }
-    if !is_word(&live.provider) || live.provider == ALICE {
-        return Err(invalid("live.provider", "нет такого сервиса"));
-    }
-    if live.wake.is_some()
-        && !config.providers.contains_key(&live.provider)
-        && preset(&live.provider).is_none()
-    {
-        return Err(invalid(
-            "live.provider",
-            format!("«{}» не настроен", live.provider),
-        ));
-    }
-    if let Some(url) = live.url.as_deref().map(str::trim).filter(|u| !u.is_empty())
-        && let Err(err) = stationd_providers::gemini_live::normalize_ws_url(url)
-    {
+    let url = live.url.as_deref().map(str::trim).filter(|u| !u.is_empty());
+    if let Some(Err(err)) = url.map(normalize_ws_url) {
         return Err(invalid("live.url", err));
     }
-    if live.wake.is_some() && live.model.trim().is_empty() {
-        return Err(invalid("live.model", "нужно имя модели"));
+    let Some(wake) = &live.wake else {
+        return Ok(());
+    };
+    if !is_word(wake) {
+        return Err(invalid("live.wake", "нет такого слова"));
     }
-    if live.idle_timeout_s < 5 {
-        return Err(invalid("live.idle_timeout_s", "не меньше 5 секунд"));
+    let Some(provider) = config.providers.get(&live.provider) else {
+        let error = format!("«{}» не настроен", live.provider);
+        return Err(invalid("live.provider", error));
+    };
+    // Its key would go to Google.
+    let google = preset_of(&live.provider, provider).is_some_and(|p| p.id == "gemini");
+    if url.is_none() && !google {
+        return Err(invalid("live.url", "этому сервису нужен свой адрес"));
+    }
+    if live.model.trim().is_empty() {
+        return Err(invalid("live.model", "нужно имя модели"));
     }
     Ok(())
 }
@@ -206,17 +208,21 @@ mod tests {
             ),
             (json!({"panel": {"listen": "here"}}), "panel.listen"),
             (json!({"live": {"wake": "../x"}}), "live.wake"),
-            (
-                json!({"live": {"wake": "yandex", "url": "ftp://bad"}}),
-                "live.url",
-            ),
-            (
-                json!({"live": {"wake": "yandex", "model": " "}}),
-                "live.model",
-            ),
+            (json!({"live": {"url": "ftp://bad"}}), "live.url"),
             (
                 json!({"live": {"idle_timeout_s": 2}}),
                 "live.idle_timeout_s",
+            ),
+            (json!({"live": {"wake": "yandex"}}), "live.provider"),
+            (
+                json!({"providers": {"openai": {}},
+                       "live": {"wake": "yandex", "provider": "openai"}}),
+                "live.url",
+            ),
+            (
+                json!({"providers": {"gemini": {}},
+                       "live": {"wake": "yandex", "model": " "}}),
+                "live.model",
             ),
         ];
         for (config, place) in cases {

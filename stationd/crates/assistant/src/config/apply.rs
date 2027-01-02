@@ -146,24 +146,11 @@ fn addresses(folders: &Folders, config: &Config, id: &str) -> Vec<String> {
             let url = provider.and_then(|p| p.url.clone());
             let own = provider.map_or_else(|| preset(id), |p| preset_of(id, p));
             let url = url.or_else(|| own?.url.map(str::to_owned));
-            let mut urls: Vec<String> = url
-                .map(|u| u.trim_end_matches('/').to_owned())
-                .into_iter()
-                .collect();
-            if config.live.provider == id
-                && let Some(live_url) = config
-                    .live
-                    .url
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|u| !u.is_empty())
-            {
-                let live_url = live_url.trim_end_matches('/').to_owned();
-                if !urls.contains(&live_url) {
-                    urls.push(live_url);
-                }
-            }
-            urls
+            let talks = provider.is_some() && config.live.provider == id;
+            let live = config.live.url.clone().filter(|_| talks);
+            let urls = url.into_iter().chain(live);
+            urls.map(|u| u.trim().trim_end_matches('/').to_owned())
+                .collect()
         }
         ["integrations", folder, key] => folders.addresses(folder, key, &config.values()),
         _ => Vec::new(),
@@ -360,6 +347,9 @@ mod tests {
         assert_eq!(s.refused(music), "secrets.integrations/music/token");
         let to_preset = json!({"patch": {"providers": {"openrouter": {"url": "http://b"}}}});
         assert_eq!(s.refused(to_preset), "secrets.providers/openrouter");
+
+        let live = json!({"patch": {"live": {"provider": "home", "url": "wss://b/live"}}});
+        assert_eq!(s.refused(live), "secrets.providers/home");
 
         let mut with_key = home;
         with_key["secrets"] = json!({"providers/home": "n3w"});

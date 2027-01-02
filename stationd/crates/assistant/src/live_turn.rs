@@ -1,677 +1,655 @@
-//! Full-duplex real-time voice conversation over Gemini Live WebSocket API.
+//! A conversation with Gemini Live: the microphone goes to the model and its
+//! voice comes back until the user has had enough.
 
-use std::sync::{Arc, Mutex};
+use std::collections::{HashSet, VecDeque};
+use std::sync::Arc;
 use std::time::Duration;
 
-use serde_json::json;
-use stationd_core::{Block, Blocks, MIC_RATE, Mic, PcmTx, Phase};
-use stationd_helpers::journal::log;
-use stationd_helpers::lock;
-use stationd_hw::{Flash, Hold, Show};
+use futures_util::future::BoxFuture;
+use futures_util::stream::FuturesUnordered;
+use futures_util::{FutureExt, StreamExt};
+use serde_json::{Value, json};
+use stationd_core::{Block, Blocks, MIC_RATE, Mic, Pcm, PcmRx, PcmTx, Phase, ProviderError};
 use stationd_player::{Cue, Playing};
-use stationd_providers::gemini_live::{
-    self, LiveEvent, LiveFunctionCall, LiveSetup, LiveToolResult,
-};
-use tokio::sync::broadcast::error::RecvError;
-use tokio::sync::{broadcast, mpsc};
-use tokio::time::{Instant, sleep_until, timeout};
+use stationd_providers::gemini_live::{self, LiveCall, LiveEvent, LiveSetup, LiveSink, LiveStream};
+use stationd_skills::ToolSet;
+use tokio::sync::broadcast::{Receiver, error::RecvError};
+use tokio::sync::mpsc;
+use tokio::time::{Instant, interval, sleep, sleep_until, timeout_at};
 
-use crate::brain::{Brain, Live};
+use crate::brain::Ctx;
 use crate::dialog::system_prompt;
-use crate::station::Station;
-use crate::trace::Trace;
+use crate::turn::Turn;
 use crate::turns::{Answerer, Outcome, StepStage};
 
-/// 100 ms chunks of 16 kHz mono PCM sent over WebSocket (~10 frames/sec).
-const CHUNK_SAMPLES: usize = (MIC_RATE as usize) / 10;
-/// Trim the first 80 ms of spotter pre-roll overlap so Gemini does not hear the
-/// trailing syllable of the wake word.
-const TRIM_WAKE_SAMPLES: usize = (MIC_RATE as usize) * 80 / 1000;
-/// Maximum audio buffered while the WebSocket handshake + setup runs (4 s).
-const MAX_PRE_CONNECT_SAMPLES: usize = (MIC_RATE as usize) * 4;
-const CUE_MAX: Duration = Duration::from_secs(2);
-/// Safety timeout after `end_conversation` so a quiet farewell never hangs.
-const END_GRACE: Duration = Duration::from_secs(6);
-/// Hold mic-to-Gemini muted for this long after playback finishes (when
-/// `barge_in` is off) so ALSA hardware buffer and room reverb die out.
+/// 0.1 s.
+const FRAME_SAMPLES: usize = MIC_RATE as usize / 10;
+/// The end of the wake word, 80 ms.
+const WORD_SAMPLES: usize = MIC_RATE as usize * 8 / 100;
+/// Of what is said before the session is ready, the last 4 s.
+const KEPT_SAMPLES: usize = MIC_RATE as usize * 4;
+/// Alarms wait for the end, and it all costs money.
+const LONGEST: Duration = Duration::from_secs(10 * 60);
+/// A phrase or a tool without an end.
+const STUCK_AFTER: Duration = Duration::from_secs(60);
+/// The model has this long to begin its goodbye.
+const GOODBYE_WITHIN: Duration = Duration::from_secs(3);
+/// The room goes on sounding after an answer.
 const ECHO_TAIL: Duration = Duration::from_millis(400);
-const END_TOOL: &str = "end_conversation";
+const PING_EVERY: Duration = Duration::from_secs(5);
+const END: &str = "end_conversation";
 
-const LIVE_HINT: &str = "Это голосовой разговор в реальном времени через умную колонку. \
-                         Отвечай естественно, живо и кратко, как в разговоре по телефону, \
-                         без списков и разметки. Если пользователь прощается или просит \
-                         закончить разговор («пока», «спасибо, хватит», «до свидания»), \
-                         вызови инструмент end_conversation.";
+const HINT: &str = "Это живой голосовой разговор через умную колонку. Отвечай кратко и \
+                    естественно, как по телефону, без списков и разметки. Если пользователь \
+                    прощается или просит закончить разговор, вызови end_conversation.";
 
-struct Playback {
-    tx: Option<PcmTx>,
-    playing: Playing,
+/// Ends with the lights, the sounds and the microphone let go, also when it is
+/// dropped.
+pub(crate) async fn talk(turn: &Turn<'_>, mic: &Mic, audio: Blocks) {
+    let (c, began) = (turn.c, Instant::now());
+    let config = &c.live.config.live;
+    let (mut off, mut due) = (turn.st.mics(), turn.st.due.subscribe());
+    let mut blocks = mic.live();
+    let mut kept = said_already(audio);
+    let set = c.b.skills.set();
+    turn.enter(Phase::Listening);
+    let connected = async {
+        let engines = &c.live.engines;
+        let endpoint = engines.live_endpoint(&config.provider, config.url.as_deref())?;
+        gemini_live::connect(&endpoint, &setup(c, &set)).await
+    };
+    let connected = keeping(&mut blocks, &mut kept, connected);
+    let (connected, ()) = tokio::join!(connected, turn.cue(Cue::Listening));
+    let (sink, stream) = match connected {
+        Ok(connected) => connected,
+        Err(err) => return turn.unavailable(&err.to_string()).await,
+    };
+    let title = format!("{}/{}", config.provider, config.model);
+    c.trace.step(StepStage::Model, &title, began, "connected");
+
+    let idle = Duration::from_secs(config.idle_timeout_s);
+    let mut talk = Talk {
+        turn,
+        set,
+        idle,
+        sink,
+        stream,
+        blocks,
+        mic: kept,
+        open: None,
+        answers: VecDeque::new(),
+        playing: None,
+        heard_out: Instant::now(),
+        echo_until: Instant::now(),
+        until: Instant::now() + idle,
+        ending: false,
+        leaving: false,
+        owed: false,
+        tools: FuturesUnordered::new(),
+        cancelled: HashSet::new(),
+        heard: String::new(),
+        said: String::new(),
+    };
+    let over = tokio::select! {
+        over = talk.run() => over,
+        Ok(_) = off.wait_for(|off| *off) => Ok(None),
+        Ok(_) = due.wait_for(|due| *due) => Ok(None),
+        () = sleep(LONGEST) => Ok(Some("it lasted too long")),
+    };
+    let Talk {
+        sink, heard, said, ..
+    } = talk;
+    match over {
+        Err(err) => turn.unavailable(&err.to_string()).await,
+        Ok(why) => {
+            sink.close().await;
+            if heard.is_empty() && said.is_empty() {
+                return turn.cancel(why.unwrap_or("nothing was said")).await;
+            }
+            c.trace.over(Outcome::Ok, "");
+            if let Some(why) = why {
+                c.trace.note(why);
+                turn.cue(Cue::Cancel).await;
+            }
+        }
+    }
 }
 
-/// Runs a full-duplex Gemini Live conversation until the user stops it,
-/// `end_conversation` is called, the server closes, or idle timeout expires.
-pub(crate) async fn run(
-    b: Arc<Brain>,
-    st: Arc<Station>,
-    mic: Mic,
-    mut initial_audio: Blocks,
-) -> bool {
-    let live = b.live();
-    let trace = Trace::new(Some(&b.turns), Answerer::Model);
-    b.manner.begin();
-
-    // Subscribe to the live mic stream BEFORE dropping `initial_audio` so we
-    // lose no frames while letting `stationd_wake`'s `utterance` task exit
-    // (which re-enables command words like «стоп»/«хватит» during speech).
-    let mut mic_rx = mic.live();
-    let mut pre_connect = drain_initial(&mut initial_audio);
-    drop(initial_audio);
-
-    let _duck = st.volume.duck();
-    let light: Mutex<Option<Hold>> = Mutex::default();
-    let enter = |phase: Phase| {
-        st.phase(phase);
-        let show = match phase {
-            Phase::Listening => Show::Listening,
-            Phase::Thinking => Show::Thinking,
-            _ => Show::Speaking,
-        };
-        *lock(&light) = Some(st.leds.show(show));
-    };
-    enter(Phase::Listening);
-
-    let cfg = &live.config.live;
-    let endpoint = match live
-        .engines
-        .live_endpoint(&cfg.provider, cfg.url.as_deref())
-    {
-        Ok(ep) => ep,
-        Err(err) => {
-            log(format_args!("gemini live: {err}"));
-            trace.over(Outcome::Failed, &err.to_string());
-            fail(&b, &st).await;
-            return false;
-        }
-    };
-
-    let setup = build_setup(&b, &live);
-    let cue_level = b.manner.level(false);
-    let cue = st.output.cue(Cue::Listening, cue_level);
-    let connect_started = Instant::now();
-
-    // Connect WebSocket + wait for setupComplete while buffering mic audio and
-    // playing the listening chime in parallel.
-    let (connected, ()) = tokio::join!(
-        connect_while_buffering(&endpoint, &setup, &mut mic_rx, &mut pre_connect),
-        async {
-            let _ = timeout(CUE_MAX, cue.wait()).await;
-        }
-    );
-
-    let (mut sink, mut stream) = match connected {
-        Ok(pair) => {
-            trace.step(
-                StepStage::Model,
-                &format!("live:{}/{}", cfg.provider, cfg.model),
-                connect_started,
-                "connected",
-            );
-            pair
-        }
-        Err(err) => {
-            log(format_args!("gemini live: connect failed: {err}"));
-            trace.over(Outcome::Failed, &err.to_string());
-            fail(&b, &st).await;
-            return false;
-        }
-    };
-
-    // Flush speech captured during handshake + setup.
-    for chunk in pre_connect.chunks(CHUNK_SAMPLES) {
-        if let Err(err) = sink.send_audio(chunk).await {
-            log(format_args!("gemini live: send pre-roll failed: {err}"));
-            trace.over(Outcome::Failed, &err.to_string());
-            fail(&b, &st).await;
-            return false;
-        }
-    }
-
-    let idle_timeout = Duration::from_secs(cfg.idle_timeout_s.max(5));
-    let allow_barge_in = cfg.barge_in;
-    let mut idle_deadline: Option<Instant> = Some(Instant::now() + idle_timeout);
-    let mut end_deadline: Option<Instant> = None;
-    let mut mic_resume_at: Option<Instant> = None;
-    let mut ending_after_turn = false;
-    let mut mic_buf: Vec<i16> = Vec::with_capacity(CHUNK_SAMPLES * 2);
-    let mut playback: Option<Playback> = None;
-    let mut user_transcript = String::new();
-    let mut model_transcript = String::new();
-    let mut had_exchange = false;
-    let mut mic_off = st.mics();
-    let mut outcome: Result<(), String> = Ok(());
-
-    loop {
-        let mut playback_done = false;
-        let idle_sleep = async {
-            match idle_deadline {
-                Some(at) => sleep_until(at).await,
-                None => std::future::pending().await,
-            }
-        };
-        let end_sleep = async {
-            match end_deadline {
-                Some(at) => sleep_until(at).await,
-                None => std::future::pending().await,
-            }
-        };
-        let drain_playback = async {
-            if let Some(pb) = &mut playback
-                && pb.tx.is_none()
-            {
-                pb.playing.finished().await;
-            } else {
-                std::future::pending::<()>().await;
-            }
-        };
-
-        tokio::select! {
-            biased;
-
-            changed = mic_off.changed() => {
-                if changed.is_err() || *mic_off.borrow() {
-                    log(format_args!("gemini live: microphones muted, ending session"));
-                    break;
-                }
-            }
-
-            () = end_sleep => {
-                log(format_args!("gemini live: farewell grace elapsed, ending session"));
-                break;
-            }
-
-            () = drain_playback => {
-                playback_done = true;
-            }
-
-            event = stream.next() => {
-                match event {
-                    Some(Ok(LiveEvent::Audio(pcm))) => {
-                        had_exchange = true;
-                        idle_deadline = None;
-                        if !allow_barge_in {
-                            mic_buf.clear();
-                            mic_resume_at = None;
-                        }
-                        let need_new = playback.as_ref().is_none_or(|pb| pb.tx.is_none());
-                        if need_new {
-                            drop(playback.take());
-                            enter(Phase::Speaking);
-                            let (tx, rx) = mpsc::unbounded_channel();
-                            let level = b.manner.level(false);
-                            let playing = st.output.play(rx, level);
-                            playback = Some(Playback { tx: Some(tx), playing });
-                        }
-                        if let Some(tx) = playback.as_ref().and_then(|pb| pb.tx.as_ref()) {
-                            let _ = tx.send(pcm);
-                        }
-                    }
-                    Some(Ok(LiveEvent::Interrupted)) => {
-                        log(format_args!("gemini live: interrupted (barge-in)"));
-                        playback = None;
-                        enter(Phase::Listening);
-                        idle_deadline = Some(Instant::now() + idle_timeout);
-                    }
-                    Some(Ok(LiveEvent::TurnComplete)) => {
-                        if let Some(pb) = &mut playback {
-                            pb.tx = None;
-                        } else if ending_after_turn {
-                            break;
-                        } else {
-                            enter(Phase::Listening);
-                            idle_deadline = Some(Instant::now() + idle_timeout);
-                        }
-                    }
-                    Some(Ok(LiveEvent::InputTranscript(piece))) => {
-                        had_exchange = true;
-                        append_text(&mut user_transcript, &piece);
-                        trace.heard(&user_transcript);
-                        if playback.is_none() {
-                            idle_deadline = Some(Instant::now() + idle_timeout);
-                        }
-                    }
-                    Some(Ok(LiveEvent::OutputTranscript(piece))) => {
-                        had_exchange = true;
-                        append_text(&mut model_transcript, &piece);
-                        trace.answered(Answerer::Model, &model_transcript);
-                    }
-                    Some(Ok(LiveEvent::ToolCall(calls))) => {
-                        had_exchange = true;
-                        idle_deadline = None;
-                        enter(Phase::Thinking);
-                        let (responses, should_end) =
-                            run_tools(&b, &live, &trace, &calls).await;
-                        if should_end {
-                            ending_after_turn = true;
-                            end_deadline = Some(Instant::now() + END_GRACE);
-                        }
-                        if let Err(err) = sink.send_tool_responses(&responses).await {
-                            log(format_args!("gemini live: toolResponse failed: {err}"));
-                            outcome = Err(err.to_string());
-                            break;
-                        }
-                    }
-                    Some(Ok(LiveEvent::GoAway(left))) => {
-                        log(format_args!("gemini live: server goAway ({left:?})"));
-                        ending_after_turn = true;
-                        if playback.is_none() {
-                            break;
-                        }
-                        end_deadline = Some(Instant::now() + END_GRACE);
-                    }
-                    Some(Err(err)) => {
-                        log(format_args!("gemini live: stream error: {err}"));
-                        outcome = Err(err.to_string());
-                        break;
-                    }
-                    None => {
-                        log(format_args!("gemini live: server closed stream"));
-                        if let Some(pb) = &mut playback {
-                            pb.tx = None;
-                            let _ = timeout(END_GRACE, pb.playing.finished()).await;
-                        }
-                        break;
-                    }
-                }
-            }
-
-            block = mic_rx.recv() => {
-                match block {
-                    Ok(block) => {
-                        let echo_muted = !allow_barge_in
-                            && (playback.is_some()
-                                || mic_resume_at.is_some_and(|at| Instant::now() < at));
-                        if echo_muted {
-                            mic_buf.clear();
-                            continue;
-                        }
-                        mic_resume_at = None;
-                        mic_buf.extend_from_slice(&block);
-                        while mic_buf.len() >= CHUNK_SAMPLES {
-                            let chunk: Vec<i16> = mic_buf.drain(..CHUNK_SAMPLES).collect();
-                            if let Err(err) = sink.send_audio(&chunk).await {
-                                log(format_args!("gemini live: send audio failed: {err}"));
-                                outcome = Err(err.to_string());
-                                break;
-                            }
-                        }
-                        if outcome.is_err() {
-                            break;
-                        }
-                    }
-                    Err(RecvError::Lagged(n)) => {
-                        log(format_args!("gemini live: mic lagged {n} blocks"));
-                    }
-                    Err(RecvError::Closed) => {
-                        log(format_args!("gemini live: mic closed"));
-                        break;
-                    }
-                }
-            }
-
-            () = idle_sleep => {
-                log(format_args!("gemini live: idle timeout ({} s)", idle_timeout.as_secs()));
-                let level = b.manner.level(false);
-                let _ = timeout(CUE_MAX, st.output.cue(Cue::Cancel, level).wait()).await;
-                break;
-            }
-        }
-
-        if playback_done {
-            playback = None;
-            if ending_after_turn {
-                break;
-            }
-            if !allow_barge_in {
-                mic_buf.clear();
-                mic_resume_at = Some(Instant::now() + ECHO_TAIL);
-            }
-            enter(Phase::Listening);
-            idle_deadline = Some(Instant::now() + idle_timeout);
-        }
-    }
-
-    drop(playback);
-    sink.close().await;
-
-    match outcome {
-        Ok(()) if had_exchange => trace.over(Outcome::Ok, ""),
-        Ok(()) => trace.over(Outcome::Dropped, "silence"),
-        Err(why) => {
-            trace.over(Outcome::Failed, &why);
-            if !had_exchange {
-                fail(&b, &st).await;
-            }
-        }
-    }
-    false
-}
-
-fn drain_initial(audio: &mut Blocks) -> Vec<i16> {
+/// What followed the wake word before anybody listened.
+fn said_already(mut audio: Blocks) -> Vec<i16> {
     let mut pcm = Vec::new();
     while let Ok(block) = audio.try_recv() {
         pcm.extend_from_slice(&block);
     }
-    if pcm.len() > TRIM_WAKE_SAMPLES {
-        pcm.drain(..TRIM_WAKE_SAMPLES);
-    } else {
-        pcm.clear();
-    }
-    if pcm.len() > MAX_PRE_CONNECT_SAMPLES {
-        pcm.drain(..pcm.len() - MAX_PRE_CONNECT_SAMPLES);
-    }
+    pcm.drain(..WORD_SAMPLES.min(pcm.len()));
     pcm
 }
 
-async fn connect_while_buffering(
-    endpoint: &gemini_live::LiveEndpoint,
-    setup: &LiveSetup,
-    mic_rx: &mut broadcast::Receiver<Block>,
-    buf: &mut Vec<i16>,
-) -> Result<(gemini_live::LiveSink, gemini_live::LiveStream), stationd_core::ProviderError> {
-    let conn = gemini_live::connect(endpoint, setup);
-    tokio::pin!(conn);
+/// Runs `work`, and keeps what is said meanwhile.
+async fn keeping<T>(
+    blocks: &mut Receiver<Block>,
+    kept: &mut Vec<i16>,
+    work: impl Future<Output = T>,
+) -> T {
+    let mut work = std::pin::pin!(work);
     loop {
         tokio::select! {
-            res = &mut conn => return res,
-            block = mic_rx.recv() => {
-                if let Ok(block) = block {
-                    buf.extend_from_slice(&block);
-                    if buf.len() > MAX_PRE_CONNECT_SAMPLES {
-                        let drop_n = buf.len() - MAX_PRE_CONNECT_SAMPLES;
-                        buf.drain(..drop_n);
-                    }
-                }
+            done = &mut work => return done,
+            Ok(block) = blocks.recv() => {
+                kept.extend_from_slice(&block);
+                kept.drain(..kept.len().saturating_sub(KEPT_SAMPLES));
             }
         }
     }
 }
 
-fn build_setup(b: &Brain, live: &Live) -> LiveSetup {
-    let cfg = &live.config.live;
-    let base_prompt = cfg
-        .prompt
-        .as_deref()
-        .map(str::trim)
-        .filter(|p| !p.is_empty())
-        .unwrap_or(&live.config.prompt);
-    let now = live.now();
-    let sys = format!(
-        "{}\n\n{LIVE_HINT} Сейчас {}.",
-        system_prompt(base_prompt, &now),
-        now.strftime("%H:%M")
-    );
-    let mut tools = vec![json!({
-        "type": "function",
-        "function": {
-            "name": END_TOOL,
-            "description": "Завершить голосовой разговор и отключить микрофон, когда пользователь прощается или просит закончить.",
-            "parameters": {"type": "object", "properties": {}}
-        }
-    })];
-    if cfg.tools {
-        let set = b.skills.set();
-        tools.extend(
-            set.definitions(None)
-                .into_iter()
-                .filter(|t| t["function"]["name"].as_str() != Some("ask_alice")),
-        );
+fn setup(c: Ctx<'_>, set: &ToolSet) -> LiveSetup {
+    let config = &c.live.config;
+    let own = config.live.prompt.as_deref().map(str::trim);
+    let prompt = own.filter(|p| !p.is_empty()).unwrap_or(&config.prompt);
+    let now = c.live.now();
+    let mut tools = vec![json!({"type": "function", "function": {
+        "name": END,
+        "description": "Закончить разговор, когда пользователь прощается или просит об этом",
+        "parameters": {"type": "object", "properties": {}},
+    }})];
+    if config.live.tools {
+        tools.extend(set.definitions(None));
     }
     LiveSetup {
-        model: cfg.model.clone(),
-        system_instruction: sys,
-        voice: cfg.voice.clone(),
-        google_search: cfg.search,
+        model: config.live.model.clone(),
+        prompt: format!(
+            "{}\n\n{HINT} Сейчас {}.",
+            system_prompt(prompt, &now),
+            now.strftime("%H:%M")
+        ),
+        voice: config.live.voice.clone(),
+        search: config.live.search,
         tools,
     }
 }
 
-async fn run_tools(
-    b: &Brain,
-    live: &Live,
-    trace: &Trace<'_>,
-    calls: &[LiveFunctionCall],
-) -> (Vec<LiveToolResult>, bool) {
-    let set = b.skills.set();
-    let allow_skills = live.config.live.tools;
-    let mut results = Vec::with_capacity(calls.len());
-    let mut should_end = false;
-    for call in calls {
-        let began = Instant::now();
-        if call.name == END_TOOL {
-            should_end = true;
-            trace.step(StepStage::Tool, END_TOOL, began, "ending session");
-            results.push(LiveToolResult {
-                id: call.id.clone(),
-                name: call.name.clone(),
-                response: json!({
-                    "result": "ok",
-                    "message": "Разговор завершается. Коротко попрощайся, если уместно."
+struct Done {
+    call: LiveCall,
+    began: Instant,
+    result: Result<String, String>,
+}
+
+struct Talk<'a> {
+    turn: &'a Turn<'a>,
+    set: Arc<ToolSet>,
+    /// How long a silence ends the conversation.
+    idle: Duration,
+    sink: LiveSink,
+    stream: LiveStream,
+    blocks: Receiver<Block>,
+    /// Not sent yet.
+    mic: Vec<i16>,
+    /// The answer that still comes.
+    open: Option<PcmTx>,
+    /// The answers after the one that plays.
+    answers: VecDeque<PcmRx>,
+    playing: Option<Playing>,
+    /// When all the sound that has come is over.
+    heard_out: Instant,
+    echo_until: Instant,
+    /// When it ends unless something happens.
+    until: Instant,
+    /// The user said goodbye.
+    ending: bool,
+    /// The server will close the session.
+    leaving: bool,
+    /// Some models end their turn with a call, and answer in another.
+    owed: bool,
+    tools: FuturesUnordered<BoxFuture<'static, Done>>,
+    cancelled: HashSet<String>,
+    heard: String,
+    said: String,
+}
+
+impl Talk<'_> {
+    /// Until it is over; tells why if nobody said goodbye.
+    async fn run(&mut self) -> Result<Option<&'static str>, ProviderError> {
+        let mut ping = interval(PING_EVERY);
+        loop {
+            tokio::select! {
+                event = self.stream.next() => match event {
+                    Some(event) => self.happened(event?),
+                    None => {
+                        self.hear_out().await;
+                        return Ok((!self.ending).then_some("the server closed it"));
+                    }
+                },
+                block = self.blocks.recv() => match block {
+                    Ok(block) => self.hear(&block).await?,
+                    Err(RecvError::Lagged(_)) => {}
+                    Err(RecvError::Closed) => return Ok(Some("the microphone is gone")),
+                },
+                Some(done) = self.tools.next() => self.tell(done).await?,
+                () = sounded(&mut self.playing) => self.played(),
+                () = sleep_until(self.until) => return Ok(match (self.ending, self.leaving) {
+                    (true, _) => None,
+                    (_, true) => Some("the server is leaving"),
+                    _ => Some("silence"),
                 }),
-            });
-            continue;
+                _ = ping.tick() => self.sink.ping().await?,
+            }
         }
-        let response = if allow_skills && set.offers(&call.name) {
-            match set.run(&call.name, call.args.clone()).await {
-                Ok(text) => {
-                    trace.step(StepStage::Tool, &call.name, began, &text);
-                    json!({"result": text})
+    }
+
+    fn happened(&mut self, event: LiveEvent) {
+        let now = Instant::now();
+        match event {
+            LiveEvent::Audio(pcm) => self.play(pcm, now),
+            LiveEvent::Speaks(true) => self.wait(now + STUCK_AFTER),
+            LiveEvent::Speaks(false) => self.wait(now + self.idle),
+            LiveEvent::Heard(text) => {
+                self.heard.push_str(&text);
+                self.turn.c.trace.heard(self.heard.trim());
+                self.wait(now + self.idle);
+            }
+            LiveEvent::Said(text) => {
+                self.said.push_str(&text);
+                let trace = self.turn.c.trace;
+                trace.answered(Answerer::Model, self.said.trim());
+            }
+            LiveEvent::Interrupted => {
+                (self.open, self.playing) = (None, None);
+                self.answers.clear();
+                self.silent();
+            }
+            LiveEvent::TurnComplete => {
+                self.open = None;
+                for text in [&mut self.heard, &mut self.said] {
+                    if !text.is_empty() && !text.ends_with(' ') {
+                        text.push(' ');
+                    }
                 }
-                Err(err) => {
-                    trace.step(StepStage::Tool, &call.name, began, &err);
-                    json!({"error": err})
+                let owed = std::mem::take(&mut self.owed);
+                if self.playing.is_none() && !owed && !self.ending {
+                    self.silent();
                 }
             }
-        } else {
-            let err = format!("инструмент {} недоступен", call.name);
-            trace.step(StepStage::Tool, &call.name, began, &err);
-            json!({"error": err})
+            LiveEvent::Calls(calls) => {
+                self.owed = true;
+                if self.playing.is_none() {
+                    self.turn.enter(Phase::Thinking);
+                }
+                self.wait(now + STUCK_AFTER);
+                for call in calls {
+                    self.call(call, now);
+                }
+            }
+            LiveEvent::Cancelled(ids) => self.cancelled.extend(ids),
+            LiveEvent::Leaving => {
+                self.leaving = true;
+                if self.playing.is_none() {
+                    self.until = now;
+                }
+            }
+        }
+    }
+
+    /// Lets the conversation go on until `by`, and until the answer is heard.
+    fn wait(&mut self, by: Instant) {
+        if !self.ending && !self.leaving {
+            self.until = by.max(self.heard_out + self.idle);
+        }
+    }
+
+    fn play(&mut self, pcm: Pcm, now: Instant) {
+        let length = pcm.samples.len() as f64 / f64::from(pcm.rate);
+        self.heard_out = self.heard_out.max(now) + Duration::from_secs_f64(length);
+        self.until = self.heard_out + self.idle;
+        self.owed = false;
+        let open = self.open.get_or_insert_with(|| {
+            let (open, answer) = mpsc::unbounded_channel();
+            self.answers.push_back(answer);
+            open
+        });
+        let _ = open.send(pcm);
+        if self.playing.is_none() {
+            self.played();
+        }
+    }
+
+    /// Goes on to the next answer, if there is one.
+    fn played(&mut self) {
+        self.playing = None;
+        let Some(answer) = self.answers.pop_front() else {
+            return self.silent();
         };
-        results.push(LiveToolResult {
-            id: call.id.clone(),
-            name: call.name.clone(),
-            response,
+        self.turn.enter(Phase::Speaking);
+        let level = self.turn.c.b.manner.level(false);
+        self.playing = Some(self.turn.st.output.play(answer, level));
+    }
+
+    /// Nothing plays any more.
+    fn silent(&mut self) {
+        let now = Instant::now();
+        self.heard_out = now;
+        self.echo_until = now + ECHO_TAIL;
+        if self.ending || self.leaving {
+            self.until = now;
+            return;
+        }
+        let working = !self.tools.is_empty();
+        self.until = now + if working { STUCK_AFTER } else { self.idle };
+        self.turn.enter(match working {
+            true => Phase::Thinking,
+            false => Phase::Listening,
         });
     }
-    (results, should_end)
+
+    /// The last of what came before the server closed.
+    async fn hear_out(&mut self) {
+        self.open = None;
+        while self.playing.is_some() {
+            if timeout_at(self.until, sounded(&mut self.playing))
+                .await
+                .is_err()
+            {
+                return;
+            }
+            self.playing = None;
+            if !self.answers.is_empty() {
+                self.played();
+            }
+        }
+    }
+
+    async fn hear(&mut self, block: &[i16]) -> Result<(), ProviderError> {
+        let echoes = self.playing.is_some() || Instant::now() < self.echo_until;
+        if echoes && !self.turn.c.live.config.live.barge_in {
+            self.mic.clear();
+            return Ok(());
+        }
+        self.mic.extend_from_slice(block);
+        while self.mic.len() >= FRAME_SAMPLES {
+            let frame: Vec<i16> = self.mic.drain(..FRAME_SAMPLES).collect();
+            self.sink.sound(&frame).await?;
+        }
+        Ok(())
+    }
+
+    fn call(&mut self, call: LiveCall, began: Instant) {
+        if call.name == END {
+            self.ending = true;
+            self.until = self.heard_out.max(began) + GOODBYE_WITHIN;
+        }
+        let set = self.set.clone();
+        let run = async move {
+            let result = match call.name.as_str() {
+                END => Ok("Попрощайся одной короткой фразой.".into()),
+                name => set.run(name, call.args.clone()).await,
+            };
+            Done {
+                call,
+                began,
+                result,
+            }
+        };
+        self.tools.push(run.boxed());
+    }
+
+    async fn tell(&mut self, done: Done) -> Result<(), ProviderError> {
+        let Done {
+            call: LiveCall { id, name, .. },
+            began,
+            result,
+        } = done;
+        let (Ok(text) | Err(text)) = &result;
+        self.turn.c.trace.step(StepStage::Tool, &name, began, text);
+        if self.cancelled.remove(&id) {
+            return Ok(());
+        }
+        self.wait(Instant::now() + self.idle);
+        let response: Value = match &result {
+            Ok(text) => json!({"result": text}),
+            Err(err) => json!({"error": err}),
+        };
+        self.sink.answer(&id, &name, response).await
+    }
 }
 
-async fn fail(b: &Brain, st: &Station) {
-    st.leds.flash(Flash::Error);
-    let cue = match st.output.has(Cue::Unavailable) {
-        true => Cue::Unavailable,
-        false => Cue::NoInternet,
-    };
-    let level = b.manner.level(false);
-    let _ = timeout(CUE_MAX * 3, st.output.cue(cue, level).wait()).await;
-}
-
-fn append_text(dst: &mut String, piece: &str) {
-    let piece = piece.trim();
-    if piece.is_empty() {
-        return;
+/// Until the last of an answer is heard; for ever without one.
+async fn sounded(playing: &mut Option<Playing>) {
+    match playing {
+        Some(playing) => playing.finished().await,
+        None => std::future::pending().await,
     }
-    if !dst.is_empty() && !dst.ends_with(' ') && !piece.starts_with(['.', ',', '!', '?', ':']) {
-        dst.push(' ');
-    }
-    dst.push_str(piece);
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::testing::{Fakes, phrase, station};
-    use crate::turn;
     use base64::Engine as _;
     use base64::engine::general_purpose::STANDARD as BASE64;
-    use futures_util::{SinkExt, StreamExt};
-    use serde_json::Value;
+    use futures_util::SinkExt;
     use stationd_core::{End, Spot};
-    use stationd_helpers::audio::pcm_bytes;
-    use stationd_player::Sound;
-    use tokio::net::TcpListener;
+    use stationd_helpers::lock;
+    use stationd_player::{Played, Sound};
+    use stationd_skills::testing::Fake;
+    use tokio::net::{TcpListener, TcpStream};
     use tokio::sync::oneshot;
-    use tokio_tungstenite::accept_async;
+    use tokio::time::timeout;
     use tokio_tungstenite::tungstenite::Message;
+    use tokio_tungstenite::{WebSocketStream, accept_async};
 
-    fn yandex_spot() -> Spot {
-        let (tx, phrase_rx) = oneshot::channel();
-        tx.send(Ok(phrase(&[], End::Silence))).unwrap();
-        let (vtx, verdict_rx) = oneshot::channel();
-        vtx.send(true).unwrap();
-        let (_atx, audio) = mpsc::unbounded_channel();
-        Spot {
-            word: Some("яндекс".into()),
-            audio,
-            phrase: phrase_rx,
-            verdict: verdict_rx,
+    use super::*;
+    use crate::brain::{Brain, Live};
+    use crate::station::Station;
+    use crate::testing::{Fakes, config, phrase, station};
+
+    struct Server(WebSocketStream<TcpStream>);
+
+    impl Server {
+        async fn tell(&mut self, frame: Value) {
+            let frame = Message::text(frame.to_string());
+            self.0.send(frame).await.unwrap();
+        }
+
+        async fn say(&mut self, samples: &[u8], text: &str) {
+            let data = BASE64.encode(samples);
+            let sound = json!({"inlineData": {"mimeType": "audio/pcm;rate=24000", "data": data}});
+            let said = json!({
+                "modelTurn": {"parts": [sound]},
+                "outputTranscription": {"text": text},
+            });
+            self.tell(json!({"serverContent": said})).await;
+        }
+
+        async fn over(&mut self) {
+            self.tell(json!({"serverContent": {"turnComplete": true}}))
+                .await;
+        }
+
+        async fn call(&mut self, name: &str) {
+            let call = json!({"id": name, "name": name, "args": {}});
+            self.tell(json!({"toolCall": {"functionCalls": [call]}}))
+                .await;
+        }
+
+        /// The next message with `key`; `None` once the speaker is gone.
+        async fn next(&mut self, key: &str) -> Option<Value> {
+            while let Some(Ok(message)) = self.0.next().await {
+                let text = message.into_data();
+                let message: Value = serde_json::from_slice(&text).unwrap_or_default();
+                if let Some(found) = message.get(key) {
+                    return Some(found.clone());
+                }
+            }
+            None
+        }
+    }
+
+    struct Room {
+        fakes: Fakes,
+        brain: Arc<Brain>,
+        station: Arc<Station>,
+        played: Arc<std::sync::Mutex<Vec<Played>>>,
+    }
+
+    /// A speaker in a talking room, and a server that `serve`s one session.
+    async fn room<F>(name: &str, serve: impl FnOnce(Server) -> F + Send + 'static) -> Room
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut server = Server(accept_async(tcp).await.unwrap());
+            server.next("setup").await.unwrap();
+            server.tell(json!({"setupComplete": {}})).await;
+            serve(server).await;
+        });
+        let mut fakes = Fakes::new(name, json!({}));
+        fakes.tools = vec![Fake::new("light", Ok("горит"))];
+        let brain = fakes.brain().await;
+        let config = config(json!({
+            "providers": {"p": {"preset": "openai-compatible", "url": "http://127.0.0.1:9/v1"}},
+            "live": {"wake": "yandex", "provider": "p", "url": url, "idle_timeout_s": 1},
+        }));
+        brain.set_live(Live::new(config, &fakes.dir, None));
+        let (station, played, _) = station(&fakes.dir);
+        Room {
+            fakes,
+            brain,
+            station: Arc::new(station),
+            played,
+        }
+    }
+
+    impl Room {
+        /// Until the conversation is over.
+        async fn talk(&self) -> crate::Turn {
+            let (tx, said) = oneshot::channel();
+            tx.send(Ok(phrase(&[], End::Silence))).unwrap();
+            let (tx, verdict) = oneshot::channel();
+            tx.send(true).unwrap();
+            let spot = Spot {
+                word: Some("яндекс".into()),
+                audio: mpsc::unbounded_channel().1,
+                phrase: said,
+                verdict,
+            };
+            let mic = Mic::new();
+            let speaking = async {
+                loop {
+                    mic.push(&[42; 512]);
+                    sleep(Duration::from_millis(10)).await;
+                }
+            };
+            let (brain, station) = (self.brain.clone(), self.station.clone());
+            let turn = crate::turn::run(brain, station, mic.clone(), spot);
+            let over = tokio::select! {
+                over = timeout(Duration::from_secs(10), turn) => over,
+                () = speaking => unreachable!(),
+            };
+            assert_eq!(over, Ok(false));
+            self.brain.turns.page(1, None).0.pop().unwrap()
+        }
+
+        fn sounds(&self) -> Vec<(Sound, bool)> {
+            let played = lock(&self.played);
+            played.iter().map(|p| (p.sound.clone(), p.whole)).collect()
         }
     }
 
     #[tokio::test]
-    async fn yandex_wake_word_runs_gemini_live_with_audio_barge_in_and_end_tool() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
+    async fn an_answer_is_cut_by_the_user_and_the_goodbye_is_heard_out() {
+        let room = room("live-talk", |mut server| async move {
+            let sound = server.next("realtimeInput").await.unwrap();
+            assert_eq!(sound["audio"]["mimeType"], "audio/pcm;rate=16000");
+            let heard = json!({"inputTranscription": {"text": "Расскажи"}});
+            server.tell(json!({"serverContent": heard})).await;
+            server.say(&[1, 0], "Жил-").await;
+            server.say(&[2, 0], "был").await;
+            sleep(Duration::from_millis(50)).await;
+            let cut = json!({"interrupted": true});
+            server.tell(json!({"serverContent": cut})).await;
+            server.over().await;
 
-        let server = tokio::spawn(async move {
-            let (tcp, _) = listener.accept().await.unwrap();
-            let mut ws = accept_async(tcp).await.unwrap();
-            let _setup = ws.next().await.unwrap().unwrap();
-            ws.send(Message::binary(br#"{"setupComplete":{}}"#.to_vec()))
-                .await
-                .unwrap();
+            server.call("light").await;
+            let answer = server.next("toolResponse").await.unwrap();
+            let answer = &answer["functionResponses"][0];
+            assert_eq!(answer["response"], json!({"result": "горит"}));
+            server.over().await;
 
-            // Wait for at least one audio chunk from the speaker's mic.
-            let msg = ws.next().await.unwrap().unwrap();
-            let v: Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
-            assert_eq!(
-                v["realtimeInput"]["audio"]["mimeType"],
-                "audio/pcm;rate=16000"
-            );
-
-            // Send first audio reply, then interrupt it (barge-in).
-            let chunk1 = BASE64.encode(pcm_bytes(&[100i16, 200]).collect::<Vec<u8>>());
-            ws.send(Message::text(
-                json!({
-                    "serverContent": {
-                        "inputTranscription": {"text": "Привет, Джем"},
-                        "modelTurn": {"parts": [{"inlineData": {"mimeType": "audio/pcm;rate=24000", "data": chunk1}}]},
-                        "outputTranscription": {"text": "Привет!"}
-                    }
-                })
-                .to_string(),
-            ))
-            .await
-            .unwrap();
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            ws.send(Message::text(
-                json!({"serverContent": {"interrupted": true}}).to_string(),
-            ))
-            .await
-            .unwrap();
-
-            // Ask to end conversation, then speak farewell and turnComplete.
-            ws.send(Message::text(
-                json!({
-                    "toolCall": {
-                        "functionCalls": [{"id": "c1", "name": "end_conversation", "args": {}}]
-                    }
-                })
-                .to_string(),
-            ))
-            .await
-            .unwrap();
-
-            // Read until we get toolResponse (ignoring additional mic frames).
-            loop {
-                let frame = ws.next().await.unwrap().unwrap();
-                let v: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
-                if v.get("toolResponse").is_some() {
-                    assert_eq!(v["toolResponse"]["functionResponses"][0]["id"], "c1");
-                    break;
-                }
-            }
-
-            let bye = BASE64.encode(pcm_bytes(&[300i16, 400]).collect::<Vec<u8>>());
-            ws.send(Message::text(
-                json!({
-                    "serverContent": {
-                        "modelTurn": {"parts": [{"inlineData": {"mimeType": "audio/pcm;rate=24000", "data": bye}}]},
-                        "outputTranscription": {"text": "Пока!"},
-                        "turnComplete": true
-                    }
-                })
-                .to_string(),
-            ))
-            .await
-            .unwrap();
-
-            // Wait for client to close.
-            while let Some(Ok(frame)) = ws.next().await {
-                if matches!(frame, Message::Close(_)) {
-                    break;
-                }
-            }
-        });
-
-        let mut fakes = Fakes::new(
-            "gemini-live-turn",
-            json!({
-                "providers": {"gemini": {}},
-                "live": {
-                    "wake": "yandex",
-                    "provider": "gemini",
-                    "url": format!("ws://{addr}/live"),
-                    "model": "test-live",
-                    "barge_in": true,
-                    "idle_timeout_s": 10
-                }
-            }),
-        );
-        std::fs::create_dir_all(fakes.dir.join("keys/providers")).unwrap();
-        std::fs::write(fakes.dir.join("keys/providers/gemini"), "k3y").unwrap();
-        let brain = fakes.brain().await;
-        let (config, _) = crate::Config::load(&fakes.dir);
-        brain.set_live(Live::new(config, &fakes.dir, None));
-        let (st, played, _orders) = station(&fakes.dir);
-        let st = Arc::new(st);
-        let mic = Mic::new();
-
-        // Feed mic blocks in the background.
-        let mic_feed = mic.clone();
-        let feeder = tokio::spawn(async move {
-            for _ in 0..40 {
-                mic_feed.push(&[42i16; 512]);
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        });
-
-        let again = turn::run(brain.clone(), st, mic, yandex_spot()).await;
-        feeder.abort();
-        server.await.unwrap();
-
-        assert!(!again);
-        let played = lock(&played).clone();
-        assert_eq!(played[0].sound, Sound::Cue(Cue::Listening));
-        // First speech chunk was cut by barge-in (`whole == false`).
-        assert_eq!(played[1].sound, Sound::Pcm(vec![100, 200]));
-        assert!(!played[1].whole);
-        // Farewell speech played to completion (`whole == true`).
-        assert_eq!(played[2].sound, Sound::Pcm(vec![300, 400]));
-        assert!(played[2].whole);
-
-        let turn = brain.turns.page(1, None).0.pop().unwrap();
+            // The turn of the call ends before the goodbye begins.
+            server.call(END).await;
+            server.over().await;
+            server.next("toolResponse").await.unwrap();
+            server.say(&[3, 0], "Пока!").await;
+            server.over().await;
+            assert!(server.next("toolResponse").await.is_none());
+        })
+        .await;
+        let turn = room.talk().await;
         assert_eq!(turn.outcome, Outcome::Ok);
-        assert_eq!(turn.text, "Привет, Джем");
-        assert!(turn.answer.contains("Пока!"), "{}", turn.answer);
+        assert_eq!(
+            (turn.text.as_str(), turn.answer.as_str()),
+            ("Расскажи", "Жил-был Пока!")
+        );
+        assert_eq!(
+            room.sounds(),
+            [
+                (Sound::Cue(Cue::Listening), true),
+                (Sound::Pcm(vec![1, 2]), false),
+                (Sound::Pcm(vec![3]), true),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn two_answers_in_a_row_are_both_heard() {
+        let room = room("live-two", |mut server| async move {
+            server.say(&[1, 0], "Раз.").await;
+            server.over().await;
+            server.say(&[2, 0], "Два.").await;
+            server.over().await;
+            while server.next("realtimeInput").await.is_some() {}
+        })
+        .await;
+        let turn = room.talk().await;
+        assert_eq!(
+            (turn.outcome, turn.answer.as_str()),
+            (Outcome::Ok, "Раз. Два.")
+        );
+        let said = |n| (Sound::Pcm(vec![n]), true);
+        assert_eq!(room.sounds()[1..3], [said(1), said(2)]);
+        // Silence ended it.
+        assert_eq!(room.sounds()[3].0, Sound::Cue(Cue::Cancel));
+    }
+
+    #[tokio::test]
+    async fn an_alarm_does_not_wait_for_the_end_of_a_long_talk() {
+        let (speaks, spoke) = oneshot::channel();
+        let room = room("live-due", |mut server| async move {
+            server.say(&[1, 0], "Долгая история").await;
+            speaks.send(()).unwrap();
+            while server.next("realtimeInput").await.is_some() {}
+        })
+        .await;
+        let alarm = async {
+            spoke.await.unwrap();
+            sleep(Duration::from_millis(50)).await;
+            room.station.due.send_replace(true);
+        };
+        let (turn, ()) = tokio::join!(room.talk(), alarm);
+        assert_eq!(turn.outcome, Outcome::Ok);
+        assert_eq!(room.sounds().last(), Some(&(Sound::Pcm(vec![1]), false)));
+    }
+
+    #[tokio::test]
+    async fn a_lost_session_is_told_of() {
+        let room = room("live-lost", |server| async move { drop(server) }).await;
+        let turn = room.talk().await;
+        assert_eq!(turn.outcome, Outcome::Failed);
+        assert_eq!(
+            room.sounds().last().unwrap().0,
+            Sound::Cue(Cue::Unavailable)
+        );
+        assert!(!turn.error.is_empty() && room.fakes.dir.exists());
     }
 }

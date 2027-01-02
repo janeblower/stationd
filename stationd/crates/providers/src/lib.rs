@@ -21,10 +21,6 @@ mod vosk;
 mod wyoming;
 
 pub use engines::Engines;
-pub use gemini_live::{
-    LiveAuth, LiveEndpoint, LiveEvent, LiveFunctionCall, LiveSetup, LiveSink, LiveStream,
-    LiveToolResult,
-};
 pub use local::Local;
 pub use models::{AskError, ListAsk, Model, ModelList};
 pub use presets::{Account, Decisions, Need, PRESETS, Preset, Proto, preset};

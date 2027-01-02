@@ -16,7 +16,7 @@ use tokio::time::timeout;
 
 use crate::brain::{Brain, Ctx};
 use crate::clips::{BROKE, SORRY};
-use crate::config::{ALICE, matches_wake};
+use crate::config::ALICE;
 use crate::corpus::Utterance;
 use crate::hear::{Heard, Whole, hear, nothing_said};
 use crate::live_turn;
@@ -45,14 +45,9 @@ pub(crate) async fn run(b: Arc<Brain>, st: Arc<Station>, mic: Mic, spot: Spot) -
         return false;
     }
     let live = b.live();
-    if let Some(live_wake) = &live.config.live.wake
-        && let Some(heard_word) = word.as_deref()
-        && matches_wake(heard_word, live_wake)
-    {
-        return live_turn::run(b, st, mic, audio).await;
-    }
     let own = !live.config.models.is_empty();
-    let by = if own {
+    let talks = live.config.talks_live(word.as_deref());
+    let by = if own || talks {
         Answerer::Model
     } else {
         Answerer::Alice
@@ -65,8 +60,12 @@ pub(crate) async fn run(b: Arc<Brain>, st: Arc<Station>, mic: Mic, spot: Spot) -
     };
     let _duck = st.volume.duck();
     let turn = Turn::new(c, &st);
-    let whole = whole_phrase(phrase);
     b.manner.begin();
+    if talks {
+        live_turn::talk(&turn, &mic, audio).await;
+        return false;
+    }
+    let whole = whole_phrase(phrase);
     let status = b.cloud.status().borrow().clone();
     if !own && status != Status::Online {
         turn.unavailable(status.text()).await;
@@ -148,9 +147,9 @@ fn without_word<'a>(text: &'a str, word: Option<&str>) -> &'a str {
     }
 }
 
-struct Turn<'a> {
-    c: Ctx<'a>,
-    st: &'a Station,
+pub(crate) struct Turn<'a> {
+    pub c: Ctx<'a>,
+    pub st: &'a Station,
     light: Mutex<Option<Hold>>,
 }
 
@@ -163,7 +162,7 @@ impl<'a> Turn<'a> {
         }
     }
 
-    fn enter(&self, phase: Phase) {
+    pub fn enter(&self, phase: Phase) {
         self.st.phase(phase);
         let show = match phase {
             Phase::Listening => Show::Listening,
@@ -174,14 +173,14 @@ impl<'a> Turn<'a> {
         *lock(&self.light) = Some(light);
     }
 
-    async fn cue(&self, cue: Cue) {
+    pub async fn cue(&self, cue: Cue) {
         let level = self.c.b.manner.level(false);
         let playing = self.st.output.cue(cue, level);
         let _ = timeout(CUE_MAX, playing.wait()).await;
     }
 
     /// Nobody answers, and no clip can say so.
-    async fn unavailable(&self, why: &str) {
+    pub async fn unavailable(&self, why: &str) {
         self.c.trace.over(Outcome::Failed, why);
         self.st.leds.flash(Flash::Error);
         let cue = match self.st.output.has(Cue::Unavailable) {
@@ -194,7 +193,7 @@ impl<'a> Turn<'a> {
         let _ = timeout(CUE_MAX * 3, playing.wait()).await;
     }
 
-    async fn cancel(&self, why: &str) {
+    pub async fn cancel(&self, why: &str) {
         self.c.trace.over(Outcome::Dropped, why);
         self.st.leds.flash(Flash::Cancel);
         self.cue(Cue::Cancel).await;

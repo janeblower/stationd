@@ -15,6 +15,7 @@ use tokio::time::{Instant, interval, timeout};
 
 use crate::api::{ANSWER_LIMIT, Api, address, bad, transport};
 use crate::fallback::Cooldowns;
+use crate::gemini_live::{self, LiveEndpoint};
 use crate::models::{AskError, ListAsk, Lists, Model, ModelList};
 use crate::status::{Checked, ProviderStatus, describe};
 use crate::{
@@ -314,50 +315,27 @@ impl Engines {
         &self.0.shared.local
     }
 
-    /// Resolves the WebSocket endpoint and credentials for a Gemini Live
-    /// session backed by `provider` (and optional custom `url` override).
+    /// Where `provider` holds its live conversations; `url` is an address of
+    /// their own. Without one only Google has them: the key of another service
+    /// must not go there.
     pub fn live_endpoint(
         &self,
         provider: &str,
-        custom_url: Option<&str>,
-    ) -> Result<crate::LiveEndpoint, ProviderError> {
-        let source = self.0.sources.get(provider);
-        let key = source
-            .and_then(|s| s.key.clone())
-            .or_else(|| read_key(&self.0.dir, provider));
-        let preset_id = source
-            .and_then(|s| s.preset.map(|p| p.id))
-            .or_else(|| preset(provider).map(|p| p.id));
-        let provider_url = self
-            .0
-            .settings
-            .providers
-            .get(provider)
-            .and_then(|p| p.url.as_deref());
-        let url = crate::gemini_live::resolve_url(custom_url, provider_url)?;
-        let is_google_default = url == crate::gemini_live::DEFAULT_URL
-            || reqwest::Url::parse(&url)
-                .ok()
-                .and_then(|u| u.host_str().map(str::to_owned))
-                .as_deref()
-                == Some("generativelanguage.googleapis.com");
-        let auth = match (&key, preset_id, is_google_default) {
-            (None, _, _) => crate::LiveAuth::None,
-            (Some(_), _, true) | (Some(_), Some("gemini"), _) => crate::LiveAuth::GoogleKey,
-            (Some(_), _, false) => crate::LiveAuth::Bearer,
-        };
-        if key.is_none()
-            && (is_google_default
-                || source
-                    .and_then(|s| s.preset)
-                    .is_some_and(|p| p.needs.contains(&Need::Key)))
-        {
-            return Err(ProviderError::Status {
-                status: 401,
-                body: format!("нужен ключ для «{provider}»"),
-            });
+        url: Option<&str>,
+    ) -> Result<LiveEndpoint, ProviderError> {
+        let url = url.filter(|u| !u.trim().is_empty());
+        let source = self.0.source(provider)?;
+        let google = source.preset.is_some_and(|p| p.id == "gemini");
+        let own = self.0.settings.providers.get(provider);
+        let own = own.and_then(|p| p.url.as_deref());
+        if !google && url.is_none() {
+            return Err(unable(provider));
         }
-        Ok(crate::LiveEndpoint { url, key, auth })
+        Ok(LiveEndpoint {
+            url: gemini_live::address(url, own)?,
+            key: source.key.clone(),
+            bearer: !google,
+        })
     }
 
     /// What the provider offers, saved or only being typed in.
@@ -527,6 +505,19 @@ fn ask_error(target: &Target, err: &ProviderError) -> AskError {
 }
 
 impl Inner {
+    /// Of the settings, with its key if it needs one.
+    fn source(&self, provider: &str) -> Result<&Source, ProviderError> {
+        let source = self.sources.get(provider);
+        let source = source.ok_or_else(|| transport(format!("no provider {provider}")))?;
+        match source.locked() {
+            true => Err(ProviderError::Status {
+                status: 401,
+                body: "no key".into(),
+            }),
+            false => Ok(source),
+        }
+    }
+
     /// Whom to ask for `stage`; an error costs no round trip.
     fn target(
         &self,
@@ -534,17 +525,10 @@ impl Inner {
         stage: Stage,
         model: Option<&str>,
     ) -> Result<&Target, ProviderError> {
-        let source = self.sources.get(provider);
-        let source = source.ok_or_else(|| transport(format!("no provider {provider}")))?;
+        let source = self.source(provider)?;
         let target = source.target.as_ref().map_err(transport)?;
         if !source.preset.is_some_and(|p| p.stages.contains(&stage)) {
             return Err(unable(provider));
-        }
-        if source.locked() {
-            return Err(ProviderError::Status {
-                status: 401,
-                body: "no key".into(),
-            });
         }
         if self.broke(provider) && !model.is_some_and(|m| m.ends_with(":free")) {
             return Err(ProviderError::NoCredits);
