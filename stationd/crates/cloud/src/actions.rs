@@ -13,10 +13,9 @@ use crate::proto::directive::{
 use crate::proto::struct_json;
 
 const SNOOZE_S: i64 = 5 * 60;
-/// Loudness of the stock player's output, matching `maind`.
+/// Loudness of the stock player's output.
 const TARGET_LUFS: f64 = -14.0;
 const MAX_TRUE_PEAK_DB: f64 = -1.0;
-const MAX_NORMALIZATION_DB: f64 = 20.0;
 
 /// A server action to send back to the cloud.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -306,20 +305,15 @@ fn play(json: &Value) -> Act {
     Act::Play(Box::new(stream), Box::new(callbacks))
 }
 
-/// The gain that evens out the loudness, short of clipping, matching `maind`
-/// (`integrated_loudness` in LUFS, `true_peak` in dBTP).
+/// The gain that evens out the loudness, short of clipping. The peak is in
+/// dB and may be above zero.
 fn gain_db(normalization: &Value) -> f64 {
     let Some(lufs) = normalization["integrated_loudness"].as_f64() else {
         return 0.0;
     };
-    let mut gain = TARGET_LUFS - lufs;
-    if gain >= 0.0
-        && let Some(true_peak) = normalization["true_peak"].as_f64()
-        && gain + true_peak > MAX_TRUE_PEAK_DB
-    {
-        gain = (MAX_TRUE_PEAK_DB - true_peak).max(0.0);
-    }
-    gain.clamp(-24.0, MAX_NORMALIZATION_DB)
+    let peak = normalization["true_peak"].as_f64();
+    let room = peak.map_or(f64::INFINITY, |peak| (MAX_TRUE_PEAK_DB - peak).max(0.0));
+    (TARGET_LUFS - lufs).min(room).clamp(-24.0, 20.0)
 }
 
 fn add_timer(d: &Directive, json: &Value) -> Option<Act> {
