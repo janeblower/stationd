@@ -1,6 +1,6 @@
 //! One turn: from the wake word to the end of the answer.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -47,6 +47,7 @@ pub(crate) async fn run(b: Arc<Brain>, st: Arc<Station>, spot: Spot) -> bool {
     }
     let live = b.live();
     let own = !live.config.models.is_empty();
+    server_eou.store(!own, Ordering::Relaxed);
     let by = if own {
         Answerer::Model
     } else {
@@ -71,7 +72,7 @@ pub(crate) async fn run(b: Arc<Brain>, st: Arc<Station>, spot: Spot) -> bool {
     let answer = async {
         match own {
             true => turn.own(word.as_deref(), audio, whole).await,
-            false => turn.whole(audio, whole, server_eou).await,
+            false => turn.whole(audio, whole).await,
         }
     };
     let ((), again) = tokio::join!(turn.cue(Cue::Listening), answer);
@@ -371,8 +372,7 @@ impl<'a> Turn<'a> {
     }
 
     /// Alice takes the phrase with its sound and does herself what it asks for.
-    async fn whole(&self, audio: Blocks, phrase: Whole, server_eou: Arc<AtomicBool>) -> bool {
-        server_eou.store(true, Ordering::Relaxed);
+    async fn whole(&self, audio: Blocks, phrase: Whole) -> bool {
         let mut events = self.c.b.cloud.voice_turn(audio);
         let mut heard = String::new();
         let mut silence = std::pin::pin!(self.silence(&phrase).fuse());
@@ -455,6 +455,8 @@ impl<'a> Turn<'a> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicBool;
+
     use super::*;
     use crate::testing::{Fakes, phrase, station};
     use serde_json::json;
