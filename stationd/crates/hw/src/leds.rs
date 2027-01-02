@@ -29,6 +29,9 @@ const VOLUME_FADE_STEPS: usize = 13;
 const VOLUME_FADE_EVERY: Duration = Duration::from_millis(33);
 const VOLUME_MAX: usize = 10;
 
+/// The priority of lights that only tell of a state.
+const BACKGROUND: u8 = 2;
+
 /// A lasting light.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Show {
@@ -74,9 +77,7 @@ impl Show {
         }
     }
 
-    /// Higher-priority lights stay visible over background holds (e.g. a
-    /// passive notification or Bluetooth status does not hide Ringing or
-    /// Listening). Equal priorities still break by newest hold.
+    /// Of several the highest is seen, and the newest of equal ones.
     fn priority(self) -> u8 {
         match self {
             Self::Listening | Self::Thinking | Self::Speaking | Self::Ringing => 5,
@@ -140,8 +141,7 @@ impl State {
 
 pub struct Leds(watch::Sender<State>);
 
-/// Keeps a [`Show`] lit; of several the newest is seen, and dropped it gives
-/// way to the one before.
+/// Keeps a [`Show`] lit; dropped, it gives way to what else is held.
 #[must_use = "dropped, the light goes out"]
 pub struct Hold {
     leds: Arc<Leds>,
@@ -223,7 +223,8 @@ struct Screen {
     patterns: PathBuf,
     skip: &'static [String],
     loaded: HashMap<&'static str, Option<Pattern>>,
-    /// Shown while the microphones are off and nothing else is.
+    /// Shown while the microphones are off and nothing above
+    /// [`BACKGROUND`] is.
     muted: Option<Frame>,
     /// Where the corrections for each color of the body are.
     colors: Option<PathBuf>,
@@ -326,27 +327,20 @@ impl Screen {
         {
             return Picture::Flash(n, flash);
         }
-        let mut holds: Vec<(u64, Show)> = state.holds.clone();
-        holds.sort_by_key(|&(id, show)| (show.priority(), id));
-        let mut best = None;
-        for (_, show) in holds.into_iter().rev() {
+        let mut holds = state.holds.clone();
+        holds.sort_by_key(|(id, show)| (show.priority(), *id));
+        let shown = holds.into_iter().rev().find_map(|(_, show)| {
             let pro = show.pro_file().filter(|_| state.pro);
-            if let Some(file) = [pro, Some(show.file())]
-                .into_iter()
-                .flatten()
-                .find(|file| self.pattern(file).is_some())
-            {
-                best = Some((show.priority(), file));
-                break;
-            }
+            let mut files = [pro, Some(show.file())].into_iter().flatten();
+            let file = files.find(|file| self.pattern(file).is_some())?;
+            Some((show.priority(), file))
+        });
+        match shown {
+            Some((priority, file)) if priority > BACKGROUND => Picture::Show(file),
+            _ if state.mic_off && self.muted.is_some() => Picture::Muted,
+            Some((_, file)) => Picture::Show(file),
+            None => Picture::Dark,
         }
-        if state.mic_off && self.muted.is_some() && best.is_none_or(|(prio, _)| prio <= 2) {
-            return Picture::Muted;
-        }
-        if let Some((_, file)) = best {
-            return Picture::Show(file);
-        }
-        Picture::Dark
     }
 
     /// The frame `step` steps into `picture`, and for how long if not until
