@@ -57,6 +57,7 @@
 | `user_voice.noise` | `true` | В шуме отвечать короче и переспрашивать |
 | `user_voice.tempo` | `true` | Говорить в темпе собеседника |
 | `record_phrases` | `false` | Складывать фразы в `recordings/`, до 1 ГБ, чтобы потом учить распознавание |
+| [`live`](#live) | выключено | Живой голосовой разговор Gemini Live по отдельному слову активации |
 | `speaker.wake` | `["alisa"]` | Слова активации, по именам штатных моделей из `spotter_models/activation` |
 | `speaker.led_color` | `null` | Цвет корпуса Лайта: `beige`, `green`, `pink`, `purple`, `red`, `yellow` |
 | `speaker.wifi_country` | `"RU"` | Страна для каналов Wi-Fi |
@@ -99,6 +100,33 @@
 | `timeout_ms` | Как у `hearing` |
 
 Во всех трёх списках `{"provider": "alice"}` ставит Алису раньше, чем в конец.
+
+### `live`
+
+Живой голосовой разговор по WebSocket (`BidiGenerateContent`) с нативным голосом,
+перебиванием и непрерывным диалогом. Выбранное слово запускает Gemini Live, а
+остальные слова активации (например «Алиса») работают как обычно.
+
+| Ключ | По умолчанию | Что это |
+|---|---|---|
+| `wake` | `null` | Слово активации (например `"yandex"`). `null` — выключено |
+| `provider` | `"gemini"` | Сервис из `providers`, ключ берётся из `keys/providers/<имя>` |
+| `url` | `null` | Свой адрес WebSocket (`wss://...`) или HTTP(S) прокси; без него — официальный Google Gemini Live |
+| `model` | `"gemini-live-1"` | Модель Gemini Live |
+| `voice` | `null` | Голос (`Aoede`, `Puck`, `Charon`, `Kore`, `Fenrir`, `Leda`, `Orus`, `Zephyr`) |
+| `prompt` | `null` | Свой характер; без него берётся общий `prompt` |
+| `search` | `true` | Поиск в интернете (Google Search) |
+| `tools` | `true` | Доступ к навыкам и инструментам колонки |
+| `barge_in` | `true` | Передавать микрофон во время речи Gemini (перебивание голосом, как на телефоне) |
+| `idle_timeout_s` | `30` | Секунд тишины после ответа до закрытия разговора (не меньше 5) |
+
+```json
+{
+  "providers": {"gemini": {}},
+  "speaker": {"wake": ["alisa", "yandex"]},
+  "live": {"wake": "yandex", "voice": "Aoede"}
+}
+```
 
 ### `router`
 

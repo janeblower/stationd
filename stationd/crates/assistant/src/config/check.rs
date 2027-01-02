@@ -25,6 +25,7 @@ pub(super) fn check(config: &Config) -> Result<(), EditError> {
         return Err(invalid("timezone", format!("нет такого пояса: {zone}")));
     }
     check_speaker(&config.speaker)?;
+    check_live(config)?;
     if config.panel.listen.parse::<SocketAddr>().is_err() {
         return Err(invalid("panel.listen", "нужны адрес и порт: 0.0.0.0:8080"));
     }
@@ -119,6 +120,39 @@ fn check_speaker(speaker: &super::Speaker) -> Result<(), EditError> {
     Ok(())
 }
 
+fn check_live(config: &Config) -> Result<(), EditError> {
+    let live = &config.live;
+    if let Some(wake) = &live.wake
+        && !is_word(wake)
+    {
+        return Err(invalid("live.wake", "нет такого слова"));
+    }
+    if !is_word(&live.provider) || live.provider == ALICE {
+        return Err(invalid("live.provider", "нет такого сервиса"));
+    }
+    if live.wake.is_some()
+        && !config.providers.contains_key(&live.provider)
+        && preset(&live.provider).is_none()
+    {
+        return Err(invalid(
+            "live.provider",
+            format!("«{}» не настроен", live.provider),
+        ));
+    }
+    if let Some(url) = live.url.as_deref().map(str::trim).filter(|u| !u.is_empty())
+        && let Err(err) = stationd_providers::gemini_live::normalize_ws_url(url)
+    {
+        return Err(invalid("live.url", err));
+    }
+    if live.wake.is_some() && live.model.trim().is_empty() {
+        return Err(invalid("live.model", "нужно имя модели"));
+    }
+    if live.idle_timeout_s < 5 {
+        return Err(invalid("live.idle_timeout_s", "не меньше 5 секунд"));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -171,6 +205,19 @@ mod tests {
                 "speaker.wifi_country",
             ),
             (json!({"panel": {"listen": "here"}}), "panel.listen"),
+            (json!({"live": {"wake": "../x"}}), "live.wake"),
+            (
+                json!({"live": {"wake": "yandex", "url": "ftp://bad"}}),
+                "live.url",
+            ),
+            (
+                json!({"live": {"wake": "yandex", "model": " "}}),
+                "live.model",
+            ),
+            (
+                json!({"live": {"idle_timeout_s": 2}}),
+                "live.idle_timeout_s",
+            ),
         ];
         for (config, place) in cases {
             let Err(EditError::Invalid { path, .. }) = from_value(config) else {

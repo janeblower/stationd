@@ -20,8 +20,9 @@ const DRIFT: f32 = 2e-3;
 const ERROR_SMOOTH: f32 = 0.9;
 /// How much of the last frame's echo is still expected in this one.
 const ECHO_TAIL: f32 = 0.6;
-/// The postfilter never cuts deeper: -20 dB.
-const FLOOR: f32 = 0.1;
+/// The postfilter never cuts deeper: -34 dB (suppresses nonlinear speaker
+/// distortion when only echo is present, while double-talk keeps gain ~1).
+const FLOOR: f32 = 0.02;
 /// Weight of the previous frame in the decision-directed SNR.
 const DECISION: f32 = 0.9;
 

@@ -46,6 +46,7 @@ pub struct Config {
     pub user_voice: UserVoice,
     /// Keeps the phrases to train a recognizer on.
     pub record_phrases: bool,
+    pub live: LiveConfig,
     pub speaker: Speaker,
     pub panel: Panel,
 }
@@ -67,8 +68,61 @@ impl Default for Config {
             fillers: Fillers::default(),
             user_voice: UserVoice::default(),
             record_phrases: false,
+            live: LiveConfig::default(),
             speaker: Speaker::default(),
             panel: Panel::default(),
+        }
+    }
+}
+
+/// Bidirectional real-time voice session (Gemini Live API) triggered by a
+/// dedicated wake word.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LiveConfig {
+    /// Wake word that starts a live conversation (e.g. `"yandex"`).
+    /// `None` disables live voice sessions.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wake: Option<String>,
+    /// Provider id from `providers` whose key (`keys/providers/<provider>`)
+    /// is used; defaults to `"gemini"`.
+    pub provider: String,
+    /// Optional custom WebSocket or HTTP(S) endpoint URL (e.g. reverse proxy
+    /// or compatible gateway).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// Native-audio model id (the `models/` prefix is added automatically).
+    pub model: String,
+    /// Optional prebuilt voice name (`Aoede`, `Puck`, `Charon`, `Kore`, `Fenrir`, ...).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub voice: Option<String>,
+    /// Optional system prompt override for live sessions.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+    /// Enable Google Search grounding tool inside Gemini Live.
+    pub search: bool,
+    /// Expose stationd skills/tools to Gemini Live.
+    pub tools: bool,
+    /// Allow streaming microphone audio to Gemini while the speaker is talking
+    /// (full-duplex voice barge-in).
+    pub barge_in: bool,
+    /// Seconds of silence after the last turn before ending the live session.
+    pub idle_timeout_s: u64,
+}
+
+impl Default for LiveConfig {
+    fn default() -> Self {
+        Self {
+            wake: None,
+            provider: "gemini".into(),
+            url: None,
+            model: stationd_providers::gemini_live::DEFAULT_MODEL.into(),
+            voice: None,
+            prompt: None,
+            search: true,
+            tools: true,
+            barge_in: true,
+            idle_timeout_s: 30,
         }
     }
 }
@@ -213,6 +267,28 @@ impl Config {
             skills: self.skills.clone(),
         }
     }
+
+    /// All wake words to load: `speaker.wake` plus `live.wake` if configured.
+    pub fn wake_words(&self) -> Vec<String> {
+        let mut words = self.speaker.wake.clone();
+        if let Some(live_wake) = &self.live.wake
+            && !words.iter().any(|w| w == live_wake)
+        {
+            words.push(live_wake.clone());
+        }
+        words
+    }
+}
+
+/// Whether a wake-word hit from the spotter (e.g. `"яндекс"`) matches a
+/// configured wake-word model name (e.g. `"yandex"`).
+pub fn matches_wake(spot_word: &str, config_wake: &str) -> bool {
+    let canonical = |s: &str| match s.trim().to_lowercase().as_str() {
+        "alisa" | "алиса" => "alisa".to_owned(),
+        "yandex" | "яндекс" => "yandex".to_owned(),
+        other => other.to_owned(),
+    };
+    canonical(spot_word) == canonical(config_wake)
 }
 
 const FILE: &str = "config.json";
@@ -378,5 +454,28 @@ mod tests {
         assert!(matches!(without.models[..], [Who::Route(_)]));
         assert!(without.hearing.is_empty());
         assert!(matches!(without.voices[..], [Who::Route(_)]));
+    }
+
+    #[test]
+    fn live_wake_word_matching_and_dedup() {
+        assert!(matches_wake("яндекс", "yandex"));
+        assert!(matches_wake("Яндекс", "yandex"));
+        assert!(matches_wake("yandex", "yandex"));
+        assert!(matches_wake("алиса", "alisa"));
+        assert!(!matches_wake("алиса", "yandex"));
+        assert!(matches_wake("gemini", "gemini"));
+
+        let config: Config = serde_json::from_value(json!({
+            "live": {"wake": "yandex"}
+        }))
+        .unwrap();
+        assert_eq!(config.wake_words(), ["alisa", "yandex"]);
+
+        let config: Config = serde_json::from_value(json!({
+            "speaker": {"wake": ["alisa", "yandex"]},
+            "live": {"wake": "yandex"}
+        }))
+        .unwrap();
+        assert_eq!(config.wake_words(), ["alisa", "yandex"]);
     }
 }

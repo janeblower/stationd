@@ -314,6 +314,52 @@ impl Engines {
         &self.0.shared.local
     }
 
+    /// Resolves the WebSocket endpoint and credentials for a Gemini Live
+    /// session backed by `provider` (and optional custom `url` override).
+    pub fn live_endpoint(
+        &self,
+        provider: &str,
+        custom_url: Option<&str>,
+    ) -> Result<crate::LiveEndpoint, ProviderError> {
+        let source = self.0.sources.get(provider);
+        let key = source
+            .and_then(|s| s.key.clone())
+            .or_else(|| read_key(&self.0.dir, provider));
+        let preset_id = source
+            .and_then(|s| s.preset.map(|p| p.id))
+            .or_else(|| preset(provider).map(|p| p.id));
+        let provider_url = self
+            .0
+            .settings
+            .providers
+            .get(provider)
+            .and_then(|p| p.url.as_deref());
+        let url = crate::gemini_live::resolve_url(custom_url, provider_url)?;
+        let is_google_default = url == crate::gemini_live::DEFAULT_URL
+            || reqwest::Url::parse(&url)
+                .ok()
+                .and_then(|u| u.host_str().map(str::to_owned))
+                .as_deref()
+                == Some("generativelanguage.googleapis.com");
+        let auth = match (&key, preset_id, is_google_default) {
+            (None, _, _) => crate::LiveAuth::None,
+            (Some(_), _, true) | (Some(_), Some("gemini"), _) => crate::LiveAuth::GoogleKey,
+            (Some(_), _, false) => crate::LiveAuth::Bearer,
+        };
+        if key.is_none()
+            && (is_google_default
+                || source
+                    .and_then(|s| s.preset)
+                    .is_some_and(|p| p.needs.contains(&Need::Key)))
+        {
+            return Err(ProviderError::Status {
+                status: 401,
+                body: format!("нужен ключ для «{provider}»"),
+            });
+        }
+        Ok(crate::LiveEndpoint { url, key, auth })
+    }
+
     /// What the provider offers, saved or only being typed in.
     pub async fn models(&self, a: &ListAsk) -> Result<ModelList, AskError> {
         scripted!(self, script => script.models(a));

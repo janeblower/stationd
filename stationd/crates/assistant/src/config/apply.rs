@@ -146,8 +146,24 @@ fn addresses(folders: &Folders, config: &Config, id: &str) -> Vec<String> {
             let url = provider.and_then(|p| p.url.clone());
             let own = provider.map_or_else(|| preset(id), |p| preset_of(id, p));
             let url = url.or_else(|| own?.url.map(str::to_owned));
-            let url = url.map(|u| u.trim_end_matches('/').to_owned());
-            url.into_iter().collect()
+            let mut urls: Vec<String> = url
+                .map(|u| u.trim_end_matches('/').to_owned())
+                .into_iter()
+                .collect();
+            if config.live.provider == id
+                && let Some(live_url) = config
+                    .live
+                    .url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|u| !u.is_empty())
+            {
+                let live_url = live_url.trim_end_matches('/').to_owned();
+                if !urls.contains(&live_url) {
+                    urls.push(live_url);
+                }
+            }
+            urls
         }
         ["integrations", folder, key] => folders.addresses(folder, key, &config.values()),
         _ => Vec::new(),

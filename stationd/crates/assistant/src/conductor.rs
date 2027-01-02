@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
 
-use stationd_core::{By, Command, Heeding, Phase, Speaker, Stream, What, Word};
+use stationd_core::{By, Command, Heeding, Mic, Phase, Speaker, Stream, What, Word};
 use stationd_helpers::journal::log;
 use stationd_player::{Cue, Level, Player};
 use stationd_wake::Heard;
@@ -26,6 +26,7 @@ const MELODY_WITHIN: Duration = Duration::from_secs(8);
 pub(crate) struct Conductor {
     brain: Arc<Brain>,
     station: Arc<Station>,
+    mic: Mic,
     heard: mpsc::UnboundedReceiver<Heard>,
     orders: mpsc::UnboundedReceiver<Order>,
     /// Starts a phrase without a wake word.
@@ -90,6 +91,7 @@ impl Conductor {
     pub fn new(
         brain: Arc<Brain>,
         station: Arc<Station>,
+        mic: Mic,
         heard: mpsc::UnboundedReceiver<Heard>,
         orders: mpsc::UnboundedReceiver<Order>,
         listen: mpsc::UnboundedSender<()>,
@@ -97,6 +99,7 @@ impl Conductor {
         Self {
             brain,
             station,
+            mic,
             heard,
             orders,
             listen,
@@ -112,7 +115,12 @@ impl Conductor {
                 heard = self.heard.recv() => match heard {
                     Some(Heard::Spot(spot)) => {
                         self.cut("the wake word").await;
-                        let turn = turn::run(self.brain.clone(), self.station.clone(), spot);
+                        let turn = turn::run(
+                            self.brain.clone(),
+                            self.station.clone(),
+                            self.mic.clone(),
+                            spot,
+                        );
                         self.start(Kind::Turn, turn);
                     }
                     Some(Heard::Word(word)) => self.obey(word),
@@ -412,7 +420,14 @@ mod tests {
             let station = Arc::new(station);
             let (heard, spots) = mpsc::unbounded_channel();
             let (listen, listens) = mpsc::unbounded_channel();
-            let conductor = Conductor::new(brain.clone(), station.clone(), spots, orders, listen);
+            let conductor = Conductor::new(
+                brain.clone(),
+                station.clone(),
+                Mic::new(),
+                spots,
+                orders,
+                listen,
+            );
             tokio::spawn(conductor.run());
             Self {
                 brain,

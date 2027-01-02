@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use futures_util::FutureExt;
 use stationd_cloud::{Status, TurnEvent};
-use stationd_core::{Blocks, End, Phase, Phrase, ProviderError, Speaker, Spot};
+use stationd_core::{Blocks, End, Mic, Phase, Phrase, ProviderError, Speaker, Spot};
 use stationd_helpers::journal::log;
 use stationd_helpers::lock;
 use stationd_hw::{Flash, Hold, Show};
@@ -16,9 +16,10 @@ use tokio::time::timeout;
 
 use crate::brain::{Brain, Ctx};
 use crate::clips::{BROKE, SORRY};
-use crate::config::ALICE;
+use crate::config::{ALICE, matches_wake};
 use crate::corpus::Utterance;
 use crate::hear::{Heard, Whole, hear, nothing_said};
+use crate::live_turn;
 use crate::router::only_stops;
 use crate::speak::speak;
 use crate::station::Station;
@@ -31,7 +32,7 @@ use crate::turns::{Answerer, Outcome};
 const CUE_MAX: Duration = Duration::from_secs(2);
 
 /// Answers the phrase of `spot`; gives whether to listen again.
-pub(crate) async fn run(b: Arc<Brain>, st: Arc<Station>, spot: Spot) -> bool {
+pub(crate) async fn run(b: Arc<Brain>, st: Arc<Station>, mic: Mic, spot: Spot) -> bool {
     let Spot {
         word,
         audio,
@@ -44,6 +45,12 @@ pub(crate) async fn run(b: Arc<Brain>, st: Arc<Station>, spot: Spot) -> bool {
         return false;
     }
     let live = b.live();
+    if let Some(live_wake) = &live.config.live.wake
+        && let Some(heard_word) = word.as_deref()
+        && matches_wake(heard_word, live_wake)
+    {
+        return live_turn::run(b, st, mic, audio).await;
+    }
     let own = !live.config.models.is_empty();
     let by = if own {
         Answerer::Model
@@ -476,7 +483,7 @@ mod tests {
     async fn turn(fakes: &mut Fakes, spot: Spot) -> (Vec<Played>, Option<crate::Turn>, bool) {
         let b = fakes.brain().await;
         let (st, played, _orders) = station(&fakes.dir);
-        let again = run(b.clone(), Arc::new(st), spot).await;
+        let again = run(b.clone(), Arc::new(st), Mic::new(), spot).await;
         let turn = b.turns.page(1, None).0.pop();
         let played = lock(&played).clone();
         (played, turn, again)
@@ -637,7 +644,7 @@ mod tests {
             phrase,
             ..spot(End::Silence, true)
         };
-        run(b, st.clone(), spot).await;
+        run(b, st.clone(), Mic::new(), spot).await;
         assert_eq!(st.state().phase, Phase::Thinking);
     }
 

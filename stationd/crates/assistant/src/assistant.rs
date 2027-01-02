@@ -77,7 +77,7 @@ pub fn start(p: Parts) -> Arc<Assistant> {
     let upkeep = tokio::spawn(live.engines.clone().maintain());
     let brain = Arc::new(think_with(live, &dir, profile, p.gate.clone(), &station));
 
-    let words = watch::channel(config.speaker.wake.clone()).0;
+    let words = watch::channel(config.wake_words()).0;
     let (listen, listens) = mpsc::unbounded_channel();
     let (heard, deaf) = stationd_wake::start(
         &dir,
@@ -88,7 +88,14 @@ pub fn start(p: Parts) -> Arc<Assistant> {
         listens,
         check(brain.clone()),
     );
-    let conductor = Conductor::new(brain.clone(), station.clone(), heard, ordered, listen);
+    let conductor = Conductor::new(
+        brain.clone(),
+        station.clone(),
+        p.mic.clone(),
+        heard,
+        ordered,
+        listen,
+    );
     tokio::spawn(conductor.run());
     let (setup, setup_held) = mpsc::unbounded_channel();
     tokio::spawn(station.clone().follow(asked, setup));
@@ -204,9 +211,10 @@ impl Assistant {
         if let Some(body) = &self.body {
             body.station.set_tz(live.tz.clone());
             body.station.leds.color(config.speaker.led_color.as_deref());
+            let wake = config.wake_words();
             body.words.send_if_modified(|words| {
-                let new = *words != config.speaker.wake;
-                words.clone_from(&config.speaker.wake);
+                let new = *words != wake;
+                *words = wake;
                 new
             });
             let upkeep = tokio::spawn(live.engines.clone().maintain());

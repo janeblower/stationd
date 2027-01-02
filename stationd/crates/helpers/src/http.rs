@@ -120,6 +120,29 @@ impl Resolve for Names {
     }
 }
 
+/// Installs the process-wide rustls ring provider and connects a TCP socket to
+/// `host:port` using the firewall-checked DNS resolver.
+pub async fn dial_tcp(host: &str, port: u16) -> Result<tokio::net::TcpStream, Error> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let mut addrs = resolve(host).await.map_err(Error::Transport)?;
+    for addr in &mut addrs {
+        addr.set_port(port);
+    }
+    if addrs.is_empty() {
+        return Err(Error::Transport(format!("адрес {host} не находится")));
+    }
+    match tokio::time::timeout(CONNECT_TIMEOUT, tokio::net::TcpStream::connect(&addrs[..])).await {
+        Ok(Ok(tcp)) => {
+            let _ = tcp.set_nodelay(true);
+            Ok(tcp)
+        }
+        Ok(Err(err)) => Err(Error::Transport(
+            plain(&err).map_or_else(|| err.to_string(), str::to_owned),
+        )),
+        Err(_) => Err(Error::Timeout),
+    }
+}
+
 /// The one client of the process, for everything but Yandex.
 ///
 /// # Panics

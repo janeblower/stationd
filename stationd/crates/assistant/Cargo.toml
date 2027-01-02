@@ -30,6 +30,7 @@ tokio.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+base64.workspace = true
 stationd-cloud = { workspace = true, features = ["testing"] }
 stationd-core = { workspace = true, features = ["testing"] }
 stationd-helpers = { workspace = true, features = ["testing"] }
@@ -38,6 +39,7 @@ stationd-player = { workspace = true, features = ["testing"] }
 stationd-providers = { workspace = true, features = ["testing"] }
 stationd-skills = { workspace = true, features = ["testing"] }
 tokio = { workspace = true, features = ["test-util"] }
+tokio-tungstenite.workspace = true
 
 [[example]]
 name = "ask"
