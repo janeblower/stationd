@@ -52,6 +52,13 @@ pub struct AlarmAdd {
     pub alarm: Option<Alarm>,
 }
 
+/// `TAlarmUpdateDirective`.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct AlarmUpdate {
+    #[prost(message, repeated, tag = "2")]
+    pub alarms: Vec<Alarm>,
+}
+
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct Alarm {
     #[prost(string, tag = "1")]

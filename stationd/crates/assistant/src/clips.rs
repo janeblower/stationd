@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use stationd_cloud::Status;
 use stationd_core::{Category, Pcm};
 use stationd_helpers::audio::wav;
 use stationd_helpers::fs::{revision, write_atomic};
@@ -13,7 +14,7 @@ use stationd_helpers::journal::Edge;
 use tokio::sync::Notify;
 
 use crate::brain::{Brain, Live};
-use crate::config::Config;
+use crate::config::{Config, Who};
 use crate::speak::{collect, signature, voices};
 use crate::think::{DONE, NOT_DONE};
 use crate::tone::REASK;
@@ -172,6 +173,9 @@ async fn make_missing(b: &Brain) -> Result<(), String> {
     let Some((key, who)) = order.first() else {
         return Ok(());
     };
+    if matches!(who, Who::Alice | Who::Local) && *b.cloud.status().borrow() != Status::Online {
+        return Ok(());
+    }
     let voice = signature(&live, who);
     b.clips.retain(&texts);
     let missing = texts.iter().filter(|t| !b.clips.path(&voice, t).exists());
@@ -271,5 +275,15 @@ mod tests {
         let made = fakes.cloud_sent().len();
         make_missing(&b).await.unwrap();
         assert_eq!(fakes.cloud_sent().len(), made);
+    }
+
+    #[tokio::test]
+    async fn alice_clips_wait_until_the_cloud_is_online() {
+        let mut fakes = Fakes::new("clips-offline", json!({}));
+        fakes.cloud.status = Status::Connecting;
+        let b = fakes.brain().await;
+        make_missing(&b).await.unwrap();
+        assert!(fakes.cloud_sent().is_empty());
+        assert!(b.clips.any(NO_NETWORK).is_none());
     }
 }

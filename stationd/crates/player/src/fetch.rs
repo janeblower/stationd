@@ -13,6 +13,9 @@ use tokio::time::timeout;
 /// googlevideo slows a whole-file GET to a trickle but serves ranges fast.
 const RANGE: u64 = 1 << 20;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// In a row, of a file that comes in ranges.
+const MAX_RANGE_RETRIES: u32 = 2;
+const RETRY_BASE: Duration = Duration::from_millis(300);
 
 /// The bytes at `url` as they arrive; `endless` is set for a station.
 pub(crate) async fn file(
@@ -22,39 +25,78 @@ pub(crate) async fn file(
     endless: &AtomicBool,
 ) -> Result<()> {
     let mut at = 0;
+    let mut total: Option<u64> = None;
+    let mut retries = 0;
     loop {
         let from = at;
-        let range = format!("bytes={at}-{}", at + RANGE - 1);
-        let mut answer = get(client.get(url.clone()).header(header::RANGE, range)).await?;
-        let icecast = answer
-            .headers()
-            .keys()
-            .any(|k| k.as_str().starts_with("icy-"));
-        let shoutcast = answer.version() == Version::HTTP_09;
-        endless.store(icecast || shoutcast, Ordering::Relaxed);
-        // The ranges of a station are of a made-up length: each would start
-        // over from the live edge.
-        if icecast && answer.status() == StatusCode::PARTIAL_CONTENT {
-            answer = get(client.get(url.clone())).await?;
-        }
-        let total = (answer.status() == StatusCode::PARTIAL_CONTENT)
-            .then(|| total_length(answer.headers()))
-            .flatten();
-        while let Some(bytes) = timeout(REQUEST_TIMEOUT, answer.chunk())
-            .await
-            .context("the stream stands still")?
-            .map_err(http::Error::from)?
-        {
-            at += bytes.len() as u64;
-            if tx.send(bytes.into()).await.is_err() {
-                return Ok(());
+        match fetch_range(&client, &url, &tx, endless, &mut at, &mut total).await {
+            Ok(true) => {
+                if at > from {
+                    retries = 0;
+                }
+            }
+            Ok(false) => return Ok(()),
+            Err(err) => {
+                // A paused player leaves the connection unread till the server
+                // drops it.
+                if total.is_some() && retries < MAX_RANGE_RETRIES && !tx.is_closed() {
+                    retries += 1;
+                    tokio::time::sleep(RETRY_BASE * retries).await;
+                    continue;
+                }
+                return Err(err);
             }
         }
-        match total {
-            Some(total) if at < total && at > from => {}
-            Some(total) if at < total => bail!("nothing past byte {at} of {total}"),
-            _ => return Ok(()),
+    }
+}
+
+/// Fetches one range (or the full stream for live stations) starting at `*at`.
+/// Returns `Ok(true)` when more ranges remain, `Ok(false)` when done.
+async fn fetch_range(
+    client: &Client,
+    url: &Url,
+    tx: &mpsc::Sender<Vec<u8>>,
+    endless: &AtomicBool,
+    at: &mut u64,
+    total: &mut Option<u64>,
+) -> Result<bool> {
+    let from = *at;
+    let range = format!("bytes={from}-{}", from + RANGE - 1);
+    let mut answer = get(client.get(url.clone()).header(header::RANGE, range)).await?;
+    let icecast = answer
+        .headers()
+        .keys()
+        .any(|k| k.as_str().starts_with("icy-"));
+    let shoutcast = answer.version() == Version::HTTP_09;
+    endless.store(icecast || shoutcast, Ordering::Relaxed);
+    // The ranges of a station are of a made-up length: each would start
+    // over from the live edge.
+    if icecast && answer.status() == StatusCode::PARTIAL_CONTENT {
+        answer = get(client.get(url.clone())).await?;
+    }
+    if answer.status() == StatusCode::PARTIAL_CONTENT {
+        *total = total_length(answer.headers());
+    } else if from > 0 {
+        // Server ignored Range on a retry and sent from byte 0; do not
+        // splice a duplicate prefix into the decoder stream.
+        bail!("server did not honor range resume at byte {from}");
+    } else {
+        *total = None;
+    }
+    while let Some(bytes) = timeout(REQUEST_TIMEOUT, answer.chunk())
+        .await
+        .context("the stream stands still")?
+        .map_err(http::Error::from)?
+    {
+        *at += bytes.len() as u64;
+        if tx.send(bytes.into()).await.is_err() {
+            return Ok(false);
         }
+    }
+    match *total {
+        Some(total) if *at < total && *at > from => Ok(true),
+        Some(total) if *at < total => bail!("nothing past byte {} of {total}", *at),
+        _ => Ok(false),
     }
 }
 
@@ -184,5 +226,40 @@ mod tests {
         let (got, endless) = fetch(url).await;
         assert!(got.ends_with(b"\r\n\r\nmp3"), "{got:?}");
         assert!(endless);
+    }
+
+    #[tokio::test]
+    async fn a_ranged_file_recovers_from_a_transient_mid_stream_failure() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicUsize;
+
+        let whole: Vec<u8> = (0..(RANGE * 2 + 10)).map(|i| (i % 251) as u8).collect();
+        let served = whole.clone();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let seen = attempts.clone();
+        let server = MockServer::start().await;
+        Mock::given(path("/track.mp3"))
+            .respond_with(move |req: &Request| {
+                let n = seen.fetch_add(1, Ordering::Relaxed);
+                // Fail the second range request once with 503; retry must resume
+                // seamlessly at the exact byte offset without duplicating data.
+                if n == 1 {
+                    return ResponseTemplate::new(503);
+                }
+                let range = req.headers.get("range").unwrap().to_str().unwrap();
+                let (from, to) = range["bytes=".len()..].split_once('-').unwrap();
+                let from: usize = from.parse().unwrap();
+                let to = to.parse::<usize>().unwrap().min(served.len() - 1);
+                let total = served.len();
+                ResponseTemplate::new(206)
+                    .insert_header("content-range", format!("bytes {from}-{to}/{total}"))
+                    .set_body_bytes(served[from..=to].to_vec())
+            })
+            .mount(&server)
+            .await;
+        let (got, endless) = fetch(format!("{}/track.mp3", server.uri())).await;
+        assert_eq!(got, whole);
+        assert!(!endless);
+        assert_eq!(attempts.load(Ordering::Relaxed), 4);
     }
 }

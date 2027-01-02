@@ -23,6 +23,15 @@ pub struct Bluetooth {
     bus: Arc<Bus>,
 }
 
+/// What BlueZ tells of the adapter and the phones.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BtStatus {
+    pub powered: bool,
+    pub discoverable: bool,
+    pub connected: bool,
+    pub playing: bool,
+}
+
 impl Bluetooth {
     /// `name` is what phones see.
     pub fn new(name: &str) -> Self {
@@ -50,6 +59,10 @@ impl Bluetooth {
         Ok(!self.phones()?.is_empty())
     }
 
+    pub fn status(&self) -> Result<BtStatus> {
+        Ok(parse_status(&self.objects()?))
+    }
+
     /// False when no phone is there to be told.
     pub fn media(&self, m: BtMedia) -> Result<bool> {
         let Some(player) = self.phones()?.into_iter().find_map(|p| p.player) else {
@@ -70,8 +83,12 @@ impl Bluetooth {
     }
 
     fn phones(&self) -> Result<Vec<Phone>> {
+        Ok(connected_phones(&self.objects()?))
+    }
+
+    fn objects(&self) -> Result<String> {
         let method = "org.freedesktop.DBus.ObjectManager.GetManagedObjects";
-        Ok(connected_phones(&(self.bus)("/", method, &[])?))
+        (self.bus)("/", method, &[])
     }
 }
 
@@ -130,6 +147,42 @@ fn connected_phones(printed: &str) -> Vec<Phone> {
             player: player_of(path),
         })
         .collect()
+}
+
+fn parse_status(printed: &str) -> BtStatus {
+    let mut status = BtStatus::default();
+    let (mut path, mut interface, mut key) = ("", "", "");
+    for line in printed.lines().map(str::trim) {
+        if let Some(object) = line.strip_prefix("object path ") {
+            path = object.trim_matches('"');
+        } else if let Some(value) = line.strip_prefix("variant ") {
+            let value = value.trim();
+            match (interface, key) {
+                ("org.bluez.Adapter1", "Powered") if path == ADAPTER => {
+                    status.powered = value == "boolean true";
+                }
+                ("org.bluez.Adapter1", "Discoverable") if path == ADAPTER => {
+                    status.discoverable = value == "boolean true";
+                }
+                ("org.bluez.Device1", "Connected") if value == "boolean true" => {
+                    status.connected = true;
+                }
+                ("org.bluez.MediaTransport1", "State") if value == r#"string "active""# => {
+                    status.playing = true;
+                }
+                ("org.bluez.MediaPlayer1", "Status") if value == r#"string "playing""# => {
+                    status.playing = true;
+                }
+                _ => {}
+            }
+        } else if let Some(word) = line.strip_prefix("string ") {
+            key = word.trim_matches('"');
+            if key.starts_with("org.") {
+                interface = key;
+            }
+        }
+    }
+    status
 }
 
 #[cfg(test)]
@@ -236,5 +289,55 @@ mod tests {
         assert!(bt.connected().is_err());
         assert!(bt.media(BtMedia::Next).is_err());
         assert!(bt.enable(true).is_err());
+    }
+
+    #[test]
+    fn parses_adapter_and_active_transport_status() {
+        let objects = format!(
+            r#"
+      dict entry(
+         object path "/org/bluez/hci0"
+         array [
+            dict entry(
+               string "org.bluez.Adapter1"
+               array [
+                  dict entry(
+                     string "Powered"
+                     variant                         boolean true
+                  )
+                  dict entry(
+                     string "Discoverable"
+                     variant                         boolean false
+                  )
+               ]
+            )
+         ]
+      )
+      dict entry(
+         object path "/org/bluez/hci0/dev_11_22_33_44_55_66/fd0"
+         array [
+            dict entry(
+               string "org.bluez.MediaTransport1"
+               array [
+                  dict entry(
+                     string "State"
+                     variant                         string "active"
+                  )
+               ]
+            )
+         ]
+      )
+{PHONE}"#
+        );
+        let (bt, _) = bluetooth(Some(objects.leak()));
+        assert_eq!(
+            bt.status().unwrap(),
+            BtStatus {
+                powered: true,
+                discoverable: false,
+                connected: true,
+                playing: true,
+            }
+        );
     }
 }

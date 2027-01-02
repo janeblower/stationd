@@ -8,6 +8,8 @@ pub type Color = [u8; 3];
 pub type Frame = Vec<Color>;
 
 const GAMMA: f64 = 2.2;
+/// The stock patterns draw no faster, and each frame is a write to the LEDs.
+const SHORTEST_STEP: Duration = Duration::from_millis(20);
 
 #[derive(Debug, PartialEq)]
 pub struct Pattern {
@@ -20,26 +22,36 @@ impl Pattern {
         let mut frames = Vec::new();
         let mut looped = None;
         let mut gamma = false;
+        let mut smooth: u8 = 0;
         for line in text.lines() {
             let words: Vec<&str> = line.split_whitespace().collect();
             match words.as_slice() {
-                [] | ["no_size_optimization"] | ["smooth", _] => {}
+                [] | ["no_size_optimization"] => {}
                 [comment, ..] if comment.starts_with('#') => {}
                 ["gammacorrection"] => gamma = true,
+                ["smooth", n] => smooth = n.parse().unwrap_or(0),
                 ["loop"] => looped = Some(frames.len()),
                 ["rotate", colors @ .., ms] => {
                     let mut frame = still(colors, leds, gamma)?;
+                    let dur = millis(ms)?;
                     for _ in 0..leds {
-                        frames.push((frame.clone(), millis(ms)?));
+                        push_smoothed(&mut frames, frame.clone(), dur, smooth);
                         frame.rotate_right(1);
                     }
                 }
                 ["gradient", led1, color1, led2, color2, ms] => {
                     let from = (led1.parse().ok()?, color(color1, gamma)?);
                     let to = (led2.parse().ok()?, color(color2, gamma)?);
-                    frames.push((gradient(leds, from, to), millis(ms)?));
+                    push_smoothed(&mut frames, gradient(leds, from, to), millis(ms)?, smooth);
                 }
-                [colors @ .., ms] => frames.push((still(colors, leds, gamma)?, millis(ms)?)),
+                [colors @ .., ms] => {
+                    push_smoothed(
+                        &mut frames,
+                        still(colors, leds, gamma)?,
+                        millis(ms)?,
+                        smooth,
+                    );
+                }
             }
         }
         let looped = looped.filter(|at| *at < frames.len());
@@ -82,6 +94,26 @@ fn millis(text: &str) -> Option<Duration> {
     text.parse().ok().map(Duration::from_millis)
 }
 
+/// Appends `target`, reached from the frame before it in `smooth` even steps
+/// that together last as long as it.
+fn push_smoothed(frames: &mut Vec<(Frame, Duration)>, target: Frame, dur: Duration, smooth: u8) {
+    let fitting = dur.as_millis() / SHORTEST_STEP.as_millis();
+    let steps = u32::from(smooth).min(u32::try_from(fitting).unwrap_or(u32::MAX));
+    let Some((prev, _)) = frames.last().filter(|_| steps > 1).cloned() else {
+        frames.push((target, dur));
+        return;
+    };
+    for step in 1..=steps {
+        let t = f64::from(step) / f64::from(steps);
+        let mixed = prev.iter().zip(&target).map(|(a, b)| mix(*a, *b, t));
+        frames.push((mixed.collect(), dur / steps));
+    }
+}
+
+fn mix(a: Color, b: Color, t: f64) -> Color {
+    std::array::from_fn(|i| (f64::from(a[i]) * (1.0 - t) + f64::from(b[i]) * t).round() as u8)
+}
+
 /// Flat outside of the two LEDs, linear between them.
 fn gradient(leds: usize, from: (usize, Color), to: (usize, Color)) -> Frame {
     let (first, last) = if from.0 <= to.0 {
@@ -93,10 +125,7 @@ fn gradient(leds: usize, from: (usize, Color), to: (usize, Color)) -> Frame {
     (0..leds)
         .map(|led| {
             let t = (led.clamp(first.0, last.0) - first.0) as f64 / span;
-            std::array::from_fn(|i| {
-                let mixed = f64::from(first.1[i]) * (1.0 - t) + f64::from(last.1[i]) * t;
-                mixed.round() as u8
-            })
+            mix(first.1, last.1, t)
         })
         .collect()
 }
@@ -141,5 +170,13 @@ mod tests {
         let red = |n: usize| r.frame(n).unwrap().0.iter().position(|c| *c == [255, 0, 0]);
         assert_eq!([red(0), red(1), red(2)], [Some(0), Some(1), Some(2)]);
         assert_eq!(r.frames().len(), 3);
+
+        let smooth = "000000 100\nsmooth 4\n640000 80\nsmooth 0\nc80000 40\n";
+        let s = Pattern::parse(smooth, 1).unwrap();
+        let reds: Vec<u8> = s.frames().iter().map(|(f, _)| f[0][0]).collect();
+        assert_eq!(reds, [0, 25, 50, 75, 100, 200]);
+        assert_eq!(s.frames()[1].1, Duration::from_millis(20));
+        let dense = Pattern::parse("000000 20\nsmooth 200\n640000 131\n", 1).unwrap();
+        assert_eq!(dense.frames().len(), 1 + 6);
     }
 }

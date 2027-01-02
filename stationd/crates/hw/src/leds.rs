@@ -29,6 +29,9 @@ const VOLUME_FADE_STEPS: usize = 13;
 const VOLUME_FADE_EVERY: Duration = Duration::from_millis(33);
 const VOLUME_MAX: usize = 10;
 
+/// The priority of lights that only tell of a state.
+const BACKGROUND: u8 = 2;
+
 /// A lasting light.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Show {
@@ -71,6 +74,17 @@ impl Show {
             Self::Thinking => Some("alice_pro_thinking"),
             Self::Speaking => Some("alice_pro_speaking"),
             _ => None,
+        }
+    }
+
+    /// Of several the highest is seen, and the newest of equal ones.
+    fn priority(self) -> u8 {
+        match self {
+            Self::Listening | Self::Thinking | Self::Speaking | Self::Ringing => 5,
+            Self::Setup | Self::Connecting => 4,
+            Self::BluetoothPairing => 3,
+            Self::BluetoothConnected | Self::BluetoothPlaying | Self::NotificationAvailable => 2,
+            Self::NotificationPassive => 1,
         }
     }
 }
@@ -121,14 +135,13 @@ pub(crate) struct State {
 
 impl State {
     pub fn ringing(&self) -> bool {
-        self.holds.last().is_some_and(|(_, s)| *s == Show::Ringing)
+        self.holds.iter().any(|(_, s)| *s == Show::Ringing)
     }
 }
 
 pub struct Leds(watch::Sender<State>);
 
-/// Keeps a [`Show`] lit; of several the newest is seen, and dropped it gives
-/// way to the one before.
+/// Keeps a [`Show`] lit; dropped, it gives way to what else is held.
 #[must_use = "dropped, the light goes out"]
 pub struct Hold {
     leds: Arc<Leds>,
@@ -210,7 +223,8 @@ struct Screen {
     patterns: PathBuf,
     skip: &'static [String],
     loaded: HashMap<&'static str, Option<Pattern>>,
-    /// Shown while the microphones are off and nothing else is.
+    /// Shown while the microphones are off and nothing above
+    /// [`BACKGROUND`] is.
     muted: Option<Frame>,
     /// Where the corrections for each color of the body are.
     colors: Option<PathBuf>,
@@ -313,17 +327,20 @@ impl Screen {
         {
             return Picture::Flash(n, flash);
         }
-        let mut files = state.holds.iter().rev().flat_map(|(_, show)| {
+        let mut holds = state.holds.clone();
+        holds.sort_by_key(|(id, show)| (show.priority(), *id));
+        let shown = holds.into_iter().rev().find_map(|(_, show)| {
             let pro = show.pro_file().filter(|_| state.pro);
-            [pro, Some(show.file())].into_iter().flatten()
+            let mut files = [pro, Some(show.file())].into_iter().flatten();
+            let file = files.find(|file| self.pattern(file).is_some())?;
+            Some((show.priority(), file))
         });
-        if let Some(file) = files.find(|file| self.pattern(file).is_some()) {
-            return Picture::Show(file);
+        match shown {
+            Some((priority, file)) if priority > BACKGROUND => Picture::Show(file),
+            _ if state.mic_off && self.muted.is_some() => Picture::Muted,
+            Some((_, file)) => Picture::Show(file),
+            None => Picture::Dark,
         }
-        if state.mic_off && self.muted.is_some() {
-            return Picture::Muted;
-        }
-        Picture::Dark
     }
 
     /// The frame `step` steps into `picture`, and for how long if not until
@@ -388,11 +405,17 @@ impl Screen {
                 return None;
             }
             let path = self.patterns.join(format!("{file}.led"));
-            let pattern = std::fs::read_to_string(&path)
-                .ok()
-                .and_then(|text| Pattern::parse(&text, self.leds));
+            let text = match std::fs::read_to_string(&path) {
+                Ok(text) => text,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
+                Err(err) => {
+                    log(format_args!("leds: {}: {err}", path.display()));
+                    return None;
+                }
+            };
+            let pattern = Pattern::parse(&text, self.leds);
             if pattern.is_none() {
-                log(format_args!("leds: no pattern in {}", path.display()));
+                log(format_args!("leds: bad pattern in {}", path.display()));
             }
             pattern
         };
@@ -573,5 +596,38 @@ mod tests {
         let lite = Screen::of(&profile("yandexmicro").leds[0]);
         assert_eq!(lite.muted, Some(vec![[255, 0, 0]; 3]));
         assert!(lite.colors.unwrap().ends_with("ledconfigs"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn higher_priority_holds_and_muted_stay_visible_over_background_holds() {
+        let patterns = [
+            ("timer", "090000 900"),
+            ("notification_passive", "020000 900"),
+            ("alice_listening", "050000 900"),
+            ("bluetooth_connected", "030000 900"),
+        ];
+        let (leds, led) = start(&patterns, |s| s.muted = Some(vec![[255, 0, 0]]));
+        led.after(10).await;
+        let ring = leds.show(Show::Ringing);
+        assert_eq!(led.after(10).await, [9, 9]);
+        let passive = leds.show(Show::NotificationPassive);
+        assert!(leds.state().borrow().ringing());
+        assert_eq!(
+            led.after(10).await,
+            [0u8; 0],
+            "passive notification does not override ringing"
+        );
+        drop(ring);
+        assert_eq!(led.after(10).await, [2, 2]);
+        leds.mic_off(true);
+        assert_eq!(led.after(10).await, [255, 255], "muted overrides passive");
+        let phone = leds.show(Show::BluetoothConnected);
+        assert_eq!(led.after(10).await, [0u8; 0], "nor does a phone hide it");
+        drop(phone);
+        let listening = leds.show(Show::Listening);
+        assert_eq!(led.after(10).await, [5, 5], "listening overrides muted");
+        drop(listening);
+        assert_eq!(led.after(10).await, [255, 255]);
+        drop(passive);
     }
 }

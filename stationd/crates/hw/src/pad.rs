@@ -44,7 +44,9 @@ struct Repeat {
 pub struct Pad {
     gestures: bool,
     recent: VecDeque<Instant>,
-    accepted: Option<Instant>,
+    /// Last accepted press per physical key (Vol-, Action, Vol+), so brisk
+    /// swipes across adjacent keys are not dropped as single-key bounce.
+    accepted: [Option<Instant>; 3],
     /// The touches of what may become a gesture, and when the last one came.
     touches: Vec<Touch>,
     touched: Option<Instant>,
@@ -67,7 +69,7 @@ impl Pad {
         match touch {
             Touch::VolumeReleased => self.repeat = None,
             Touch::ActionReleased => self.setup = None,
-            Touch::Volume(_) | Touch::Action if self.real(now) => {
+            Touch::Volume(_) | Touch::Action if self.real(touch, now) => {
                 return self.press(touch, self.gestures && playing, now);
             }
             Touch::Volume(_) | Touch::Action => {}
@@ -147,15 +149,24 @@ impl Pad {
 
     /// Whether a person touched the pad, and not a bounce, a flood or the end
     /// of a swipe.
-    fn real(&mut self, now: Instant) -> bool {
+    fn real(&mut self, touch: Touch, now: Instant) -> bool {
         let within = |at: Instant, span| now.saturating_duration_since(at) < span;
         self.recent.retain(|at| within(*at, FLOOD_WINDOW));
         self.recent.push_back(now);
-        let noise = self.recent.len() > FLOOD || self.accepted.is_some_and(|at| within(at, BOUNCE));
-        if !noise {
-            self.accepted = Some(now);
+        if self.quiet_until.is_some_and(|until| now < until) {
+            return false;
         }
-        !noise && self.quiet_until.is_none_or(|until| now >= until)
+        let slot = match touch {
+            Touch::Volume(step) if step < 0 => 0,
+            Touch::Action => 1,
+            _ => 2,
+        };
+        let noise =
+            self.recent.len() > FLOOD || self.accepted[slot].is_some_and(|at| within(at, BOUNCE));
+        if !noise {
+            self.accepted[slot] = Some(now);
+        }
+        !noise
     }
 }
 
@@ -224,6 +235,26 @@ mod tests {
         let back = [(0, UP), (70, Touch::Action), (140, DOWN)];
         let acts = play(true, true, &back, 9_000);
         assert_eq!(acts[1..], [(140, Act::VolumeBack), (140, Act::Previous)]);
+
+        // A brisk swipe (<50 ms between adjacent keys) is not dropped as bounce,
+        // and a touch suppressed during AFTER_SWIPE does not poison the next touch.
+        let brisk = [
+            (0, DOWN),
+            (30, Touch::Action),
+            (60, UP),
+            (340, UP),
+            (365, UP),
+            (380, Touch::VolumeReleased),
+        ];
+        assert_eq!(
+            play(true, true, &brisk, 9_000),
+            [
+                (0, Act::Volume(-1)),
+                (60, Act::VolumeBack),
+                (60, Act::Next),
+                (365, Act::Volume(1)),
+            ]
+        );
 
         let twice = [(0, Touch::Action), (180, Touch::Action)];
         assert_eq!(play(true, true, &twice, 9_000), [(180, Act::Next)]);

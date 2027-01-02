@@ -42,6 +42,7 @@ pub enum Level {
 struct Levels {
     level: u8,
     muted: bool,
+    /// As last asked for; a person may go above it.
     cap: Option<u8>,
     ducks: usize,
 }
@@ -90,9 +91,18 @@ impl Volume {
         Arc::new(volume)
     }
 
-    /// Unmutes; above the cap it moves the cap. Gives the level set.
+    /// Unmutes; the cap does not hold a person back. Gives the level set.
     pub fn set(&self, level: u8) -> u8 {
         self.change(|l| l.set(level))
+    }
+
+    /// Like [`Self::set`], but nobody asked for it: it does not go above the
+    /// cap.
+    pub fn adapt(&self, level: u8) -> u8 {
+        self.change(|l| {
+            let top = l.cap.map_or(MAX_LEVEL, |cap| cap.max(l.level));
+            l.set(level.min(top));
+        })
     }
 
     pub fn step(&self, d: i8) -> u8 {
@@ -103,9 +113,13 @@ impl Volume {
         self.change(|l| l.muted = on);
     }
 
-    /// Lowers a higher level, never raises one.
+    /// Lowers a higher level, never raises one. The same cap again leaves the
+    /// level set since.
     pub fn cap(&self, c: Option<u8>) {
         self.change(|l| {
+            if l.cap == c {
+                return;
+            }
             l.cap = c;
             l.level = l.level.min(c.unwrap_or(MAX_LEVEL));
         });
@@ -152,7 +166,6 @@ impl Levels {
     fn set(&mut self, level: u8) {
         self.level = level.min(MAX_LEVEL);
         self.muted = false;
-        self.cap = self.cap.map(|cap| cap.max(self.level));
     }
 }
 
@@ -341,13 +354,19 @@ mod tests {
     }
 
     #[test]
-    fn a_cap_lowers_and_a_higher_level_moves_it() {
+    fn a_cap_lowers_once_and_holds_only_the_automatics() {
         let (volume, _set, _) = volume("16", "0");
         volume.cap(Some(3));
         assert_eq!(volume.now(), (3, false));
+        assert_eq!(volume.adapt(8), 3);
         assert_eq!(volume.step(1), 4);
+        volume.cap(Some(3));
+        assert_eq!(volume.now(), (4, false), "asked for every minute");
+        assert_eq!(volume.adapt(8), 4);
         volume.cap(None);
         assert_eq!(volume.now(), (4, false));
+        volume.cap(Some(3));
+        assert_eq!(volume.now(), (3, false), "the next night");
     }
 
     #[test]

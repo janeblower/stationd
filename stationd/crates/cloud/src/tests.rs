@@ -20,6 +20,7 @@ use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::actions::tests::directive;
+use crate::actions::{Act, Change};
 use crate::auth::{Account, Storage};
 use crate::identity::{Identity, Net};
 use crate::live::{Live, Parts};
@@ -1007,6 +1008,49 @@ async fn the_status_tells_what_is_wrong() {
 }
 
 #[tokio::test]
+async fn a_known_alarm_is_replaced_and_a_snoozed_one_rings_as_an_alarm() {
+    let dir = temp_dir("alice");
+    let speaker = Recorder::new();
+    let live = Live::start(Parts {
+        tz: "UTC".into(),
+        ..parts(dir.clone(), String::new(), speaker.clone())
+    });
+    let alarm = |id: &str, time: &str| {
+        let command = Command::AddAlarm {
+            time: time.into(),
+            date: None,
+            days: vec![1],
+            title: String::new(),
+        };
+        Act::Add(id.into(), command)
+    };
+    live.carry_out(alarm("a", "07:00")).unwrap();
+    live.carry_out(alarm("b", "08:00")).unwrap();
+    let bad = alarm("b", "25:00");
+    let update = Act::All(vec![bad, alarm("a", "07:30")]);
+    assert!(live.carry_out(update).is_err());
+    let times = || {
+        let entries = speaker.schedule.list();
+        let local = entries.iter().map(|e| speaker.schedule.local_time(e.at));
+        let mut times: Vec<String> = local.map(|at| at[11..16].to_owned()).collect();
+        times.sort();
+        times
+    };
+    assert_eq!(times(), ["07:30", "08:00"]);
+    let cancel = Act::Entry(Kind::Alarm, "a".into(), Change::Cancel);
+    live.carry_out(cancel).unwrap();
+    assert_eq!(times(), ["08:00"]);
+
+    let now = jiff::Timestamp::now().as_second();
+    live.carry_out(Act::Snooze(90)).unwrap();
+    let entries = speaker.schedule.list();
+    let snoozed = entries.iter().find(|e| e.days.is_empty()).unwrap();
+    assert_eq!(snoozed.kind, Kind::Alarm);
+    assert!((now + 90..now + 90 + 62).contains(&snoozed.at));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
 async fn without_the_stock_config_only_the_cloud_is_missing() {
     let dir = temp_dir("alice");
     let speaker = Recorder::new();
@@ -1036,6 +1080,33 @@ async fn a_link_that_brings_nothing_is_dropped() {
     tokio::time::pause();
     let mut told = f.alice.status();
     drop(told.wait_for(|s| *s == Status::Connecting).await.unwrap());
+}
+
+#[tokio::test]
+async fn a_phrase_without_words_or_an_answer_is_over_soon() {
+    let f = at_the_end(|id| vec![recognized(id, "", true)]).await;
+    let (tx, audio) = phrase();
+    let mut events = f.alice.voice_turn(audio);
+    drop(tx);
+    assert!(matches!(
+        next(&mut events).await,
+        TurnEvent::Heard { last: true, .. }
+    ));
+    let over = tokio::time::timeout(Duration::from_secs(4), events.recv()).await;
+    assert!(matches!(
+        over,
+        Ok(Some(TurnEvent::Failed(ProviderError::NoSpeech)))
+    ));
+}
+
+#[tokio::test]
+async fn a_cloud_slow_to_recognize_is_waited_for() {
+    let f = at_the_end(|_| vec![]).await;
+    let (tx, audio) = phrase();
+    let mut events = f.alice.voice_turn(audio);
+    drop(tx);
+    let over = tokio::time::timeout(Duration::from_secs(3), events.recv()).await;
+    assert!(over.is_err(), "{over:?}");
 }
 
 #[tokio::test]

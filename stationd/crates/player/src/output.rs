@@ -192,7 +192,10 @@ impl Voice {
         let channels = self.feed.device.channels;
         let frames: Vec<i16> = pcm
             .iter()
-            .flat_map(|&s| std::iter::repeat_n((f32::from(s) * gain) as i16, channels))
+            .flat_map(|&s| {
+                let scaled = (f32::from(s) * gain).round() as i16;
+                std::iter::repeat_n(scaled, channels)
+            })
             .collect();
         self.feed.write(&frames)
     }
@@ -204,7 +207,12 @@ impl Voice {
             gain = gain.max(volume.gain(Level::Fixed(1), self.since.elapsed()));
         }
         if self.speaker.softvol {
-            gain = (gain / volume.softvol()).min(1.0);
+            let softvol = volume.softvol();
+            gain = if softvol > 0.0 {
+                (gain / softvol).min(1.0)
+            } else {
+                0.0
+            };
         }
         gain
     }
