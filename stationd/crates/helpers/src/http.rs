@@ -12,7 +12,7 @@ use reqwest::{Client, ClientBuilder, Request, RequestBuilder, Response};
 use rustls::crypto::{CryptoProvider, ring};
 use tokio::time::Instant;
 
-use crate::gate::closed;
+use crate::gate::{closed, lookup_ipv4};
 use crate::text::cut;
 use crate::web::HIDDEN;
 
@@ -99,11 +99,17 @@ pub fn plain(err: &(dyn std::error::Error + 'static)) -> Option<&'static str> {
     }
 }
 
-/// The addresses of `host` but those the firewall refuses.
+/// The addresses of `host` but those the firewall refuses. IPv6 is asked for
+/// only without an IPv4 one: see [`lookup_ipv4`].
 pub(crate) async fn resolve(host: &str) -> Result<Vec<SocketAddr>, String> {
-    let found = tokio::net::lookup_host((host, 0)).await;
-    let found = found.map_err(|_| format!("адрес {host} не находится"))?;
-    let (shut, open): (Vec<_>, Vec<_>) = found.partition(|addr| closed(addr.ip()));
+    let found: Vec<SocketAddr> = match lookup_ipv4(host).await {
+        Ok(ips) if !ips.is_empty() => ips.into_iter().map(|ip| (ip, 0).into()).collect(),
+        _ => match tokio::net::lookup_host((host, 0)).await {
+            Ok(found) => found.collect(),
+            Err(_) => return Err(format!("адрес {host} не находится")),
+        },
+    };
+    let (shut, open): (Vec<_>, Vec<_>) = found.into_iter().partition(|addr| closed(addr.ip()));
     match open.is_empty() && !shut.is_empty() {
         true => Err(CLOSED.into()),
         false => Ok(open),
@@ -312,6 +318,10 @@ mod tests {
         );
         assert_eq!(resolve("77.88.8.8").await, Err(CLOSED.into()));
         assert_eq!(resolve("127.0.0.1").await.unwrap().len(), 1);
+        assert_eq!(resolve("2a02:6b8::1").await, Err(CLOSED.into()));
+        assert_eq!(resolve("::1").await.unwrap(), ["[::1]:0".parse().unwrap()]);
+        let local = resolve("localhost").await.unwrap();
+        assert!(local.contains(&"127.0.0.1:0".parse().unwrap()), "{local:?}");
     }
 
     #[tokio::test]

@@ -1037,3 +1037,30 @@ async fn a_link_that_brings_nothing_is_dropped() {
     let mut told = f.alice.status();
     drop(told.wait_for(|s| *s == Status::Connecting).await.unwrap());
 }
+
+#[tokio::test]
+async fn a_phrase_without_words_or_an_answer_is_over_soon() {
+    let f = at_the_end(|id| vec![recognized(id, "", true)]).await;
+    let (tx, audio) = phrase();
+    let mut events = f.alice.voice_turn(audio);
+    drop(tx);
+    assert!(matches!(
+        next(&mut events).await,
+        TurnEvent::Heard { last: true, .. }
+    ));
+    let over = tokio::time::timeout(Duration::from_secs(4), events.recv()).await;
+    assert!(matches!(
+        over,
+        Ok(Some(TurnEvent::Failed(ProviderError::NoSpeech)))
+    ));
+}
+
+#[tokio::test]
+async fn a_cloud_slow_to_recognize_is_waited_for() {
+    let f = at_the_end(|_| vec![]).await;
+    let (tx, audio) = phrase();
+    let mut events = f.alice.voice_turn(audio);
+    drop(tx);
+    let over = tokio::time::timeout(Duration::from_secs(3), events.recv()).await;
+    assert!(over.is_err(), "{over:?}");
+}
