@@ -47,7 +47,11 @@ async fn set_without_ntp() {
             return;
         }
         return match set_clock(then) {
-            Ok(()) => log(format_args!("time: no NTP, set from {now} to {then}")),
+            Ok(()) => {
+                log(format_args!("time: no NTP, set from {now} to {then}"));
+                // A reboot within the hour would start behind again.
+                save_now(&Edge::new(MONOTONIC_TIME)).await;
+            }
             Err(err) => log(format_args!("time: {err}")),
         };
     }
@@ -56,12 +60,16 @@ async fn set_without_ntp() {
 async fn save_for_ever() {
     let failing = Edge::new(MONOTONIC_TIME);
     loop {
-        // On flash: a stalled write must not hold a runtime worker.
-        let save = || save(Path::new(MONOTONIC_TIME), SystemTime::now());
-        if let Ok(saved) = tokio::task::spawn_blocking(save).await {
-            failing.note(&saved.map_err(|err| err.to_string()));
-        }
+        save_now(&failing).await;
         sleep(SAVE_EVERY).await;
+    }
+}
+
+async fn save_now(failing: &Edge) {
+    // On flash: a stalled write must not hold a runtime worker.
+    let save = || save(Path::new(MONOTONIC_TIME), SystemTime::now());
+    if let Ok(saved) = tokio::task::spawn_blocking(save).await {
+        failing.note(&saved.map_err(|err| err.to_string()));
     }
 }
 

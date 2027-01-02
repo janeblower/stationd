@@ -1,5 +1,6 @@
 //! One turn: from the wake word to the end of the answer.
 
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -9,7 +10,7 @@ use stationd_core::{Blocks, End, Mic, Phase, Phrase, ProviderError, Speaker, Spo
 use stationd_helpers::journal::log;
 use stationd_helpers::lock;
 use stationd_hw::{Flash, Hold, Show};
-use stationd_player::{Cue, Level, Playing};
+use stationd_player::{Cue, Duck, Level, Playing};
 use stationd_providers::fallback::ChainError;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
@@ -30,23 +31,30 @@ use crate::turns::{Answerer, Outcome};
 
 /// A stuck `aplay` must not keep the phrase from being answered.
 const CUE_MAX: Duration = Duration::from_secs(2);
+/// A word nobody here could check waits this long for the cloud to confirm it:
+/// over a slow network the speaker must not seem deaf.
+const VALIDATION_WAIT: Duration = Duration::from_secs(1);
 
 /// Answers the phrase of `spot`; gives whether to listen again.
 pub(crate) async fn run(b: Arc<Brain>, st: Arc<Station>, mic: Mic, spot: Spot) -> bool {
     let Spot {
         word,
+        before,
         audio,
         phrase,
         verdict,
+        server_eou,
     } = spot;
     // The phrase is taken meanwhile: a false word shows nothing at all.
-    if verdict.await == Ok(false) {
+    let verdict = verdict.await;
+    if verdict == Ok(false) {
         log(format_args!("dropped, the wake word was not heard"));
         return false;
     }
     let live = b.live();
     let own = !live.config.models.is_empty();
     let talks = live.config.talks_live(word.as_deref());
+    server_eou.store(!own && !talks, Ordering::Relaxed);
     let by = if own || talks {
         Answerer::Model
     } else {
@@ -58,28 +66,43 @@ pub(crate) async fn run(b: Arc<Brain>, st: Arc<Station>, mic: Mic, spot: Spot) -
         live: &live,
         trace: &trace,
     };
-    let _duck = st.volume.duck();
     let turn = Turn::new(c, &st);
     b.manner.begin();
     if talks {
+        let _duck = st.volume.duck();
         live_turn::talk(&turn, &mic, audio).await;
         return false;
     }
     let whole = whole_phrase(phrase);
     let status = b.cloud.status().borrow().clone();
     if !own && status != Status::Online {
+        let _duck = st.volume.duck();
         turn.unavailable(status.text()).await;
         return false;
     }
+    let word_known = word.as_deref().and_then(known_to_cloud);
+    if let (false, Err(_), Some(word)) = (own, verdict, word_known) {
+        return turn.whole(audio, whole, Some((word, before))).await;
+    }
+    let _duck = st.volume.duck();
     turn.enter(Phase::Listening);
     let answer = async {
         match own {
             true => turn.own(word.as_deref(), audio, whole).await,
-            false => turn.whole(audio, whole).await,
+            false => turn.whole(audio, whole, None).await,
         }
     };
     let ((), again) = tokio::join!(turn.cue(Cue::Listening), answer);
     again
+}
+
+/// The wake words the cloud can check: it would reject one of the user's own.
+fn known_to_cloud(word: &str) -> Option<&'static str> {
+    match word {
+        "алиса" | "alisa" => Some("алиса"),
+        "яндекс" | "yandex" => Some("яндекс"),
+        _ => None,
+    }
 }
 
 fn whole_phrase(phrase: oneshot::Receiver<Result<Phrase, String>>) -> Whole {
@@ -258,7 +281,7 @@ impl<'a> Turn<'a> {
                     Err(err) => self.apologize(&err).await,
                 }
             }
-            Admit::Go(text) => self.answer(text, &style).await,
+            Admit::Go(text) => self.answer(text, &style, Some(&phrase)).await,
         }
         false
     }
@@ -307,9 +330,9 @@ impl<'a> Turn<'a> {
     }
 
     /// Speaks the answer while the model is still writing it.
-    async fn answer(&self, text: &str, style: &Style) {
+    async fn answer(&self, text: &str, style: &Style, phrase: Option<&Whole>) {
         let (to, sentences) = mpsc::unbounded_channel();
-        let speaking = self.voice(sentences, style);
+        let speaking = self.voice(sentences, style, phrase);
         let thinking = think(self.c, text, style, to);
         let (thought, (playing, spoken)) = tokio::join!(thinking, speaking);
         let silent = playing.is_none();
@@ -335,9 +358,13 @@ impl<'a> Turn<'a> {
         &self,
         sentences: mpsc::UnboundedReceiver<String>,
         style: &Style,
+        phrase: Option<&Whole>,
     ) -> (Option<Playing>, Result<(), ChainError>) {
         let mut playing = None;
         let spoken = speak(self.c, sentences, style, |level| {
+            if let Some(Ok(phrase)) = phrase.and_then(|p| p.clone().now_or_never()) {
+                self.st.adapt(&phrase.pcm);
+            }
             self.enter(Phase::Speaking);
             let (pcm, sound) = mpsc::unbounded_channel();
             playing = Some(self.st.output.play(sound, level));
@@ -351,7 +378,7 @@ impl<'a> Turn<'a> {
         let (to, sentences) = mpsc::unbounded_channel();
         let _ = to.send(text.to_owned());
         drop(to);
-        let (playing, spoken) = self.voice(sentences, &Style::default()).await;
+        let (playing, spoken) = self.voice(sentences, &Style::default(), None).await;
         if let Some(playing) = playing {
             playing.wait().await;
         }
@@ -371,16 +398,33 @@ impl<'a> Turn<'a> {
     }
 
     /// Alice takes the phrase with its sound and does herself what it asks for.
-    async fn whole(&self, audio: Blocks, phrase: Whole) -> bool {
-        let mut events = self.c.b.cloud.voice_turn(audio);
+    /// With `spotter` the speaker shows nothing until she confirms the word.
+    async fn whole(
+        &self,
+        audio: Blocks,
+        phrase: Whole,
+        spotter: Option<(&'static str, Vec<i16>)>,
+    ) -> bool {
+        let mut state = WholeState {
+            activated: spotter.is_none(),
+            ended_speech: false,
+            duck: None,
+            listening_cue: None,
+        };
+        let mut events = self.c.b.cloud.voice_turn(audio, spotter);
         let mut heard = String::new();
         let mut silence = std::pin::pin!(self.silence(&phrase).fuse());
+        let mut validation_deadline = std::pin::pin!(tokio::time::sleep(VALIDATION_WAIT));
         let again = loop {
             let event = tokio::select! {
+                () = &mut validation_deadline, if !state.activated => {
+                    self.activate_listening(&mut state);
+                    continue;
+                }
                 why = &mut silence => {
                     // The cloud may hear a voice too low for the speaker.
                     if heard.is_empty() {
-                        self.cancel(&why).await;
+                        self.give_up(&why, &mut state).await;
                         return false;
                     }
                     continue;
@@ -389,10 +433,13 @@ impl<'a> Turn<'a> {
             };
             let lost = || ProviderError::Transport("the link was lost".into());
             let event = event.unwrap_or_else(|| TurnEvent::Failed(lost()));
-            if let Some(again) = self.happened(event, &phrase, &mut heard).await {
+            if let Some(again) = self.happened(event, &phrase, &mut heard, &mut state).await {
                 break again;
             }
         };
+        if let Some(cue) = state.listening_cue.take() {
+            let _ = timeout(CUE_MAX, cue.wait()).await;
+        }
         if !heard.is_empty() {
             let heard = Heard {
                 text: heard,
@@ -404,19 +451,57 @@ impl<'a> Turn<'a> {
         again
     }
 
+    /// Nothing is shown of a word that was not believed yet.
+    async fn give_up(&self, why: &str, state: &mut WholeState) {
+        state.listening_cue = None;
+        match state.activated {
+            true => self.cancel(why).await,
+            false => self.c.trace.over(Outcome::Dropped, why),
+        }
+    }
+
+    fn activate_listening(&self, state: &mut WholeState) {
+        if state.activated {
+            return;
+        }
+        state.activated = true;
+        state.duck = Some(self.st.volume.duck());
+        if state.ended_speech {
+            self.enter(Phase::Thinking);
+        } else {
+            self.enter(Phase::Listening);
+            let level = self.c.b.manner.level(false);
+            state.listening_cue = Some(self.st.output.cue(Cue::Listening, level));
+        }
+    }
+
     /// Gives whether to listen again once the turn is over.
-    async fn happened(&self, event: TurnEvent, phrase: &Whole, heard: &mut String) -> Option<bool> {
+    async fn happened(
+        &self,
+        event: TurnEvent,
+        phrase: &Whole,
+        heard: &mut String,
+        state: &mut WholeState,
+    ) -> Option<bool> {
         let trace = self.c.trace;
         match event {
+            TurnEvent::Validated => self.activate_listening(state),
             TurnEvent::Heard { text, last } => {
-                trace.heard(&text);
-                *heard = text;
+                // It comes before the word is confirmed, too.
+                if !text.is_empty() {
+                    trace.heard(&text);
+                    *heard = text;
+                }
                 if last {
-                    self.said();
+                    state.ended_speech = true;
+                    if state.activated {
+                        self.said();
+                    }
                 }
             }
             TurnEvent::Rejected => {
-                self.cancel("the cloud did not hear the wake word").await;
+                let why = "the cloud did not hear the wake word";
+                self.give_up(why, state).await;
                 return Some(false);
             }
             TurnEvent::Text(text) => trace.answered(Answerer::Alice, &text),
@@ -425,7 +510,10 @@ impl<'a> Turn<'a> {
                 level,
                 played,
             } => {
-                if let Some(Ok(phrase)) = phrase.clone().now_or_never() {
+                state.ended_speech = true;
+                self.activate_listening(state);
+                state.listening_cue = None;
+                if let Ok(Ok(phrase)) = timeout(Duration::from_millis(50), phrase.clone()).await {
                     self.st.adapt(&phrase.pcm);
                 }
                 self.enter(Phase::Speaking);
@@ -440,10 +528,12 @@ impl<'a> Turn<'a> {
             }
             // Noise, or she is told to be silent: as if nothing was said.
             TurnEvent::Failed(err @ (ProviderError::NoSpeech | ProviderError::Declined(_))) => {
+                state.listening_cue = None;
                 trace.over(Outcome::Dropped, &err.to_string());
                 return Some(false);
             }
             TurnEvent::Failed(err) => {
+                state.listening_cue = None;
                 self.unavailable(&err.to_string()).await;
                 return Some(false);
             }
@@ -452,8 +542,19 @@ impl<'a> Turn<'a> {
     }
 }
 
+/// What a turn of Alice's has shown so far.
+struct WholeState {
+    /// The wake word is believed.
+    activated: bool,
+    ended_speech: bool,
+    duck: Option<Duck>,
+    listening_cue: Option<Playing>,
+}
+
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicBool;
+
     use super::*;
     use crate::testing::{Fakes, phrase, station};
     use serde_json::json;
@@ -472,9 +573,11 @@ mod tests {
         told.send(verdict).unwrap();
         Spot {
             word: Some("alisa".into()),
+            before: Vec::new(),
             audio: crate::brain::replay(&pcm),
             phrase: phrase_rx,
             verdict: verdict_rx,
+            server_eou: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -645,6 +748,66 @@ mod tests {
         };
         run(b, st.clone(), Mic::new(), spot).await;
         assert_eq!(st.state().phase, Phase::Thinking);
+    }
+
+    /// A word nobody here could check.
+    fn unchecked(word: &str) -> Spot {
+        Spot {
+            word: Some(word.into()),
+            verdict: oneshot::channel().1,
+            ..spot(End::Silence, true)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_word_nobody_checked_shows_nothing_until_the_cloud_confirms_it() {
+        let told = [Said::Heard("шум".into()), Said::Rejected];
+        let mut fakes = Fakes::new("turn-rejected", json!({}));
+        fakes.cloud.turns = [told.to_vec()].into();
+        let (played, turned, again) = turn(&mut fakes, unchecked("алиса")).await;
+        assert!(played.is_empty() && !again, "{played:?}");
+        assert_eq!(turned.unwrap().outcome, Outcome::Dropped);
+
+        let done = Said::Done {
+            listen_again: false,
+        };
+        for (spot, told) in [
+            (unchecked("алиса"), vec![Said::Validated, done.clone()]),
+            // Nothing to wait for.
+            (unchecked("джарвис"), vec![done.clone()]),
+            (spot(End::Silence, true), vec![done]),
+        ] {
+            let mut fakes = Fakes::new("turn-validated", json!({}));
+            fakes.cloud.turns = [told].into();
+            let (played, turned, _) = turn(&mut fakes, spot).await;
+            assert_eq!(cues(&played), [Cue::Listening]);
+            assert_eq!(turned.unwrap().outcome, Outcome::Ok);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cloud_slow_to_confirm_the_word_is_not_waited_for() {
+        let mut fakes = Fakes::new("turn-slow", json!({}));
+        fakes.cloud.turns = [vec![Said::Rejected]].into();
+        let b = fakes.brain().await;
+        let (st, played, _orders) = station(&fakes.dir);
+        let st = Arc::new(st);
+        // The fake tells everything once the phrase is over.
+        let (goes_on, audio) = mpsc::unbounded_channel();
+        let (_phrase, phrase) = oneshot::channel();
+        let spot = Spot {
+            audio,
+            phrase,
+            ..unchecked("алиса")
+        };
+        let turn = tokio::spawn(run(b, st.clone(), Mic::new(), spot));
+        tokio::time::sleep(VALIDATION_WAIT / 2).await;
+        assert_eq!(st.state().phase, Phase::Idle);
+        tokio::time::sleep(VALIDATION_WAIT).await;
+        assert_eq!(st.state().phase, Phase::Listening);
+        drop(goes_on);
+        assert!(!turn.await.unwrap());
+        assert_eq!(cues(&lock(&played)), [Cue::Listening, Cue::Cancel]);
     }
 
     #[tokio::test]

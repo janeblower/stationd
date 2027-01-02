@@ -155,6 +155,12 @@ impl Request {
         }
     }
 
+    pub fn spotter_end(&self) {
+        if let Some(stream) = self.stream {
+            self.send(client::spotter_end(stream));
+        }
+    }
+
     pub fn end_sound(&self) {
         if let Some(stream) = self.stream {
             self.send(client::close(stream));

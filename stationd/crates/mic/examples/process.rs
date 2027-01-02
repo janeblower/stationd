@@ -9,6 +9,8 @@ use stationd_helpers::audio::wav;
 mod aec;
 #[path = "../src/chain.rs"]
 mod chain;
+#[path = "../src/health.rs"]
+mod health;
 #[path = "../src/high_pass.rs"]
 mod high_pass;
 #[path = "../src/presets.rs"]

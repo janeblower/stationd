@@ -50,6 +50,12 @@ pub struct Entry {
     /// Seconds a paused timer had left.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paused_left: Option<i64>,
+    /// Original duration in seconds (for timers).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration: Option<i64>,
+    /// Unix seconds when the timer was created.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<i64>,
     /// The stream a sleep timer stops.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub stream: String,
@@ -64,6 +70,8 @@ impl Entry {
             text: text.trim().to_owned(),
             days: Vec::new(),
             paused_left: None,
+            duration: None,
+            started_at: None,
             stream: String::new(),
         }
     }
@@ -170,7 +178,11 @@ impl Schedule {
         if !(1..=MAX_TIMER_S).contains(&seconds) {
             bail!("таймер бывает от одной секунды до суток");
         }
-        self.add(Entry::new(Kind::Timer, now.as_second() + seconds, title))
+        self.add(Entry {
+            duration: Some(seconds),
+            started_at: Some(now.as_second()),
+            ..Entry::new(Kind::Timer, now.as_second() + seconds, title)
+        })
     }
 
     /// Remembers `text` to be said at the local time `at`, `YYYY-MM-DDTHH:MM`.

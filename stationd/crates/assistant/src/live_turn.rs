@@ -529,9 +529,11 @@ mod tests {
             tx.send(true).unwrap();
             let spot = Spot {
                 word: Some("яндекс".into()),
+                before: Vec::new(),
                 audio: mpsc::unbounded_channel().1,
                 phrase: said,
                 verdict,
+                server_eou: Arc::default(),
             };
             let mic = Mic::new();
             let speaking = async {

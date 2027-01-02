@@ -38,12 +38,15 @@ impl Detector {
         let flags = Flags::read(dir)?;
         let names = read(dir, "words.txt")?;
         let smooth = flags.get("w-smooth").unwrap_or(1).max(1);
+        let refractory = flags
+            .get("interval-after-last-activation")
+            .unwrap_or(REFRACTORY);
         let words = words(&String::from_utf8_lossy(&names), &flags)?
             .into_iter()
             .map(|(name, output, threshold)| Word {
                 name,
                 output,
-                scorer: Scorer::new(threshold, smooth),
+                scorer: Scorer::new(threshold, smooth, refractory),
             })
             .collect();
         let net = Nnet::parse(&read(dir, NET)?)?;
@@ -101,7 +104,7 @@ impl Detector {
             words: vec![Word {
                 name: name.into(),
                 output: 1,
-                scorer: Scorer::new(f32::MIN, 1),
+                scorer: Scorer::new(f32::MIN, 1, REFRACTORY),
             }],
             net: Nnet::identity(BINS),
             fbank: Fbank::new(0.0),
@@ -149,16 +152,18 @@ fn words(names: &str, flags: &Flags) -> Result<Vec<(String, usize, f32)>> {
 struct Scorer {
     threshold: f32,
     posteriors: VecDeque<f32>,
+    refractory: usize,
     since_hit: usize,
     armed: bool,
 }
 
 impl Scorer {
-    fn new(threshold: f32, smooth: usize) -> Self {
+    fn new(threshold: f32, smooth: usize, refractory: usize) -> Self {
         Self {
             threshold,
             posteriors: VecDeque::from(vec![0.0; smooth]),
-            since_hit: REFRACTORY,
+            refractory,
+            since_hit: refractory,
             armed: true,
         }
     }
@@ -170,7 +175,7 @@ impl Scorer {
         let score = self.posteriors.iter().sum::<f32>() / self.posteriors.len() as f32;
         self.since_hit += 1;
         if score < self.threshold {
-            self.armed |= self.since_hit >= REFRACTORY;
+            self.armed |= self.since_hit >= self.refractory;
             return None;
         }
         if !self.armed {
@@ -221,7 +226,7 @@ mod tests {
 
     #[test]
     fn hits_once_per_crossing() {
-        let mut scorer = Scorer::new(0.5, 2);
+        let mut scorer = Scorer::new(0.5, 2, REFRACTORY);
         let posteriors = [0.0, 1.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0]
             .into_iter()
             .chain([0.0; REFRACTORY])
@@ -231,5 +236,15 @@ mod tests {
             .filter_map(|(i, p)| Some((i, scorer.frame(p)?)))
             .collect();
         assert_eq!(hits, [(1, 0.5), (REFRACTORY + 8, 0.5)]);
+
+        let mut fast = Scorer::new(0.5, 1, 25);
+        let fast_hits: Vec<_> = [1.0, 0.0]
+            .into_iter()
+            .chain([0.0; 24])
+            .chain([1.0])
+            .enumerate()
+            .filter_map(|(i, p)| Some((i, fast.frame(p)?)))
+            .collect();
+        assert_eq!(fast_hits, [(0, 1.0), (26, 1.0)]);
     }
 }
