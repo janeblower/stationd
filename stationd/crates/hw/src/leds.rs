@@ -82,8 +82,8 @@ impl Show {
         match self {
             Self::Listening | Self::Thinking | Self::Speaking | Self::Ringing => 5,
             Self::Setup | Self::Connecting => 4,
-            Self::BluetoothPairing | Self::BluetoothConnected => 3,
-            Self::BluetoothPlaying | Self::NotificationAvailable => 2,
+            Self::BluetoothPairing => 3,
+            Self::BluetoothConnected | Self::BluetoothPlaying | Self::NotificationAvailable => 2,
             Self::NotificationPassive => 1,
         }
     }
@@ -604,6 +604,7 @@ mod tests {
             ("timer", "090000 900"),
             ("notification_passive", "020000 900"),
             ("alice_listening", "050000 900"),
+            ("bluetooth_connected", "030000 900"),
         ];
         let (leds, led) = start(&patterns, |s| s.muted = Some(vec![[255, 0, 0]]));
         led.after(10).await;
@@ -620,6 +621,9 @@ mod tests {
         assert_eq!(led.after(10).await, [2, 2]);
         leds.mic_off(true);
         assert_eq!(led.after(10).await, [255, 255], "muted overrides passive");
+        let phone = leds.show(Show::BluetoothConnected);
+        assert_eq!(led.after(10).await, [0u8; 0], "nor does a phone hide it");
+        drop(phone);
         let listening = leds.show(Show::Listening);
         assert_eq!(led.after(10).await, [5, 5], "listening overrides muted");
         drop(listening);
