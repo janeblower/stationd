@@ -2,18 +2,20 @@
 //! the LAN.
 
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
-use std::sync::Arc;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use serde_json::Value;
+use stationd_helpers::fs::write_atomic;
 use stationd_helpers::journal::log;
 use tokio::net::TcpListener;
 use tokio::task::JoinSet;
 
 use crate::auth::{Credentials, Refused};
 use crate::backend::Certificate;
-use crate::glagol::{self, Server, Tokens};
+use crate::glagol::{self, Server, Tokens, Verdict};
 use crate::live::Live;
 use crate::mdns::{self, ServiceAnnouncement};
 
@@ -21,13 +23,35 @@ const EVERY: Duration = Duration::from_secs(30 * 60);
 const RETRY: Duration = Duration::from_secs(2);
 const RETRY_MAX: Duration = Duration::from_secs(5 * 60);
 const MDNS_RETRY: Duration = Duration::from_secs(30);
+const SERVE_RETRY: Duration = Duration::from_secs(30);
+const CERT_FILE: &str = "glagol-cert.json";
+
+/// Glagol as it runs, and under which certificate.
+#[derive(Default)]
+struct Running {
+    task: JoinSet<()>,
+    certificate: Option<Certificate>,
+}
+
+impl Running {
+    async fn start(&mut self, live: &Arc<Live>, certificate: Certificate) {
+        // The port must be free first.
+        self.task.shutdown().await;
+        self.task.spawn(serve(live.clone(), certificate.clone()));
+        self.certificate = Some(certificate);
+    }
+}
 
 pub async fn keep(live: Arc<Live>) {
-    let mut server = JoinSet::new();
+    let mut glagol = Running::default();
     let mut retry = RETRY;
     let mut first = true;
+    // For the LAN nothing else of the cloud is needed.
+    if let Some(certificate) = load_cert(&live.dir) {
+        glagol.start(&live, certificate).await;
+    }
     loop {
-        let pause = match sync(&live, &mut server, first).await {
+        let pause = match sync(&live, &mut glagol, first).await {
             Ok(()) => {
                 first = false;
                 retry = RETRY;
@@ -47,18 +71,31 @@ pub async fn keep(live: Arc<Live>) {
     }
 }
 
-async fn sync(live: &Arc<Live>, server: &mut JoinSet<()>, first: bool) -> Result<()> {
+async fn sync(live: &Arc<Live>, glagol: &mut Running, first: bool) -> Result<()> {
     let credentials = live.auth.fresh().await;
     let credentials =
         credentials.map_err(|status| anyhow::anyhow!("no account: {}", status.key()))?;
     let settings = settings(live, &credentials, first).await;
-    while server.try_join_next().is_some() {}
-    if server.is_empty()
-        && let Some(certificate) = live.backend.certificate(&credentials.token).await?
-    {
-        server.spawn(serve(live.clone(), certificate));
+    let certificate = live.backend.certificate(&credentials.token).await?;
+    if let Some(certificate) = certificate.filter(|c| glagol.certificate.as_ref() != Some(c)) {
+        save_cert(&live.dir, &certificate);
+        glagol.start(live, certificate).await;
     }
     settings
+}
+
+fn load_cert(dir: &Path) -> Option<Certificate> {
+    let text = std::fs::read(dir.join(CERT_FILE)).ok()?;
+    serde_json::from_slice(&text).ok()
+}
+
+fn save_cert(dir: &Path, certificate: &Certificate) {
+    let saved = serde_json::to_vec(certificate)
+        .map_err(Into::into)
+        .and_then(|text| write_atomic(&dir.join(CERT_FILE), &text, true));
+    if let Err(err) = saved {
+        log(format_args!("glagol: save the certificate: {err}"));
+    }
 }
 
 async fn settings(live: &Live, credentials: &Credentials, first: bool) -> Result<()> {
@@ -80,8 +117,16 @@ async fn settings(live: &Live, credentials: &Credentials, first: bool) -> Result
     }
 }
 
-/// Glagol and the word of it, until either fails.
+/// Glagol and the word of it, for ever.
 async fn serve(live: Arc<Live>, certificate: Certificate) {
+    loop {
+        serve_once(&live, &certificate).await;
+        tokio::time::sleep(SERVE_RETRY).await;
+    }
+}
+
+/// Until either fails.
+async fn serve_once(live: &Arc<Live>, certificate: &Certificate) {
     let tokens = live.clone();
     let server = Server {
         firmware: live.identity.firmware.clone(),
@@ -90,21 +135,24 @@ async fn serve(live: Arc<Live>, certificate: Certificate) {
             let live = tokens.clone();
             Box::pin(async move {
                 let Some(ours) = live.auth.credentials() else {
-                    return false;
+                    return Verdict::Unknown;
                 };
-                live.backend
-                    .admits(&ours.token, &client)
-                    .await
-                    .unwrap_or(false)
+                match live.backend.admits(&ours.token, &client).await {
+                    Ok(true) => Verdict::Good,
+                    Ok(false) => Verdict::Bad,
+                    Err(err) if err.is::<Refused>() => Verdict::Bad,
+                    Err(_) => Verdict::Unknown,
+                }
             })
         })),
         command: {
             let live = live.clone();
             Box::new(move |command| live.command(command))
         },
+        last_voice: Mutex::default(),
     };
     let served = async {
-        let tls = glagol::acceptor(&certificate)?;
+        let tls = glagol::acceptor(certificate)?;
         Arc::new(server).serve(bind().await?, tls).await
     };
     tokio::select! {
@@ -113,7 +161,7 @@ async fn serve(live: Arc<Live>, certificate: Certificate) {
                 log(format_args!("glagol: {err:#}"));
             }
         }
-        () = announce(&live) => {}
+        () = announce(live) => {}
     }
 }
 

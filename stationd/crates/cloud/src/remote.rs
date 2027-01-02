@@ -21,6 +21,7 @@ pub enum Remote {
     Rewind(u64),
     StopAlarm,
     Volume(u8),
+    Bluetooth(bool),
     Action(Callback),
 }
 
@@ -54,6 +55,15 @@ pub fn parse(payload: &Value) -> Option<Remote> {
             .into(),
         ),
         "stopAlarm" => Remote::StopAlarm,
+        "enableBluetooth" => Remote::Bluetooth(true),
+        "disableBluetooth" => Remote::Bluetooth(false),
+        "control" => match text("action").to_ascii_lowercase().as_str() {
+            "play" | "resume" => Remote::Play,
+            "pause" | "stop" => Remote::Stop,
+            "next" => Remote::Next,
+            "prev" | "previous" => Remote::Previous,
+            _ => return None,
+        },
         "setVolume" => {
             let volume = payload["volume"].as_f64()?;
             Remote::Volume((volume.clamp(0.0, 1.0) * 10.0).round() as u8)
@@ -104,6 +114,7 @@ impl Live {
             Remote::Previous => self.run(Command::Previous),
             Remote::Rewind(ms) => self.run(Command::Rewind(Rewind::To(ms))),
             Remote::Volume(level) => self.run(Command::Volume(level)),
+            Remote::Bluetooth(on) => self.run(Command::Bluetooth(on)),
         };
         if let Err(why) = done {
             log(format_args!("glagol: {why}"));
@@ -112,7 +123,7 @@ impl Live {
 }
 
 /// The speaker as Glagol's clients see it.
-pub fn state(state: &State) -> Value {
+pub fn state(state: &State, time_since_voice: u64) -> Value {
     let player = state.now.as_ref().map(|now| {
         let seconds = |ms: u64| ms as f64 / 1000.0;
         json!({
@@ -129,6 +140,11 @@ pub fn state(state: &State) -> Value {
             "showPlayer": true,
         })
     });
+    let volume = if state.muted {
+        0.0
+    } else {
+        f64::from(state.volume) / 10.0
+    };
     json!({
         "aliceState": match state.phase {
             Phase::Idle | Phase::Ringing { .. } => "IDLE",
@@ -137,9 +153,10 @@ pub fn state(state: &State) -> Value {
             Phase::Speaking => "SPEAKING",
         },
         "playing": state.now.as_ref().is_some_and(|now| now.playing),
-        "volume": f64::from(state.volume) / 10.0,
+        "playingAlarm": matches!(state.phase, Phase::Ringing { alarm: true }),
+        "volume": volume,
         "playerState": player,
-        "timeSinceLastVoiceActivity": 0,
+        "timeSinceLastVoiceActivity": time_since_voice,
     })
 }
 
@@ -170,6 +187,18 @@ mod tests {
                     name: "a".into(),
                     payload: json!({"b": 1}),
                 })),
+            ),
+            (
+                json!({"command": "enableBluetooth"}),
+                Some(Remote::Bluetooth(true)),
+            ),
+            (
+                json!({"command": "disableBluetooth"}),
+                Some(Remote::Bluetooth(false)),
+            ),
+            (
+                json!({"command": "control", "action": "next"}),
+                Some(Remote::Next),
             ),
             (json!({"command": "serverAction"}), None),
             (json!({"command": "setAlarm"}), None),

@@ -12,7 +12,7 @@ mod player;
 mod shape;
 mod volume;
 
-pub use bluetooth::Bluetooth;
+pub use bluetooth::{Bluetooth, BtStatus};
 pub use cue::Cue;
 pub use output::{Output, Playing};
 #[cfg(any(test, feature = "testing"))]
