@@ -163,16 +163,9 @@ impl Names {
             let why = format!("{host} is not a host of Alice");
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, why));
         }
-        let found = tokio::net::lookup_host((host, 0)).await.map_err(|err| {
+        let ips = lookup_ipv4(host).await.map_err(|err| {
             io::Error::new(err.kind(), format!("адрес {host} не находится: {err}"))
         })?;
-        // Yandex over IPv6 stays closed.
-        let ips: Vec<Ipv4Addr> = found
-            .filter_map(|addr| match addr.ip() {
-                IpAddr::V4(ip) => Some(ip),
-                IpAddr::V6(_) => None,
-            })
-            .collect();
         if ips.is_empty() {
             let why = format!("у {host} нет адреса IPv4");
             return Err(io::Error::new(io::ErrorKind::NotFound, why));
@@ -211,6 +204,69 @@ impl Resolve for Names {
             Ok(addrs)
         })
     }
+}
+
+/// Resolves IPv4 addresses only (`AF_INET`).
+///
+/// Yandex over IPv6 stays closed, and on musl `getaddrinfo(AF_UNSPEC)` fails
+/// the entire lookup with `EAI_AGAIN` whenever the `AAAA` query times out even
+/// if `A` succeeded.
+#[cfg(target_os = "linux")]
+async fn lookup_ipv4(host: &str) -> io::Result<Vec<Ipv4Addr>> {
+    let host = std::ffi::CString::new(host)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "host contains NUL"))?;
+    tokio::task::spawn_blocking(move || lookup_ipv4_sync(&host))
+        .await
+        .map_err(io::Error::other)?
+}
+
+#[cfg(target_os = "linux")]
+fn lookup_ipv4_sync(host: &std::ffi::CStr) -> io::Result<Vec<Ipv4Addr>> {
+    use std::ptr;
+
+    // SAFETY: zeroed `addrinfo` is valid C hints; we pass valid C strings/pointers
+    // and always release `res` with `freeaddrinfo` on success.
+    unsafe {
+        let mut hints: libc::addrinfo = std::mem::zeroed();
+        hints.ai_family = libc::AF_INET;
+        hints.ai_socktype = libc::SOCK_STREAM;
+        let mut res: *mut libc::addrinfo = ptr::null_mut();
+        let rc = libc::getaddrinfo(host.as_ptr(), ptr::null(), &hints, &mut res);
+        if rc != 0 {
+            let msg = std::ffi::CStr::from_ptr(libc::gai_strerror(rc))
+                .to_string_lossy()
+                .into_owned();
+            return Err(io::Error::other(format!(
+                "failed to lookup address information: {msg}"
+            )));
+        }
+        let mut ips = Vec::new();
+        let mut cur = res;
+        while !cur.is_null() {
+            let ai = &*cur;
+            if ai.ai_family == libc::AF_INET && !ai.ai_addr.is_null() {
+                let sin = &*(ai.ai_addr.cast::<libc::sockaddr_in>());
+                let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+                if !ips.contains(&ip) {
+                    ips.push(ip);
+                }
+            }
+            cur = ai.ai_next;
+        }
+        libc::freeaddrinfo(res);
+        Ok(ips)
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+async fn lookup_ipv4(host: &str) -> io::Result<Vec<Ipv4Addr>> {
+    let found = tokio::net::lookup_host((host, 0)).await?;
+    Ok(found
+        .filter_map(|addr| match addr.ip() {
+            IpAddr::V4(ip) => Some(ip),
+            IpAddr::V6(_) => None,
+        })
+        .collect())
 }
 
 fn iptables(args: &[&str]) -> bool {
@@ -318,5 +374,15 @@ mod tests {
         let (gate, ran) = gate(&["-C"]);
         assert!(gate.on() && gate.on());
         assert_eq!(*lock(&ran), ["-C OUTPUT -j netblock"]);
+    }
+
+    #[tokio::test]
+    async fn lookup_ipv4_resolves_loopback_without_ipv6() {
+        assert_eq!(
+            lookup_ipv4("127.0.0.1").await.unwrap(),
+            [Ipv4Addr::LOCALHOST]
+        );
+        let localhost = lookup_ipv4("localhost").await.unwrap();
+        assert!(localhost.contains(&Ipv4Addr::LOCALHOST), "{localhost:?}");
     }
 }
