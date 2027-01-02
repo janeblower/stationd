@@ -8,6 +8,7 @@ use stationd_helpers::dsp::bessel_i0;
 use stationd_helpers::journal::log;
 
 use crate::aec::{Aec, BLOCK};
+use crate::health::HealthiestMic;
 use crate::high_pass::HighPass;
 use crate::presets::Preset;
 
@@ -33,6 +34,7 @@ pub struct Chain {
     /// `level` in order, kept to not allocate it for every chunk.
     sorted: Vec<f32>,
     in_use: Vec<bool>,
+    healthiest: Option<HealthiestMic>,
     aec: Aec,
 }
 
@@ -49,6 +51,9 @@ impl Chain {
             level: vec![0.0; preset.mics],
             sorted: vec![0.0; preset.mics],
             in_use: vec![true; preset.mics],
+            healthiest: preset
+                .omni_mic
+                .map(|mic| HealthiestMic::new(preset.mics, mic)),
             aec: Aec::new(preset),
         }
     }
@@ -68,9 +73,16 @@ impl Chain {
         }
     }
 
-    /// Leaves out microphones whose power is far from the median: a dead or
+    /// Takes the healthiest one where the preset wants a single microphone, else
+    /// leaves out microphones whose power is far from the median: a dead or
     /// noisy one would spoil the sum. The median itself is always near one.
     fn pick_microphones(&mut self, pcm: &[i16]) {
+        if let Some(healthiest) = &mut self.healthiest {
+            let picked = healthiest.pick(pcm, self.preset.channels());
+            let used = self.in_use.iter_mut().enumerate();
+            used.for_each(|(mic, used)| *used = mic == picked);
+            return;
+        }
         let frames = || pcm.chunks_exact(self.preset.channels());
         let n = frames().len() as f64;
         if n == 0.0 {
@@ -268,6 +280,15 @@ mod tests {
         assert!(!used_at(250.0));
         assert!(used_at(160.0));
         assert!(used_at(250.0));
+    }
+
+    #[test]
+    fn the_lite_hears_one_microphone() {
+        let lite = Preset::named("yandexmicro").unwrap();
+        // Of the mean only half would be left.
+        let out = level_of(lite, &[-2000.0, 2000.0, 2000.0, 2000.0]);
+        let alone = level_of(lite, &[2000.0; 4]);
+        assert!((out - alone).abs() < 0.1, "{out:.1} dB, not {alone:.1}");
     }
 
     #[test]
