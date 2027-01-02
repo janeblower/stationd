@@ -19,13 +19,9 @@ use crate::spotter::Detector;
 use crate::verify::Verifier;
 use crate::{Check, Heard, model};
 
-/// Audio before a button/follow-up phrase.
+/// Audio before the wake event that goes into the phrase: the command
+/// follows the word at once.
 const PRE_ROLL: Duration = Duration::from_millis(300);
-/// Wake-word pre-roll sent to Uniproxy before `SpotterEnd` for server-side
-/// `SpotterValidation`, matching stock `onlineSpotterValidationSoundBeforeMs = 2000`
-/// shifted back by `SPOTTER_SHIFT` (`spotterSubscribePointShiftMs = -80`).
-const SPOTTER_PRE_ROLL: Duration = Duration::from_millis(2_000);
-const SPOTTER_SHIFT: Duration = Duration::from_millis(80);
 /// No block this long while a phrase is taken: the stream is gone.
 const STALL: Duration = Duration::from_secs(1);
 const HELPER: &str = "wake-verify/wake-verify64";
@@ -66,18 +62,9 @@ impl Listener {
         if available.is_zero() {
             return None;
         }
-        let (spotter_audio, before) = if suspect.is_some() {
-            let split = tail.len().saturating_sub(samples(SPOTTER_SHIFT));
-            let start = split.saturating_sub(samples(SPOTTER_PRE_ROLL));
-            (tail[start..split].to_vec(), tail[split..].to_vec())
-        } else {
-            (
-                Vec::new(),
-                tail[tail.len().saturating_sub(samples(PRE_ROLL))..].to_vec(),
-            )
-        };
+        let before = tail[tail.len().saturating_sub(samples(PRE_ROLL))..].to_vec();
         let word = suspect.as_ref().map(|s| s.word.clone());
-        let (spot, verdict, phrase) = self.phrase(word, spotter_audio, before, eou, live);
+        let (spot, verdict, phrase) = self.phrase(word, before, eou, live);
         let spot = Heard::Spot(spot);
         // Nobody left to hear it means stationd is going down.
         let Some(suspect) = suspect else {
@@ -108,7 +95,6 @@ impl Listener {
     fn phrase(
         &self,
         word: Option<String>,
-        spotter_audio: Vec<i16>,
         before: Vec<i16>,
         eou: eou::Detector,
         live: broadcast::Receiver<Block>,
@@ -130,7 +116,6 @@ impl Listener {
         });
         let spot = Spot {
             word,
-            spotter_audio,
             audio,
             phrase,
             verdict,
