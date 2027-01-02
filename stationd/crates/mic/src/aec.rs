@@ -157,8 +157,8 @@ impl Bin {
         } else {
             self.noise * 1.011
         };
-        // Only suppress estimated residual and late echo; suppressing stationary
-        // room noise here pushes quiet gain=1.0 microphones below 1 LSB.
+        // Not the noise of the room: 20 dB down, at a gain of 1, it is below
+        // the lowest bit, and the phrase has no room to be told from.
         let unwanted = residual + self.late + 1e-14;
         let snr =
             DECISION * self.clean / unwanted + (1.0 - DECISION) * (power / unwanted - 1.0).max(0.0);
@@ -490,7 +490,6 @@ mod tests {
     fn preserves_quiet_room_floor_when_speakers_are_silent() {
         let len = 4 * 16_000;
         let mut rand = noise(42);
-        // Stationary ambient noise around -60 dBFS.
         let ambient: Vec<f32> = (0..len).map(|_| 0.0017 * rand()).collect();
         let silent = vec![0.0; len];
         let out = run(&ambient, [&silent, &silent]);

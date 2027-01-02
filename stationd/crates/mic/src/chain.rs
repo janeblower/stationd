@@ -87,17 +87,14 @@ impl Chain {
         }
         self.sorted.copy_from_slice(&self.level);
         self.sorted.sort_unstable_by(f32::total_cmp);
-        let count = self.sorted.len();
-        let mut median = (self.sorted[(count - 1) / 2] + self.sorted[count / 2]) / 2.0;
-        if median == 0.0 {
-            // If more than half of the microphones are dead, pick from the live ones
-            // instead of dropping the only working microphone.
-            let live: Vec<f32> = self.sorted.iter().copied().filter(|&l| l > 0.0).collect();
-            if !live.is_empty() {
-                let n = live.len();
-                median = (live[(n - 1) / 2] + live[n / 2]) / 2.0;
-            }
-        }
+        // The dead ones, under the lowest bit, may be the most of them.
+        let dead = self.sorted.partition_point(|&level| level < 1.0);
+        let sorted = match &self.sorted[dead..] {
+            [] => &self.sorted[..],
+            live => live,
+        };
+        let count = sorted.len();
+        let median = (sorted[(count - 1) / 2] + sorted[count / 2]) / 2.0;
         let mut changed = false;
         for (used, &level) in self.in_use.iter_mut().zip(&self.level) {
             let limit = if *used { ODD_LEVEL } else { BACK_LEVEL };
@@ -106,7 +103,6 @@ impl Chain {
             *used = near;
         }
         if changed {
-            self.aec = Aec::new(self.preset);
             let used = &self.in_use;
             log(format_args!("capture: microphones in use: {used:?}"));
         }
