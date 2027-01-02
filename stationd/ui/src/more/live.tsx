@@ -1,162 +1,102 @@
 import type { JSX } from "@solidjs/web";
-import { createSignal, Show } from "solid-js";
 import { Area, Check, Num, SaveBar, Select, Text } from "../fields.tsx";
+import { providerTitle } from "../models.tsx";
 import { cfg, createDraft, patch, saved } from "../state.ts";
-import type { JsonObject, LiveConfig } from "../types.ts";
 
-const WAKE_WORDS = ["yandex", "alisa"] as const;
-const WAKE_LABELS = { yandex: "Яндекс", alisa: "Алиса" };
-
-const VOICES = ["Aoede", "Puck", "Charon", "Kore", "Fenrir", "Leda", "Orus", "Zephyr"] as const;
-const VOICE_LABELS: Record<(typeof VOICES)[number], string> = {
-  Aoede: "Aoede",
-  Puck: "Puck",
-  Charon: "Charon",
-  Kore: "Kore",
-  Fenrir: "Fenrir",
-  Leda: "Leda",
-  Orus: "Orus",
-  Zephyr: "Zephyr",
-};
+const WORDS = ["yandex", "alisa"] as const;
+const WORD_TITLES = { yandex: "Яндекс", alisa: "Алиса" };
+const VOICES = ["Aoede", "Puck", "Charon", "Kore", "Fenrir", "Leda", "Orus", "Zephyr"];
 
 export function LivePage(): JSX.Element {
-  const draft = createDraft<LiveConfig>(() => cfg().live);
-  const [apiKey, setApiKey] = createSignal("");
-  const set = (part: Partial<LiveConfig>): void => draft.set({ ...draft.value(), ...part });
+  const draft = createDraft(() => ({ ...cfg().live, key: "" }));
+  const v = draft.value;
+  const set = (part: Partial<ReturnType<typeof v>>): void => draft.set({ ...v(), ...part });
+  const providers = (): Array<string> => [...new Set(["gemini", ...Object.keys(cfg().providers), v().provider])];
+  const hasKey = (): boolean => saved()?.secrets.includes(`providers/${v().provider}`) ?? false;
 
-  const providerIds = (): Array<string> => {
-    const ids = new Set<string>(["gemini", ...Object.keys(cfg().providers)]);
-    if (draft.value().provider) {
-      ids.add(draft.value().provider);
-    }
-    return [...ids];
-  };
-
-  const providerLabels = (): Record<string, string> => Object.fromEntries(providerIds().map((id) => [id, id]));
-
-  const hasSavedKey = (): boolean => {
-    const id = draft.value().provider;
-    return Boolean(id && saved()?.secrets.includes(`providers/${id}`));
-  };
-
-  const save = async (): Promise<void> => {
-    const v = draft.value();
-    const wake = v.wake || null;
-    const provider = v.provider.trim() || "gemini";
-    const live: JsonObject = {
-      wake,
-      provider,
-      url: v.url?.trim() || null,
-      model: v.model.trim(),
-      voice: v.voice || null,
-      prompt: v.prompt?.trim() || null,
-      search: v.search,
-      tools: v.tools,
-      barge_in: v.barge_in,
-      idle_timeout_s: v.idle_timeout_s,
+  const save = (): Promise<void> => {
+    const { key, ...live } = v();
+    const change = {
+      live: {
+        ...live,
+        wake: live.wake || null,
+        url: live.url?.trim() || null,
+        model: live.model.trim(),
+        voice: live.voice || null,
+        prompt: live.prompt?.trim() || null,
+      },
+      ...(live.provider in cfg().providers ? null : { providers: { [live.provider]: {} } }),
     };
-    const change: JsonObject = { live };
-    if (wake && !cfg().speaker.wake.includes(wake)) {
-      change.speaker = { wake: [...cfg().speaker.wake, wake] };
-    }
-    if (wake && !Object.hasOwn(cfg().providers, provider)) {
-      change.providers = { [provider]: {} };
-    }
-    const typedKey = apiKey().trim();
-    const secrets = typedKey ? { [`providers/${provider}`]: typedKey } : undefined;
-    await patch(change, secrets ? { secrets } : undefined);
-    setApiKey("");
+    return patch(change, key.trim() ? { secrets: { [`providers/${live.provider}`]: key.trim() } } : {});
   };
 
   return (
     <>
       <section class="card">
-        <h2>Живой голосовой разговор (Gemini Live)</h2>
+        <h2>Живой разговор</h2>
         <p class="hint">
-          Отдельное слово активации запускает непрерывный голосовой диалог по WebSocket: колонка говорит нативным голосом Gemini, слышит
-          перебивания и не требует повторять слово перед каждой фразой. «Алиса» продолжает работать как обычно.
+          После своего слова активации колонка говорит голосом Gemini, слушает без остановки и не ждёт слова перед каждой фразой. Весь
+          разговор, до 10 минут, звук с микрофона уходит в Google.
         </p>
-        <div class="grid">
-          <Select
-            label="Слово активации"
-            empty="Выключено"
-            options={WAKE_WORDS}
-            labels={WAKE_LABELS}
-            value={WAKE_WORDS.find((w) => w === draft.value().wake)}
-            onValue={(w) => set({ wake: w || null })}
-          />
-          <Select
-            label="Сервис (ключ)"
-            options={providerIds()}
-            labels={providerLabels()}
-            value={draft.value().provider}
-            onValue={(p) => set({ provider: p || "gemini" })}
-          />
-        </div>
+        <Select
+          label="Слово активации"
+          empty="Выключено"
+          options={WORDS}
+          labels={WORD_TITLES}
+          value={WORDS.find((w) => w === v().wake)}
+          onValue={(w) => set({ wake: w || null })}
+        />
+        <Select
+          label="Сервис"
+          options={providers()}
+          labels={Object.fromEntries(providers().map((id) => [id, providerTitle(id)]))}
+          value={v().provider}
+          onValue={(provider) => set({ provider })}
+        />
         <Text
           type="password"
-          label={`Ключ для «${draft.value().provider}»${hasSavedKey() ? " (сохранён)" : ""}`}
-          placeholder={hasSavedKey() ? "Оставьте пустым, чтобы не менять" : "AIza..."}
+          label="Ключ"
+          placeholder={hasKey() ? "Сохранён" : ""}
           help={
-            <Show when={draft.value().provider === "gemini"} fallback="Хранится в keys/providers/<сервис> и не попадает в config.json.">
-              <>
-                Ключ Google AI Studio:{" "}
-                <a href="https://aistudio.google.com/apikey" target="_blank" rel="noreferrer">
-                  aistudio.google.com/apikey
-                </a>
-              </>
-            </Show>
+            <a href="https://aistudio.google.com/apikey" target="_blank" rel="noreferrer">
+              Получить ключ Google
+            </a>
           }
-          value={apiKey()}
-          onValue={(k) => {
-            setApiKey(k);
-            if (!draft.dirty()) {
-              set({});
-            }
-          }}
+          value={v().key}
+          onValue={(key) => set({ key })}
         />
         <Text
-          label="Свой адрес (endpoint, необязательно)"
-          placeholder="wss://generativelanguage.googleapis.com/ws/..."
-          help="Оставьте пустым для официального Google Gemini Live. Можно указать wss:// или https:// прокси / совместимый шлюз."
-          value={draft.value().url ?? ""}
-          onValue={(u) => set({ url: u.trim() || null })}
+          label="Свой адрес"
+          placeholder="wss://"
+          help="Прокси или совместимый сервис. Без него — Google."
+          value={v().url ?? ""}
+          onValue={(url) => set({ url })}
         />
-        <div class="grid">
-          <Text label="Модель" placeholder="gemini-live-1" value={draft.value().model} onValue={(m) => set({ model: m })} />
-          <Select
-            label="Голос"
-            empty="По умолчанию"
-            options={VOICES}
-            labels={VOICE_LABELS}
-            value={VOICES.find((v) => v === draft.value().voice)}
-            onValue={(v) => set({ voice: v || null })}
-          />
-        </div>
+        <Text label="Модель" value={v().model} onValue={(model) => set({ model })} />
+        <Select
+          label="Голос"
+          empty="Обычный"
+          options={VOICES}
+          labels={{}}
+          value={v().voice ?? ""}
+          onValue={(voice) => set({ voice: voice || null })}
+        />
         <Num
-          label="Пауза до завершения, сек"
+          label="Закончить после тишины, секунд"
           min={5}
-          help="Через сколько секунд тишины после ответа закрыть разговор. Также можно сказать «пока», «стоп» или нажать кнопку."
-          value={draft.value().idle_timeout_s}
+          max={300}
+          help="Ещё разговор заканчивают слово «пока» и кнопка."
+          value={v().idle_timeout_s}
           onValue={(n) => set({ idle_timeout_s: n ?? 30 })}
         />
-        <Check label="Поиск в интернете (Google Search)" value={draft.value().search} onValue={(search) => set({ search })} />
-        <Check
-          label="Навыки и инструменты колонки (таймеры, умный дом, громкость)"
-          value={draft.value().tools}
-          onValue={(tools) => set({ tools })}
-        />
-        <Check
-          label="Перебивание голосом (полнодуплексный режим, как на телефоне)"
-          value={draft.value().barge_in}
-          onValue={(barge_in) => set({ barge_in })}
-        />
+        <Check label="Искать в Google" value={v().search} onValue={(search) => set({ search })} />
+        <Check label="Пользоваться навыками колонки" value={v().tools} onValue={(tools) => set({ tools })} />
+        <Check label="Можно перебивать голосом" value={v().barge_in} onValue={(barge_in) => set({ barge_in })} />
         <Area
-          label="Свой характер для Gemini Live (необязательно)"
-          placeholder="Если пусто — используется общий характер из раздела «Характер»."
-          rows={3}
-          value={draft.value().prompt ?? ""}
-          onValue={(p) => set({ prompt: p.trim() ? p : null })}
+          label="Свой характер"
+          placeholder="Общий, из раздела «Характер»"
+          value={v().prompt ?? ""}
+          onValue={(prompt) => set({ prompt })}
         />
       </section>
       <SaveBar draft={draft} onSave={save} />

@@ -18,7 +18,7 @@ type Page = { title: string; about: string; view: () => JSX.Element };
 
 const PAGES: Record<string, Page> = {
   talks: { title: "Разговоры и журнал", about: "Что колонка услышала и что сделала, по шагам", view: Talks },
-  live: { title: "Gemini Live", about: "Живой голосовой разговор по отдельному слову активации", view: LivePage },
+  live: { title: "Живой разговор", about: "Gemini Live: своё слово активации, голос и ключ", view: LivePage },
   chains: { title: "Цепочки", about: "Кто распознаёт речь, отвечает и говорит, и кто кого заменяет", view: Chains },
   routes: { title: "Маршруты", about: "Правила для фраз и выбор навыков до ответа модели", view: Routes },
   editor: { title: "Редактор навыков", about: "Файлы навыков: описание и скрипты", view: Editor },
