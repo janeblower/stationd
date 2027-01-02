@@ -16,6 +16,7 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use stationd_core::{Phase, Speaker};
+use stationd_helpers::http::tls_provider;
 use stationd_helpers::journal::log;
 use stationd_helpers::lock;
 use tokio::net::{TcpListener, TcpStream};
@@ -138,7 +139,8 @@ pub fn acceptor(certificate: &Certificate) -> Result<TlsAcceptor> {
             .collect::<Result<_, _>>()
             .context("parse the certificate")?;
     let key = PrivateKeyDer::from_pem_slice(certificate.key.as_bytes()).context("parse its key")?;
-    let config = rustls::ServerConfig::builder()
+    let config = rustls::ServerConfig::builder_with_provider(Arc::new(tls_provider()))
+        .with_safe_default_protocol_versions()?
         .with_no_client_auth()
         .with_single_cert(certs, key)
         .context("set up TLS")?;
@@ -325,7 +327,6 @@ mod tests {
 
     impl Fixture {
         async fn new() -> Self {
-            let _ = rustls::crypto::ring::default_provider().install_default();
             let made = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
             let certificate = Certificate {
                 cert: made.cert.pem(),
@@ -365,7 +366,9 @@ mod tests {
             let addr = listener.local_addr().unwrap();
             let mut roots = rustls::RootCertStore::empty();
             roots.add(made.cert.der().clone()).unwrap();
-            let tls = rustls::ClientConfig::builder()
+            let tls = rustls::ClientConfig::builder_with_provider(Arc::new(tls_provider()))
+                .with_safe_default_protocol_versions()
+                .unwrap()
                 .with_root_certificates(roots)
                 .with_no_client_auth();
             Self {

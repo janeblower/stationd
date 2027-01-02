@@ -1,6 +1,6 @@
 //! Filters and measures of a signal.
 
-use std::f64::consts::TAU;
+use std::f64::consts::{PI, TAU};
 
 /// The level of silence, for want of minus infinity.
 const SILENCE_DB: f32 = -120.0;
@@ -47,12 +47,50 @@ impl Biquad {
         )
     }
 
-    pub fn peaking(rate: f64, hz: f64, q: f64, gain_db: f64) -> Self {
-        let (cos, alpha) = angle(rate, hz, q);
+    /// A bell `width` Hz wide, by GStreamer's `gstiirequalizer.c` as the
+    /// shelves are.
+    pub fn peaking(rate: f64, hz: f64, width: f64, gain_db: f64) -> Self {
+        let (cos, alpha) = band(rate, hz, width);
         let a = 10f64.powf(gain_db / 40.0);
         Self::new(
             [1.0 + alpha * a, -2.0 * cos, 1.0 - alpha * a],
             [1.0 + alpha / a, -2.0 * cos, 1.0 - alpha / a],
+        )
+    }
+
+    pub fn low_shelf(rate: f64, hz: f64, width: f64, gain_db: f64) -> Self {
+        let (cos, alpha) = band(rate, hz, width);
+        let a = 10f64.powf(gain_db / 40.0);
+        let (up, down, slope) = (a + 1.0, a - 1.0, 2.0 * a.sqrt() * alpha);
+        Self::new(
+            [
+                a * (up - down * cos + slope),
+                2.0 * a * (down - up * cos),
+                a * (up - down * cos - slope),
+            ],
+            [
+                up + down * cos + slope,
+                -2.0 * (down + up * cos),
+                up + down * cos - slope,
+            ],
+        )
+    }
+
+    pub fn high_shelf(rate: f64, hz: f64, width: f64, gain_db: f64) -> Self {
+        let (cos, alpha) = band(rate, hz, width);
+        let a = 10f64.powf(gain_db / 40.0);
+        let (up, down, slope) = (a + 1.0, a - 1.0, 2.0 * a.sqrt() * alpha);
+        Self::new(
+            [
+                a * (up + down * cos + slope),
+                -2.0 * a * (down + up * cos),
+                a * (up + down * cos - slope),
+            ],
+            [
+                up - down * cos + slope,
+                2.0 * (down - up * cos),
+                up - down * cos - slope,
+            ],
         )
     }
 
@@ -75,6 +113,10 @@ impl Biquad {
 fn angle(rate: f64, hz: f64, q: f64) -> (f64, f64) {
     let (sin, cos) = (TAU * hz / rate).sin_cos();
     (cos, sin / (2.0 * q))
+}
+
+fn band(rate: f64, hz: f64, width: f64) -> (f64, f64) {
+    ((TAU * hz / rate).cos(), (PI * width / rate).tan())
 }
 
 /// The modified Bessel function of order zero, of a Kaiser window.
@@ -113,7 +155,20 @@ mod tests {
         assert!((gain_at(low, 1_000.0) + 3.0).abs() < 0.1);
         let high = Biquad::high_pass(16_000.0, 1_000.0, q);
         assert!(gain_at(high, 5_000.0).abs() < 0.1 && gain_at(high, 100.0) < -35.0);
-        let peak = Biquad::peaking(16_000.0, 1_000.0, 1.0, 6.0);
-        assert!((gain_at(peak, 1_000.0) - 6.0).abs() < 0.1 && gain_at(peak, 50.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn bells_and_shelves_raise_and_lower_their_band() {
+        let low = Biquad::low_shelf(16_000.0, 300.0, 400.0, 6.0);
+        assert!((gain_at(low, 30.0) - 6.0).abs() < 0.3);
+        assert!(gain_at(low, 6_000.0).abs() < 0.2);
+
+        let peak = Biquad::peaking(16_000.0, 1_000.0, 800.0, -6.0);
+        assert!((gain_at(peak, 1_000.0) + 6.0).abs() < 0.1);
+        assert!(gain_at(peak, 50.0).abs() < 0.2);
+
+        let high = Biquad::high_shelf(16_000.0, 4_000.0, 3_000.0, 6.0);
+        assert!(gain_at(high, 100.0).abs() < 0.2);
+        assert!((gain_at(high, 7_500.0) - 6.0).abs() < 0.4);
     }
 }

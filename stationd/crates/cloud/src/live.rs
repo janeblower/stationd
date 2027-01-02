@@ -256,6 +256,7 @@ impl Live {
                 &stream.source,
                 stationd_core::Source::Url { url, .. } if url.starts_with("http")
             ),
+            Act::All(acts) => acts.iter().all(|act| self.can(act, state)),
             Act::Do(Command::Resume | Command::Speed(_)) => now.is_some(),
             Act::Do(Command::Rewind(_)) => now.is_some_and(|n| n.seekable),
             Act::Do(Command::BluetoothMedia(_)) => state.bluetooth,
@@ -295,16 +296,27 @@ impl Live {
             },
             Act::Queue(next) => self.memory().next = next,
             Act::Ask(callback) => self.ask_later(Asked::Action(callback)),
-            Act::Add(id, command) => {
-                if let Done::Entry(entry) = self.run(command)? {
-                    self.memory().name_entry(id, entry.id);
-                }
+            Act::All(acts) => {
+                let done = acts.into_iter().map(|act| self.carry_out(act));
+                // One that failed does not keep the others from being done.
+                return done.fold(Ok(()), Result::and);
+            }
+            Act::Add(id, command) => self.add(id, command)?,
+            Act::AddReminder { id, at, text } => {
+                let at = self.minute(at)?.strftime("%Y-%m-%dT%H:%M").to_string();
+                self.add(id, Command::AddReminder { at, text })?;
             }
             Act::Entry(kind, id, change) => return self.change_entry(kind, &id, change),
             Act::Snooze(seconds) => {
                 self.run(Command::Stop)?;
-                let title = "Будильник".into();
-                self.run(Command::AddTimer { seconds, title })?;
+                let now = jiff::Timestamp::now().as_second();
+                let at = self.minute(now.saturating_add(seconds))?;
+                self.run(Command::AddAlarm {
+                    time: at.strftime("%H:%M").to_string(),
+                    date: Some(at.strftime("%Y-%m-%d").to_string()),
+                    days: Vec::new(),
+                    title: "Будильник".into(),
+                })?;
             }
             Act::AlarmSound { level, melody } => return self.set_alarm_sound(level, melody),
             Act::Quiet(on) => {
@@ -319,6 +331,30 @@ impl Live {
             Act::NoFollowUp => self.memory().no_follow_up = true,
         }
         Ok(())
+    }
+
+    fn add(&self, id: String, command: Command) -> Result<(), String> {
+        let before = self.speaker.state().entries;
+        let Done::Entry(new) = self.run(command)? else {
+            return Ok(());
+        };
+        let old = match id.is_empty() {
+            true => None,
+            false => self.memory().entry(&before, new.kind, &id),
+        };
+        self.memory().name_entry(id, new.id);
+        match old {
+            Some(old) => self.run(Command::Cancel(old)).map(drop),
+            None => Ok(()),
+        }
+    }
+
+    /// The local time of `at`, rounded up to the minutes alarms and reminders
+    /// are kept in: rounded down it could be over.
+    fn minute(&self, at: i64) -> Result<jiff::ZonedDateTime, String> {
+        let at = jiff::Timestamp::from_second(at.saturating_add(59) / 60 * 60);
+        let at = at.map_err(|err| err.to_string())?;
+        Ok(at.to_zoned_datetime(zone(&self.tz())))
     }
 
     fn set_alarm_sound(&self, level: Option<u8>, melody: Melody) -> Result<(), String> {
@@ -368,6 +404,7 @@ impl Live {
             (Some(entry), Change::Pause(pause)) => self.run(Command::PauseEntry(entry, pause)),
             (None, _) if rang => Ok(Done::Nothing),
             (None, _) if kind == Kind::Alarm => Err("Такого будильника нет".into()),
+            (None, _) if kind == Kind::Reminder => Err("Такого напоминания нет".into()),
             (None, _) => Err("Такого таймера нет".into()),
         }
         .map(drop)

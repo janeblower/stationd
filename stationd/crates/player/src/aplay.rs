@@ -2,13 +2,16 @@
 //! share the 32-bit dmix itself.
 
 use std::io::{self, Write};
+use std::process::Stdio;
 #[cfg(test)]
 use std::sync::{Arc, Mutex, Weak};
 
 use anyhow::{Context, Result, bail};
 use stationd_helpers::audio::pcm_bytes;
 use stationd_helpers::child;
-use tokio::process::{Child, Command};
+use stationd_helpers::journal::log;
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::{Child, ChildStderr, Command};
 use tokio::sync::oneshot;
 
 /// An ALSA device and the format it is given.
@@ -138,12 +141,16 @@ struct Program(Child);
 impl Program {
     fn start(command: std::process::Command) -> Result<(Self, io::PipeWriter)> {
         let (samples, to) = io::pipe()?;
-        let child = Command::from(command)
+        let mut child = Command::from(command)
             .stdin(samples)
+            .stderr(Stdio::piped())
             // Off the speaker there is no SIGTERM to send.
             .kill_on_drop(!cfg!(target_os = "linux"))
             .spawn()
             .context("cannot start aplay")?;
+        if let Some(said) = child.stderr.take() {
+            tokio::spawn(pass_on(said));
+        }
         Ok((Self(child), to))
     }
 
@@ -161,6 +168,18 @@ impl Drop for Program {
         // None once it has ended.
         if let Some(pid) = self.0.id() {
             child::terminate(pid);
+        }
+    }
+}
+
+/// Logs what `aplay` says, but for its write cut short: that is how it ends
+/// when the sound is stopped.
+async fn pass_on(said: ChildStderr) {
+    let mut lines = BufReader::new(said).lines();
+    while let Ok(Some(line)) = lines.next_line().await {
+        if !line.ends_with("Interrupted system call") {
+            let line = line.trim_start_matches("aplay: ");
+            log(format_args!("aplay: {line}"));
         }
     }
 }
@@ -206,6 +225,14 @@ mod tests {
         let writes = spawn_blocking(move || while to.write_all(&[0; 1 << 16]).is_ok() {});
         let broken = timeout(Duration::from_secs(5), writes).await;
         broken.expect("the thread goes on writing").unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_talkative_program_is_not_held_up() {
+        let (aplay, to) = sh("head -c 200000 /dev/zero | tr '\\0' x >&2; cat");
+        drop(to);
+        let ended = timeout(Duration::from_secs(10), aplay.finish()).await;
+        ended.expect("stuck on a full pipe").unwrap();
     }
 
     #[tokio::test]

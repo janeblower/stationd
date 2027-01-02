@@ -72,37 +72,48 @@ struct Forced {
     over: Option<Hours>,
 }
 
+/// The file; before the schedule was kept it was a [`Forced`] alone.
+#[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+struct Kept {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hours: Option<Hours>,
+    #[serde(flatten)]
+    forced: Option<Forced>,
+}
+
 #[derive(Debug, Default)]
 pub struct Quiet {
     path: PathBuf,
-    /// `None` until the cloud tells them.
+    /// `None` until the cloud tells them for the first time.
     hours: Option<Hours>,
     forced: Option<Forced>,
 }
 
 impl Quiet {
     pub fn load(path: PathBuf) -> Self {
-        let forced = std::fs::read(&path)
+        let kept = std::fs::read(&path)
             .ok()
             .and_then(|text| serde_json::from_slice(&text).ok());
+        let Kept { hours, forced } = kept.unwrap_or_default();
         Self {
             path,
-            hours: None,
+            hours,
             forced,
         }
     }
 
     pub fn set_hours(&mut self, hours: Hours) {
+        let before = self.kept();
         self.hours = Some(hours);
-        let Some(forced) = &mut self.forced else {
-            return;
-        };
-        match forced.over {
-            Some(over) if over == hours => return,
-            Some(_) => self.forced = None,
-            None => forced.over = Some(hours),
+        if let Some(forced) = &mut self.forced
+            && *forced.over.get_or_insert(hours) != hours
+        {
+            self.forced = None;
         }
-        self.save();
+        // The app's settings come again and again.
+        if self.kept() != before {
+            self.save();
+        }
     }
 
     /// `None` leaves it to the schedule again.
@@ -133,18 +144,19 @@ impl Quiet {
         }
     }
 
+    fn kept(&self) -> Kept {
+        Kept {
+            hours: self.hours,
+            forced: self.forced.clone(),
+        }
+    }
+
     fn save(&self) {
-        let saved = match &self.forced {
-            Some(forced) => serde_json::to_vec(forced)
-                .map_err(Into::into)
-                .and_then(|text| write_atomic(&self.path, &text, false)),
-            None => std::fs::remove_file(&self.path),
-        };
-        match saved {
-            Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
-                log(format_args!("alice: save the quiet hours: {err}"));
-            }
-            _ => {}
+        let saved = serde_json::to_vec(&self.kept())
+            .map_err(Into::into)
+            .and_then(|text| write_atomic(&self.path, &text, false));
+        if let Err(err) = saved {
+            log(format_args!("alice: save the quiet hours: {err}"));
         }
     }
 }
@@ -197,6 +209,7 @@ mod tests {
         assert!(!quiet.active_at(LATE + 15, NOW + 900));
 
         let mut quiet = Quiet::load(path);
+        assert!(quiet.active_at(LATE, NOW + 24 * 3600), "before a sync, too");
         quiet.set_hours(night);
         assert!(!quiet.active_at(LATE + 15, NOW + 900));
         let next_night = NOW + 24 * 3600;
@@ -206,6 +219,16 @@ mod tests {
         quiet.force_at(None, LATE, NOW);
         assert!(quiet.active_at(LATE, NOW));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_without_the_schedule_is_read() {
+        let path = temp_dir("quiet").join("quiet.json");
+        let old = json!({"on": true, "until": NOW + 60, "over": hours("23:00", "07:00")});
+        std::fs::write(&path, old.to_string()).unwrap();
+        let quiet = Quiet::load(path);
+        assert!(quiet.active_at(NOON, NOW) && !quiet.active_at(NOON, NOW + 60));
+        assert_eq!(quiet.hours, None);
     }
 
     #[test]
