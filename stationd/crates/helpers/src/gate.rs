@@ -212,7 +212,7 @@ impl Resolve for Names {
 /// the entire lookup with `EAI_AGAIN` whenever the `AAAA` query times out even
 /// if `A` succeeded.
 #[cfg(target_os = "linux")]
-async fn lookup_ipv4(host: &str) -> io::Result<Vec<Ipv4Addr>> {
+pub(crate) async fn lookup_ipv4(host: &str) -> io::Result<Vec<Ipv4Addr>> {
     let host = std::ffi::CString::new(host)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "host contains NUL"))?;
     tokio::task::spawn_blocking(move || lookup_ipv4_sync(&host))
@@ -259,7 +259,7 @@ fn lookup_ipv4_sync(host: &std::ffi::CStr) -> io::Result<Vec<Ipv4Addr>> {
 }
 
 #[cfg(not(target_os = "linux"))]
-async fn lookup_ipv4(host: &str) -> io::Result<Vec<Ipv4Addr>> {
+pub(crate) async fn lookup_ipv4(host: &str) -> io::Result<Vec<Ipv4Addr>> {
     let found = tokio::net::lookup_host((host, 0)).await?;
     Ok(found
         .filter_map(|addr| match addr.ip() {
