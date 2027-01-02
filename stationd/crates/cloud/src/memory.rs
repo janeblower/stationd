@@ -54,6 +54,7 @@ impl Memory {
             dir: dir.to_owned(),
             ids: read(&dir.join("yandex-schedule.json")).unwrap_or_default(),
             melody: read(&dir.join("alarm-melody.json")).unwrap_or_default(),
+            // Kept by the speaker.
             alarm_level: read(&dir.join("alarm-level.json")),
             current: None,
             next: None,
@@ -72,11 +73,6 @@ impl Memory {
     pub fn set_melody(&mut self, melody: Option<Callback>) {
         self.melody = melody;
         self.save("alarm-melody.json", &self.melody);
-    }
-
-    pub fn set_alarm_level(&mut self, level: u8) {
-        self.alarm_level = Some(level);
-        self.save("alarm-level.json", &level);
     }
 
     pub fn name_entry(&mut self, cloud_id: String, entry: u32) {
@@ -180,8 +176,7 @@ impl Memory {
                 }
             })
             .collect();
-        // A due timer is removed from `entries` when it starts ringing, so keep
-        // reporting it as `currently_playing` even when other timers exist.
+        // It is no longer among the entries.
         if ringing {
             active.push(Timer {
                 timer_id: "ringing".into(),
@@ -221,12 +216,7 @@ impl Memory {
                 let at = Timestamp::from_second(e.at).ok()?;
                 let at = at.strftime("%Y%m%dT%H%M%SZ");
                 let uid = self.cloud_id(e.id);
-                let summary = if e.text.is_empty() {
-                    String::new()
-                } else {
-                    let clean = e.text.replace(['\r', '\n'], " ");
-                    format!("SUMMARY:{clean}\r\n")
-                };
+                let title = escaped(&e.text);
                 let days: Vec<&str> = e
                     .days
                     .iter()
@@ -237,7 +227,7 @@ impl Memory {
                     false => format!("RRULE:FREQ=WEEKLY;BYDAY={}\r\n", days.join(",")),
                 };
                 Some(format!(
-                    "BEGIN:VEVENT\r\nUID:{uid}\r\n{summary}DTSTART:{at}\r\nDTEND:{at}\r\n{repeat}\
+                    "BEGIN:VEVENT\r\nUID:{uid}\r\nSUMMARY:{title}\r\nDTSTART:{at}\r\nDTEND:{at}\r\n{repeat}\
                      BEGIN:VALARM\r\nTRIGGER:PT0S\r\nACTION:AUDIO\r\nEND:VALARM\r\nEND:VEVENT\r\n"
                 ))
             })
@@ -250,6 +240,19 @@ impl Memory {
              {events}END:VCALENDAR\r\n"
         )
     }
+}
+
+/// A text for iCalendar.
+fn escaped(text: &str) -> String {
+    let mut out = String::new();
+    for c in text.chars() {
+        match c {
+            '\\' | ';' | ',' => out.extend(['\\', c]),
+            c if c.is_control() => out.push(' '),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// `None` for a file that is not there; one that cannot be read is logged.
@@ -302,7 +305,7 @@ mod tests {
             name: "melody".into(),
             payload: serde_json::json!({"a": 1}),
         }));
-        memory.set_alarm_level(9);
+        std::fs::write(dir.join("alarm-level.json"), "9").unwrap();
 
         let mut memory = Memory::load(&dir);
         assert_eq!(memory.melody().unwrap().name, "melody");
