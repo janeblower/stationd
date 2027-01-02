@@ -9,7 +9,9 @@ use std::sync::{Arc, Mutex, Weak};
 use anyhow::{Context, Result, bail};
 use stationd_helpers::audio::pcm_bytes;
 use stationd_helpers::child;
-use tokio::process::{Child, Command};
+use stationd_helpers::journal::log;
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::{Child, ChildStderr, Command};
 use tokio::sync::oneshot;
 
 /// An ALSA device and the format it is given.
@@ -134,36 +136,28 @@ impl Write for Ear {
     }
 }
 
-struct Program(Option<Child>);
+struct Program(Child);
 
 impl Program {
     fn start(command: std::process::Command) -> Result<(Self, io::PipeWriter)> {
         let (samples, to) = io::pipe()?;
-        let child = Command::from(command)
+        let mut child = Command::from(command)
             .stdin(samples)
-            .stdout(Stdio::null())
-            // Captured so a deliberate SIGTERM does not spam stderr with EINTR,
-            // while an unexpected failure still reports what aplay said.
             .stderr(Stdio::piped())
             // Off the speaker there is no SIGTERM to send.
             .kill_on_drop(!cfg!(target_os = "linux"))
             .spawn()
             .context("cannot start aplay")?;
-        Ok((Self(Some(child)), to))
+        if let Some(said) = child.stderr.take() {
+            tokio::spawn(pass_on(said));
+        }
+        Ok((Self(child), to))
     }
 
-    async fn finish(self) -> Result<()> {
-        // Take the child out so Drop does not signal it after we waited.
-        let mut this = self;
-        let child = this.0.take().context("aplay already finished")?;
-        let output = child.wait_with_output().await?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let stderr = stderr.trim();
-            if stderr.is_empty() {
-                bail!("aplay: {}", output.status);
-            }
-            bail!("aplay: {}: {stderr}", output.status);
+    async fn finish(mut self) -> Result<()> {
+        let status = self.0.wait().await?;
+        if !status.success() {
+            bail!("aplay: {status}");
         }
         Ok(())
     }
@@ -172,8 +166,20 @@ impl Program {
 impl Drop for Program {
     fn drop(&mut self) {
         // None once it has ended.
-        if let Some(pid) = self.0.as_ref().and_then(Child::id) {
+        if let Some(pid) = self.0.id() {
             child::terminate(pid);
+        }
+    }
+}
+
+/// Logs what `aplay` says, but for its write cut short: that is how it ends
+/// when the sound is stopped.
+async fn pass_on(said: ChildStderr) {
+    let mut lines = BufReader::new(said).lines();
+    while let Ok(Some(line)) = lines.next_line().await {
+        if !line.ends_with("Interrupted system call") {
+            let line = line.trim_start_matches("aplay: ");
+            log(format_args!("aplay: {line}"));
         }
     }
 }
@@ -222,12 +228,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_talkative_program_is_not_held_up() {
+        let (aplay, to) = sh("head -c 200000 /dev/zero | tr '\\0' x >&2; cat");
+        drop(to);
+        let ended = timeout(Duration::from_secs(10), aplay.finish()).await;
+        ended.expect("stuck on a full pipe").unwrap();
+    }
+
+    #[tokio::test]
     async fn a_program_that_ends_early_is_an_error() {
-        let (aplay, to) = sh("echo 'pcm_write: broken' >&2; exit 3");
+        let (aplay, to) = sh("exit 3");
         until_broken(to).await;
         let err = aplay.finish().await.unwrap_err();
         assert!(err.to_string().contains("exit status: 3"), "{err}");
-        assert!(err.to_string().contains("pcm_write: broken"), "{err}");
     }
 
     #[tokio::test]
