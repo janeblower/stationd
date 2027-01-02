@@ -1108,3 +1108,115 @@ async fn a_cloud_slow_to_recognize_is_waited_for() {
     let over = tokio::time::timeout(Duration::from_secs(3), events.recv()).await;
     assert!(over.is_err(), "{over:?}");
 }
+
+#[tokio::test]
+async fn the_queue_and_the_end_of_a_track_are_both_told() {
+    let (told, mut actions) = mpsc::unbounded_channel();
+    let f = asked(move |what, id| {
+        told.send(what.to_owned()).unwrap();
+        match what {
+            "музыка" => {
+                let play = directive(
+                    "audio_play",
+                    json!({
+                        "stream": {"id": "one", "url": "https://music/one"},
+                        "callbacks": {
+                            "on_finished": {"name": "one finished", "payload": {}},
+                            "on_stopped": {"name": "one stopped", "payload": {}},
+                        },
+                    }),
+                );
+                let mut next = directive("@@mm_stack_engine_get_next", json!({}));
+                next.kind = "server_action".into();
+                vec![silent(id, "", vec![next, play])]
+            }
+            "@@mm_stack_engine_get_next" => vec![silent(id, "", vec![track("two")])],
+            "другая" => vec![silent(id, "", vec![track("three")])],
+            _ => vec![],
+        }
+    })
+    .await;
+    f.alice.ask("музыка", true, SOON).await.unwrap();
+    assert_eq!(next(&mut actions).await, "музыка");
+    assert_eq!(sent(&f.speaker, 1).await, [Command::Play(stream("one"))]);
+    player(&f, "one", What::Ended);
+    let mut got = [next(&mut actions).await, next(&mut actions).await];
+    got.sort();
+    assert_eq!(got, ["@@mm_stack_engine_get_next", "one finished"]);
+    assert_eq!(sent(&f.speaker, 1).await, [Command::Play(stream("two"))]);
+
+    f.alice.ask("другая", true, SOON).await.unwrap();
+    let mut replaced = [next(&mut actions).await, next(&mut actions).await];
+    replaced.sort();
+    assert_eq!(replaced, ["two stopped", "другая"]);
+    assert_eq!(sent(&f.speaker, 1).await, [Command::Play(stream("three"))]);
+}
+
+#[tokio::test]
+async fn a_new_stream_does_not_go_on_with_the_old_queue() {
+    let (told, mut actions) = mpsc::unbounded_channel();
+    let f = asked(move |what, id| {
+        told.send(what.to_owned()).unwrap();
+        match what {
+            "музыка" => {
+                let mut next = directive("@@mm_stack_engine_get_next", json!({}));
+                next.kind = "server_action".into();
+                vec![silent(id, "", vec![track("one"), next])]
+            }
+            "сказка" => vec![silent(id, "", vec![track("tale")])],
+            _ => vec![],
+        }
+    })
+    .await;
+    f.alice.ask("музыка", true, SOON).await.unwrap();
+    f.alice.ask("сказка", true, SOON).await.unwrap();
+    player(&f, "tale", What::Ended);
+    player(&f, "tale", What::NextAsked);
+    let mut asked = Vec::new();
+    while asked.last().is_none_or(|last| last != "следующий трек") {
+        asked.push(next(&mut actions).await);
+    }
+    asked.sort();
+    assert_eq!(asked, ["one stopped", "музыка", "сказка", "следующий трек"]);
+}
+
+#[tokio::test]
+async fn the_volume_set_before_the_words_is_theirs() {
+    let f = at_the_end(|id| {
+        let directives = vec![volume(8), placeholder(json!(null))];
+        let mut frames = vec![spoken(id, "Громче", directives)];
+        frames.extend(speech(id));
+        frames.pop();
+        frames
+    })
+    .await;
+    let (tx, audio) = phrase();
+    let _events = f.alice.voice_turn(audio);
+    drop(tx);
+    // The speech is not over: its stream stays open.
+    assert_eq!(sent(&f.speaker, 1).await, [Command::Volume(8)]);
+}
+
+#[tokio::test]
+async fn an_answer_after_its_speech_is_still_carried_out() {
+    let f = at_the_end(|id| {
+        let mut frames = speech(id);
+        frames.push(spoken(
+            id,
+            "Включаю",
+            vec![placeholder(json!(null)), track("song")],
+        ));
+        frames
+    })
+    .await;
+    let (tx, audio) = phrase();
+    let mut events = f.alice.voice_turn(audio);
+    drop(tx);
+    loop {
+        if let TurnEvent::Speech { played, .. } = next(&mut events).await {
+            played.send(()).unwrap();
+            break;
+        }
+    }
+    assert_eq!(sent(&f.speaker, 1).await, [Command::Play(stream("song"))]);
+}

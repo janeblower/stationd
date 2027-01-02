@@ -80,12 +80,13 @@ fn act(order: &Order, job: Option<Kind>, playing: bool) -> Act {
 /// «продолжи» can go on.
 fn command(word: Word, over: Heeding) -> Option<Command> {
     Some(match (over, word) {
-        (Heeding::Ring, Word::Stop) => Command::Stop,
-        (Heeding::Ring, _) => return None,
+        (Heeding::Ring | Heeding::Speech, Word::Stop) => Command::Stop,
+        (Heeding::Ring | Heeding::Speech, _) => return None,
         (Heeding::Player, Word::Stop | Word::Pause) => Command::Pause,
         (Heeding::Player, Word::Quieter) => Command::VolumeStep(-1),
         (Heeding::Player, Word::Louder) => Command::VolumeStep(1),
         (Heeding::Player, Word::Next) => Command::Next,
+        (Heeding::Player, Word::Previous) => Command::Previous,
     })
 }
 
@@ -391,12 +392,18 @@ mod tests {
     fn command_words_stop_the_ring_and_steer_the_player() {
         assert_eq!(command(Word::Stop, Heeding::Ring), Some(Command::Stop));
         assert_eq!(command(Word::Quieter, Heeding::Ring), None);
+        assert_eq!(command(Word::Stop, Heeding::Speech), Some(Command::Stop));
+        assert_eq!(command(Word::Next, Heeding::Speech), None);
         for word in [Word::Stop, Word::Pause] {
             assert_eq!(command(word, Heeding::Player), Some(Command::Pause));
         }
         let step = command(Word::Quieter, Heeding::Player);
         assert_eq!(step, Some(Command::VolumeStep(-1)));
         assert_eq!(command(Word::Next, Heeding::Player), Some(Command::Next));
+        assert_eq!(
+            command(Word::Previous, Heeding::Player),
+            Some(Command::Previous)
+        );
     }
 
     struct Rig {
@@ -447,6 +454,7 @@ mod tests {
                 audio,
                 phrase,
                 verdict: oneshot::channel().1,
+                server_eou: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             };
             self.heard.send(Heard::Spot(spot)).unwrap();
             Saying { over, _audio }

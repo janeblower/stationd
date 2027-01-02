@@ -30,9 +30,7 @@ fn newer(list: &Path, kind: &str) -> Option<PathBuf> {
     let list: List = serde_json::from_slice(&std::fs::read(list).ok()?).ok()?;
     list.models
         .into_iter()
-        .find(|m| m.kind == kind)
-        .map(|m| m.path)
-        .filter(|p| p.join(NET).is_file())
+        .find_map(|m| (m.kind == kind && m.path.join(NET).is_file()).then_some(m.path))
 }
 
 pub fn read(dir: &Path, name: &str) -> Result<Vec<u8>> {
@@ -90,6 +88,7 @@ mod tests {
         std::fs::create_dir(&here).unwrap();
         std::fs::write(here.join(NET), b"").unwrap();
         let models = serde_json::json!({"models": [
+            {"type": "activation/alisa", "path": gone},
             {"type": "activation/alisa", "path": here},
             {"type": "command", "path": gone},
         ]});

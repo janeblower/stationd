@@ -3,6 +3,7 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -102,9 +103,12 @@ impl Listener {
         let (audio_tx, audio) = mpsc::unbounded_channel();
         let (phrase_tx, phrase) = oneshot::channel();
         let (verdict_tx, verdict) = oneshot::channel();
+        let server_eou = Arc::new(AtomicBool::new(false));
         let mic_off = self.mic_off.clone();
+        let stream_eou = server_eou.clone();
         let task = tokio::spawn(async move {
-            let said = utterance(before, eou, live, audio_tx, mic_off).await;
+            let mut told = Some(phrase_tx);
+            let said = utterance(before, eou, live, audio_tx, mic_off, stream_eou, &mut told).await;
             if let Ok(said) = &said {
                 let (listened, speech) = (said.listened.as_millis(), said.speech.as_millis());
                 log(format_args!(
@@ -112,13 +116,16 @@ impl Listener {
                     said.end
                 ));
             }
-            let _ = phrase_tx.send(said);
+            if let Some(told) = told {
+                let _ = told.send(said);
+            }
         });
         let spot = Spot {
             word,
             audio,
             phrase,
             verdict,
+            server_eou,
         };
         (spot, verdict_tx, task.abort_handle())
     }
@@ -137,13 +144,25 @@ fn setting(sounding: Sounding) -> Setting {
 /// `pcm`, the audio just before the phrase, and `live` up to the end of
 /// speech, each block passed on to `audio` too. Whoever closes `audio` has
 /// heard enough, and the phrase ends: command words wait for its end.
+///
+/// With `server_eou` set a pause does not end it: the cloud closes `audio`
+/// once it has heard the end. Silence alone is then told through `told` and
+/// listened to all the same, as the cloud hears lower voices.
 async fn utterance(
     mut pcm: Vec<i16>,
     mut eou: eou::Detector,
     mut live: broadcast::Receiver<Block>,
     audio: mpsc::UnboundedSender<Block>,
     mic_off: watch::Receiver<bool>,
+    server_eou: Arc<AtomicBool>,
+    told: &mut Option<oneshot::Sender<Result<Phrase, String>>>,
 ) -> Result<Phrase, String> {
+    let phrase = |pcm, end, eou: &eou::Detector| Phrase {
+        pcm,
+        end,
+        listened: eou.listened(),
+        speech: eou.speech(),
+    };
     let _ = audio.send(pcm.as_slice().into());
     loop {
         let block = next(&mut live).await?;
@@ -151,15 +170,21 @@ async fn utterance(
             return Err("microphones off".into());
         }
         pcm.extend_from_slice(&block);
-        let end = eou.push(&block);
+        let mut end = eou.push(&block);
         let closed = audio.send(block).is_err();
+        if !closed && server_eou.load(Ordering::Relaxed) {
+            while let Some(pause @ (End::Silence | End::NoSpeech)) = end {
+                if pause == End::NoSpeech
+                    && let Some(told) = told.take()
+                {
+                    let _ = told.send(Ok(phrase(pcm.clone(), pause, &eou)));
+                }
+                // The detector stops at each end it finds.
+                end = eou.push(&[]);
+            }
+        }
         if let Some(end) = end.or(closed.then_some(End::Silence)) {
-            return Ok(Phrase {
-                pcm,
-                end,
-                listened: eou.listened(),
-                speech: eou.speech(),
-            });
+            return Ok(phrase(pcm, end, &eou));
         }
     }
 }
@@ -354,6 +379,7 @@ fn command(word: &str) -> Option<Word> {
         "тише" => Word::Quieter,
         "громче" => Word::Louder,
         "дальше" | "следующий" => Word::Next,
+        "назад" | "предыдущий" => Word::Previous,
         _ => return None,
     })
 }
@@ -569,8 +595,7 @@ mod tests {
         let (tx, live) = broadcast::channel(64);
         let (audio, mut heard) = mpsc::unbounded_channel();
         let eou = quiet(&pcm[..samples(KEEP)]);
-        let on = watch::channel(false).1;
-        let phrase = tokio::spawn(utterance(before.to_vec(), eou, live, audio, on));
+        let phrase = tokio::spawn(heard_whole(before.to_vec(), eou, live, audio, false));
         for block in after.chunks(512) {
             let _ = tx.send(Arc::from(block));
             tokio::task::yield_now().await;
@@ -591,9 +616,65 @@ mod tests {
     async fn a_stalled_stream_ends_the_phrase() {
         let (_tx, live) = broadcast::channel(64);
         let audio = mpsc::unbounded_channel().0;
-        let on = watch::channel(false).1;
-        let phrase = utterance(Vec::new(), quiet(&[]), live, audio, on).await;
+        let phrase = heard_whole(Vec::new(), quiet(&[]), live, audio, false).await;
         assert_eq!(phrase.unwrap_err(), "stream stalled");
+    }
+
+    async fn heard_whole(
+        before: Vec<i16>,
+        eou: eou::Detector,
+        live: broadcast::Receiver<Block>,
+        audio: mpsc::UnboundedSender<Block>,
+        server_eou: bool,
+    ) -> Result<Phrase, String> {
+        let on = watch::channel(false).1;
+        let server_eou = Arc::new(AtomicBool::new(server_eou));
+        utterance(before, eou, live, audio, on, server_eou, &mut None).await
+    }
+
+    const SPEECH: [i16; 512] = [8_000; 512];
+    const PAUSE: [i16; 512] = [0; 512];
+
+    #[tokio::test]
+    async fn a_pause_does_not_end_what_the_cloud_listens_to() {
+        let (tx, live) = broadcast::channel(128);
+        let (audio, mut heard) = mpsc::unbounded_channel();
+        let eou = quiet(&[0; 32_000]);
+        let phrase = tokio::spawn(heard_whole(Vec::new(), eou, live, audio, true));
+        // The pause is a second long.
+        let said = [[SPEECH; 10].as_slice(), &[PAUSE; 32], &[SPEECH]].concat();
+        for block in &said {
+            tx.send(Arc::from(*block)).unwrap();
+            tokio::task::yield_now().await;
+        }
+        assert!(!phrase.is_finished());
+        heard.close();
+        tx.send(Arc::from(PAUSE)).unwrap();
+        let phrase = phrase.await.unwrap().unwrap();
+        assert_eq!(phrase.end, End::Silence);
+        assert_eq!(phrase.pcm.len(), 512 * (said.len() + 1));
+    }
+
+    #[tokio::test]
+    async fn a_cloud_that_never_ends_the_phrase_is_not_listened_to_for_ever() {
+        for (said, pause) in [(10, None), (0, Some(End::NoSpeech))] {
+            let (tx, live) = broadcast::channel(1024);
+            let (audio, _open) = mpsc::unbounded_channel();
+            for n in 0..600 {
+                let block = if n < said { SPEECH } else { PAUSE };
+                tx.send(Arc::from(block)).unwrap();
+            }
+            let (phrase_tx, mut early) = oneshot::channel();
+            let on = watch::channel(false).1;
+            let server_eou = Arc::new(AtomicBool::new(true));
+            let eou = quiet(&[0; 32_000]);
+            let mut told = Some(phrase_tx);
+            let phrase = utterance(Vec::new(), eou, live, audio, on, server_eou, &mut told);
+            let phrase = phrase.await.unwrap();
+            assert_eq!(phrase.end, End::TooLong);
+            assert!(phrase.pcm.len().abs_diff(15 * 16_000) < 512);
+            assert_eq!(early.try_recv().ok().map(|p| p.unwrap().end), pause);
+        }
     }
 
     #[test]

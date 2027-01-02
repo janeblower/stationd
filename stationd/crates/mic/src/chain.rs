@@ -87,8 +87,14 @@ impl Chain {
         }
         self.sorted.copy_from_slice(&self.level);
         self.sorted.sort_unstable_by(f32::total_cmp);
-        let count = self.sorted.len();
-        let median = (self.sorted[(count - 1) / 2] + self.sorted[count / 2]) / 2.0;
+        // The dead ones, under the lowest bit, may be the most of them.
+        let dead = self.sorted.partition_point(|&level| level < 1.0);
+        let sorted = match &self.sorted[dead..] {
+            [] => &self.sorted[..],
+            live => live,
+        };
+        let count = sorted.len();
+        let median = (sorted[(count - 1) / 2] + sorted[count / 2]) / 2.0;
         let mut changed = false;
         for (used, &level) in self.in_use.iter_mut().zip(&self.level) {
             let limit = if *used { ODD_LEVEL } else { BACK_LEVEL };
@@ -143,7 +149,7 @@ impl Chain {
         }
         let clean = self.aec.process(&self.pending);
         let gain = self.preset.gain;
-        out.extend(clean.map(|s| (s * gain * 32768.0).clamp(-32768.0, 32767.0) as i16));
+        out.extend(clean.map(|s| (s * gain * 32768.0).round().clamp(-32768.0, 32767.0) as i16));
         for signal in &mut self.pending {
             signal.drain(..BLOCK);
         }
@@ -239,6 +245,12 @@ mod tests {
         let plum = Preset::named("plum").unwrap();
         let change = level_of(plum, &[0.0, 100.0]) - level_of(plum, &[100.0; 2]);
         assert!(change.abs() < 0.5, "one of two dead: {change:.1} dB");
+
+        let one_alive = level_of(midi(), &[0.0, 0.0, 100.0, 0.0]);
+        assert!(
+            (one_alive - healthy).abs() < 0.5,
+            "one of four alive: {one_alive:.1} dB"
+        );
     }
 
     #[test]

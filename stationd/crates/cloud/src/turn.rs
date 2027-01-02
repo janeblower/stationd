@@ -59,11 +59,14 @@ impl Answer {
         let directives = response.response.iter().flat_map(|r| &r.directives);
         let voice = response.voice_response.as_ref();
         let words = voice.and_then(|v| v.output_speech.as_ref());
+        let mut acts: Vec<_> = directives.map(|d| (d.name.clone(), parse(d))).collect();
+        // A new stream drops the queue of the one before it, not its own.
+        acts.sort_by_key(|(_, act)| matches!(act, Some(Act::Queue(_))));
         Self {
             text: response.text(),
             aloud: has_speech(&response) || words.is_some_and(|w| !w.text.is_empty()),
             listen: voice.is_some_and(|v| v.should_listen),
-            acts: directives.map(|d| (d.name.clone(), parse(d))).collect(),
+            acts,
         }
     }
 
@@ -121,12 +124,17 @@ struct Speech {
 
 /// What has come of a turn.
 struct Turn<'a> {
+    live: &'a Arc<Live>,
     events: &'a mpsc::UnboundedSender<TurnEvent>,
     heard: String,
     /// The phrase was recognized to its end, and no answer has begun since.
     wordless: bool,
     answer: Option<Answer>,
     speech: Option<Speech>,
+    /// The speech may be over before the answer is here.
+    speech_closed: bool,
+    /// A stream was started before the speech.
+    media: bool,
 }
 
 enum After {
@@ -164,18 +172,31 @@ impl Turn<'_> {
                 self.wordless = false;
                 phrase.end(request)?;
                 let speaks = has_speech(&response);
-                let answer = Answer::of(*response);
+                let mut answer = Answer::of(*response);
                 if !answer.text.is_empty() {
                     self.tell(TurnEvent::Text(answer.text.clone()));
                 }
+                // What comes before the speech, a volume say, is for it too.
+                let speech = |(_, act): &(_, _)| matches!(act, Some(Act::Speech { .. }));
+                if let Some(at) = answer.acts.iter().position(speech) {
+                    for (name, act) in answer.acts.drain(..at) {
+                        self.media |= matches!(act, Some(Act::Play(..)));
+                        self.live.obey(&name, act);
+                    }
+                }
                 self.answer = Some(answer);
-                if !speaks && self.speech.is_none() {
+                if (!speaks && self.speech.is_none()) || self.speech_closed {
                     return Ok(After::Whole);
                 }
             }
             Msg::Event(Event::Deferred(deferred)) => {
                 self.wordless = false;
                 let text = deferred.answer.unwrap_or_default().text;
+                if let Some(answer) = &mut self.answer
+                    && !text.is_empty()
+                {
+                    answer.text.clone_from(&text);
+                }
                 self.tell(TurnEvent::Text(text));
             }
             Msg::Event(Event::TtsSpeak(_)) => {
@@ -189,7 +210,12 @@ impl Turn<'_> {
                     let _ = speech.pcm.send(pcm(samples));
                 }
             }
-            Msg::Closed => return Ok(After::Whole),
+            Msg::Closed => {
+                self.speech_closed = true;
+                if self.answer.is_some() {
+                    return Ok(After::Whole);
+                }
+            }
             Msg::Event(_) => {}
         }
         Ok(After::More)
@@ -224,11 +250,14 @@ impl Live {
         let mut request = self.open(&Query::Voice)?;
         let mut phrase = Phrase::new(audio, &request)?;
         let mut turn = Turn {
+            live: self,
             events,
             heard: String::new(),
             wordless: false,
             answer: None,
             speech: None,
+            speech_closed: false,
+            media: false,
         };
         loop {
             let answer_wait = match turn.wordless {
@@ -263,7 +292,7 @@ impl Live {
         }
         // The sender of the sound goes here, which tells its end.
         let played = turn.speech.map(|speech| speech.played);
-        Ok(self.finish(answer, played).await)
+        Ok(self.finish(answer, played, turn.media).await)
     }
 
     /// Carries the directives out around the speech.
@@ -271,8 +300,8 @@ impl Live {
         self: &Arc<Self>,
         answer: Answer,
         mut played: Option<oneshot::Receiver<()>>,
+        mut media: bool,
     ) -> bool {
-        let mut media = false;
         for (name, act) in answer.acts {
             media |= matches!(act, Some(Act::Play(..)));
             match act {
