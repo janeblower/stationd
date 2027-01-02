@@ -18,6 +18,9 @@ use crate::{Reply, TurnEvent};
 
 /// For each message once the phrase is over.
 const ANSWER_WAIT: Duration = Duration::from_secs(20);
+/// Once ASR finishes with no recognized words, Uniproxy may send no
+/// `AliceResponse`; drop the silent turn promptly instead of hanging LEDs.
+const EMPTY_ANSWER_WAIT: Duration = Duration::from_secs(2);
 /// With neither a sound of the phrase nor a word of the cloud.
 const PHRASE_WAIT: Duration = Duration::from_secs(60);
 /// Weather and news come after an answer without words.
@@ -83,7 +86,11 @@ impl Phrase {
     }
 
     /// Sends the phrase as it is spoken until a message comes.
-    async fn next(&mut self, request: &mut Request) -> Result<Msg, ProviderError> {
+    async fn next(
+        &mut self,
+        request: &mut Request,
+        answer_wait: Duration,
+    ) -> Result<Msg, ProviderError> {
         while let Some((audio, ogg)) = &mut self.0 {
             tokio::select! {
                 block = audio.recv() => match block {
@@ -93,7 +100,7 @@ impl Phrase {
                 msg = request.next(Instant::now() + PHRASE_WAIT) => return msg,
             }
         }
-        request.next(Instant::now() + ANSWER_WAIT).await
+        request.next(Instant::now() + answer_wait).await
     }
 
     /// The rest of the sound is not needed.
@@ -218,10 +225,18 @@ impl Live {
             speech: None,
         };
         loop {
-            let msg = match phrase.next(&mut request).await {
+            let answer_wait = if turn.answer.is_none() && turn.heard.is_empty() {
+                EMPTY_ANSWER_WAIT
+            } else {
+                ANSWER_WAIT
+            };
+            let msg = match phrase.next(&mut request, answer_wait).await {
                 Err(err) if turn.answer.is_some() => {
                     log(format_args!("alice: the answer broke off: {err}"));
                     break;
+                }
+                Err(ProviderError::Timeout) if turn.answer.is_none() && turn.heard.is_empty() => {
+                    return Err(ProviderError::NoSpeech);
                 }
                 msg => msg?,
             };
@@ -287,7 +302,9 @@ impl Live {
         let mut request = self.session()?.request(true, |_| request::recognize());
         let mut phrase = Phrase::new(audio, &request)?;
         loop {
-            let Msg::Event(Event::AsrResult(result)) = phrase.next(&mut request).await? else {
+            let Msg::Event(Event::AsrResult(result)) =
+                phrase.next(&mut request, ANSWER_WAIT).await?
+            else {
                 continue;
             };
             let text = result.text();

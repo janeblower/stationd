@@ -1037,3 +1037,25 @@ async fn a_link_that_brings_nothing_is_dropped() {
     let mut told = f.alice.status();
     drop(told.wait_for(|s| *s == Status::Connecting).await.unwrap());
 }
+
+#[tokio::test]
+async fn an_empty_asr_without_response_ends_promptly_as_no_speech() {
+    let f = at_the_end(|id| vec![recognized(id, "", true)]).await;
+    let (tx, audio) = phrase();
+    let mut events = f.alice.voice_turn(audio);
+    drop(tx);
+    let started = tokio::time::Instant::now();
+    let failed = loop {
+        match next(&mut events).await {
+            TurnEvent::Heard { .. } => {}
+            TurnEvent::Failed(err) => break err,
+            other => panic!("{other:?}"),
+        }
+    };
+    assert_eq!(failed, ProviderError::NoSpeech);
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "took {:?}",
+        started.elapsed()
+    );
+}

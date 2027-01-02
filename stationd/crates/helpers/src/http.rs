@@ -19,6 +19,8 @@ use crate::web::HIDDEN;
 pub const USER_AGENT: &str = concat!("stationd/", env!("CARGO_PKG_VERSION"));
 /// A host that drops packets must not take the time of the next one.
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const TCP_KEEPALIVE: Duration = Duration::from_secs(30);
 const CLOSED: &str = "сети Яндекса закрыты";
 const ERROR_BODY_CHARS: usize = 300;
 /// As much of an error's body as is read for those characters.
@@ -99,13 +101,87 @@ pub fn plain(err: &(dyn std::error::Error + 'static)) -> Option<&'static str> {
 }
 
 /// The addresses of `host` but those the firewall refuses.
+///
+/// On Linux (musl), `getaddrinfo(AF_UNSPEC)` aborts the entire lookup with
+/// `EAI_AGAIN` whenever the `AAAA` query times out even if `A` succeeded.
+/// Resolving IPv4 first (and falling back to `AF_UNSPEC` only when IPv4 yields
+/// nothing) prevents IPv6 resolver timeouts from flapping HTTP connections while
+/// still supporting IPv6-only hosts.
 pub(crate) async fn resolve(host: &str) -> Result<Vec<SocketAddr>, String> {
-    let found = tokio::net::lookup_host((host, 0)).await;
-    let found = found.map_err(|_| format!("адрес {host} не находится"))?;
-    let (shut, open): (Vec<_>, Vec<_>) = found.partition(|addr| closed(addr.ip()));
+    if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
+        return match closed(ip) {
+            true => Err(CLOSED.into()),
+            false => Ok(vec![SocketAddr::new(ip, 0)]),
+        };
+    }
+    let found = lookup_addrs(host)
+        .await
+        .map_err(|_| format!("адрес {host} не находится"))?;
+    let (shut, open): (Vec<_>, Vec<_>) = found.into_iter().partition(|addr| closed(addr.ip()));
     match open.is_empty() && !shut.is_empty() {
         true => Err(CLOSED.into()),
         false => Ok(open),
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn lookup_addrs(host: &str) -> io::Result<Vec<SocketAddr>> {
+    if let Ok(ips) = lookup_ipv4(host).await
+        && !ips.is_empty()
+    {
+        return Ok(ips
+            .into_iter()
+            .map(|ip| SocketAddr::new(IpAddr::V4(ip), 0))
+            .collect());
+    }
+    Ok(tokio::net::lookup_host((host, 0)).await?.collect())
+}
+
+#[cfg(not(target_os = "linux"))]
+async fn lookup_addrs(host: &str) -> io::Result<Vec<SocketAddr>> {
+    Ok(tokio::net::lookup_host((host, 0)).await?.collect())
+}
+
+#[cfg(target_os = "linux")]
+async fn lookup_ipv4(host: &str) -> io::Result<Vec<std::net::Ipv4Addr>> {
+    let host = std::ffi::CString::new(host)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "host contains NUL"))?;
+    tokio::task::spawn_blocking(move || lookup_ipv4_sync(&host))
+        .await
+        .map_err(io::Error::other)?
+}
+
+#[cfg(target_os = "linux")]
+fn lookup_ipv4_sync(host: &std::ffi::CStr) -> io::Result<Vec<std::net::Ipv4Addr>> {
+    use std::net::Ipv4Addr;
+    use std::ptr;
+
+    // SAFETY: zeroed `addrinfo` is valid C hints; valid C string pointer is
+    // passed and `res` is always freed with `freeaddrinfo` on success.
+    unsafe {
+        let mut hints: libc::addrinfo = std::mem::zeroed();
+        hints.ai_family = libc::AF_INET;
+        hints.ai_socktype = libc::SOCK_STREAM;
+        let mut res: *mut libc::addrinfo = ptr::null_mut();
+        let rc = libc::getaddrinfo(host.as_ptr(), ptr::null(), &hints, &mut res);
+        if rc != 0 {
+            return Err(io::Error::other("ipv4 lookup failed"));
+        }
+        let mut ips = Vec::new();
+        let mut cur = res;
+        while !cur.is_null() {
+            let ai = &*cur;
+            if ai.ai_family == libc::AF_INET && !ai.ai_addr.is_null() {
+                let sin = &*(ai.ai_addr.cast::<libc::sockaddr_in>());
+                let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+                if !ips.contains(&ip) {
+                    ips.push(ip);
+                }
+            }
+            cur = ai.ai_next;
+        }
+        libc::freeaddrinfo(res);
+        Ok(ips)
     }
 }
 
@@ -146,6 +222,8 @@ fn builder() -> ClientBuilder {
     Client::builder()
         .user_agent(USER_AGENT)
         .connect_timeout(CONNECT_TIMEOUT)
+        .pool_idle_timeout(POOL_IDLE_TIMEOUT)
+        .tcp_keepalive(TCP_KEEPALIVE)
         .dns_resolver(Arc::new(Names))
 }
 
@@ -334,5 +412,31 @@ mod tests {
         assert_eq!(deadlines.wait(after(200)).await, Err(Error::Timeout));
         assert_eq!(deadlines.wait(after(90)).await, Ok(()));
         assert_eq!(deadlines.wait(after(90)).await, Err(Error::Timeout));
+    }
+
+    #[tokio::test]
+    async fn resolve_handles_literals_and_localhost_without_ipv6_failure() {
+        assert_eq!(
+            resolve("127.0.0.1").await.unwrap(),
+            [SocketAddr::new(
+                IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                0
+            )]
+        );
+        assert_eq!(
+            resolve("[::1]").await.unwrap(),
+            [SocketAddr::new(
+                IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+                0
+            )]
+        );
+        assert_eq!(resolve("2a02:6b8::1").await, Err(CLOSED.into()));
+        let localhost = resolve("localhost").await.unwrap();
+        assert!(
+            localhost
+                .iter()
+                .any(|a| a.ip() == IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
+            "{localhost:?}"
+        );
     }
 }
