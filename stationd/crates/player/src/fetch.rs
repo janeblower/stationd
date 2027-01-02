@@ -13,7 +13,7 @@ use tokio::time::timeout;
 /// googlevideo slows a whole-file GET to a trickle but serves ranges fast.
 const RANGE: u64 = 1 << 20;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
-/// Retries for transient TCP/CDN failures on seekable ranged transfers.
+/// In a row, of a file that comes in ranges.
 const MAX_RANGE_RETRIES: u32 = 2;
 const RETRY_BASE: Duration = Duration::from_millis(300);
 
@@ -37,10 +37,9 @@ pub(crate) async fn file(
             }
             Ok(false) => return Ok(()),
             Err(err) => {
-                // Retry mid-stream disconnects on known-length ranged streams
-                // (or before any bytes were forwarded) from the exact byte `at`.
-                let resumable = total.is_some() || at == 0;
-                if resumable && retries < MAX_RANGE_RETRIES && !tx.is_closed() {
+                // A paused player leaves the connection unread till the server
+                // drops it.
+                if total.is_some() && retries < MAX_RANGE_RETRIES && !tx.is_closed() {
                     retries += 1;
                     tokio::time::sleep(RETRY_BASE * retries).await;
                     continue;
