@@ -1039,23 +1039,28 @@ async fn a_link_that_brings_nothing_is_dropped() {
 }
 
 #[tokio::test]
-async fn an_empty_asr_without_response_ends_promptly_as_no_speech() {
+async fn a_phrase_without_words_or_an_answer_is_over_soon() {
     let f = at_the_end(|id| vec![recognized(id, "", true)]).await;
     let (tx, audio) = phrase();
     let mut events = f.alice.voice_turn(audio);
     drop(tx);
-    let started = tokio::time::Instant::now();
-    let failed = loop {
-        match next(&mut events).await {
-            TurnEvent::Heard { .. } => {}
-            TurnEvent::Failed(err) => break err,
-            other => panic!("{other:?}"),
-        }
-    };
-    assert_eq!(failed, ProviderError::NoSpeech);
-    assert!(
-        started.elapsed() < Duration::from_secs(4),
-        "took {:?}",
-        started.elapsed()
-    );
+    assert!(matches!(
+        next(&mut events).await,
+        TurnEvent::Heard { last: true, .. }
+    ));
+    let over = tokio::time::timeout(Duration::from_secs(4), events.recv()).await;
+    assert!(matches!(
+        over,
+        Ok(Some(TurnEvent::Failed(ProviderError::NoSpeech)))
+    ));
+}
+
+#[tokio::test]
+async fn a_cloud_slow_to_recognize_is_waited_for() {
+    let f = at_the_end(|_| vec![]).await;
+    let (tx, audio) = phrase();
+    let mut events = f.alice.voice_turn(audio);
+    drop(tx);
+    let over = tokio::time::timeout(Duration::from_secs(3), events.recv()).await;
+    assert!(over.is_err(), "{over:?}");
 }
