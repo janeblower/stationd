@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
 
-use stationd_core::{By, Command, Heeding, Phase, Speaker, Stream, What, Word};
+use stationd_core::{By, Command, Heeding, Phase, PlayerEvent, Speaker, Stream, What, Word};
 use stationd_helpers::journal::log;
 use stationd_player::{Cue, Level, Player};
 use stationd_wake::Heard;
@@ -20,6 +20,9 @@ use crate::turn;
 
 /// A ring nobody stops ends by itself after this long.
 const RING_FOR: Duration = Duration::from_secs(10 * 60);
+/// The stock `minimumReminderUserVolume`: a reminder is heard on a speaker
+/// turned down, too.
+const REMINDER_LEVEL: u8 = 7;
 /// The melody of the cloud has this long to begin.
 const MELODY_WITHIN: Duration = Duration::from_secs(8);
 
@@ -223,13 +226,8 @@ async fn tell(b: Arc<Brain>, st: Arc<Station>, notice: Notice) -> bool {
             turn::say(&b, &st, &text).await;
         }
         Notice::Remind(text) => {
-            // Match stock alarmd minimumReminderUserVolume (7) so reminders
-            // remain audible even if the speaker is muted or turned down.
-            let min_level = st.volume.now().0.max(7);
-            st.output
-                .cue(Cue::Notification, Level::Fixed(min_level))
-                .wait()
-                .await;
+            let level = Level::Fixed(st.volume.now().0.max(REMINDER_LEVEL));
+            st.output.cue(Cue::Notification, level).wait().await;
             if !turn::say(&b, &st, &text).await {
                 ring(&b, &st, false).await;
             }
@@ -308,34 +306,43 @@ async fn melody(b: &Brain, st: &Station) -> bool {
         player: &st.player,
         id,
     };
-    let started = timeout_at(by, until(&mut events, &playing.id, true)).await;
-    if !started.unwrap_or(false) {
+    let started = timeout_at(by, told(&mut events, &playing.id)).await;
+    if !matches!(started, Ok(Some(What::Started))) {
         log(format_args!("alarm melody: it did not begin"));
         return false;
     }
-    // Wait until the melody track ends; if it finishes naturally without the
-    // user stopping the alarm, return false so `ring()` falls back to the
-    // looping stock ringtone instead of going silent after one short track.
-    let ended_naturally = until(&mut events, &playing.id, false).await;
-    !ended_naturally
+    !ran_out(&mut events, &playing.id).await
 }
 
-/// Waits for the stream `id` to start, or to be over; false when it was the
-/// other of the two.
-async fn until(
-    events: &mut broadcast::Receiver<stationd_core::PlayerEvent>,
-    id: &str,
-    start: bool,
-) -> bool {
+/// Waits for the melody `id` to be over; true when it was not stopped and no
+/// next track follows it.
+async fn ran_out(events: &mut broadcast::Receiver<PlayerEvent>, id: &str) -> bool {
+    loop {
+        match told(events, id).await {
+            Some(What::Started) => {}
+            Some(What::Ended | What::Failed(_)) => break,
+            _ => return false,
+        }
+    }
+    let next = async {
+        loop {
+            match events.recv().await {
+                Ok(event) if event.what == What::Started => return,
+                Err(broadcast::error::RecvError::Closed) => return,
+                _ => {}
+            }
+        }
+    };
+    timeout(MELODY_WITHIN, next).await.is_err()
+}
+
+/// What the player tells next of the stream `id`.
+async fn told(events: &mut broadcast::Receiver<PlayerEvent>, id: &str) -> Option<What> {
     loop {
         match events.recv().await {
-            Ok(event) if event.id == id => match event.what {
-                What::Started if start => return true,
-                What::Started => {}
-                _ => return !start,
-            },
+            Ok(event) if event.id == id => return Some(event.what),
             Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
-            Err(broadcast::error::RecvError::Closed) => return false,
+            Err(broadcast::error::RecvError::Closed) => return None,
         }
     }
 }
@@ -347,7 +354,7 @@ mod tests {
     use crate::turns::Outcome;
     use futures_util::FutureExt;
     use serde_json::json;
-    use stationd_core::{Block, End, Phrase, PlayerEvent, Spot};
+    use stationd_core::{Block, End, Phrase, Spot};
     use stationd_helpers::lock;
     use stationd_player::{Played, Sound};
     use std::sync::Mutex;
@@ -553,22 +560,25 @@ mod tests {
         assert!(rig.station.player.now().is_none());
     }
 
-    #[tokio::test]
-    async fn a_melody_counts_once_it_starts_and_until_it_is_over() {
-        let (tx, mut rx) = broadcast::channel(8);
-        let tell = |id: &str, what| {
-            let _ = tx.send(PlayerEvent {
-                id: id.into(),
-                by: By::Cloud,
-                what,
-            });
+    #[tokio::test(start_paused = true)]
+    async fn a_melody_that_ran_out_is_told_from_one_that_was_stopped() {
+        let (tx, _) = broadcast::channel(8);
+        let over = async |events: &[(&str, What)]| {
+            let mut rx = tx.subscribe();
+            for (id, what) in events {
+                let _ = tx.send(PlayerEvent {
+                    id: (*id).into(),
+                    by: By::Cloud,
+                    what: what.clone(),
+                });
+            }
+            ran_out(&mut rx, "melody").await
         };
-        tell("other", What::Stopped);
-        tell("melody", What::Started);
-        assert!(until(&mut rx, "melody", true).await);
-        tell("melody", What::Ended);
-        assert!(until(&mut rx, "melody", false).await);
-        tell("melody", What::Failed("404".into()));
-        assert!(!until(&mut rx, "melody", true).await);
+        let (started, ended) = (("melody", What::Started), ("melody", What::Ended));
+        assert!(over(&[("other", What::Stopped), started.clone(), ended.clone()]).await);
+        assert!(over(&[("melody", What::Failed("404".into()))]).await);
+        assert!(!over(&[started, ended, ("next", What::Started)]).await);
+        assert!(!over(&[("melody", What::Stopped)]).await);
+        assert!(!over(&[("melody", What::Paused)]).await);
     }
 }
