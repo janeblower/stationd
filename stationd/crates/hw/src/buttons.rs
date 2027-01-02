@@ -105,9 +105,7 @@ impl Buttons {
     /// restart.
     pub fn block(&self, on: bool) {
         self.blocked.store(on, Ordering::Relaxed);
-        let bytes = if on { b"1" } else { b"0" };
-        if let Err(err) = stationd_helpers::fs::write_atomic(Path::new(BLOCKED_FILE), bytes, false)
-        {
+        if let Err(err) = std::fs::write(BLOCKED_FILE, if on { "1" } else { "0" }) {
             log(format_args!("buttons: {BLOCKED_FILE}: {err}"));
         }
     }
