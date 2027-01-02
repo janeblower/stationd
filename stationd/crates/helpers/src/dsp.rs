@@ -47,8 +47,10 @@ impl Biquad {
         )
     }
 
-    pub fn peaking(rate: f64, hz: f64, q: f64, gain_db: f64) -> Self {
-        let (cos, alpha) = angle(rate, hz, q);
+    /// A bell `width` Hz wide, by GStreamer's `gstiirequalizer.c` as the
+    /// shelves are.
+    pub fn peaking(rate: f64, hz: f64, width: f64, gain_db: f64) -> Self {
+        let (cos, alpha) = band(rate, hz, width);
         let a = 10f64.powf(gain_db / 40.0);
         Self::new(
             [1.0 + alpha * a, -2.0 * cos, 1.0 - alpha * a],
@@ -56,61 +58,38 @@ impl Biquad {
         )
     }
 
-    /// Identity (pass-through) biquad.
-    pub fn identity() -> Self {
-        Self::new([1.0, 0.0, 0.0], [1.0, 0.0, 0.0])
-    }
-
-    /// Peaking EQ biquad matching GStreamer `equalizer-nbands` (`gstiirequalizer.c`).
-    pub fn gst_peaking(rate: f64, freq: f64, width: f64, gain_db: f64) -> Self {
-        let Some((cos, alpha)) = gst_cos_alpha(rate, freq, width) else {
-            return Self::identity();
-        };
+    pub fn low_shelf(rate: f64, hz: f64, width: f64, gain_db: f64) -> Self {
+        let (cos, alpha) = band(rate, hz, width);
         let a = 10f64.powf(gain_db / 40.0);
-        Self::new(
-            [1.0 + alpha * a, -2.0 * cos, 1.0 - alpha * a],
-            [1.0 + alpha / a, -2.0 * cos, 1.0 - alpha / a],
-        )
-    }
-
-    /// Low-shelf EQ biquad matching GStreamer `equalizer-nbands` (`gstiirequalizer.c`).
-    pub fn gst_low_shelf(rate: f64, freq: f64, width: f64, gain_db: f64) -> Self {
-        let Some((cos, alpha)) = gst_cos_alpha(rate, freq, width) else {
-            return Self::identity();
-        };
-        let a = 10f64.powf(gain_db / 40.0);
-        let alpha_s = 2.0 * a.sqrt() * alpha;
+        let (up, down, slope) = (a + 1.0, a - 1.0, 2.0 * a.sqrt() * alpha);
         Self::new(
             [
-                a * ((a + 1.0) - (a - 1.0) * cos + alpha_s),
-                2.0 * a * ((a - 1.0) - (a + 1.0) * cos),
-                a * ((a + 1.0) - (a - 1.0) * cos - alpha_s),
+                a * (up - down * cos + slope),
+                2.0 * a * (down - up * cos),
+                a * (up - down * cos - slope),
             ],
             [
-                (a + 1.0) + (a - 1.0) * cos + alpha_s,
-                -2.0 * ((a - 1.0) + (a + 1.0) * cos),
-                (a + 1.0) + (a - 1.0) * cos - alpha_s,
+                up + down * cos + slope,
+                -2.0 * (down + up * cos),
+                up + down * cos - slope,
             ],
         )
     }
 
-    /// High-shelf EQ biquad matching GStreamer `equalizer-nbands` (`gstiirequalizer.c`).
-    pub fn gst_high_shelf(rate: f64, freq: f64, width: f64, gain_db: f64) -> Self {
-        let Some((cos, alpha)) = gst_cos_alpha(rate, freq, width) else {
-            return Self::identity();
-        };
+    pub fn high_shelf(rate: f64, hz: f64, width: f64, gain_db: f64) -> Self {
+        let (cos, alpha) = band(rate, hz, width);
         let a = 10f64.powf(gain_db / 40.0);
-        let alpha_s = 2.0 * a.sqrt() * alpha;
+        let (up, down, slope) = (a + 1.0, a - 1.0, 2.0 * a.sqrt() * alpha);
         Self::new(
             [
-                a * ((a + 1.0) + (a - 1.0) * cos + alpha_s),
-                -2.0 * a * ((a - 1.0) + (a + 1.0) * cos),
-                a * ((a + 1.0) + (a - 1.0) * cos - alpha_s),
+                a * (up + down * cos + slope),
+                -2.0 * a * (down + up * cos),
+                a * (up + down * cos - slope),
             ],
             [
-                (a + 1.0) - (a - 1.0) * cos + alpha_s,
-                2.0 * ((a - 1.0) - (a + 1.0) * cos),
-                (a + 1.0) - (a - 1.0) * cos - alpha_s,
+                up - down * cos + slope,
+                2.0 * (down - up * cos),
+                up - down * cos - slope,
             ],
         )
     }
@@ -136,24 +115,8 @@ fn angle(rate: f64, hz: f64, q: f64) -> (f64, f64) {
     (cos, sin / (2.0 * q))
 }
 
-/// `gstiirequalizer.c` `calculate_omega` / `calculate_bw` -> `(cos(omega), tan(bw / 2))`.
-fn gst_cos_alpha(rate: f64, freq: f64, width: f64) -> Option<(f64, f64)> {
-    if width <= 0.0 || rate <= 0.0 {
-        return None;
-    }
-    let omega = if freq / rate >= 0.5 {
-        PI
-    } else if freq > 0.0 {
-        TAU * freq / rate
-    } else {
-        0.0
-    };
-    let bw = if width / rate >= 0.5 {
-        PI - 1e-8
-    } else {
-        TAU * width / rate
-    };
-    Some((omega.cos(), (bw / 2.0).tan()))
+fn band(rate: f64, hz: f64, width: f64) -> (f64, f64) {
+    ((TAU * hz / rate).cos(), (PI * width / rate).tan())
 }
 
 /// The modified Bessel function of order zero, of a Kaiser window.
@@ -192,25 +155,20 @@ mod tests {
         assert!((gain_at(low, 1_000.0) + 3.0).abs() < 0.1);
         let high = Biquad::high_pass(16_000.0, 1_000.0, q);
         assert!(gain_at(high, 5_000.0).abs() < 0.1 && gain_at(high, 100.0) < -35.0);
-        let peak = Biquad::peaking(16_000.0, 1_000.0, 1.0, 6.0);
-        assert!((gain_at(peak, 1_000.0) - 6.0).abs() < 0.1 && gain_at(peak, 50.0).abs() < 0.1);
     }
 
     #[test]
-    fn gstreamer_equalizer_biquads_match_shelf_and_peak_responses() {
-        let low = Biquad::gst_low_shelf(16_000.0, 300.0, 400.0, 6.0);
+    fn bells_and_shelves_raise_and_lower_their_band() {
+        let low = Biquad::low_shelf(16_000.0, 300.0, 400.0, 6.0);
         assert!((gain_at(low, 30.0) - 6.0).abs() < 0.3);
         assert!(gain_at(low, 6_000.0).abs() < 0.2);
 
-        let peak = Biquad::gst_peaking(16_000.0, 1_000.0, 800.0, -6.0);
+        let peak = Biquad::peaking(16_000.0, 1_000.0, 800.0, -6.0);
         assert!((gain_at(peak, 1_000.0) + 6.0).abs() < 0.1);
         assert!(gain_at(peak, 50.0).abs() < 0.2);
 
-        let high = Biquad::gst_high_shelf(16_000.0, 4_000.0, 3_000.0, 6.0);
+        let high = Biquad::high_shelf(16_000.0, 4_000.0, 3_000.0, 6.0);
         assert!(gain_at(high, 100.0).abs() < 0.2);
         assert!((gain_at(high, 7_500.0) - 6.0).abs() < 0.4);
-
-        let mut bypass = Biquad::gst_peaking(16_000.0, 1_000.0, 0.0, 12.0);
-        assert_eq!(bypass.run(123.0), 123.0);
     }
 }

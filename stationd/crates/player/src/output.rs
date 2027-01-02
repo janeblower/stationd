@@ -193,10 +193,7 @@ impl Voice {
         let frames: Vec<i16> = pcm
             .iter()
             .flat_map(|&s| {
-                let scaled = (f32::from(s) * gain)
-                    .round()
-                    .clamp(f32::from(i16::MIN), f32::from(i16::MAX))
-                    as i16;
+                let scaled = (f32::from(s) * gain).round() as i16;
                 std::iter::repeat_n(scaled, channels)
             })
             .collect();
