@@ -35,6 +35,8 @@ pub struct StreamControl {
     /// Any other action goes unread.
     #[prost(message, optional, tag = "3")]
     pub close: Option<Close>,
+    #[prost(message, optional, tag = "4")]
+    pub spotter_end: Option<SpotterEnd>,
 }
 
 /// Reason 0 is the usual end.
@@ -43,6 +45,10 @@ pub struct Close {
     #[prost(int32, tag = "1")]
     pub reason: i32,
 }
+
+/// The sound of the wake word is over, the phrase begins.
+#[derive(Clone, Copy, PartialEq, Eq, prost::Message)]
+pub struct SpotterEnd {}
 
 /// A frame of either side.
 #[derive(Debug, PartialEq)]

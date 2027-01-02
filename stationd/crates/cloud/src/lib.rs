@@ -99,6 +99,8 @@ impl Status {
 /// What happens while Alice takes a phrase with its sound.
 #[derive(Debug)]
 pub enum TurnEvent {
+    /// The cloud heard the wake word too.
+    Validated,
     Heard {
         text: String,
         last: bool,
@@ -178,9 +180,15 @@ impl Cloud {
     }
 
     /// Alice hears the phrase, answers and does what she wants done herself.
+    /// With `spotter`, the wake word and the sound right before `audio`, she is
+    /// asked whether it was said: `Validated` or `Rejected` tells.
     /// `Done` or `Failed` is the last event; dropping the receiver cancels.
-    pub fn voice_turn(&self, audio: Blocks) -> mpsc::UnboundedReceiver<TurnEvent> {
-        each!(self, inner => inner.voice_turn(audio))
+    pub fn voice_turn(
+        &self,
+        audio: Blocks,
+        spotter: Option<(&'static str, Vec<i16>)>,
+    ) -> mpsc::UnboundedReceiver<TurnEvent> {
+        each!(self, inner => inner.voice_turn(audio, spotter))
     }
 
     /// Alice as ears only: the text so far, and whether it is the last.

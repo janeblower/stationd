@@ -11,12 +11,14 @@ use crate::Blocks;
 pub struct Spot {
     /// The wake word; `None` after the button or a follow-up question.
     pub word: Option<String>,
+    /// What was heard right before `audio`, 16 kHz mono: the wake word.
+    pub before: Vec<i16>,
     /// The phrase as it comes, the 300 ms before it first; it closes with the
     /// phrase.
     pub audio: Blocks,
     pub phrase: oneshot::Receiver<Result<Phrase, String>>,
     /// Whether the word was really said, told while the phrase is heard. A
-    /// sender gone without a word is a yes.
+    /// sender gone without a word is a yes nobody here could check.
     pub verdict: oneshot::Receiver<bool>,
     /// Set by who streams `audio` to a recognizer that closes it at the end of
     /// the phrase: a pause does not end it then.

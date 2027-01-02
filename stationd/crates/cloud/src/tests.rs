@@ -12,7 +12,7 @@ use stationd_core::{
     Block, By, Command, Kind, Now, Pcm, Phase, PlayerEvent, ProviderError, Source, Speaker, Stream,
     What,
 };
-use stationd_helpers::audio::OggWriter;
+use stationd_helpers::audio::{OggReader, OggWriter};
 use stationd_helpers::gate::Gate;
 use stationd_helpers::testing::temp_dir;
 use tokio::net::TcpListener;
@@ -39,7 +39,8 @@ const SOON: Duration = Duration::from_secs(5);
 /// What the client sent.
 enum In {
     Event(EventHeader, C),
-    Sound,
+    Sound(Vec<u8>),
+    SpotterEnd(i64),
     EndOfSound(i64),
 }
 
@@ -90,15 +91,20 @@ fn read(frame: &[u8]) -> In {
     match decode::<ClientMessage>(frame).unwrap() {
         Frame::Audio(_, ogg) => {
             assert!(ogg.starts_with(b"OggS"));
-            In::Sound
+            In::Sound(ogg)
         }
         Frame::Message(message) => match message.message.unwrap() {
             client_message::Message::Event(ClientEvent { header, event }) => {
                 In::Event(header.unwrap(), event.unwrap())
             }
             client_message::Message::StreamControl(end) => {
-                assert_eq!(end.close.unwrap().reason, 0);
-                In::EndOfSound(end.stream_id)
+                if end.spotter_end.is_some() {
+                    assert!(end.close.is_none());
+                    In::SpotterEnd(end.stream_id)
+                } else {
+                    assert_eq!(end.close.unwrap().reason, 0);
+                    In::EndOfSound(end.stream_id)
+                }
             }
         },
     }
@@ -338,7 +344,7 @@ async fn the_music_of_an_answer_waits_for_its_words() {
     })
     .await;
     let (tx, audio) = phrase();
-    let mut events = f.alice.voice_turn(audio);
+    let mut events = f.alice.voice_turn(audio, None);
     drop(tx);
     let mut heard = Vec::new();
     let (mut sound, played) = loop {
@@ -404,7 +410,7 @@ async fn an_answer_may_come_before_the_phrase_is_over() {
         let f = answer(told_to_stop).await;
         f.speaker.set(|state| state.mic_off = mic_off);
         let (_goes_on, audio) = phrase();
-        let mut events = f.alice.voice_turn(audio);
+        let mut events = f.alice.voice_turn(audio, None);
         loop {
             match next(&mut events).await {
                 TurnEvent::Text(_) => {}
@@ -421,32 +427,97 @@ async fn an_answer_may_come_before_the_phrase_is_over() {
 
 #[tokio::test]
 async fn a_wake_word_the_cloud_did_not_hear_ends_the_turn() {
-    let (told, mut cancelled) = mpsc::unbounded_channel();
+    for validation in [
+        SpotterValidation {
+            result: 0,
+            canceled_cause_of_multiactivation: false,
+        },
+        SpotterValidation {
+            result: 1,
+            canceled_cause_of_multiactivation: true,
+        },
+    ] {
+        let (told, mut cancelled) = mpsc::unbounded_channel();
+        let f = alice(move |frame| {
+            Some(match frame {
+                In::Event(header, C::VoiceInput(_)) => {
+                    let no = S::SpotterValidation(validation);
+                    vec![event(&header.message_id, None, no)]
+                }
+                In::Event(_, C::Cancel(request)) => {
+                    told.send(request.request_message_id).unwrap();
+                    vec![]
+                }
+                _ => vec![],
+            })
+        })
+        .await;
+        let (_goes_on, audio) = phrase();
+        let mut events = f.alice.voice_turn(audio, None);
+        assert!(matches!(next(&mut events).await, TurnEvent::Rejected));
+        let last = next(&mut events).await;
+        assert!(matches!(
+            last,
+            TurnEvent::Done {
+                listen_again: false
+            }
+        ));
+        next(&mut cancelled).await;
+    }
+}
+
+#[tokio::test]
+async fn the_wake_word_to_check_is_a_stream_before_the_phrase() {
+    let (told, mut sent) = mpsc::unbounded_channel();
     let f = alice(move |frame| {
         Some(match frame {
-            In::Event(header, C::VoiceInput(_)) => {
-                let no = S::SpotterValidation(SpotterValidation { result: 0 });
-                vec![event(&header.message_id, None, no)]
+            In::Event(header, C::VoiceInput(request)) => {
+                assert!(request.enable_spotter_validation);
+                assert_eq!(request.spotter_phrase, "алиса");
+                let yes = S::SpotterValidation(SpotterValidation {
+                    result: 1,
+                    ..SpotterValidation::default()
+                });
+                vec![event(&header.message_id, None, yes)]
             }
-            In::Event(_, C::Cancel(request)) => {
-                told.send(request.request_message_id).unwrap();
+            In::Sound(ogg) => {
+                told.send(Some(ogg)).unwrap();
                 vec![]
             }
-            _ => vec![],
+            In::SpotterEnd(stream) => {
+                assert_eq!(stream, 1);
+                told.send(None).unwrap();
+                vec![]
+            }
+            In::EndOfSound(_) => {
+                told.send(None).unwrap();
+                vec![]
+            }
+            In::Event(..) => vec![],
         })
     })
     .await;
-    let (_goes_on, audio) = phrase();
-    let mut events = f.alice.voice_turn(audio);
-    assert!(matches!(next(&mut events).await, TurnEvent::Rejected));
-    let last = next(&mut events).await;
-    assert!(matches!(
-        last,
-        TurnEvent::Done {
-            listen_again: false
+    let (tx, audio) = phrase();
+    let before = vec![100; 16_000];
+    let mut events = f.alice.voice_turn(audio, Some(("алиса", before)));
+    assert!(matches!(next(&mut events).await, TurnEvent::Validated));
+    drop(tx);
+    // Of the block of 100 ms the phrase keeps 80 ms.
+    for ms in [1020, 80] {
+        let mut ogg = Vec::new();
+        while let Some(page) = next(&mut sent).await {
+            ogg.extend(page);
         }
-    ));
-    next(&mut cancelled).await;
+        assert_eq!(ogg[5], 2, "begins a stream");
+        let last = ogg.windows(4).rposition(|w| w == b"OggS").unwrap();
+        assert_ne!(ogg[last + 5] & 4, 0, "and ends it");
+        let samples = OggReader::new().push(&ogg).unwrap().len();
+        // Opus frames are 20 ms.
+        assert!(
+            (ms * 48 - 960..=ms * 48 + 960).contains(&samples),
+            "{samples}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -468,7 +539,7 @@ async fn what_came_before_the_link_was_lost_is_carried_out() {
     })
     .await;
     let (tx, audio) = phrase();
-    let mut events = f.alice.voice_turn(audio);
+    let mut events = f.alice.voice_turn(audio, None);
     drop(tx);
     assert!(matches!(next(&mut events).await, TurnEvent::Text(_)));
     f.live.session().unwrap().request(false, |_| {
@@ -490,7 +561,7 @@ async fn silence_and_an_empty_answer_are_told_apart() {
         let f =
             at_the_end(move |id| vec![recognized(id, heard, true), silent(id, "", vec![])]).await;
         let (tx, audio) = phrase();
-        let mut events = f.alice.voice_turn(audio);
+        let mut events = f.alice.voice_turn(audio, None);
         drop(tx);
         let failed = loop {
             match next(&mut events).await {
@@ -517,9 +588,9 @@ async fn words_are_heard_while_they_are_spoken() {
                 id = header.message_id;
                 vec![]
             }
-            In::Sound => vec![recognized(&id, "сколько", false)],
+            In::Sound(_) => vec![recognized(&id, "сколько", false)],
             In::EndOfSound(_) => vec![recognized(&id, "сколько времени", true)],
-            In::Event(..) => vec![],
+            In::Event(..) | In::SpotterEnd(_) => vec![],
         })
     })
     .await;
@@ -681,7 +752,7 @@ async fn a_blocked_alice_is_not_even_asked() {
     block(true);
     let asked = f.alice.ask("привет", true, SOON).await;
     assert!(matches!(asked, Err(ProviderError::Declined(_))));
-    let mut events = f.alice.voice_turn(phrase().1);
+    let mut events = f.alice.voice_turn(phrase().1, None);
     let refused = next(&mut events).await;
     assert!(matches!(
         refused,
@@ -785,7 +856,7 @@ async fn the_microphone_is_let_go_when_the_cloud_has_heard_enough() {
     })
     .await;
     let (still_open, audio) = phrase();
-    let mut events = f.alice.voice_turn(audio);
+    let mut events = f.alice.voice_turn(audio, None);
     let _speech = loop {
         if let TurnEvent::Speech { audio, played, .. } = next(&mut events).await {
             break (audio, played);
@@ -1086,7 +1157,7 @@ async fn a_link_that_brings_nothing_is_dropped() {
 async fn a_phrase_without_words_or_an_answer_is_over_soon() {
     let f = at_the_end(|id| vec![recognized(id, "", true)]).await;
     let (tx, audio) = phrase();
-    let mut events = f.alice.voice_turn(audio);
+    let mut events = f.alice.voice_turn(audio, None);
     drop(tx);
     assert!(matches!(
         next(&mut events).await,
@@ -1103,7 +1174,7 @@ async fn a_phrase_without_words_or_an_answer_is_over_soon() {
 async fn a_cloud_slow_to_recognize_is_waited_for() {
     let f = at_the_end(|_| vec![]).await;
     let (tx, audio) = phrase();
-    let mut events = f.alice.voice_turn(audio);
+    let mut events = f.alice.voice_turn(audio, None);
     drop(tx);
     let over = tokio::time::timeout(Duration::from_secs(3), events.recv()).await;
     assert!(over.is_err(), "{over:?}");
@@ -1191,7 +1262,7 @@ async fn the_volume_set_before_the_words_is_theirs() {
     })
     .await;
     let (tx, audio) = phrase();
-    let _events = f.alice.voice_turn(audio);
+    let _events = f.alice.voice_turn(audio, None);
     drop(tx);
     // The speech is not over: its stream stays open.
     assert_eq!(sent(&f.speaker, 1).await, [Command::Volume(8)]);
@@ -1210,7 +1281,7 @@ async fn an_answer_after_its_speech_is_still_carried_out() {
     })
     .await;
     let (tx, audio) = phrase();
-    let mut events = f.alice.voice_turn(audio);
+    let mut events = f.alice.voice_turn(audio, None);
     drop(tx);
     loop {
         if let TurnEvent::Speech { played, .. } = next(&mut events).await {

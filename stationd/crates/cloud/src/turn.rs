@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use stationd_core::{Blocks, Command, MIC_RATE, Pcm, PcmTx, Phase, ProviderError, Speaker, Stream};
-use stationd_helpers::audio::{OPUS_RATE, OggReader, OggWriter};
+use stationd_helpers::audio::{OPUS_RATE, OggReader, OggWriter, encode_ogg_opus};
 use stationd_helpers::journal::log;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
@@ -78,6 +78,10 @@ impl Answer {
     }
 }
 
+/// The stock recognizer starts 80 ms before the hit
+/// (`spotterSubscribePointShiftMs`).
+const AFTER_WORD: usize = MIC_RATE as usize * 80 / 1000;
+
 /// A phrase on its way to the cloud; `None` once it is over. Whoever records
 /// it listens on for as long as its blocks are held.
 struct Phrase(Option<(Blocks, OggWriter)>);
@@ -85,6 +89,22 @@ struct Phrase(Option<(Blocks, OggWriter)>);
 impl Phrase {
     fn new(audio: Blocks, request: &Request) -> Result<Self, ProviderError> {
         Ok(Self(Some((audio, OggWriter::new(request.stream())?))))
+    }
+
+    /// Sends the wake word by itself, `before` and what the phrase has of it,
+    /// for the cloud to judge: a whole Ogg stream and the mark of its end. What
+    /// follows is a stream of its own.
+    async fn word(&mut self, mut before: Vec<i16>, request: &Request) -> Result<(), ProviderError> {
+        let Some((audio, ogg)) = &mut self.0 else {
+            return Ok(());
+        };
+        let pre_roll = audio.recv().await.unwrap_or_default();
+        let (word, rest) = pre_roll.split_at(pre_roll.len().saturating_sub(AFTER_WORD));
+        before.extend_from_slice(word);
+        request.sound(&encode_ogg_opus(&before, MIC_RATE, request.stream())?);
+        request.spotter_end();
+        request.sound(&ogg.push(rest, MIC_RATE)?);
+        Ok(())
     }
 
     /// Sends the phrase as it is spoken until a message comes.
@@ -156,14 +176,19 @@ impl Turn<'_> {
         request: &Request,
     ) -> Result<After, ProviderError> {
         match msg {
-            Msg::Event(Event::SpotterValidation(v)) if v.result == 0 && self.answer.is_none() => {
-                return Ok(After::Rejected);
+            Msg::Event(Event::SpotterValidation(v)) if self.answer.is_none() => {
+                if v.result == 0 || v.canceled_cause_of_multiactivation {
+                    return Ok(After::Rejected);
+                }
+                self.tell(TurnEvent::Validated);
             }
             Msg::Event(Event::AsrResult(result)) => {
                 self.heard = result.text();
                 let (text, last) = (self.heard.clone(), result.end_of_utt);
                 self.wordless = last && text.is_empty();
-                self.tell(TurnEvent::Heard { text, last });
+                if !text.is_empty() || last {
+                    self.tell(TurnEvent::Heard { text, last });
+                }
                 if last {
                     phrase.end(request)?;
                 }
@@ -223,13 +248,17 @@ impl Turn<'_> {
 }
 
 impl Live {
-    pub fn voice_turn(self: &Arc<Self>, audio: Blocks) -> mpsc::UnboundedReceiver<TurnEvent> {
+    pub fn voice_turn(
+        self: &Arc<Self>,
+        audio: Blocks,
+        spotter: Option<(&'static str, Vec<i16>)>,
+    ) -> mpsc::UnboundedReceiver<TurnEvent> {
         let (events, rx) = mpsc::unbounded_channel();
         let live = self.clone();
         self.runtime.spawn(async move {
             let last = tokio::select! {
                 () = events.closed() => return,
-                ended = live.whole_turn(audio, &events) => match ended {
+                ended = live.whole_turn(audio, spotter, &events) => match ended {
                     Ok(listen_again) => TurnEvent::Done { listen_again },
                     Err(err) => TurnEvent::Failed(err),
                 },
@@ -243,12 +272,17 @@ impl Live {
     async fn whole_turn(
         self: &Arc<Self>,
         audio: Blocks,
+        spotter: Option<(&str, Vec<i16>)>,
         events: &mpsc::UnboundedSender<TurnEvent>,
     ) -> Result<bool, ProviderError> {
         self.allowed()?;
         self.memory().no_follow_up = false;
-        let mut request = self.open(&Query::Voice)?;
+        let word = spotter.as_ref().map(|(word, _)| *word);
+        let mut request = self.open(&Query::Voice { spotter: word })?;
         let mut phrase = Phrase::new(audio, &request)?;
+        if let Some((_, before)) = spotter {
+            phrase.word(before, &request).await?;
+        }
         let mut turn = Turn {
             live: self,
             events,
