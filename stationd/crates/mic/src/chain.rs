@@ -266,15 +266,6 @@ mod tests {
     }
 
     #[test]
-    fn the_lite_hears_one_microphone() {
-        let lite = Preset::named("yandexmicro").unwrap();
-        // Of the mean only half would be left.
-        let out = level_of(lite, &[-2000.0, 2000.0, 2000.0, 2000.0]);
-        let alone = level_of(lite, &[2000.0; 4]);
-        assert!((out - alone).abs() < 0.1, "{out:.1} dB, not {alone:.1}");
-    }
-
-    #[test]
     fn a_microphone_comes_back_only_well_inside_the_edge() {
         let mut chain = Chain::new(midi());
         let mut used_at = |amplitude: f32| {
@@ -289,6 +280,15 @@ mod tests {
         assert!(!used_at(250.0));
         assert!(used_at(160.0));
         assert!(used_at(250.0));
+    }
+
+    #[test]
+    fn the_lite_hears_one_microphone() {
+        let lite = Preset::named("yandexmicro").unwrap();
+        // Of the mean only half would be left.
+        let out = level_of(lite, &[-2000.0, 2000.0, 2000.0, 2000.0]);
+        let alone = level_of(lite, &[2000.0; 4]);
+        assert!((out - alone).abs() < 0.1, "{out:.1} dB, not {alone:.1}");
     }
 
     #[test]
