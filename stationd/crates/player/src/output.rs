@@ -3,8 +3,7 @@
 use std::sync::Arc;
 #[cfg(any(test, feature = "testing"))]
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use anyhow::Result;
 use stationd_core::{Pcm, PcmRx, Profile};
@@ -12,20 +11,15 @@ use stationd_helpers::audio::Resampler;
 use stationd_helpers::journal::log;
 #[cfg(any(test, feature = "testing"))]
 use stationd_helpers::lock;
-use tokio::sync::oneshot;
 use tokio::task::{JoinHandle, spawn_blocking};
-use tokio::time::timeout;
 
 use crate::aplay::{Device, Feed};
 use crate::cue::{self, Cue, Sounds};
 use crate::volume::{Level, Volume};
 
-/// A volume change or barge-in stop is heard within one of these parts of a
-/// second (40 ms, ~2 dmix periods).
-const GAINS_A_SECOND: u32 = 25;
-/// How long a cleanly-closed `aplay` (EOF on stdin) may take to drain and
-/// detach from ALSA `dmix` before falling back to SIGTERM.
-const EOF_DRAIN_WAIT: Duration = Duration::from_millis(1_500);
+/// A volume change in the middle of an answer is heard within one of these
+/// parts of a second.
+const GAINS_A_SECOND: u32 = 4;
 /// Nothing keeps the dmix running, and what starts it comes out faint: the
 /// 80 ms of the volume sound were barely heard.
 const LEAD_IN: [i16; cue::RATE as usize * 15 / 100] = [0; cue::RATE as usize * 15 / 100];
@@ -67,7 +61,7 @@ impl Output {
     /// inside a tokio runtime, as [`Output::cue`].
     pub fn play(&self, pcm: PcmRx, l: Level) -> Playing {
         match &self.0 {
-            To::Speaker(speaker) => speaker.play_speech(pcm, l),
+            To::Speaker(speaker) => speaker.voice("speech", l, false, |voice| voice.speech(pcm)),
             #[cfg(any(test, feature = "testing"))]
             To::Recorder(played) => record_speech(played.clone(), pcm, l),
         }
@@ -77,7 +71,7 @@ impl Output {
     /// is heard on a speaker turned down, too.
     pub fn cue(&self, c: Cue, l: Level) -> Playing {
         match &self.0 {
-            To::Speaker(speaker) => speaker.play_cue(c, l),
+            To::Speaker(speaker) => speaker.voice("cue", l, c.repeats(), move |voice| voice.cue(c)),
             #[cfg(any(test, feature = "testing"))]
             To::Recorder(played) => record_cue(played.clone(), c, l),
         }
@@ -95,139 +89,52 @@ impl Output {
 
 /// A sound being played; dropped, it stops.
 #[must_use = "dropped, the sound stops"]
-pub struct Playing {
-    task: JoinHandle<()>,
-    /// For real `aplay` playback: stops writing cooperatively so `aplay` sees
-    /// stdin EOF and detaches from ALSA `dmix` cleanly instead of dying mid-mix
-    /// on SIGTERM. `None` for the in-memory test recorder (which aborts immediately).
-    stop: Option<(Arc<AtomicBool>, Option<oneshot::Sender<()>>)>,
-}
+pub struct Playing(JoinHandle<()>);
 
 impl Playing {
-    #[cfg(any(test, feature = "testing"))]
-    fn aborting(task: JoinHandle<()>) -> Self {
-        Self { task, stop: None }
-    }
-
     /// Until the last sample is heard.
     pub async fn wait(mut self) {
-        let _ = (&mut self.task).await;
+        self.finished().await;
     }
 
-    /// Waits for playback to finish without consuming `self`, so a `select!`
-    /// loop can still drop `self` immediately on barge-in.
+    /// [`Playing::wait`] that leaves the sound to be stopped; not to be asked
+    /// again once it is over.
     pub async fn finished(&mut self) {
-        let _ = (&mut self.task).await;
+        let _ = (&mut self.0).await;
     }
 }
 
 impl Drop for Playing {
     fn drop(&mut self) {
-        if let Some((stop, cancel)) = self.stop.take() {
-            stop.store(true, Ordering::Release);
-            drop(cancel);
-        } else {
-            self.task.abort();
-        }
+        self.0.abort();
     }
 }
 
 impl Speaker {
-    fn play_speech(self: &Arc<Self>, mut pcm: PcmRx, level: Level) -> Playing {
+    /// Plays what `say` says, which has a thread of its own.
+    fn voice(
+        self: &Arc<Self>,
+        what: &'static str,
+        level: Level,
+        rings: bool,
+        say: impl FnOnce(Voice) -> Result<()> + Send + 'static,
+    ) -> Playing {
         let (feed, fed) = self.device.sound();
-        let stop = Arc::new(AtomicBool::new(false));
-        let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
-        // Small bounded queue so cancellation cuts off within one chunk.
-        let (chunk_tx, chunk_rx) = tokio::sync::mpsc::channel::<Pcm>(4);
         let voice = Voice {
             speaker: self.clone(),
             level,
-            rings: false,
+            rings,
             since: Instant::now(),
             feed,
             resampler: None,
-            stop: stop.clone(),
         };
-        let stop_bg = stop.clone();
-        let task = tokio::spawn(async move {
-            let writer = spawn_blocking(move || voice.speech_sync(chunk_rx));
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = &mut cancel_rx => break,
-                    piece = pcm.recv() => match piece {
-                        Some(piece) => {
-                            if stop_bg.load(Ordering::Acquire) {
-                                break;
-                            }
-                            let sent = tokio::select! {
-                                biased;
-                                _ = &mut cancel_rx => false,
-                                res = chunk_tx.send(piece) => res.is_ok(),
-                            };
-                            if !sent {
-                                break;
-                            }
-                        }
-                        None => break,
-                    }
-                }
+        Playing(tokio::spawn(async move {
+            let said = spawn_blocking(move || say(voice)).await;
+            let heard = fed.finish().await.unwrap_or(Ok(()));
+            if let Err(err) = heard.and(said.unwrap_or_else(|err| Err(err.into()))) {
+                log(format_args!("{what}: {err:#}"));
             }
-            drop(chunk_tx);
-            let said = writer.await;
-            let heard = if stop_bg.load(Ordering::Acquire) {
-                timeout(EOF_DRAIN_WAIT, fed.finish())
-                    .await
-                    .unwrap_or(Some(Ok(())))
-                    .unwrap_or(Ok(()))
-            } else {
-                fed.finish().await.unwrap_or(Ok(()))
-            };
-            if let Err(err) = heard.and(said.unwrap_or_else(|err| Err(err.into())))
-                && !stop_bg.load(Ordering::Acquire)
-            {
-                log(format_args!("speech: {err:#}"));
-            }
-        });
-        Playing {
-            task,
-            stop: Some((stop, Some(cancel_tx))),
-        }
-    }
-
-    fn play_cue(self: &Arc<Self>, cue: Cue, level: Level) -> Playing {
-        let (feed, fed) = self.device.sound();
-        let stop = Arc::new(AtomicBool::new(false));
-        let voice = Voice {
-            speaker: self.clone(),
-            level,
-            rings: cue.repeats(),
-            since: Instant::now(),
-            feed,
-            resampler: None,
-            stop: stop.clone(),
-        };
-        let stop_bg = stop.clone();
-        let task = tokio::spawn(async move {
-            let said = spawn_blocking(move || voice.cue(cue)).await;
-            let heard = if stop_bg.load(Ordering::Acquire) {
-                timeout(EOF_DRAIN_WAIT, fed.finish())
-                    .await
-                    .unwrap_or(Some(Ok(())))
-                    .unwrap_or(Ok(()))
-            } else {
-                fed.finish().await.unwrap_or(Ok(()))
-            };
-            if let Err(err) = heard.and(said.unwrap_or_else(|err| Err(err.into())))
-                && !stop_bg.load(Ordering::Acquire)
-            {
-                log(format_args!("cue: {err:#}"));
-            }
-        });
-        Playing {
-            task,
-            stop: Some((stop, None)),
-        }
+        }))
     }
 }
 
@@ -240,26 +147,12 @@ struct Voice {
     since: Instant,
     feed: Feed,
     resampler: Option<(u32, Resampler)>,
-    stop: Arc<AtomicBool>,
 }
 
 impl Voice {
-    fn stopped(&self) -> bool {
-        self.stop.load(Ordering::Acquire)
-    }
-
-    fn speech_sync(mut self, mut pcm: tokio::sync::mpsc::Receiver<Pcm>) -> Result<()> {
+    fn speech(mut self, mut pcm: PcmRx) -> Result<()> {
         while let Some(Pcm { rate, samples }) = pcm.blocking_recv() {
-            if self.stopped() {
-                return Ok(());
-            }
             self.say(rate, &samples)?;
-            if self.stopped() {
-                return Ok(());
-            }
-        }
-        if self.stopped() {
-            return Ok(());
         }
         self.flush()
     }
@@ -270,12 +163,9 @@ impl Voice {
         };
         self.say(cue::RATE, &LEAD_IN)?;
         loop {
-            if self.stopped() {
-                return Ok(());
-            }
             self.say(cue::RATE, &sound)?;
-            if !cue.repeats() || self.stopped() {
-                return if self.stopped() { Ok(()) } else { self.flush() };
+            if !cue.repeats() {
+                return self.flush();
             }
         }
     }
@@ -286,9 +176,6 @@ impl Voice {
             self.resampler = Some((rate, Resampler::new(rate, self.feed.device.rate)));
         }
         for part in pcm.chunks((rate / GAINS_A_SECOND).max(1) as usize) {
-            if self.stopped() {
-                return Ok(());
-            }
             let Some((_, resampler)) = &mut self.resampler else {
                 break;
             };
@@ -368,7 +255,7 @@ fn record(played: &Mutex<Vec<Played>>, sound: Sound, level: Level) -> usize {
 #[cfg(any(test, feature = "testing"))]
 fn record_speech(played: Arc<Mutex<Vec<Played>>>, mut pcm: PcmRx, level: Level) -> Playing {
     let at = record(&played, Sound::Pcm(Vec::new()), level);
-    Playing::aborting(tokio::spawn(async move {
+    Playing(tokio::spawn(async move {
         while let Some(piece) = pcm.recv().await {
             if let Sound::Pcm(samples) = &mut lock(&played)[at].sound {
                 samples.extend(piece.samples);
@@ -381,7 +268,7 @@ fn record_speech(played: Arc<Mutex<Vec<Played>>>, mut pcm: PcmRx, level: Level) 
 #[cfg(any(test, feature = "testing"))]
 fn record_cue(played: Arc<Mutex<Vec<Played>>>, cue: Cue, level: Level) -> Playing {
     let at = record(&played, Sound::Cue(cue), level);
-    Playing::aborting(tokio::spawn(async move {
+    Playing(tokio::spawn(async move {
         if cue.repeats() {
             std::future::pending::<()>().await;
         }
