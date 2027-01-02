@@ -65,8 +65,7 @@ async fn judge(
     let mut pcm = before;
     let mut denied = false;
     while pcm.len() - hit < samples(AFTER) {
-        // Without a verifier, if the local recognizer already failed (e.g. no
-        // local ASR installed), don't burn 300 ms collecting audio.
+        // A recognizer that is not there fails at once: nobody needs the rest.
         let block = if verifier.is_none() && text_done.is_none() {
             tokio::select! {
                 biased;
@@ -243,7 +242,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn without_verifier_or_local_asr_verdict_does_not_wait_after_window() {
+    async fn with_nobody_to_check_it_the_word_is_not_waited_out() {
         let suspect = Suspect {
             word: "алиса".into(),
             verifier: None,

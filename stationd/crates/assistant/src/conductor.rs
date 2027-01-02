@@ -80,7 +80,6 @@ fn command(word: Word, over: Heeding) -> Option<Command> {
         (Heeding::Ring | Heeding::Speech, Word::Stop) => Command::Stop,
         (Heeding::Ring | Heeding::Speech, _) => return None,
         (Heeding::Player, Word::Stop | Word::Pause) => Command::Pause,
-        (Heeding::Player, Word::Resume) => Command::Resume,
         (Heeding::Player, Word::Quieter) => Command::VolumeStep(-1),
         (Heeding::Player, Word::Louder) => Command::VolumeStep(1),
         (Heeding::Player, Word::Next) => Command::Next,
@@ -383,10 +382,6 @@ mod tests {
         for word in [Word::Stop, Word::Pause] {
             assert_eq!(command(word, Heeding::Player), Some(Command::Pause));
         }
-        assert_eq!(
-            command(Word::Resume, Heeding::Player),
-            Some(Command::Resume)
-        );
         let step = command(Word::Quieter, Heeding::Player);
         assert_eq!(step, Some(Command::VolumeStep(-1)));
         assert_eq!(command(Word::Next, Heeding::Player), Some(Command::Next));

@@ -18,8 +18,8 @@ pub struct Spot {
     /// Whether the word was really said, told while the phrase is heard. A
     /// sender gone without a word is a yes.
     pub verdict: oneshot::Receiver<bool>,
-    /// When set, local silence hangover does not cut `audio` off: the cloud
-    /// recognizer closes `audio` on server EOU instead.
+    /// Set by who streams `audio` to a recognizer that closes it at the end of
+    /// the phrase: a pause does not end it then.
     pub server_eou: Arc<AtomicBool>,
 }
 
@@ -49,7 +49,6 @@ pub enum End {
 pub enum Word {
     Stop,
     Pause,
-    Resume,
     Quieter,
     Louder,
     Next,

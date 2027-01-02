@@ -18,9 +18,8 @@ const RISE_DB: f32 = 15.0;
 /// The room is the quiet tenth of the audio before the wake word, which
 /// holds the word itself.
 const NOISE_PERCENTILE: f32 = 0.1;
-/// The quietest room assumed: an all-zero pre-roll (e.g. right after mic
-/// unmute or low-gain quantization) must not put the threshold at -105 dB
-/// where +/-2 LSB ticks count as speech.
+/// The quietest room assumed: over an all-zero one a flicker of the lowest
+/// bits would count as speech.
 const MIN_ROOM_DB: f32 = -75.0;
 /// The loudest room assumed while the player is turned down: the echo
 /// of a loud radio before the word would set the threshold above the
@@ -136,12 +135,13 @@ impl Detector {
         }
         self.frames += 1;
         let spoken = self.speech >= frames(MIN_SPEECH);
-        if spoken && self.frames - self.last >= frames(HANGOVER) {
+        // First: whoever listens past a pause must still be stopped.
+        if self.frames >= frames(MAX_LEN) {
+            Some(End::TooLong)
+        } else if spoken && self.frames - self.last >= frames(HANGOVER) {
             Some(End::Silence)
         } else if !spoken && self.frames >= frames(NO_SPEECH) {
             Some(End::NoSpeech)
-        } else if self.frames >= frames(MAX_LEN) {
-            Some(End::TooLong)
         } else {
             None
         }
