@@ -23,7 +23,7 @@ pub struct Bluetooth {
     bus: Arc<Bus>,
 }
 
-/// Current state of the local BlueZ adapter and any connected phone.
+/// What BlueZ tells of the adapter and the phones.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct BtStatus {
     pub powered: bool,
@@ -59,11 +59,8 @@ impl Bluetooth {
         Ok(!self.phones()?.is_empty())
     }
 
-    /// Queries adapter power/discoverable state and whether a phone is
-    /// connected or actively streaming audio.
     pub fn status(&self) -> Result<BtStatus> {
-        let method = "org.freedesktop.DBus.ObjectManager.GetManagedObjects";
-        Ok(parse_status(&(self.bus)("/", method, &[])?))
+        Ok(parse_status(&self.objects()?))
     }
 
     /// False when no phone is there to be told.
@@ -86,8 +83,12 @@ impl Bluetooth {
     }
 
     fn phones(&self) -> Result<Vec<Phone>> {
+        Ok(connected_phones(&self.objects()?))
+    }
+
+    fn objects(&self) -> Result<String> {
         let method = "org.freedesktop.DBus.ObjectManager.GetManagedObjects";
-        Ok(connected_phones(&(self.bus)("/", method, &[])?))
+        (self.bus)("/", method, &[])
     }
 }
 
