@@ -32,7 +32,7 @@ struct Devices {
 }
 
 /// What the app and Home Assistant know this speaker by. PEM.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Certificate {
     #[serde(rename = "server_certificate")]
     pub cert: String,

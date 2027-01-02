@@ -23,19 +23,35 @@ const EVERY: Duration = Duration::from_secs(30 * 60);
 const RETRY: Duration = Duration::from_secs(2);
 const RETRY_MAX: Duration = Duration::from_secs(5 * 60);
 const MDNS_RETRY: Duration = Duration::from_secs(30);
+const SERVE_RETRY: Duration = Duration::from_secs(30);
 const CERT_FILE: &str = "glagol-cert.json";
 
+/// Glagol as it runs, and under which certificate.
+#[derive(Default)]
+struct Running {
+    task: JoinSet<()>,
+    certificate: Option<Certificate>,
+}
+
+impl Running {
+    async fn start(&mut self, live: &Arc<Live>, certificate: Certificate) {
+        // The port must be free first.
+        self.task.shutdown().await;
+        self.task.spawn(serve(live.clone(), certificate.clone()));
+        self.certificate = Some(certificate);
+    }
+}
+
 pub async fn keep(live: Arc<Live>) {
-    let mut server = JoinSet::new();
+    let mut glagol = Running::default();
     let mut retry = RETRY;
     let mut first = true;
-    // Start Glagol immediately from a cached certificate even before internet
-    // comes up so LAN control works offline.
-    if let Some(cert) = load_cert(&live.dir) {
-        server.spawn(serve(live.clone(), cert));
+    // For the LAN nothing else of the cloud is needed.
+    if let Some(certificate) = load_cert(&live.dir) {
+        glagol.start(&live, certificate).await;
     }
     loop {
-        let pause = match sync(&live, &mut server, first).await {
+        let pause = match sync(&live, &mut glagol, first).await {
             Ok(()) => {
                 first = false;
                 retry = RETRY;
@@ -51,41 +67,34 @@ pub async fn keep(live: Arc<Live>) {
                 pause
             }
         };
-        tokio::select! {
-            () = tokio::time::sleep(pause) => {}
-            Some(_) = server.join_next(), if !server.is_empty() => {
-                // Glagol/mDNS exited unexpectedly; restart soon instead of waiting 30 min.
-                tokio::time::sleep(RETRY).await;
-            }
-        }
+        tokio::time::sleep(pause).await;
     }
 }
 
-async fn sync(live: &Arc<Live>, server: &mut JoinSet<()>, first: bool) -> Result<()> {
+async fn sync(live: &Arc<Live>, glagol: &mut Running, first: bool) -> Result<()> {
     let credentials = live.auth.fresh().await;
     let credentials =
         credentials.map_err(|status| anyhow::anyhow!("no account: {}", status.key()))?;
     let settings = settings(live, &credentials, first).await;
-    while server.try_join_next().is_some() {}
-    if server.is_empty()
-        && let Some(certificate) = live.backend.certificate(&credentials.token).await?
-    {
+    let certificate = live.backend.certificate(&credentials.token).await?;
+    if let Some(certificate) = certificate.filter(|c| glagol.certificate.as_ref() != Some(c)) {
         save_cert(&live.dir, &certificate);
-        server.spawn(serve(live.clone(), certificate));
-    } else if let Ok(Some(certificate)) = live.backend.certificate(&credentials.token).await {
-        save_cert(&live.dir, &certificate);
+        glagol.start(live, certificate).await;
     }
     settings
 }
 
 fn load_cert(dir: &Path) -> Option<Certificate> {
-    let bytes = std::fs::read(dir.join(CERT_FILE)).ok()?;
-    serde_json::from_slice(&bytes).ok()
+    let text = std::fs::read(dir.join(CERT_FILE)).ok()?;
+    serde_json::from_slice(&text).ok()
 }
 
-fn save_cert(dir: &Path, cert: &Certificate) {
-    if let Ok(bytes) = serde_json::to_vec(cert) {
-        let _ = write_atomic(&dir.join(CERT_FILE), &bytes, true);
+fn save_cert(dir: &Path, certificate: &Certificate) {
+    let saved = serde_json::to_vec(certificate)
+        .map_err(Into::into)
+        .and_then(|text| write_atomic(&dir.join(CERT_FILE), &text, true));
+    if let Err(err) = saved {
+        log(format_args!("glagol: save the certificate: {err}"));
     }
 }
 
@@ -108,8 +117,16 @@ async fn settings(live: &Live, credentials: &Credentials, first: bool) -> Result
     }
 }
 
-/// Glagol and the word of it, until either fails.
+/// Glagol and the word of it, for ever.
 async fn serve(live: Arc<Live>, certificate: Certificate) {
+    loop {
+        serve_once(&live, &certificate).await;
+        tokio::time::sleep(SERVE_RETRY).await;
+    }
+}
+
+/// Until either fails.
+async fn serve_once(live: &Arc<Live>, certificate: &Certificate) {
     let tokens = live.clone();
     let server = Server {
         firmware: live.identity.firmware.clone(),
@@ -118,17 +135,13 @@ async fn serve(live: Arc<Live>, certificate: Certificate) {
             let live = tokens.clone();
             Box::pin(async move {
                 let Some(ours) = live.auth.credentials() else {
-                    return Verdict::Unavailable;
+                    return Verdict::Unknown;
                 };
                 match live.backend.admits(&ours.token, &client).await {
                     Ok(true) => Verdict::Good,
                     Ok(false) => Verdict::Bad,
-                    Err(err) => {
-                        if err.is::<Refused>() {
-                            live.auth.refused(ours.token).await;
-                        }
-                        Verdict::Unavailable
-                    }
+                    Err(err) if err.is::<Refused>() => Verdict::Bad,
+                    Err(_) => Verdict::Unknown,
                 }
             })
         })),
@@ -139,7 +152,7 @@ async fn serve(live: Arc<Live>, certificate: Certificate) {
         last_voice: Mutex::default(),
     };
     let served = async {
-        let tls = glagol::acceptor(&certificate)?;
+        let tls = glagol::acceptor(certificate)?;
         Arc::new(server).serve(bind().await?, tls).await
     };
     tokio::select! {
@@ -148,7 +161,7 @@ async fn serve(live: Arc<Live>, certificate: Certificate) {
                 log(format_args!("glagol: {err:#}"));
             }
         }
-        () = announce(&live) => {}
+        () = announce(live) => {}
     }
 }
 
@@ -180,27 +193,12 @@ async fn announce(live: &Live) {
     }
 }
 
-/// Nothing is sent: only the route is looked up. Falls back to RFC1918 LAN
-/// targets so isolated LANs without a default internet route still advertise.
+/// Nothing is sent: only the route is looked up.
 fn local_ipv4() -> Option<Ipv4Addr> {
-    const TARGETS: [&str; 5] = [
-        "8.8.8.8:80",
-        "1.1.1.1:80",
-        "192.168.0.1:80",
-        "10.0.0.1:80",
-        "172.16.0.1:80",
-    ];
-    for target in TARGETS {
-        let Ok(socket) = UdpSocket::bind("0.0.0.0:0") else {
-            return None;
-        };
-        if socket.connect(target).is_ok()
-            && let Ok(SocketAddr::V4(v4)) = socket.local_addr()
-            && !v4.ip().is_loopback()
-            && !v4.ip().is_unspecified()
-        {
-            return Some(*v4.ip());
-        }
+    let socket = UdpSocket::bind("0.0.0.0:0").ok()?;
+    socket.connect("8.8.8.8:80").ok()?;
+    match socket.local_addr().ok()? {
+        SocketAddr::V4(v4) => Some(*v4.ip()),
+        SocketAddr::V6(_) => None,
     }
-    None
 }

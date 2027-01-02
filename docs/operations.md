@@ -54,6 +54,7 @@ $SSH '/data/opt/stationd/releases/$(cat /data/opt/stationd/current)/bin/stationd
   schedule.json              таймеры, будильники, напоминания
   yandex-schedule.json alarm-melody.json quiet.json    то же со стороны Алисы
   timezone                   пояс, который сообщил Яндекс
+  glagol-cert.json           сертификат и ключ, под которыми колонку знают в локальной сети
   voice_baseline.json        как вы обычно говорите: для шёпота и темпа
   clips/                     озвученные заранее фразы
   recordings/                записи фраз, если включены

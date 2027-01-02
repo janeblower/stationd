@@ -15,7 +15,7 @@ use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use stationd_core::Speaker;
+use stationd_core::{Phase, Speaker};
 use stationd_helpers::journal::log;
 use stationd_helpers::lock;
 use tokio::net::{TcpListener, TcpStream};
@@ -33,8 +33,7 @@ use crate::remote::{self, Remote};
 
 pub const PORT: u16 = 1961;
 const GOOD_FOR: Duration = Duration::from_secs(300);
-/// If the cloud check fails transiently, keep an already-verified LAN token
-/// alive for a grace window so Home Assistant / app control survives brief outages.
+/// A token the cloud called good holds for this long while it cannot be asked.
 const OFFLINE_GRACE: Duration = Duration::from_secs(3600);
 const BAD_FOR: Duration = Duration::from_secs(10);
 const MAX_TOKENS: usize = 64;
@@ -49,31 +48,31 @@ const ACCEPT_RETRY: Duration = Duration::from_secs(1);
 const MAX_MESSAGE: usize = 64 * 1024;
 
 type Client = WebSocketStream<TlsStream<TcpStream>>;
-/// Outcome of checking a client token against the cloud.
+
+/// What the cloud says of a client's token.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {
     Good,
     Bad,
-    /// Network / transient failure: keep a previously-admitted token working.
-    Unavailable,
+    /// It could not be asked.
+    Unknown,
 }
 
-/// Asks the cloud whether a client's token is good.
 type Check = Box<dyn Fn(String) -> BoxFuture<'static, Verdict> + Send + Sync>;
 
 #[derive(Clone, Copy)]
-struct CachedToken {
+struct Known {
     good: bool,
+    /// When to ask again.
     until: Instant,
-    last_good: Option<Instant>,
+    /// When the cloud last called it good.
+    confirmed: Option<Instant>,
 }
 
 /// The answers of the cloud about tokens, kept for a while.
 pub struct Tokens {
     check: Check,
-    /// Whether each was good, until when that holds, and when it was last
-    /// confirmed good by the cloud.
-    known: Mutex<HashMap<String, CachedToken>>,
+    known: Mutex<HashMap<String, Known>>,
 }
 
 impl Tokens {
@@ -94,35 +93,27 @@ impl Tokens {
         {
             return entry.good;
         }
-        let prev_good = known.and_then(|entry| entry.last_good);
         let verdict = (self.check)(token.to_owned()).await;
         let now = Instant::now();
-        let entry = match verdict {
-            Verdict::Good => CachedToken {
-                good: true,
-                until: now + GOOD_FOR,
-                last_good: Some(now),
-            },
-            Verdict::Bad => CachedToken {
-                good: false,
-                until: now + BAD_FOR,
-                last_good: None,
-            },
-            Verdict::Unavailable => {
-                let good =
-                    prev_good.is_some_and(|at| now.saturating_duration_since(at) < OFFLINE_GRACE);
-                CachedToken {
-                    good,
-                    until: now + BAD_FOR,
-                    last_good: prev_good,
-                }
-            }
+        let recent = |at: &Instant| now.saturating_duration_since(*at) < OFFLINE_GRACE;
+        let confirmed = match verdict {
+            Verdict::Good => Some(now),
+            Verdict::Bad => None,
+            Verdict::Unknown => known.and_then(|entry| entry.confirmed).filter(recent),
+        };
+        let sure = verdict == Verdict::Good;
+        let entry = Known {
+            good: confirmed.is_some(),
+            until: now + if sure { GOOD_FOR } else { BAD_FOR },
+            confirmed,
         };
         let mut known = lock(&self.known);
-        known.retain(|_, entry| now < entry.until);
+        known.retain(|_, entry| now < entry.until || entry.confirmed.as_ref().is_some_and(recent));
         if known.len() >= MAX_TOKENS {
-            let soonest = known.iter().min_by_key(|(_, entry)| entry.until);
-            if let Some(token) = soonest.map(|(token, _)| token.clone()) {
+            let least = known
+                .iter()
+                .min_by_key(|(_, entry)| (entry.confirmed, entry.until));
+            if let Some(token) = least.map(|(token, _)| token.clone()) {
                 known.remove(&token);
             }
         }
@@ -159,6 +150,7 @@ pub struct Server {
     pub speaker: Arc<dyn Speaker>,
     pub tokens: Tokens,
     pub command: Box<dyn Fn(Remote) + Send + Sync>,
+    /// When somebody last talked with the speaker, as far as was told here.
     pub last_voice: Mutex<Option<Instant>>,
 }
 
@@ -267,9 +259,7 @@ impl Server {
         let mut last = lock(&self.last_voice);
         if matches!(
             state.phase,
-            stationd_core::Phase::Listening
-                | stationd_core::Phase::Thinking
-                | stationd_core::Phase::Speaking
+            Phase::Listening | Phase::Thinking | Phase::Speaking
         ) {
             *last = Some(Instant::now());
         }
@@ -512,18 +502,24 @@ mod tests {
             Box::pin(async move {
                 match n {
                     0 => Verdict::Good,
-                    _ => Verdict::Unavailable,
+                    _ => Verdict::Unknown,
                 }
             })
         }));
         assert!(tokens.good("lan").await);
-        // Expire the 5-min cache entry to trigger a re-check while cloud is down.
-        lock(&tokens.known).get_mut("lan").unwrap().until = Instant::now() - Duration::from_secs(1);
-        assert!(tokens.good("lan").await, "stays admitted during outage");
-        assert!(
-            !tokens.good("stranger").await,
-            "unknown token is still rejected"
-        );
+        let past = Instant::now();
+        lock(&tokens.known).get_mut("lan").unwrap().until = past;
+        for n in 0..2 * MAX_TOKENS {
+            assert!(!tokens.good(&format!("stranger{n}")).await);
+        }
+        assert!(tokens.good("lan").await, "stays admitted during an outage");
+        let worn = Known {
+            good: true,
+            until: past,
+            confirmed: past.checked_sub(OFFLINE_GRACE),
+        };
+        lock(&tokens.known).insert("lan".into(), worn);
+        assert!(!tokens.good("lan").await, "but not for ever");
     }
 
     #[tokio::test]
