@@ -9,6 +9,7 @@ use anyhow::Context;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use stationd_helpers::fs::write_atomic;
+use stationd_helpers::http::tls_provider;
 use stationd_helpers::journal::log;
 use tokio_rustls::TlsAcceptor;
 
@@ -39,7 +40,7 @@ fn read(dir: &Path) -> anyhow::Result<Tls> {
     let cert = CertificateDer::from_pem_file(dir.join(CERT)).with_context(|| CERT)?;
     let key = PrivateKeyDer::from_pem_file(dir.join(KEY)).with_context(|| KEY)?;
     let fingerprint = fingerprint(&cert);
-    let ring = Arc::new(rustls::crypto::ring::default_provider());
+    let ring = Arc::new(tls_provider());
     let mut config = rustls::ServerConfig::builder_with_provider(ring)
         .with_safe_default_protocol_versions()?
         .with_no_client_auth()

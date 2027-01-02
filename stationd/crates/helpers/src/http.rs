@@ -9,6 +9,7 @@ use std::{fmt, io};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::header::RETRY_AFTER;
 use reqwest::{Client, ClientBuilder, Request, RequestBuilder, Response};
+use rustls::crypto::{CryptoProvider, ring};
 use tokio::time::Instant;
 
 use crate::gate::closed;
@@ -140,9 +141,16 @@ pub fn client() -> Client {
         .clone()
 }
 
+/// The one TLS implementation of the process: the other, aws-lc, would need a
+/// C compiler for the speaker.
+#[allow(deprecated)]
+pub fn tls_provider() -> CryptoProvider {
+    ring::default_provider()
+}
+
 fn builder() -> ClientBuilder {
     // An error only says that a provider is installed already.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = tls_provider().install_default();
     Client::builder()
         .user_agent(USER_AGENT)
         .connect_timeout(CONNECT_TIMEOUT)
